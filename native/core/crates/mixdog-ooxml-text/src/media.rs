@@ -13,7 +13,10 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::Limits;
-use crate::try_extract_ooxml_text_from_buffer;
+use crate::hangul::HangulFormat;
+use crate::hangul::hangul_format;
+use crate::hangul::is_hwpx_head;
+use crate::legacy::is_legacy_office_buffer;
 
 /// `OFFICE_TEXT_MAX_BYTES`.
 pub const OFFICE_TEXT_MAX_BYTES: usize = 256 * 1024;
@@ -74,6 +77,16 @@ fn node_base64_decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// The Hangul format of a file as a message part carries it, by its container. Only an OLE file, whose head does not tell
+/// a `.hwp` from a `.doc`, is decoded whole; a package without the type at its head is none here.
+pub fn hangul_format_of_base64(data_base64: &str) -> Option<HangulFormat> {
+    let head = node_base64_decode(data_base64.get(..80).unwrap_or(data_base64));
+    if is_legacy_office_buffer(&head) {
+        return hangul_format(&node_base64_decode(data_base64));
+    }
+    is_hwpx_head(&head).then_some(HangulFormat::Hwpx)
+}
+
 /// `createHash('sha256').update(filename).update('\0').update(data)`, as hex.
 fn memo_key(data_base64: &str, filename: &str) -> String {
     let mut hash = Sha256::new();
@@ -83,9 +96,10 @@ fn memo_key(data_base64: &str, filename: &str) -> String {
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Extracted text, or `None` when the container cannot be read (the caller then uses the plain description).
-/// `data_base64` is the file's bytes as Node's `Buffer.from(data, 'base64')` reads them.
-pub fn office_text_for_file(data_base64: &str, filename: &str) -> Option<String> {
+/// The text `extract` gives, or `None` when the container cannot be read (the caller then uses the plain description).
+/// `data_base64` is the file's bytes as Node's `Buffer.from(data, 'base64')` reads them. One process uses one
+/// extraction: the memo is keyed by the file alone.
+pub fn office_text_for_file(data_base64: &str, filename: &str, extract: fn(&[u8], &str, &Limits) -> Option<String>) -> Option<String> {
     let key = memo_key(data_base64, filename);
     {
         let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
@@ -96,7 +110,7 @@ pub fn office_text_for_file(data_base64: &str, filename: &str) -> Option<String>
             return text;
         }
     }
-    let text = try_extract_ooxml_text_from_buffer(
+    let text = extract(
         &node_base64_decode(data_base64),
         filename,
         &Limits { max_output_bytes: OFFICE_TEXT_MAX_BYTES, max_part_bytes: OFFICE_PART_MAX_BYTES, max_container_bytes: OFFICE_CONTAINER_MAX_BYTES },
@@ -113,48 +127,4 @@ pub fn office_text_for_file(data_base64: &str, filename: &str) -> Option<String>
         }
     }
     text
-}
-
-/// Empties the extraction speed cache (`_clearLoweringMemos`: tests of cold-process equivalence).
-pub fn clear_office_text_memo() {
-    MEMO.lock().unwrap_or_else(PoisonError::into_inner).clear();
-}
-
-/// How many extractions are remembered.
-pub fn office_text_memo_len() -> usize {
-    MEMO.lock().unwrap_or_else(PoisonError::into_inner).len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64_reads_as_buffer_from_does() {
-        assert_eq!(node_base64_decode("aGVsbG8="), b"hello");
-        assert_eq!(node_base64_decode("aGVsbG8"), b"hello");
-        assert_eq!(node_base64_decode("aGVs\nbG8="), b"hello");
-        assert_eq!(node_base64_decode("-_-_"), node_base64_decode("+/+/"));
-        assert_eq!(node_base64_decode("aGVsbG8=trailing"), b"hello");
-        assert_eq!(node_base64_decode(""), b"");
-        assert_eq!(node_base64_decode("a"), b"");
-    }
-
-    #[test]
-    fn the_memo_keeps_the_sixty_four_most_recently_used() {
-        // One test owns the global memo: the others of this module do not touch it.
-        clear_office_text_memo();
-        assert_eq!(office_text_for_file("bm90IGEgemlw", "a.docx"), None);
-        assert_eq!(office_text_memo_len(), 1);
-        for n in 0..70 {
-            let _ = office_text_for_file("bm90IGEgemlw", &format!("f{n}.docx"));
-        }
-        assert_eq!(office_text_memo_len(), MEMO_MAX_ENTRIES);
-        // The oldest was dropped, a hit does not grow the memo.
-        let key = memo_key("bm90IGEgemlw", "a.docx");
-        assert!(!MEMO.lock().unwrap().iter().any(|(known, _)| *known == key));
-        let _ = office_text_for_file("bm90IGEgemlw", "f69.docx");
-        assert_eq!(office_text_memo_len(), MEMO_MAX_ENTRIES);
-        clear_office_text_memo();
-    }
 }

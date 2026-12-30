@@ -37,15 +37,6 @@ fn take_if_at(slot: &Mutex<Option<PathBuf>>, data: &Path) -> bool {
 type Rebuild = (PathBuf, Sender<()>, Receiver<()>);
 static REBUILD: Mutex<Option<Rebuild>> = Mutex::new(None);
 
-/// The next rebuild of a session's rows in `data` stops between its purge and its replay until the returned sender
-/// sends (or is dropped); the receiver is told when it got there.
-pub(crate) fn hold_rebuild(data: &Path) -> (Sender<()>, Receiver<()>) {
-    let (release, held) = std::sync::mpsc::channel();
-    let (arrive, arrived) = std::sync::mpsc::channel();
-    *REBUILD.lock().expect("seam") = Some((data.to_path_buf(), arrive, held));
-    (release, arrived)
-}
-
 pub(super) fn wait_in_rebuild(data: &Path) {
     let mut slot = REBUILD.lock().expect("seam");
     if slot.as_ref().is_some_and(|(at, ..)| at == data) {
@@ -148,13 +139,36 @@ pub(crate) fn fail_append(data: &Path, fault: AppendFault) {
     APPEND_FAULTS.lock().expect("seam").push((data.to_path_buf(), fault));
 }
 
+static FULL: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// While `full`, every append transaction of `data`, and every part of a repair, fails as on a full disk: at its commit, with
+/// all it wrote.
+pub(crate) fn fill_disk(data: &Path, full: bool) {
+    let mut disks = FULL.lock().expect("seam");
+    disks.retain(|at| at != data);
+    if full {
+        disks.push(data.to_path_buf());
+    }
+}
+
+/// Fails a transaction about to commit in `data` while its disk is full ([`fill_disk`]).
+pub(super) fn disk_fault(data: &Option<PathBuf>) -> rusqlite::Result<()> {
+    if data.as_ref().is_some_and(|data| FULL.lock().expect("seam").contains(data)) {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None));
+    }
+    Ok(())
+}
+
 pub(super) fn append_fault(data: &Option<PathBuf>, fault: AppendFault) -> rusqlite::Result<()> {
+    if fault == AppendFault::Commit {
+        disk_fault(data)?;
+    }
     let Some(data) = data else { return Ok(()) };
     let mut faults = APPEND_FAULTS.lock().expect("seam");
     match faults.iter().position(|(at, armed)| at == data && *armed == fault) {
         Some(at) => {
             faults.remove(at);
-            Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), Some(INJECTED.to_owned())))
+            Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR), Some(INJECTED.to_owned())))
         }
         None => Ok(()),
     }

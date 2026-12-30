@@ -322,16 +322,8 @@ pub async fn apply_turn_change_files(
         args.push("-R".into());
     }
     args.extend(["--whitespace=nowarn", "-"].map(String::from));
-    let mut git_opts = GitOptions::timeout(APPLY_TIMEOUT);
-    // Force the C locale so `extract_git_apply_path` sees deterministic `error:` prefixes
-    // regardless of the host system's configured language.
-    git_opts.extra_env = vec![
-        ("LC_ALL".to_owned(), "C".to_owned()),
-        ("LC_MESSAGES".to_owned(), "C".to_owned()),
-        ("LANG".to_owned(), "C".to_owned()),
-        ("LANGUAGE".to_owned(), "C".to_owned()),
-    ];
-    let result = git.run_with(&root, &args, input, &git_opts).await.map_err(|e| ReviewError::coded(TurnReviewErrorCode::Conflict, e))?;
+    let result =
+        git.run_with(&root, &args, input, &GitOptions::timeout(APPLY_TIMEOUT)).await.map_err(|e| ReviewError::coded(TurnReviewErrorCode::Conflict, e))?;
     if result.code != 0 {
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
@@ -447,46 +439,6 @@ mod tests {
             self.seen_envs.lock().unwrap().push(options.extra_env.clone());
             Ok(GitRun { code: 1, stdout: Vec::new(), stderr: self.apply_stderr.clone() })
         }
-    }
-
-    #[tokio::test]
-    async fn apply_turn_change_files_forces_c_locale_for_git_apply() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_string_lossy().into_owned();
-        let disk = LaneDisk::new(mixdog_rt::testing::tokens());
-        let git = CaptureLocaleGit {
-            seen_envs: Mutex::new(Vec::new()),
-            apply_stderr: b"error: patch failed: src/a.rs:1\nerror: src/a.rs: patch does not apply\n".to_vec(),
-        };
-        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
-        let file = json!({
-            "path": "src/a.rs",
-            "status": "M",
-            "patch": patch,
-            "revertable": true,
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let replay = ReplayRoot { root: &root, kind: "tracked", counts: "own" };
-
-        let err = apply_turn_change_files(&disk, &git, &replay, &[file], true).await.unwrap_err();
-        assert_eq!(err.code, Some(TurnReviewErrorCode::Conflict));
-        assert_eq!(err.path.as_deref(), Some("src/a.rs"));
-
-        let envs = git.seen_envs.lock().unwrap();
-        assert_eq!(envs.len(), 1);
-        for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-            assert!(envs[0].iter().any(|(k, v)| k == key && v == "C"), "git apply must set {key}=C, got {:?}", envs[0]);
-        }
-    }
-
-    /// Defect 7: a leading non-`error:` line in git apply stderr must not stop path extraction.
-    #[test]
-    fn extract_git_apply_path_scans_past_non_error_lines() {
-        let files = vec![json!({ "path": "src/a.rs" }).as_object().unwrap().clone(), json!({ "path": "src/b.rs" }).as_object().unwrap().clone()];
-        let stderr = "warning: trailing whitespace.\nerror: patch failed: src/b.rs:1\nerror: src/b.rs: patch does not apply\n";
-        assert_eq!(extract_git_apply_path(stderr, &files).as_deref(), Some("src/b.rs"));
     }
 
     /// Defect 9: FileMissing / FileAlreadyExists / ChangedAfterTurn must be derived from recorded

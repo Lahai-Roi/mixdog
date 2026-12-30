@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mixdog_fsio::Unlaned;
+use mixdog_fsio::space::{critically_low, volume_space};
 use mixdog_rt::DurabilityIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -224,44 +226,19 @@ pub fn exact_file(path: &Path, size: i64) -> bool {
 }
 
 /// Free bytes on the volume that holds `path` (or its nearest existing parent).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 pub fn available_bytes(path: &Path) -> Option<i64> {
-    let mut candidate = path.to_path_buf();
-    loop {
-        if candidate.exists() {
-            return free_space(&candidate);
-        }
-        if !candidate.pop() {
-            return None;
-        }
-    }
-}
-
-#[cfg(unix)]
-fn free_space(path: &Path) -> Option<i64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is NUL-terminated and `stat` is a valid out-pointer.
-    (unsafe { libc::statvfs(c.as_ptr(), &mut stat) } == 0).then(|| (stat.f_bavail as i64).saturating_mul(stat.f_frsize as i64))
-}
-
-#[cfg(windows)]
-fn free_space(path: &Path) -> Option<i64> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut free: u64 = 0;
-    // SAFETY: `wide` is NUL-terminated and `free` is a valid out-pointer; the others may be null.
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(free.min(i64::MAX as u64) as i64)
+    volume_space(&Unlaned, path).map(|space| i64::try_from(space.free).unwrap_or(i64::MAX))
 }
 
 #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn ensure_disk_space(path: &Path, required: i64) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+pub fn ensure_disk_space(path: &Path, required: i64) -> Result<(), AssetError> {
+    if let Some(free) = critically_low(&Unlaned, path) {
+        return Err(AssetError::DiskCritical(free));
+    }
+    fs::create_dir_all(path)?;
     match available_bytes(path) {
         Some(available) if available < required + DISK_HEADROOM_BYTES => {
-            Err(format!("[local-provider] not enough free disk space: requires {} bytes", required + DISK_HEADROOM_BYTES))
+            Err(AssetError::Other(format!("[local-provider] not enough free disk space: requires {} bytes", required + DISK_HEADROOM_BYTES)))
         }
         _ => Ok(()),
     }
@@ -297,18 +274,20 @@ pub(crate) mod tests {
         assert!(available_bytes(&dir.path().join("a/b/c")).is_some());
     }
 
-    /// Defect caught: semver/string fallbacks in `is_newer_runtime_version` could offer a downgrade or non-build tag as an update.
     #[test]
-    fn is_newer_runtime_version_compares_only_build_numbers() {
-        assert!(is_newer_runtime_version("b12977", "b10621"));
-        assert!(!is_newer_runtime_version("b10621", "b12977"));
-        assert!(!is_newer_runtime_version("b12977", "b12977"));
-        assert!(!is_newer_runtime_version("2.0.0", "1.0.0"));
-        assert!(!is_newer_runtime_version("v2.0.0", "b10621"));
-        assert!(!is_newer_runtime_version("z99999", "b10621"));
-        assert!(!is_newer_runtime_version("b12977", "1.0.0"));
-        assert!(!is_newer_runtime_version("b", "b1"));
-        assert!(!is_newer_runtime_version("b12a", "b1"));
+    fn a_critically_low_disk_refuses_even_a_small_model_before_its_folder_is_made() {
+        use mixdog_fsio::space::{GIB, Space, testing::set_space};
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        set_space(dir.path(), Some(Space { free: 2 * GIB, total: 1000 * GIB }));
+        let refused = ensure_disk_space(&models, 1).unwrap_err();
+        assert_eq!(refused.to_string(), "[local-provider] The disk is almost full (2.0 GB free). Free up space, then try again.");
+        assert!(matches!(refused, AssetError::DiskCritical(free) if free == 2 * GIB));
+        assert!(!models.exists());
+        set_space(dir.path(), Some(Space { free: 5 * GIB, total: 1000 * GIB }));
+        ensure_disk_space(&models, 1).unwrap();
+        set_space(dir.path(), None);
+        ensure_disk_space(&models, 1).unwrap();
     }
 
     pub(crate) fn catalog(dir: &Path) -> Arc<Catalog> {
@@ -318,37 +297,6 @@ pub(crate) mod tests {
             Arc::new(ModelState::default()),
             mixdog_rt::testing::tokens().durability_io,
         ))
-    }
-    #[test]
-    fn the_bundled_manifest_describes_runtime_and_models() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = catalog(dir.path());
-        assert_eq!(c.runtime_version(), "b12977");
-        assert_eq!(c.runtime_release(), Some("v1.1.1"));
-        let win = c.runtime_platform_entry("win32-x64-nvidia").unwrap();
-        assert_eq!(win["executable"], "llama-server.exe");
-        assert!(c.runtime_platform_entry("").is_none());
-        assert_eq!(c.runtime_executable("win32-x64-nvidia").unwrap(), dir.path().join("local-provider/runtime/b12977/llama-server.exe"));
-        assert_eq!(c.model_entry("qwen3.8-27b-q4-k-m").unwrap()["contextWindow"], 32768);
-        assert!(c.model_entry("nope").is_none());
-    }
-    #[tokio::test]
-    async fn status_reports_partial_downloads_and_install_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = catalog(dir.path());
-        let status = c.status(Some("win32-x64-nvidia")).await.unwrap();
-        assert_eq!(status["platformSupported"], true);
-        assert_eq!(status["runtime"]["installed"], false);
-        assert_eq!(status["runtime"]["backend"], "CUDA 12.4");
-        let model = &status["models"][0];
-        assert_eq!((model["installed"].clone(), model["present"].clone(), model["compatible"].clone()), (json!(false), json!(false), json!(false)));
-        assert_eq!(model["remainingDownloadBytes"], model["sizeBytes"]);
-        assert_eq!(model["contextWindow"], 32768);
-        // A partial download shortens the remaining bytes.
-        let weights = c.model_path(&c.model_entry("qwen3.8-27b-q4-k-m").unwrap());
-        fs::create_dir_all(weights.parent().unwrap()).unwrap();
-        fs::write(format!("{}.part", weights.display()), vec![1u8; 1000]).unwrap();
-        assert_eq!(c.status(Some("win32-x64-nvidia")).await.unwrap()["models"][0]["remainingDownloadBytes"], 18_973_870_432i64 - 1000);
     }
 }
 

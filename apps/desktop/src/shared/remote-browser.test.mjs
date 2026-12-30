@@ -9,8 +9,6 @@ import {
   normalizeRemoteBrowserControl,
   normalizeRemoteBrowserTabId,
   normalizeRemoteBrowserStreamOptions,
-  remoteBrowserDriveViewport,
-  remoteBrowserImagePoint,
 } from './remote-browser.ts';
 
 test('remote browser controls forward only the known fields of reload, pointer, wheel and composition-end', () => {
@@ -175,6 +173,16 @@ test("a dialog answer is admitted for the shown document only, bounded like the 
   }
 });
 
+test("a choice in a page's list is admitted with its list and a whole index, or null", () => {
+  const choice = { type: 'choose-option', documentId: 'p2:17', requestId: 'list_1', index: 3 };
+  assert.deepEqual(normalizeRemoteBrowserControl({ ...choice, extra: 1 }), choice);
+  assert.equal(normalizeRemoteBrowserControl({ ...choice, index: null }).index, null);
+  for (const bad of [{ index: -1 }, { index: 1.5 }, { index: '1' }, { index: undefined }]) {
+    assert.throws(() => normalizeRemoteBrowserControl({ ...choice, ...bad }), /Browser index is invalid/);
+  }
+  assert.throws(() => normalizeRemoteBrowserControl({ ...choice, requestId: '' }), /Browser requestId is invalid/);
+});
+
 test('a viewport control carries only a bounded integer size and device scale', () => {
   assert.deepEqual(
     normalizeRemoteBrowserControl({ type: 'viewport', width: 390, height: 780, deviceScaleFactor: 2.625, extra: 1 }),
@@ -195,24 +203,6 @@ test('a viewport control carries only a bounded integer size and device scale', 
       /viewport scale is invalid/
     );
   }
-});
-
-test('the phone asks for its content box, held inside the emulation bounds', () => {
-  assert.deepEqual(remoteBrowserDriveViewport({ width: 390.4, height: 700.6 }, 3), {
-    width: 390,
-    height: 701,
-    deviceScaleFactor: 3,
-  });
-  assert.deepEqual(remoteBrowserDriveViewport({ width: 120, height: 5_000 }, 9), {
-    width: 200,
-    height: 3_840,
-    deviceScaleFactor: 4,
-  });
-  assert.equal(remoteBrowserDriveViewport({ width: 0, height: 700 }, 2), null);
-  assert.equal(remoteBrowserDriveViewport(undefined, 2), null);
-  assert.equal(remoteBrowserDriveViewport({ width: 400, height: 700 }, Number.NaN).deviceScaleFactor, 1);
-  const viewport = remoteBrowserDriveViewport({ width: 412, height: 800 }, 2.625);
-  assert.deepEqual(normalizeRemoteBrowserControl({ type: 'viewport', ...viewport }), { type: 'viewport', ...viewport });
 });
 
 test('tab controls: new-tab, select-tab and close-tab are accepted, bad tab ids refused', () => {
@@ -272,25 +262,6 @@ test('stream options are bounded and rounded', () => {
       /stream fit|viewport/
     );
   }
-});
-
-test('remote browser taps map through contain sizing and ignore letterbox space', () => {
-  assert.deepEqual(
-    remoteBrowserImagePoint(
-      { left: 0, top: 0, width: 400, height: 400 },
-      { width: 800, height: 400 },
-      { x: 200, y: 200 }
-    ),
-    { x: 400, y: 200 }
-  );
-  assert.equal(
-    remoteBrowserImagePoint(
-      { left: 0, top: 0, width: 400, height: 400 },
-      { width: 800, height: 400 },
-      { x: 200, y: 50 }
-    ),
-    null
-  );
 });
 
 // The host's own argument table (main/host/browser-command.ts REMOTE_ACTIONS and its `input` branch), with

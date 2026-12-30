@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { app, type BrowserWindow, type WebContents } from 'electron';
+import { app, BrowserWindow, webContents, type WebContents } from 'electron';
 
 import type {
   DesktopBrowserImportProgress,
@@ -61,8 +61,10 @@ import { createBrowserLocalPageControl } from './local-page-control';
 import { closePage } from './leave-confirmation';
 import { readSignInPage, signInStarts } from './imported-sign-in';
 import { loginNavigationUrl, reloadPageAfterSignIn } from './login-takeover';
-import type { BrowserNativeRect } from './native-view';
+import { createNativeFallback } from './native-fallback';
+import type { BrowserNativePlacement, BrowserNativeRect } from './native-view';
 import { createNewTabWaiters, type NewTabWatch } from './new-tab-waiters';
+import { type BrowserPartWindows, followBrowserParts } from './part-views';
 import { createHandedOverPage, type TakeoverPage } from './user-takes-page';
 import { normalizePageUrl } from './url-policy';
 import { takeoverRevealDetail } from './page-reveal';
@@ -123,7 +125,13 @@ export interface BrowserHost {
   browserPageMetadata(sessionId: string): Promise<DesktopBrowserPageFrame>;
   /** Show the session's current page natively at `rect` (shell CSS pixels), or
    *  park it. `enabled` is false when native presentation is not turned on. */
-  browserPresentNative(sessionId: string, rect: BrowserNativeRect | null): { enabled: boolean; shown: boolean };
+  browserPresentNative(
+    sessionId: string,
+    rect: BrowserNativeRect | null,
+    placement?: BrowserNativePlacement
+  ): { enabled: boolean; shown: boolean; focused?: boolean };
+  /** The session's page in element fullscreen, if any, gives the window back. */
+  browserLeaveFullscreen(sessionId: string): void;
   /** Opt-in agent bridge: on serves the runtime's `browser` tool, off tears
    *  it down (server, discovery file, agent offscreen pages). The browser
    *  pane infrastructure stays live either way. */
@@ -484,6 +492,10 @@ export function createBrowserHost(
     publishRemoteImportProgress?: (progress: DesktopBrowserImportProgress) => Promise<void>;
     /** What the sign-in card shows of a session's open takeover changed. */
     onTakeoverChanged?: (sessionId: string, takeover: DesktopLoginTakeover) => void;
+    /** The parts of the app in windows of their own: the browser ones show their pages here (part-views). */
+    separateWindows?: BrowserPartWindows;
+    /** Every event the window's page is sent, for the pages of its separate windows. */
+    onRendererEvent?: (channel: string, ...args: unknown[]) => void;
     /** Sign in with a saved login by itself (the `browserAutoSignIn` setting). */
     autoSignIn?: () => boolean;
     /** The computer host, for the worker steps of a saved-login fill the core runs. */
@@ -518,13 +530,15 @@ export function createBrowserHost(
     remoteSession: options.remoteSession,
     onDiagnostic: options.onDiagnostic,
     requestApproval: options.requestApproval,
+    onRendererEvent: options.onRendererEvent,
+    conversationsOver: options.separateWindows?.over,
     hidDevices: options.hidDevices,
     permissionPolicy: options.permissionPolicy,
     onPartitionReady: () => activateCookieAutoImport(),
     onSignInsImported: (imported) => void handedOver.signInsImported(imported),
   });
-  const { state, sessions, cdp, display, sendToRenderer } = base;
-  const { lifecycle, nativeViews, fullscreen, taskLifecycle, retainGuest } = createBrowserHostPages({
+  const { state, sessions, views, cdp, display, sendToRenderer } = base;
+  const { lifecycle, nativeViews, fullscreen, taskLifecycle, retainGuest, stopPageDrags } = createBrowserHostPages({
     window,
     base,
     onGuest: (guest) => {
@@ -574,7 +588,6 @@ export function createBrowserHost(
   const shown = createBrowserHostPresentation({
     emulationOwner,
     onTabCreated: newTabs.created,
-    window,
     base,
     lifecycle,
     tools,
@@ -667,21 +680,38 @@ export function createBrowserHost(
   };
   if (partitionReady) activateCookieAutoImport();
 
+  const nativeFallback =
+    nativeViews &&
+    createNativeFallback({
+      app,
+      views: nativeViews,
+      picture: (viewer) => shown.presentationReads.read(viewer),
+      ended: (viewer) => display.setNativeShown(viewer, null),
+      log: options.onDiagnostic,
+    });
+  const { partClosed, ...displayMethods } = createBrowserHostDisplayMethods({
+    sessions,
+    views,
+    displayTextures: base.displayTextures,
+    presentationReads: shown.presentationReads,
+    pageSurface: shown.pageSurface,
+    remoteDrive: shown.remoteDrive,
+    nativeViews,
+    nativeFallback,
+    fullscreen,
+    display,
+    pageIdentity: base.pageIdentity.store,
+    pagePreviews: base.pageIdentity.previews,
+  });
+  views.onMoved((_sessionId, _guests, ended) => {
+    if (ended) partClosed(ended);
+  });
+
   const browserHost: BrowserHost = {
-    ...createBrowserHostDisplayMethods({
-      sessions,
-      displayTextures: base.displayTextures,
-      presentationReads: shown.presentationReads,
-      pageSurface: shown.pageSurface,
-      remoteDrive: shown.remoteDrive,
-      nativeViews,
-      fullscreen,
-      display,
-      pageIdentity: base.pageIdentity.store,
-      pagePreviews: base.pageIdentity.previews,
-    }),
+    ...displayMethods,
     browserPageControl: createBrowserLocalPageControl({
-      currentGuest: (sessionId) => sessions.currentGuest(sessionId),
+      currentGuest: views.currentGuest,
+      sessionOf: views.sessionOf,
       state,
       retainGuest,
       queue: {
@@ -717,7 +747,11 @@ export function createBrowserHost(
     },
     remoteWebrtcViewerLeft: (clientId, sourceKey) => webrtc?.viewerLeft(clientId, sourceKey),
     stopRemoteScreens: () => screens?.stopForQuit() ?? Promise.resolve(),
-    browserPanelShown: (sessionId, shown, sender, pane) => lifecycle.panelShown(sessionId, shown, sender, pane),
+    browserPanelShown: (viewer, shown, sender, pane) => {
+      views.panelShown(viewer, shown);
+      // A window that closed took its panes with it (panel-fold watches the sender).
+      if (!views.isGone(viewer)) lifecycle.panelShown(views.sessionOf(viewer), shown, sender, pane);
+    },
     captureTakeoverPage: (sessionId, takeover) => void handedOver.capture(sessionId, takeover),
     openTakeoverPage: (sessionId, takeover) => handedOver.open(sessionId, takeover),
     endTakeoverPage: (sessionId, id, done) => handedOver.end(sessionId, id, done),
@@ -727,7 +761,7 @@ export function createBrowserHost(
       signIns: base.signIns,
       vault: base.vault,
       linkedSignIns: base.linkedSignInStore,
-      liveGuest: (sessionId) => sessions.liveGuest(sessionId),
+      liveGuest: (viewer) => views.currentGuest(viewer) ?? sessions.liveGuest(viewer),
       fillCredentialInGuest: (guest, credential, signal, boundUrl) =>
         tools.credentialFill.fillCredentialInGuest(guest, credential, signal, boundUrl),
       fillBoundLogin: agent.loginFill,
@@ -741,6 +775,7 @@ export function createBrowserHost(
       display,
       sessions,
       state,
+      viewerOf: views.viewerOf,
       queue: {
         executeSerialized: agent.executeSerialized,
         executeLocal: agent.executeLocal,
@@ -780,6 +815,11 @@ export function createBrowserHost(
       remoteTabs: shown.remoteTabs,
       stopUserReclaim,
       stopFollowingScale: shown.stopFollowingScale,
+      lists: shown.lists,
+      stopPageDrags: () => {
+        stopPageDrags();
+        nativeFallback?.dispose();
+      },
       presentationReads: shown.presentationReads,
       stopSessionAutosave: base.stopSessionAutosave,
       sessionStore: base.sessionStore,
@@ -800,6 +840,12 @@ export function createBrowserHost(
       browserHost,
     }));
   }
+  const stopParts =
+    options.separateWindows &&
+    followBrowserParts(views, options.separateWindows, (contentsId) => {
+      const contents = webContents.fromId(contentsId);
+      return contents ? BrowserWindow.fromWebContents(contents) : null;
+    });
   // A released session or a disposed host never creates the tabs still asked for.
   const { releaseSession, dispose } = browserHost;
   browserHost.releaseSession = (sessionId, releaseOptions) => {
@@ -807,6 +853,7 @@ export function createBrowserHost(
     releaseSession(sessionId, releaseOptions);
   };
   browserHost.dispose = async () => {
+    stopParts?.();
     cookieAutoImport?.stop();
     newTabs.cancelAll();
     handedOver.dispose();

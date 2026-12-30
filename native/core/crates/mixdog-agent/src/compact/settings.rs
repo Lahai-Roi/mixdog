@@ -51,7 +51,8 @@ pub const COMPACTION_TIMEOUT_MAX_MS: f64 = HOUR;
 /// Writes the summary near the trigger in the background, on the warm fork, and swaps it in at the trigger. Unset: on for
 /// Lead and chat sessions, off for delegated agents.
 pub const PRECOMPUTE_KEY: &str = "precompute";
-/// Writes the summary of an idle session shortly before its cache expires, for the auto-clear to swap in. Unset: off.
+/// Writes the summary of an idle session shortly before its cache expires, for the auto-clear to swap in. Unset: off, except
+/// in a bot's own chat, which follows the bots' switch (`desktop.botIdlePrecompute`).
 pub const IDLE_PRECOMPUTE_KEY: &str = "idlePrecompute";
 
 /// Every spelling of the main-context buffer budget; a new representation replaces the old.

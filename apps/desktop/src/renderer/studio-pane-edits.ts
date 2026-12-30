@@ -1,4 +1,4 @@
-import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import { useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 
 import { rawNotice, type ScreenNotice } from './ErrorNotice';
 import type { QueuedMediaRequest } from './studio-media-types';
@@ -19,6 +19,7 @@ export function useStudioPaneEdits({
   activeModel,
   assetUrl,
   creditLimit,
+  initialEngine = '',
   lane,
   lanes,
   painting,
@@ -33,6 +34,8 @@ export function useStudioPaneEdits({
   activeModel: string;
   assetUrl: (assetId: string, variant: string) => string;
   creditLimit: number | null;
+  /** The model picked for edits as the pane opens. */
+  initialEngine?: string;
   lane: MediaLane | null;
   lanes: readonly MediaLane[];
   painting: MediaAsset | null;
@@ -40,7 +43,7 @@ export function useStudioPaneEdits({
   readOriginalMedia: (asset: MediaAsset) => Promise<MediaBytes>;
   setError: Dispatch<SetStateAction<ScreenNotice>>;
   setKind: (next: MediaKind) => void;
-  setPainting: Dispatch<SetStateAction<MediaAsset | null>>;
+  setPainting: (asset: MediaAsset | null) => void;
   setSelected: Dispatch<SetStateAction<MediaAsset | null>>;
   startQueuedRequest: (request: QueuedMediaRequest) => Promise<boolean>;
 }) {
@@ -74,12 +77,14 @@ export function useStudioPaneEdits({
   // A picture is edited by any signed-in image model that edits: the one picked for edits, else the model
   // in use, else the first.
   const editEngines = useMemo(() => studioEditEngines(lanes), [lanes]);
-  const [editEnginePick, setEditEnginePick] = useState('');
+  const [editEnginePick, setEditEnginePick] = useState(initialEngine);
   const editEngine = studioEditEngine(editEngines, editEnginePick, { lane: lane?.id || '', model: activeModel });
   const editCreditLimit = editEngine?.connector ? creditLimit : null;
   // Only its own picture: while it is still on its way the editor waits, never showing the work paged from.
   const paintingPreview = studioPreviewFor(preview, painting?.id ?? '');
   const paintingUrl = painting ? assetUrl(painting.id, 'display') || paintingPreview.url : '';
+  const paintingNow = useRef(painting);
+  paintingNow.current = painting;
   /** Answers whether the edit started. The area editor closes only then: a refused start leaves its area and words. */
   const editImage = async (asset: MediaAsset, edit: Omit<StudioEdit, 'assetId'>): Promise<boolean> => {
     if (!editEngine) return false;
@@ -99,7 +104,7 @@ export function useStudioPaneEdits({
       edit: { ...edit, assetId: asset.id },
     });
     if (painted && started) {
-      setPainting((current) => (current?.id === asset.id ? null : current));
+      if (paintingNow.current?.id === asset.id) setPainting(null);
       leave();
     }
     return started;
@@ -110,6 +115,7 @@ export function useStudioPaneEdits({
     editAsset,
     editCreditLimit,
     editEngine,
+    editEnginePick,
     editEngines,
     editImage,
     paintingPreview,

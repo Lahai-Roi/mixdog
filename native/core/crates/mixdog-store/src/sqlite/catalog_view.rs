@@ -1366,7 +1366,7 @@ mod tests {
             let head =
                 head_of(id, &format!("log_{id}"), json!({ "visibility": "agent-only", "owner": "user", "status": "idle", "createdAt": 1, "worker": worker }));
             let row = crate::summary::catalog_row(&head, &crate::summary::MessageStats::default(), 1.0);
-            crate::sqlite::catalog::write_row(&tx, &row, DirtyMark::Clear, &Default::default()).expect("a row");
+            crate::sqlite::catalog::write_row(&tx, &row, DirtyMark::Clear).expect("a row");
         }
         tx.commit().expect("commit");
         let held = |view: &CatalogState| -> usize {

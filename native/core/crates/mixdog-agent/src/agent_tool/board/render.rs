@@ -13,25 +13,21 @@ fn field(name: &str, value: &str) -> String {
 /// `renderAgentCompletionEnvelope`.
 pub fn render_agent_completion(task_id: &str, tag: &str, status: &str, result: &str, error: &str, detail: &str) -> String {
     let who = if tag.is_empty() { task_id } else { tag };
+    // The summary names the agent; a name it cannot be read back from has its own field.
+    let tag = if tag.contains('"') || tag == task_id { tag } else { "" };
     render_completion(task_id, tag, status, &format!("Agent \"{who}\""), result, error, detail)
 }
 
-/// The `<task-notification>` of a finished row whose summary names it as `subject`.
+/// The `<task-notification>` of a finished row whose summary names it as `subject`; the outcome is the status field's, and the
+/// readers put the card's sentence together (`parse_task_notification`).
 fn render_completion(task_id: &str, tag: &str, status: &str, subject: &str, result: &str, error: &str, detail: &str) -> String {
-    let outcome = if matches!(status, "cancelled" | "canceled") {
-        "was cancelled"
-    } else if status.is_empty() {
-        "completed"
-    } else {
-        status
-    };
     let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
     let mut lines = vec!["<task-notification>".to_owned(), field("task-id", task_id)];
     if !tag.is_empty() {
         lines.push(field("tag", tag));
     }
     lines.push(field("status", status));
-    lines.push(field("summary", &format!("{subject} {outcome}{detail}")));
+    lines.push(field("summary", &format!("{subject}{detail}")));
     if !result.is_empty() {
         lines.push(format!("<result>\n{result}\n</result>"));
     }

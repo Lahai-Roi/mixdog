@@ -21,6 +21,8 @@ mixdog-jssyntax = { workspace = true }
 mixdog-browser-policy = { workspace = true }
 mixdog-patch = { workspace = true }
 mixdog-fsio = { workspace = true }
+# Which files are Hangul documents; the extraction itself runs in the extension host.
+mixdog-ooxml-text = { workspace = true }
 mixdog-statefile = { workspace = true }
 mixdog-workspace = { workspace = true }
 mixdog-scm = { workspace = true }
@@ -45,6 +47,7 @@ url = { workspace = true }
 regex = { workspace = true }
 regress = { workspace = true }
 unicode-normalization = { workspace = true }
+unicode-width = { workspace = true }
 encoding_rs = { workspace = true }
 dom_query = { workspace = true }
 dom_smoothie = { workspace = true }

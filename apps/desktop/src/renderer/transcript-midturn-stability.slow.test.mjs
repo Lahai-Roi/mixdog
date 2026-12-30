@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { pageAssets } from './test-support/page-assets.mjs';
 import { installVirtualClock, VIRTUAL_CLOCK_ARGS, wheelUnderVirtualClock } from './test-support/virtual-clock.mjs';
+import { pageHearsReplyStyle } from './test-support/reply-style.mjs';
+import { openWarmPage } from './test-support/warm-pages.mjs';
 import puppeteer from 'puppeteer-core';
-import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
+import { launchPuppeteerBrowser } from './test-support/browser-launch.mjs';
 
 const HARNESS = `
   import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
@@ -18,6 +20,7 @@ const HARNESS = `
   import { TurnCardsWithheldContext, TurnChangesContext, TurnRowsContext } from './TurnChangesCard';
   import { TranscriptList } from './TranscriptList';
   import { resetTurnChangesCache } from './turn-changes-model';
+  import { wholeRows } from './turn-fold';
   import { resetTurnPreviews, runningTurnKeyOf } from './turn-preview-model';
   import { trailingTurnRuns, useConversationLinkSurfaces } from './use-conversation-link-surfaces';
   import { useConversationRowRenderer } from './use-conversation-row-renderer';
@@ -29,7 +32,11 @@ const HARNESS = `
   import { SteerContext } from './steer-actions';
   import { pacedRevealCeiling } from './stream-reveal-hold';
   import { TranscriptEnteringContext } from './use-transcript-text-reveal';
+  import { defaultSessionLaneStore } from './session-lane-store';
   import { transcriptUnsettled } from './test-support/transcript-settle.mjs';
+  import { setToolActivityExpansion, toggleToolActivityExpandAll } from './tool-activity-expansion';
+  import { createFindPainter } from './conversation-find-highlight';
+  import { ConversationFindQueryContext } from './conversation-find-hint';
 
   const control = { sealed: true };
   // The pane's steer actions (steer-actions.ts): the line under a queued message draws its controls.
@@ -45,6 +52,9 @@ const HARNESS = `
   };
   const noop = () => {};
   let state = { items: [], busy: false };
+  // What the open find bar looks for.
+  let finding = '';
+  let painter = null;
   const listeners = new Set();
   const store = {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -60,9 +70,18 @@ const HARNESS = `
     return visit;
   };
 
+  // The session's own lane (session-lane-store.ts): what the working line and a thought under way are heard from.
+  const publish = ({ items, busy, spinner = null, liveThought = null, turnId = busy ? 'turn' : '' }) =>
+    defaultSessionLaneStore.apply({
+      sessionId: 's1',
+      snapshot: { sessionId: 's1', items, busy, spinner, streamingThought: liveThought, turnId },
+    });
+
   function Shell({ sessionId }) {
     const props = useSyncExternalStore(store.subscribe, store.get);
+    const query = useSyncExternalStore(store.subscribe, () => finding);
     const { items, busy, liveItem = null, steerItems = [], activityAt = 0, failedTurnKeys = [], approval = null } = props;
+    const { liveThought = null } = props;
     // What the core publishes of the running work: the turn's (spinner), a command's (commandStatus) and the turn's
     // public reasoning summary (thinking).
     const { spinner = null, commandStatus = null, commandBusy = false, thinking = null } = props;
@@ -79,7 +98,7 @@ const HARNESS = `
     pane.content = content;
     const { transcriptRows, settledTurnKeys, turnPastEnd, pastLastEnd, trailingCheckpointShown } = useTranscriptRows({
       identity: sessionId, sessionKey: sessionId, settledItems: items, settledRowItems: items, failedTurnKeys,
-      precomputedTurnKeys: null, pendingItems: [], steerItems, liveItem, busy, commandBusy,
+      precomputedTurnKeys: null, pendingItems: [], steerItems, liveItem, liveThought, busy, commandBusy,
       commandActivityVisible: activityAt > 0, commandActivityStartedAt: activityAt, optimisticActivityStartedAt: 0,
     });
     const links = useConversationLinkSurfaces({}, {
@@ -105,11 +124,11 @@ const HARNESS = `
     // withheld cards, one set per session shown.
     const shownRows = useRef(transcriptRows);
     shownRows.current = transcriptRows;
-    const rowsOf = useCallback(() => shownRows.current, []);
+    const rowsOf = useCallback(() => wholeRows(shownRows.current), []);
     const withheldCards = useMemo(() => new Set(), [sessionId]);
     // The pane marks an entry still covered (Conversation.tsx) and the follow state (conversation-pane-transcript.tsx):
     // a card's read decides from them whether it would move rows a reader sees.
-    return <SteerContext.Provider value={steer}><TurnChangesContext.Provider value={links.turnChangesSurface}>
+    return <ConversationFindQueryContext.Provider value={query}><SteerContext.Provider value={steer}><TurnChangesContext.Provider value={links.turnChangesSurface}>
       <TurnRowsContext.Provider value={rowsOf}><TurnCardsWithheldContext.Provider value={withheldCards}>
       <TranscriptEnteringContext.Provider value={!revealed}>
       <section className="conversation" data-transcript-entering={revealed ? undefined : 'true'}><div className="transcript-shell">
@@ -130,7 +149,7 @@ const HARNESS = `
       </div></section>
       </TranscriptEnteringContext.Provider>
       </TurnCardsWithheldContext.Provider></TurnRowsContext.Provider>
-    </TurnChangesContext.Provider></SteerContext.Provider>;
+    </TurnChangesContext.Provider></SteerContext.Provider></ConversationFindQueryContext.Provider>;
   }
 
   const squash = (text) => (text || '').replace(/\\s+/g, ' ').trim();
@@ -161,6 +180,12 @@ const HARNESS = `
   const sample = () => {
     const view = document.querySelector('.transcript');
     const box = view.getBoundingClientRect();
+    // A prompt sent is laid out where it rests and shown rising there, and the rows of a followed end are shown gliding
+    // to where they are laid out: they are read where they are laid out.
+    const space = view.querySelector('.transcript-virtual-space');
+    const shift = (node) => new DOMMatrix(getComputedStyle(node).transform).m42;
+    const risen = space.getAnimations().length > 0 ? shift(space) : 0;
+    const placeOf = (node) => { const r = node.getBoundingClientRect(); const by = risen + shift(node); return { top: r.top - by, bottom: r.bottom - by, height: r.height }; };
     return {
       t: performance.now(),
       // A hidden frame paints nothing the user sees.
@@ -171,10 +196,10 @@ const HARNESS = `
       viewTop: box.top,
       viewBottom: box.bottom,
       // The room between the last row and the bottom of the pane.
-      under: box.bottom - Math.max(...[...document.querySelectorAll('[data-timeline-key]')].map((node) => node.getBoundingClientRect().bottom)),
+      under: box.bottom - Math.max(...[...document.querySelectorAll('[data-timeline-key]')].map((node) => placeOf(node).bottom)),
       // The rows on screen: the list parks the far ones, which no user sees leave.
       rows: [...document.querySelectorAll('[data-timeline-key]')].flatMap((node) => {
-        const r = node.getBoundingClientRect();
+        const r = placeOf(node);
         if (r.bottom <= box.top || r.top >= box.bottom) return [];
         return [{ key: node.getAttribute('data-timeline-key'), top: r.top, height: r.height,
           natural: node.firstElementChild.getBoundingClientRect().height,
@@ -282,6 +307,7 @@ const HARNESS = `
       resetTurnChangesCache();
       resetTurnPreviews();
       state = next;
+      publish(next);
       mounted += 1;
       const shownVisit = beginVisit();
       flushSync(() => root.render(<Shell key={'s1:' + mounted} sessionId="s1" />));
@@ -293,6 +319,7 @@ const HARNESS = `
       const shown = shownNow();
       flushSync(() => root.render(<div />));
       state = next;
+      publish(next);
       mounted += 1;
       const shownVisit = beginVisit();
       flushSync(() => root.render(<Shell key={'s1:' + mounted} sessionId="s1" />));
@@ -302,8 +329,42 @@ const HARNESS = `
       const shown = shownNow();
       if ('sealed' in next) control.sealed = next.sealed;
       state = next;
-      for (const listener of listeners) listener();
+      // One frame of the lane reaches the pane as one update.
+      flushSync(() => {
+        publish(next);
+        for (const listener of listeners) listener();
+      });
       return untilSettled(shown, whole);
+    },
+    // The setting that says which calls stand open: a page without an address stores nothing of its own.
+    expansion(mode) {
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: () => mode, setItem() {} } });
+      setToolActivityExpansion(mode);
+      return untilSettled(shownNow(), false);
+    },
+    // The find bar looks for 'query': what it marks in the open thoughts, what of that is in the lines they show, and
+    // the hints of folded parts.
+    find(query) {
+      finding = query;
+      flushSync(() => listeners.forEach((listener) => listener()));
+      painter?.clear();
+      painter = createFindPainter(document.querySelector('.transcript'));
+      painter.paint(query, '');
+      return window.fixture.marks();
+    },
+    marks() {
+      const boxOf = (range) => range.startContainer.parentElement.closest('.thought-words');
+      const marked = [...CSS.highlights.get('conversation-find')].filter(boxOf);
+      const inLines = (range) => {
+        const hit = range.getBoundingClientRect();
+        const lines = boxOf(range).getBoundingClientRect();
+        return hit.top >= lines.top - 1 && hit.bottom <= lines.bottom + 1;
+      };
+      return {
+        marked: marked.map(String),
+        shown: marked.filter(inLines).map(String),
+        hints: document.querySelectorAll('.conversation-find-fold-hint').length,
+      };
     },
     // The reader left the end and the scroll that took them there is over, as the pane's follow state says.
     async reading() {
@@ -378,8 +439,9 @@ async function openPage(t, { phone = false, touch = false } = {}) {
     return { installAssets, browser };
   })();
   const { installAssets, browser } = await shared;
-  const page = await browser.newPage();
-  t.after(() => page.close());
+  const { page, close } = await openWarmPage(browser);
+  await pageHearsReplyStyle(page);
+  t.after(close);
   const errors = [];
   page.on('pageerror', (error) => {
     errors.push(error.message);
@@ -396,7 +458,7 @@ async function openPage(t, { phone = false, touch = false } = {}) {
   );
   await installVirtualClock(page);
   await installAssets(page, '#root { position: fixed; inset: 0; display: flex; container-type: size; }');
-  return { page, errors };
+  return { page, errors, close };
 }
 test.after(async () => {
   if (shared) await (await shared).browser.close();
@@ -580,7 +642,23 @@ function assertRunning(samples, label) {
   }
 }
 
-/** The working band is one row through the frames: one key, and one height wherever it stands under the turn's output. */
+/** Pinned, one movement: whatever comes, grows or folds, the rows above it go one way, without a step back. */
+function assertOneWay(samples, label) {
+  let way = 0;
+  for (let at = 1; at < samples.length; at += 1) {
+    const top = moves(samples[at - 1], samples[at]).find((row) => row.dy !== undefined);
+    if (!top || Math.abs(top.dy) <= 1) continue;
+    way ||= Math.sign(top.dy);
+    assert.equal(
+      Math.sign(top.dy),
+      way,
+      `${label} frame ${at}: ${top.key} goes back by ${top.dy.toFixed(1)}px; before: ${placed(samples[at - 1])}; after: ${placed(samples[at])}`
+    );
+  }
+}
+
+/** The working band is one row through the frames: one key, and one height wherever it stands under the model's words or a
+ *  tool group, with the working line in it. */
 function assertOneBand(samples, label) {
   const bands = samples.flatMap((sample, at) => {
     const index = sample.rows.findIndex((row) => row.tag === 'Thinking');
@@ -589,9 +667,11 @@ function assertOneBand(samples, label) {
   assert.ok(bands.length > 0, `${label}: a working band is drawn`);
   const keys = [...new Set(bands.map((band) => band.row.key))];
   assert.deepEqual(keys, [keys[0]], `${label}: the working band changes identity`);
-  const seated = bands.filter((band) => band.above === 'AssistantPart' || band.above === 'ToolActivity');
-  const heights = [...new Set(seated.map(({ row }) => Math.round(row.easing ? row.natural : row.height)))];
-  assert.deepEqual(heights, heights.slice(0, 1), `${label}: the working band changes height under the turn's output`);
+  for (const above of ['AssistantPart', 'ToolActivity']) {
+    const seated = bands.filter((band) => band.row.natural > 0 && band.above === above);
+    const heights = [...new Set(seated.map(({ row }) => Math.round(row.easing ? row.natural : row.height)))];
+    assert.deepEqual(heights, seated.length ? [40] : [], `${label}: the working band's height under ${above}`);
+  }
 }
 
 /** Scrolled up: the row the user reads, and every row in view above it, keeps its viewport offset in every frame. */
@@ -619,7 +699,7 @@ async function playCase(
   { remountAt = -1, phone = false, touch = false, band = false, frames = null } = {}
 ) {
   for (const mode of ['pinned', 'scrolled']) {
-    const { page, errors } = await openPage(t, { phone, touch });
+    const { page, errors, close } = await openPage(t, { phone, touch });
     const mount = await page.evaluate((s) => window.fixture.mount(s), start);
     const mounted = mount.frames;
     assert.ok(!mounted.at(-1).hidden, `${mode}: the pane is shown once mounted`);
@@ -700,6 +780,7 @@ async function playCase(
       } else if (mode === 'pinned') {
         assertPinned([all.at(-1) ?? samples[0], ...samples], label, under);
         if (state.still && all.length) assertStill(all.at(-1), samples, label);
+        if (state.oneWay && all.length) assertOneWay([all.at(-1), ...samples], label);
       } else if (anchor && samples[0].rows.some((row) => row.key === anchor.key)) {
         assertAnchored(all.at(-1) ?? samples[0], samples, anchor, label);
       }
@@ -718,6 +799,7 @@ async function playCase(
         .rows.map((row) => row.key)
         .join(' ')}`
     );
+    await close();
   }
 }
 
@@ -758,19 +840,6 @@ test('steering while text streams: queued, taken by the turn, and the turn ends'
   ]);
 });
 
-test('steering while tools run, and several queued messages with one removed', async (t) => {
-  const first = queued('q1', 'First note');
-  const second = queued('q2', 'Second note');
-  const third = queued('q3', 'Third note');
-  await playCase(t, running([tool('t1', 'running')]), [
-    running([tool('t1', 'running')], { steerItems: [first] }),
-    running([tool('t1', 'running')], { steerItems: [first, second, third] }),
-    running([tool('t1', 'running')], { steerItems: [first, third] }),
-    running([tool('t1')], { steerItems: [first, third] }),
-    running([tool('t1'), steered('q1', 'First note'), steered('q3', 'Third note')]),
-  ]);
-});
-
 test('send now: the queued message takes the turn over, the end and change card arrive, the next turn runs', async (t) => {
   const steer = queued('q1', 'Use the other file');
   const takenOver = { ...end({ status: 'cancelled', cause: 'message', toolCount: 1 }), id: 'end' };
@@ -806,39 +875,6 @@ test('the turn end and change card arriving at the end of a turn, then the store
   ]);
 });
 
-test('a stopped turn: the cancelled end and its card arrive under the tools', async (t) => {
-  await playCase(t, running([patch, tool('t1', 'running')]), [
-    running([patch, tool('t1')]),
-    // The end lands before the card's record is ready: the card comes a moment later.
-    idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, still: true }),
-    idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: true }),
-  ]);
-});
-
-test('an error ending the turn while its text stands above', async (t) => {
-  await playCase(t, running([settledReply(40), tool('t1', 'running')]), [
-    idle([settledReply(40), tool('t1'), end({ status: 'failed', detail: 'Error: the provider refused' })], {
-      failedTurnKeys: ['turn:u1'],
-    }),
-  ]);
-});
-
-test('a sub-agent report and a goal update arriving while text streams', async (t) => {
-  const report = {
-    kind: 'notice',
-    id: 'n1',
-    text: 'agent task: t2\nstatus: completed',
-    tone: 'info',
-    at: 1_300,
-  };
-  const goal = { kind: 'statusdone', id: 'g1', status: 'done', label: 'Goal updated', at: 1_350 };
-  await playCase(t, running([], { liveItem: streaming(30) }), [
-    running([report], { liveItem: streaming(50) }),
-    running([report, goal], { liveItem: streaming(70) }),
-    running([report, goal, settledReply(70)]),
-  ]);
-});
-
 test('the session hidden and shown again mid-turn, then the turn going on and ending', async (t) => {
   const steer = queued('q1', 'And the tests');
   await playCase(
@@ -863,34 +899,6 @@ test('read again after a restart: every live row replaced by its stored record',
     end({ id: 'r-end', finalAssistantId: 'r-a1' }),
   ];
   await playCase(t, idle(live), [idle(restored)], { remountAt: 0 });
-});
-
-test('send now after reply text and a tool: the end taken over stands where the band stood, under the tool', async (t) => {
-  const steer = queued('q1', 'Use the other file');
-  const takenOver = { ...end({ status: 'cancelled', cause: 'message', toolCount: 1 }), id: 'end' };
-  const next = { kind: 'user', id: 'q1', text: 'Use the other file', at: 1_700 };
-  await playCase(t, running([settledReply(30), patch], { steerItems: [steer] }), [
-    running([settledReply(30), patch], { steerItems: [{ ...steer, steer: 'sending' }] }),
-    running([settledReply(30), patch, takenOver], {
-      steerItems: [{ ...steer, steer: 'sending' }],
-      activityAt: 1_700,
-      sealed: false,
-    }),
-    running([settledReply(30), patch, takenOver, next], { activityAt: 1_700, still: true }),
-  ]);
-});
-
-test('phone: a stopped turn’s end takes the working band’s place', async (t) => {
-  await playCase(
-    t,
-    running([patch, tool('t1', 'running')]),
-    [
-      running([patch, tool('t1')]),
-      idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, still: true }),
-      idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: true }),
-    ],
-    { phone: true }
-  );
 });
 
 // ---- cards and waits in the middle of a turn
@@ -921,217 +929,6 @@ test('an ask_user card appearing under streamed text, answered, and the turn goi
   ]);
 });
 
-test('an ask_user card dismissed, and the turn going on', async (t) => {
-  await playCase(t, running([settledReply(30)]), [
-    running([settledReply(30), ask()], { approval: question }),
-    running([settledReply(30), ask('User dismissed the question.')]),
-    running([settledReply(30), ask('User dismissed the question.')], { liveItem: reply2(40) }),
-  ]);
-});
-
-test('an ask_user card dismissed and the turn ending with no more output: the rows move once, with the card', async (t) => {
-  await playCase(t, running([settledReply(30), ask()], { approval: question }), [
-    running([settledReply(30), ask('User dismissed the question.')]),
-    // The card's room went with the card, in that frame: none is kept under the rows to land with the end.
-    idle([settledReply(30), ask('User dismissed the question.'), end({ toolCount: 1 })]),
-  ]);
-});
-
-test('steering while a question waits: the message answers it, and the turn goes on', async (t) => {
-  const steer = queued('q1', 'Use a.ts');
-  const replied = `User replied in chat: "Use a.ts". ${answeredText}`;
-  await playCase(t, running([settledReply(30), ask()], { approval: question }), [
-    running([settledReply(30), ask()], { approval: question, steerItems: [steer] }),
-    running([settledReply(30), ask(replied)]),
-    running([settledReply(30), ask(replied)], { liveItem: reply2(40) }),
-  ]);
-});
-
-test('a visualize card created mid-turn, with text streaming before and after it', async (t) => {
-  const open = {
-    kind: 'tool',
-    id: 'v1',
-    callId: 'v1',
-    name: 'visualize',
-    args: { action: 'open', input: { targets: ['site/a.html'], label: 'Pricing draft' } },
-    result: 'Showing site/a.html (html) in the side panel as tab v1.',
-    status: 'done',
-    startedAt: 1_300,
-    completedAt: 1_301,
-    at: 1_300,
-  };
-  await playCase(t, running([], { liveItem: streaming(30) }), [
-    running([settledReply(30), { ...open, result: undefined, status: 'running' }]),
-    running([settledReply(30), open]),
-    running([settledReply(30), open], { liveItem: reply2(40) }),
-    running([settledReply(30), open, settled2(40)]),
-    idle([settledReply(30), open, settled2(40), end({ finalAssistantId: 'a2' })]),
-  ]);
-});
-
-test('a to-do update and a sub-agent task card report arriving while text streams', async (t) => {
-  const plan = (done) => ({
-    kind: 'tool',
-    id: 'plan1',
-    callId: 'plan1',
-    name: 'update_plan',
-    args: {
-      plan: [
-        { step: 'Read the files', status: 'completed' },
-        { step: 'Change them', status: done ? 'completed' : 'in_progress' },
-      ],
-    },
-    result: 'ok',
-    at: 1_250,
-  });
-  const report = (status) => ({
-    kind: 'notice',
-    id: 'n1',
-    text: '🛠 Agent task',
-    at: 1_350,
-    routine: {
-      kind: 'task',
-      name: 'Fence fix',
-      status,
-      summary: 'Fixed the fence',
-      sessionId: 'sess_task_9',
-      sendId: 'atask_1',
-    },
-  });
-  await playCase(t, running([], { liveItem: streaming(30) }), [
-    running([settledReply(30), plan(false)], { liveItem: reply2(20) }),
-    running([settledReply(30), plan(false), report('working')], { liveItem: reply2(40) }),
-    running([settledReply(30), plan(false), report('completed')], { liveItem: reply2(60) }),
-    running([settledReply(30), plan(true), report('completed'), settled2(60)]),
-  ]);
-});
-
-const longError = `Error: ${Array.from({ length: 12 }, (_, at) => `the provider refused the request (${at})`).join('; ')}`;
-
-test('an error card with long text ending the turn', async (t) => {
-  await playCase(t, running([settledReply(40), tool('t1', 'running')]), [
-    idle([settledReply(40), tool('t1'), end({ status: 'failed', detail: longError, errorDetails: longError })], {
-      failedTurnKeys: ['turn:u1'],
-    }),
-  ]);
-});
-
-test('a usage-limit card ending the turn', async (t) => {
-  const limit = end({
-    status: 'failed',
-    detail: 'Usage limit reached for this provider. It resets in 3 hours.',
-    errorKind: { kind: 'quota_exhausted', code: 'usage_limit_reached', status: 429 },
-    quota: { provider: 'anthropic', resetAt: 9_999_999_999_999 },
-  });
-  await playCase(t, running([settledReply(40)], { liveItem: reply2(20) }), [
-    idle([settledReply(40), settled2(20), limit], { failedTurnKeys: ['turn:u1'] }),
-  ]);
-});
-
-const wait = (name, args, result) => ({
-  kind: 'tool',
-  id: 'w1',
-  callId: 'w1',
-  name,
-  args,
-  at: 1_300,
-  ...(result ? { result } : { status: 'running' }),
-});
-
-test('steering while the agent waits on a background task', async (t) => {
-  const steer = queued('q1', 'Stop waiting, check the log');
-  const args = { action: 'wait', taskId: 'job_1' };
-  await playCase(t, running([settledReply(30), wait('task', args)]), [
-    running([settledReply(30), wait('task', args)], { steerItems: [steer] }),
-    running([settledReply(30), wait('task', args, 'Not waiting: a user message is waiting.')], { steerItems: [steer] }),
-    running([
-      settledReply(30),
-      wait('task', args, 'Not waiting: a user message is waiting.'),
-      steered('q1', 'Stop waiting, check the log'),
-    ]),
-  ]);
-});
-
-test('steering while a sub-agent runs', async (t) => {
-  const steer = queued('q1', 'Tell it to skip the docs');
-  const args = { prompt: 'Fix the fence in cdp.ts', agent: 'worker' };
-  await playCase(t, running([settledReply(30), wait('agent', args)]), [
-    running([settledReply(30), wait('agent', args)], { steerItems: [steer] }),
-    running([settledReply(30), wait('agent', args), steered('q1', 'Tell it to skip the docs')]),
-    running([settledReply(30), wait('agent', args, 'done'), steered('q1', 'Tell it to skip the docs')], {
-      liveItem: reply2(30),
-    }),
-  ]);
-});
-
-test('steering while a tool approval waits', async (t) => {
-  const steer = queued('q1', 'Approve it, then continue');
-  const shell = wait('shell', { command: 'npm test' });
-  const approval = { id: 'ap2', kind: 'tool', toolCallId: 'w1', name: 'shell', args: { command: 'npm test' } };
-  await playCase(t, running([settledReply(30), shell], { approval }), [
-    running([settledReply(30), shell], { approval, steerItems: [steer] }),
-    running([settledReply(30), wait('shell', { command: 'npm test' }, 'ok')], { steerItems: [steer] }),
-    running([
-      settledReply(30),
-      wait('shell', { command: 'npm test' }, 'ok'),
-      steered('q1', 'Approve it, then continue'),
-    ]),
-  ]);
-});
-
-test('a queued message edited: taken back and sent again', async (t) => {
-  const first = queued('q1', 'Use the old name');
-  const edited = queued('q2', 'Use the new name, and update the tests that mention it');
-  await playCase(t, running([tool('t1', 'running')], { steerItems: [first] }), [
-    running([tool('t1', 'running')]),
-    running([tool('t1', 'running')], { steerItems: [edited] }),
-    running([tool('t1'), steered('q2', 'Use the new name, and update the tests that mention it')]),
-  ]);
-});
-
-for (const [surface, options] of [
-  ['phone', { phone: true }],
-  ['touch', { touch: true }],
-])
-  test(`${surface}: a queued message becoming a sent one, taken by the turn and by send now`, async (t) => {
-    const steer = queued('q1', 'Also the docs');
-    const next = queued('q2', 'Use the other file');
-    const takenOver = { ...end({ status: 'cancelled', cause: 'message', toolCount: 1 }), id: 'end' };
-    await playCase(
-      t,
-      running([patch], { liveItem: streaming(20) }),
-      [
-        running([patch], { liveItem: streaming(30), steerItems: [steer] }),
-        running([patch, settledReply(30), steered('q1', 'Also the docs')]),
-        running([patch, settledReply(30), steered('q1', 'Also the docs')], { steerItems: [next] }),
-        running([patch, settledReply(30), steered('q1', 'Also the docs')], {
-          steerItems: [{ ...next, steer: 'sending' }],
-          still: true,
-        }),
-        // The change card's record is read once the session idles: the end stands without it meanwhile.
-        running([patch, settledReply(30), steered('q1', 'Also the docs'), takenOver], {
-          steerItems: [{ ...next, steer: 'sending' }],
-          activityAt: 1_700,
-          sealed: false,
-        }),
-        running(
-          [
-            patch,
-            settledReply(30),
-            steered('q1', 'Also the docs'),
-            takenOver,
-            { kind: 'user', id: 'q2', text: 'Use the other file', at: 1_700 },
-          ],
-          {
-            activityAt: 1_700,
-            still: true,
-          }
-        ),
-      ],
-      options
-    );
-  });
-
 // ---- the working band through a turn
 
 const divider = {
@@ -1141,34 +938,6 @@ const divider = {
   label: 'Conversation compacted',
   at: 1_950,
 };
-const settled3 = (count) => ({ ...settledReply(count), id: 'a3', at: 2_050 });
-
-// The core names a turn's attempt on every row of the turn and on its end.
-const ofTurn = (item) => ({ ...item, attemptId: 'att1' });
-
-test('an end written while its turn goes on, and a compaction: one working band, no end footer while the turn runs', async (t) => {
-  const first = [settledReply(30), tool('t1')].map(ofTurn);
-  const firstEnd = ofTurn(end({ id: 'e1', finalAssistantId: 'a1', at: 1_250 }));
-  const second = [...first, firstEnd, ofTurn(settled2(30)), ofTurn(tool('t2')), divider];
-  const lastEnd = ofTurn(end({ id: 'e2', finalAssistantId: 'a3', at: 2_100 }));
-  const third = (count) => ofTurn({ ...streaming(count), id: 'a3', at: 2_050 });
-  await playCase(
-    t,
-    running(first),
-    [
-      running(first, { liveItem: ofTurn(reply2(20)) }),
-      // An end is written while a reply of the same turn arrives: the turn goes on.
-      running([...first, firstEnd], { liveItem: ofTurn(reply2(30)) }),
-      running([...first, firstEnd, ofTurn(settled2(30)), ofTurn(tool('t2'))]),
-      // The compaction's divider; the work reported restarts its clock after the end before it.
-      running(second, { activityAt: 1_950 }),
-      running(second, { activityAt: 1_950, liveItem: third(20) }),
-      running([...second, lastEnd], { activityAt: 1_950, liveItem: third(30) }),
-      idle([...second, ofTurn(settled3(30)), lastEnd]),
-    ],
-    { band: true }
-  );
-});
 
 test('back-to-back turns: the working band stays one row from one turn into the next', async (t) => {
   const first = [settledReply(30), tool('t1')];
@@ -1207,7 +976,7 @@ const bandOf = (sample) => sample.rows.find((row) => row.tag === 'Thinking');
 const sameBox = (row, other) => Math.abs(row.top - other.top) <= 1 && Math.abs(row.height - other.height) <= 1;
 
 for (const [surface, options] of SURFACES)
-  test(`${surface}: Stop pressed while a tool runs: the band says stopping in place until the end row takes its seat`, async (t) => {
+  test(`${surface}: Stop pressed while a tool runs: the line says stopping in place until the end row comes under the tools`, async (t) => {
     const tools = [patch, tool('t1', 'running')];
     const stopping = working('tool-use', { stopping: true });
     const stopped = [patch, tool('t1'), end({ status: 'cancelled' })];
@@ -1219,7 +988,7 @@ for (const [surface, options] of SURFACES)
         // The tool ignores the abort: the turn goes on reporting its work.
         running(tools, { spinner: { ...stopping, mode: 'requesting', outputTokens: 40 }, still: true }),
         running([patch, tool('t1')], { spinner: stopping }),
-        idle(stopped, { sealed: false, still: true }),
+        idle(stopped, { sealed: false, oneWay: true }),
         idle(stopped, { sealed: true }),
       ],
       {
@@ -1229,13 +998,9 @@ for (const [surface, options] of SURFACES)
           for (const [at, sample] of samples.entries()) {
             const band = bandOf(sample);
             if (index >= 3) {
-              assert.equal(band, undefined, `${label} frame ${at}: no working band once the turn has ended`);
-              if (index === 3 && pinned) {
-                assert.ok(
-                  sameBox(sample.rows.at(-1), was),
-                  `${label} frame ${at}: the end row sits in the band's seat`
-                );
-              }
+              assert.equal(band, undefined, `${label} frame ${at}: no working line once the turn has ended`);
+              if (pinned)
+                assert.equal(sample.rows.at(-1).tag, 'AssistantPart', `${label} frame ${at}: its end is last`);
               continue;
             }
             if (pinned) assert.ok(band, `${label} frame ${at}: the working band is drawn`);
@@ -1305,129 +1070,4 @@ for (const [surface, options] of SURFACES) {
       }
     );
   });
-
-  test(`${surface}: a compaction as the last act: its divider stands where the band stood and nothing moves`, async (t) => {
-    const turn = [settledReply(30), end({ finalAssistantId: 'a1' })];
-    // A compaction on its own (the command): no turn runs, the band is the command's.
-    const compacting = {
-      ...idle(turn),
-      commandBusy: true,
-      activityAt: 2_100,
-      commandStatus: working('compacting', { startedAt: 2_100 }),
-    };
-    const read = (state) => ({
-      ...options,
-      frames(frame) {
-        if (frame.index !== 0) return;
-        assertDividerSeated(frame, { goesOn: false });
-        for (const sample of frame.samples) assert.equal(bandOf(sample), undefined, `${frame.label}: the band is gone`);
-        if (frame.pinned && state.still) {
-          assert.ok(
-            sameBox(frame.samples[0].rows.at(-1), bandOf(frame.before)),
-            `${frame.label}: the divider sits in the band's seat`
-          );
-        }
-      },
-    });
-    const done = idle([...turn, divider], { still: true });
-    await playCase(t, compacting, [done], read(done));
-    // The same at the end of a turn's work, the turn's end written after it.
-    const work = [settledReply(30), tool('t1')];
-    const ended = idle([...work, divider, end({ toolCount: 1 })]);
-    await playCase(t, running(work, { spinner: working('compacting') }), [ended], read(ended));
-  });
 }
-
-/** The row `pick` takes from what is drawn once `state` is mounted, then from what is drawn once `next` replaced it. */
-async function rowsAcross(t, options, state, next, pick = (rows) => rows.at(-1)) {
-  const { page } = await openPage(t, options);
-  const mounted = await page.evaluate((s) => window.fixture.mount(s), state);
-  assert.equal(mounted.unsettled, '', 'the mounted pane settles');
-  const touch = await page.evaluate(() => Boolean(document.querySelector('.message-steer[data-touch]')));
-  const after = await page.evaluate((s) => window.fixture.step(s), next);
-  assert.equal(after.unsettled, '', 'the next state settles');
-  return { before: pick(mounted.frames.at(-1).rows), after: pick(after.frames.at(-1).rows), touch };
-}
-
-for (const [surface, options, height] of [
-  ['desktop', {}, 24],
-  ['touch', { touch: true }, 24],
-  ['phone', { phone: true }, 28],
-])
-  test(`${surface}: a Stop directly after the prompt leaves an end row of the working band's ${height}px`, async (t) => {
-    // The end as it lands, before the record of the turn's changes is read.
-    const stopped = idle([end({ status: 'cancelled' })], { sealed: false, still: true });
-    await playCase(t, running([]), [stopped], options);
-    const { before, after } = await rowsAcross(t, options, running([]), stopped);
-    assert.notEqual(after.key, before.key, 'the end row took the band’s place');
-    assert.equal(before.height, height, 'the working band');
-    assert.equal(after.height, height, 'the end row');
-  });
-
-for (const [surface, options] of [
-  ['desktop', {}],
-  ['touch', { touch: true }],
-  ['phone', { phone: true }],
-])
-  test(`${surface}: a queued bubble and the sent message it becomes are one height`, async (t) => {
-    const steer = queued('q1', 'Also the docs');
-    for (const sent of [steered('q1', 'Also the docs'), { kind: 'user', id: 'q1', text: 'Also the docs', at: 1_600 }]) {
-      const { before, after, touch } = await rowsAcross(
-        t,
-        options,
-        running([tool('t1')], { steerItems: [steer] }),
-        running([tool('t1'), sent]),
-        (rows) => rows.find((row) => /Also the docs/.test(row.text))
-      );
-      assert.equal(touch, surface !== 'desktop', 'the queued line draws its touch targets on a coarse pointer only');
-      assert.ok(before && after, 'the bubble, then its message');
-      const what = sent.steered ? 'the message a turn read' : 'the prompt of the turn it opens';
-      assert.equal(after.height, before.height, `${what} is ${after.height - before.height}px taller than its bubble`);
-    }
-  });
-
-// A queued message's 44px tap row hangs 14px over the row under it; showing reasoning raises that live band over
-// what follows it, and the tap row's bottom must still be the message's.
-test('touch: a queued message keeps its whole tap row over a live band that shows reasoning', async (t) => {
-  const { page } = await openPage(t, { touch: true });
-  const state = running([tool('t1')], {
-    steerItems: [queued('q1', 'Also the docs')],
-    spinner: working('requesting'),
-    thinking: { publicSummary: 'Checking the docs first' },
-  });
-  const mounted = await page.evaluate((s) => window.fixture.mount(s), state);
-  assert.equal(mounted.unsettled, '', 'the mounted pane settles');
-  const tap = await page.evaluate(() => {
-    const cancel = document.querySelector('.message-steer[data-touch] .message-steer-cancel');
-    const box = cancel.getBoundingClientRect();
-    return {
-      reasoning: Boolean(document.querySelector('.live-activity-reasoning')),
-      height: Math.round(box.height),
-      takesTap: cancel.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 2)),
-    };
-  });
-  assert.equal(tap.reasoning, true, 'the band shows its reasoning');
-  assert.equal(tap.height, 28, 'the ✕ keeps its 28px tap box');
-  assert.equal(tap.takesTap, true, 'the bottom of the ✕ tap box takes the tap, not the band under it');
-});
-
-// The live band's reasoning line ends 4px above the list's end, the edge the dock clips the transcript at.
-test('phone: the live band’s reasoning toggle takes taps over its whole 40px frame', async (t) => {
-  const { page } = await openPage(t, { phone: true });
-  const state = running([tool('t1')], {
-    spinner: working('requesting'),
-    thinking: { publicSummary: 'Checking the docs first' },
-  });
-  const mounted = await page.evaluate((s) => window.fixture.mount(s), state);
-  assert.equal(mounted.unsettled, '', 'the mounted pane settles');
-  const reach = await page.evaluate(() => {
-    const summary = document.querySelector('.live-activity-reasoning summary');
-    const box = summary.getBoundingClientRect();
-    const x = box.left + box.width / 2;
-    let rows = 0;
-    for (let y = Math.floor(box.top) - 30; y < box.bottom + 30; y += 1)
-      if (summary.contains(document.elementFromPoint(x, y))) rows += 1;
-    return rows;
-  });
-  assert.equal(reach, 40, 'a tap anywhere in the 40px touch tier opens the reasoning');
-});

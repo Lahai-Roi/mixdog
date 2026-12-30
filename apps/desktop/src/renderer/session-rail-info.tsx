@@ -1,17 +1,19 @@
 // The session panel's Info category (project, branch, model, workflow,
 // delegation and usage, each row opening the composer's own picker as a popup
 // under it) and its Context category.
-import { Activity, CalendarClock, Folder, FoldVertical, GitBranch, ListTree, Users, Workflow, X } from 'lucide-react';
 import {
-  type ComponentProps,
-  type ReactNode,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+  Activity,
+  CalendarClock,
+  Folder,
+  FolderGit2,
+  FoldVertical,
+  GitBranch,
+  ListTree,
+  Users,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { type ComponentProps, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DesktopOrchestrationMode,
   DesktopProjectSummary,
@@ -23,7 +25,8 @@ import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/s
 import { ServerAccountBadge, useAgentChatRouteApplied } from './ComposerFooter';
 import { ComposerRouteChoices } from './composer-route-choices';
 import { ComposerRoutineReadout } from './composer-routine-readout';
-import { compactTokens, contextMix, isAgentSession, rankContextCategories } from './ContextBody';
+import { compactTokens, contextMix, isAgentSession, postCompactTokens } from './ContextBody';
+import { rankContextCategories, useRowOrder } from './ContextInspector';
 import { projectContextChoice } from './composer-support';
 import { FittedReadout, liveTokensPerSecond, sameLiveSample, usageWithCostVariants } from './composer-usage-readout';
 import { usageSlice, usePaneSpinner } from './desktop-snapshot-store';
@@ -37,10 +40,12 @@ import { ModelSelector, useDraftRouteChoices } from './model-controls';
 import { showLocalizedErrorToast } from './notifications';
 import { OpenSelect } from './OpenSelect';
 import { projectIdentity } from './project-catalog-cache';
+import { record } from './record-utils';
 import { RendererLruCache } from './renderer-lru-cache';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { ContextPrefetchOwnerContext, registerSessionContextPrefetch } from './session-context-prefetch';
 export { ContextPrefetchOwnerContext };
+import { isSessionRailSectionShown } from './session-rail-folds';
 import { isSessionRailOpen } from './session-rail-layout';
 import { openOnArrow, RailPickMark, RailSection, useRailSlice } from './session-rail-parts';
 import { getSessionPanelShown } from './side-panel-preferences';
@@ -53,6 +58,7 @@ import {
   sessionCompactEpoch,
   useEffectiveSessionCompactEpoch,
 } from './session-glance-store';
+import { sessionCostItem, useSessionCost } from './session-ledger-cost';
 import { groupProjectSessions } from './session-sidebar-sections';
 import { sessionProjectMove } from './session-project-move';
 import { defaultSessionLaneStore } from './session-lane-store';
@@ -214,6 +220,7 @@ function ChoiceRow({ choice }: { choice: RouteSessionChoice }) {
         ref={row}
         type="button"
         className="session-rail-row session-rail-pick"
+        data-route-choice={choice.id}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-disabled={choice.disabled || undefined}
@@ -350,7 +357,11 @@ export function DraftInfoSection({
                   title={t('Branch and worktree')}
                   onKeyDown={(event) => openOnArrow(event, button['aria-expanded'], view.open)}
                 >
-                  <GitBranch size={14} className="session-rail-ic" aria-hidden="true" />
+                  {view.worktree ? (
+                    <FolderGit2 size={14} className="session-rail-ic" aria-hidden="true" />
+                  ) : (
+                    <GitBranch size={14} className="session-rail-ic" aria-hidden="true" />
+                  )}
                   <span className="sr-only">{t('Branch')}</span>
                   <span className="session-rail-cut">{view.label}</span>
                   <RailPickMark />
@@ -362,7 +373,7 @@ export function DraftInfoSection({
       )}
       <RailModelRow model={model} agentMode={false} answersModelPickerRequests={answersModelPickerRequests} />
       {draft.contextControls && choices.map((choice) => <ChoiceRow key={choice.id} choice={choice} />)}
-      <EmptyUsageRow />
+      <EmptyUsageRow unused />
     </RailSection>
   );
 }
@@ -499,10 +510,19 @@ function UsageMark() {
   );
 }
 
-function EmptyUsageRow() {
+/** `unused`: nothing was sent yet, so there is none to come; without it the first reading is on its way. */
+function EmptyUsageRow({ unused = false }: { unused?: boolean }) {
+  if (!unused) {
+    return (
+      <div className="session-rail-row session-rail-usage">
+        <UsageMark />
+      </div>
+    );
+  }
   return (
-    <div className="session-rail-row session-rail-usage">
-      <UsageMark />
+    <div className="session-rail-row session-rail-usage session-rail-muted">
+      <Activity size={14} className="session-rail-ic" aria-hidden="true" />
+      <span className="session-rail-cut">{t('Usage')} —</span>
     </div>
   );
 }
@@ -511,7 +531,8 @@ function EmptyUsageRow() {
 function RailUsageRow({ sessionId, onOpen }: { sessionId: string; onOpen(): void }) {
   const snapshot = useRailSlice(sessionId, usageSlice);
   const liveSpeed = liveTokensPerSecond(usePaneSpinner(sessionId, undefined, sameLiveSample));
-  const usage = usageWithCostVariants(snapshot, liveSpeed);
+  const cost = sessionCostItem(useSessionCost(sessionId, snapshot));
+  const usage = usageWithCostVariants(snapshot, cost, liveSpeed);
   if (!usage.some((items) => items.length > 0)) return <EmptyUsageRow />;
   return (
     <button type="button" className="session-rail-row session-rail-usage" title={t('Open usage')} onClick={onOpen}>
@@ -572,8 +593,6 @@ type PrefetchOutcome = {
   value: unknown;
 };
 
-type PrefetchSettleReason = 'settled' | 'cancelled';
-
 type SettledPrefetchPayload = {
   value: unknown;
   reading: number | null;
@@ -607,7 +626,6 @@ type PrefetchEntry = {
   adopted: boolean;
   eligible: boolean;
   cancelled: boolean;
-  waiters: Set<(reason: PrefetchSettleReason) => void>;
 };
 
 const ownerBoundaryState = new WeakMap<object, { sessionId: string; reading: number | null; floorGen: number }>();
@@ -664,6 +682,50 @@ const contextStatuses = new RendererLruCache<string, CachedContextStatus>({
   maxChars: 256 * 1024,
   measure: (entry, key) => key.length + JSON.stringify(entry.value ?? null).length,
 });
+
+const inspectionOf = (status: unknown) => record(record(status).inspection);
+
+/** Asks for a session's context status with the categories the context window lists; `whenCounted` waits until the core
+ *  has counted what it can of them. Of the entries only the request's own framing is kept, which an agent's session
+ *  leaves out of its figures: no row lists the rest. */
+function readContextStatus(sessionId: string, whenCounted?: true): Promise<unknown> {
+  return Promise.resolve(
+    window.mixdogDesktop.invokeCapability({
+      capability: 'contextStatus',
+      sessionId,
+      args: [whenCounted ? { inspect: true, whenCounted } : { inspect: true }],
+    })
+  ).then((result) => {
+    const value = result?.value ?? null;
+    const { entries } = inspectionOf(value);
+    if (!Array.isArray(entries)) return value;
+    const framing = entries.filter((entry) => record(entry).group === 'overhead');
+    return { ...record(value), inspection: { ...inspectionOf(value), entries: framing } };
+  });
+}
+
+/** `status` with the figures the core was still counting, from the read it answers once it has them; without an answer the
+ *  estimates stay. */
+function useCountedContext(sessionId: string, status: unknown): unknown {
+  const [counted, setCounted] = useState<{ of: unknown; status: unknown } | null>(null);
+  useEffect(() => {
+    if (inspectionOf(status).counting !== true) return undefined;
+    let current = true;
+    readContextStatus(sessionId, true).then(
+      (value) => {
+        if (!current || inspectionOf(value).revision !== inspectionOf(status).revision) return;
+        const cached = contextStatuses.peek(sessionId);
+        if (cached && cached.value === status) contextStatuses.set(sessionId, { ...cached, value });
+        setCounted({ of: status, status: value });
+      },
+      () => undefined
+    );
+    return () => {
+      current = false;
+    };
+  }, [sessionId, status]);
+  return counted && counted.of === status ? counted.status : status;
+}
 
 const contextStatusInFlight = new Map<string, Set<PrefetchEntry>>();
 const contextStatusPrefetched = new Map<string, Set<PrefetchEntry>>();
@@ -1037,19 +1099,11 @@ function cachedMatchesExact(cached: CachedContextStatus, target: ContextMeasurem
   );
 }
 
-function drainPrefetchWaiters(entry: PrefetchEntry, reason: PrefetchSettleReason): void {
-  if (entry.waiters.size === 0) return;
-  const waiters = [...entry.waiters];
-  entry.waiters.clear();
-  for (const notify of waiters) notify(reason);
-}
-
 function cancelPrefetchEntry(entry: PrefetchEntry): void {
   removePrefetchEntry(contextStatusInFlight, entry);
   removePrefetchEntry(contextStatusPrefetched, entry);
   if (entry.cancelled) return;
   entry.cancelled = true;
-  drainPrefetchWaiters(entry, 'cancelled');
 }
 
 onSessionCompactEpochAdvance((sessionId, epoch, source) => {
@@ -1272,31 +1326,6 @@ export function hasDrawableContextStatus(
   return statusCompatibleAsFallback(sessionId, cached.value, cached, target);
 }
 
-/** True once no active entry prefetch matching the target is still in flight for `sessionId`. */
-export function isContextStatusPrefetchSettled(
-  sessionId: string,
-  reading?: number | null,
-  options?: ContextStatusOptions
-): boolean {
-  if (!sessionId) return true;
-  return !findMatchingInFlight(sessionId, reading, options);
-}
-
-/** Invokes `onSettled` once the active entry prefetch matching the target settles or is cancelled. */
-export function onContextStatusPrefetchSettled(
-  sessionId: string,
-  onSettled: (reason: PrefetchSettleReason) => void,
-  reading?: number | null,
-  options?: ContextStatusOptions
-): () => void {
-  const entry = sessionId ? findMatchingInFlight(sessionId, reading, options) : undefined;
-  if (!entry || entry.cancelled) return () => {};
-  entry.waiters.add(onSettled);
-  return () => {
-    entry.waiters.delete(onSettled);
-  };
-}
-
 function nextContextStatusGen(sessionId: string): number {
   const next = ++contextStatusGenSeq;
   contextStatusLatestGen.delete(sessionId);
@@ -1444,7 +1473,8 @@ export function warmSessionContextStatus(
   options?: { leafId?: string; preMount?: boolean; dockOpen?: SessionDockOpen }
 ): () => void {
   if (!sessionId || roomIdOfSession(sessionId)) return NOOP_CONTEXT_WARMUP_CLEANUP;
-  if (isMobileDeviceSurface() || isMobileRemoteSurface() || !getSessionPanelShown()) {
+  const contextShown = getSessionPanelShown() && isSessionRailSectionShown('context');
+  if (isMobileDeviceSurface() || isMobileRemoteSurface() || !contextShown) {
     return NOOP_CONTEXT_WARMUP_CLEANUP;
   }
   if (!options?.preMount) {
@@ -1561,8 +1591,7 @@ export function prefetchContextStatus(
       return options?.unleased ? () => {} : leasePrefetchEntry(promotable, options?.owner);
     }
   }
-  const invoke = window.mixdogDesktop?.invokeCapability;
-  if (typeof invoke !== 'function') return () => {};
+  if (typeof window.mixdogDesktop?.invokeCapability !== 'function') return () => {};
   for (const staleInFlight of inFlightEntries(sessionId)) {
     if (!staleInFlight.adopted && staleInFlight.ownerRefs.size === 0) {
       cancelPrefetchEntry(staleInFlight);
@@ -1585,11 +1614,10 @@ export function prefetchContextStatus(
     adopted: false,
     eligible: false,
     cancelled: false,
-    waiters: new Set(),
   };
-  entry.request = Promise.resolve(invoke({ capability: 'contextStatus', sessionId }))
+  entry.request = readContextStatus(sessionId)
     .then(
-      (result): PrefetchOutcome => ({ ok: true, value: result?.value ?? null }),
+      (value): PrefetchOutcome => ({ ok: true, value }),
       (): PrefetchOutcome => ({ ok: false, value: null })
     )
     .then((outcome) => {
@@ -1681,7 +1709,6 @@ export function prefetchContextStatus(
     })
     .finally(() => {
       removePrefetchEntry(contextStatusInFlight, entry);
-      drainPrefetchWaiters(entry, !entry.cancelled && entry.eligible ? 'settled' : 'cancelled');
     });
   addPrefetchEntry(contextStatusInFlight, entry);
   return options?.unleased
@@ -1717,7 +1744,7 @@ function useContextStatus(
   updatedAt: number | null = null,
   routeKey = '',
   prefetchOwner?: object
-): { status: unknown; loading: boolean; incompatible: boolean; compactEpoch: number | null } {
+): { status: unknown; loading: boolean } {
   const compactEpoch = useEffectiveCompactEpoch(sessionId);
   const target: ContextMeasurementTarget = { reading, source, updatedAt, routeKey, compactEpoch };
   useContextSessionPresence(sessionId);
@@ -1732,7 +1759,6 @@ function useContextStatus(
       statusCompactEpoch: number | null;
       status: unknown;
       settled: boolean;
-      incompatible?: boolean;
     } | null;
     retained: RetainedContextStatus | null;
   }>({ read: null, retained: null });
@@ -1978,9 +2004,9 @@ function useContextStatus(
     });
     const fetchFresh = (): Promise<PrefetchOutcome> => {
       const freshGen = nextContextStatusGen(sessionId);
-      return Promise.resolve(window.mixdogDesktop.invokeCapability({ capability: 'contextStatus', sessionId }))
+      return readContextStatus(sessionId)
         .then(
-          (result): PrefetchOutcome => ({ ok: true, value: result?.value ?? null }),
+          (value): PrefetchOutcome => ({ ok: true, value }),
           (): PrefetchOutcome => ({ ok: false, value: null })
         )
         .then((outcome) => {
@@ -2243,7 +2269,6 @@ function useContextStatus(
             statusCompactEpoch: usable ? sCompact : null,
             status: shownValue,
             settled: true,
-            incompatible: value !== null && !usable,
           },
           retained:
             shownValue !== null
@@ -2265,11 +2290,11 @@ function useContextStatus(
       current = false;
     };
   }, [open, sessionId, reading, source, updatedAt, routeKey, compactEpoch, shown, prefetchOwner]);
-  if (!shown) return { status: null, loading: false, incompatible: false, compactEpoch };
+  if (!shown) return { status: null, loading: false };
   const crossingNumericToNull =
     reading === null && lastEffectRef.current?.sessionId === sessionId && lastEffectRef.current.reading !== null;
   if (crossingNumericToNull) {
-    return { status: null, loading: Boolean(open && sessionId), incompatible: false, compactEpoch };
+    return { status: null, loading: Boolean(open && sessionId) };
   }
   const { read, retained } = state;
   const readMatches =
@@ -2280,7 +2305,7 @@ function useContextStatus(
     read.routeKey === routeKey &&
     !isBehindCompactEpoch(read.statusCompactEpoch, read.compactEpoch, compactEpoch);
   if (readMatches && read.settled) {
-    return { status: read.status ?? null, loading: false, incompatible: Boolean(read.incompatible), compactEpoch };
+    return { status: read.status ?? null, loading: false };
   }
   const renderOwnerFloorGen = ownerMinGen(prefetchOwner, sessionId);
   const initialMountRender = lastEffectRef.current?.sessionId !== sessionId;
@@ -2295,7 +2320,7 @@ function useContextStatus(
     : undefined;
   renderedPrefetchedRef.current = Boolean(matchedPrefetched?.settled);
   if (matchedPrefetched?.settled) {
-    return { status: matchedPrefetched.settled.value ?? null, loading: false, incompatible: false, compactEpoch };
+    return { status: matchedPrefetched.settled.value ?? null, loading: false };
   }
   const cachedRaw = sessionId ? contextStatuses.peek(sessionId) : undefined;
   const cached =
@@ -2303,10 +2328,10 @@ function useContextStatus(
       ? cachedRaw
       : undefined;
   if (cached !== undefined && cachedMatchesExact(cached, target)) {
-    return { status: cached.value ?? null, loading: false, incompatible: false, compactEpoch };
+    return { status: cached.value ?? null, loading: false };
   }
   if (readMatches) {
-    return { status: read.status ?? null, loading: true, incompatible: false, compactEpoch };
+    return { status: read.status ?? null, loading: true };
   }
   // While the fresh status is in flight, keep compatible proportions drawn over the new target
   // so the bar and rows do not blink with every request or across warm remounts. Incompatible
@@ -2326,28 +2351,13 @@ function useContextStatus(
       cached?.value && statusCompatibleAsFallback(sessionId, cached.value, cached, target) ? cached : null;
     const bestCached = newerOf<{ value: unknown; updatedAt: number | null }>(cachedCandidate, prefetchedFallback);
     const fallback = newerOf(bestCached, retainedCandidate)?.value ?? null;
-    if (fallback) return { status: fallback, loading: true, incompatible: false, compactEpoch };
+    if (fallback) return { status: fallback, loading: true };
   }
-  return { status: null, loading: Boolean(open && sessionId), incompatible: false, compactEpoch };
-}
-
-/** What a compaction left the window holding (`usedSource: post_compact`), until a request measures it. */
-function postCompactTokens(status: unknown): number | null {
-  const context = status && typeof status === 'object' ? (status as Record<string, unknown>) : {};
-  const tokens = Number(context.usedTokens);
-  return context.usedSource === 'post_compact' && tokens > 0 ? tokens : null;
+  return { status: null, loading: Boolean(open && sessionId) };
 }
 
 const CONTEXT_METER_HEIGHT = 14;
 const CONTEXT_PART_ROW_HEIGHT = 26;
-
-type ActiveContextFloor = {
-  sessionId: string;
-  routeKey: string;
-  epoch: number;
-  numeric: boolean;
-  rows: number;
-};
 
 /** The Context category: how full the window is, as its figures, a bar of
  *  what it holds and a row for each kind, with the gauge's two actions.
@@ -2374,12 +2384,7 @@ export function ContextSection({
     snapshot.sessionProvider ?? snapshot.provider,
     snapshot.sessionModel ?? snapshot.model
   );
-  const {
-    status,
-    loading: statusLoading,
-    incompatible: statusIncompatible,
-    compactEpoch,
-  } = useContextStatus(
+  const { status: readStatus, loading: statusLoading } = useContextStatus(
     sessionId,
     open || usage.used === null,
     usage.used,
@@ -2389,46 +2394,34 @@ export function ContextSection({
     routeKey,
     effectiveOwner
   );
-  const busy = Boolean(snapshot.busy);
+  const status = useCountedContext(sessionId, readStatus);
+  const inOrder = useRowOrder(String(inspectionOf(status).revision ?? ''));
   const numeric = usage.used !== null;
-  const epoch = compactEpoch ?? 0;
-  const turnFloorRef = useRef<ActiveContextFloor | null>(null);
   // After a compaction, until the next request, the status states what the window holds in the provider's tokens: the
   // kinds divide that figure, as they divide a reading.
   const compacted = shown && !numeric ? postCompactTokens(status) : null;
   const mix =
-    shown && status ? contextMix(status, usage.limit, usage.used ?? compacted, isAgentSession(snapshot)) : null;
+    shown && status
+      ? contextMix(status, usage.limit, usage.used ?? compacted, isAgentSession(snapshot), numeric)
+      : null;
   // A window with no reading (an agent that reports none; after a compaction, until the next request): the head
-  // shows what its kinds are estimated to hold, marked as an estimate, so it and the rows under it agree.
+  // shows what its kinds are estimated to hold, so it and the rows under it agree.
   const estimate = !numeric && mix ? mix.held : null;
-  const held = mix ? rankContextCategories(mix.categories) : [];
+  const ranked = mix ? rankContextCategories(mix.categories) : [];
+  // As the context window: a figure counted later moves no row of its reading.
+  const held = inspectionOf(status).revision ? inOrder(ranked, (category) => category.key) : ranked;
+  if (mix && mix.unattributed > 0)
+    held.push({ key: 'used', label: t('Unattributed'), tokens: mix.unattributed, estimated: true });
   const parts = mix && (mix.categorized > 0 || mix.held === 0) ? held : [];
-  const prevFloor = turnFloorRef.current;
-  const inheritedFloor =
-    prevFloor !== null &&
-    prevFloor.sessionId === sessionId &&
-    prevFloor.routeKey === routeKey &&
-    prevFloor.epoch === epoch &&
-    !(prevFloor.numeric && !numeric)
-      ? prevFloor.rows
-      : 0;
-  const canHoldFloor = shown && open && Boolean(sessionId) && !statusIncompatible;
-  const rows = canHoldFloor && busy ? Math.max(inheritedFloor, parts.length) : parts.length;
-  useLayoutEffect(() => {
-    turnFloorRef.current = canHoldFloor ? { sessionId, routeKey, epoch, numeric, rows } : null;
-  }, [canHoldFloor, sessionId, routeKey, epoch, numeric, rows]);
   if (!shown) return null;
   const used = usage.used ?? estimate;
   const percent = usage.percent ?? (estimate === null ? null : (estimate / usage.limit) * 100);
   if (parts.length > 0) rememberContextPartCount(sessionId, parts.length);
-  const knownParts = knownContextPartCount(sessionId);
-  const loadingReserve = open && statusLoading && parts.length === 0 ? (knownParts ?? 0) : 0;
-  const reservedParts = Math.max(loadingReserve, rows > parts.length ? rows : 0);
-  const reservedContextHeight =
-    reservedParts > 0 ? CONTEXT_METER_HEIGHT + reservedParts * CONTEXT_PART_ROW_HEIGHT : undefined;
+  // Room for rows still to be read, never under rows that are drawn.
+  const awaited = open && statusLoading && parts.length === 0 ? (knownContextPartCount(sessionId) ?? 0) : 0;
+  const loadingHeight = awaited > 0 ? CONTEXT_METER_HEIGHT + awaited * CONTEXT_PART_ROW_HEIGHT : undefined;
   const share = (tokens: number) => (mix && mix.windowTokens > 0 ? (tokens / mix.windowTokens) * 100 : 0);
-  const usedPrefix = estimate === null ? '' : '~';
-  const usedLabel = used === null ? '—' : `${usedPrefix}${compactTokens(used)}`;
+  const usedLabel = used === null ? '—' : compactTokens(used);
   return (
     <RailSection
       category="context"
@@ -2472,7 +2465,7 @@ export function ContextSection({
         className="session-rail-context"
         aria-busy={statusLoading || undefined}
         data-refreshing={statusLoading && parts.length > 0 ? 'true' : undefined}
-        style={reservedContextHeight ? { minHeight: `${reservedContextHeight}px` } : undefined}
+        style={loadingHeight ? { minHeight: `${loadingHeight}px` } : undefined}
       >
         {/* biome-ignore lint/a11y/useSemanticElements: multi-segment stacked bar; native <meter> cannot render child category segments. */}
         <div

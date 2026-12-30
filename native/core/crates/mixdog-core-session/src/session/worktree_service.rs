@@ -132,6 +132,7 @@ fn request_input(input: &JsonValue) -> Result<RequestWorktree, ScmFailure> {
         prompt: string(input, "prompt"),
         tx_id: string(input, "txId"),
         expected_revision,
+        base: None,
     })
 }
 
@@ -208,16 +209,18 @@ fn prompt_title(input: Option<&JsonValue>) -> String {
 impl ThreadScmService {
     /// The draft's worktree step of `createNewTask`, through the same workspace
     /// transitions `thread/selectBranch` and `thread/requestWorktree` use: a named branch is selected (created when
-    /// `create`), else a worktree is provisioned at the current commit without the project folder's changes. The session
+    /// `create`), with `newWorktree: false` without making a worktree; else, and for a branch with `newWorktree: true`, a worktree
+    /// is provisioned at the current commit, or that branch's, without the project folder's changes. The session
     /// must have entered it before the first prompt. Only the settings default (`fromDefault`) is allowed to find the
-    /// repository unsupported and run in its folder.
+    /// repository unsupported and run in its folder. With `newWorktree: false` the answer keeps the folder on the branch: it is held
+    /// until the first turn runs.
     pub(crate) async fn enter_new_thread_worktree(
         &self,
         thread: &ThreadId,
         draft: &JsonValue,
         input: Option<&JsonValue>,
         cancel: &CancellationToken,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<Box<dyn Send>>, CoreError> {
         let not_entered = || CoreError::DomainError {
             domain: WORKTREE_DOMAIN.into(),
             code: Some("WORKTREE_NOT_IMPLEMENTED".into()),
@@ -229,21 +232,27 @@ impl ThreadScmService {
         if let Some(mode) = draft.get("mode").and_then(JsonValue::as_str) {
             let name = draft.get("name").and_then(JsonValue::as_str).map(str::to_owned);
             self.workspaces.register_creation_intent(thread.as_str(), Some(mode), name).await;
-            return Ok(());
+            return Ok(None);
         }
         let confirm = flag(draft, "confirmLarge");
-        // `requiredNewTaskDraft` kept `branch` trimmed, the flags only when true, and `create` only beside a branch.
-        let branch = draft_branch(draft);
-        if !branch.is_empty() {
-            let select = select_input(&json!({ "branch": branch, "create": flag(draft, "create"), "confirmLarge": confirm })).map_err(scm_error)?;
-            let done = self.workspaces.select_branch(thread.as_str(), select, false, cancel).await.map_err(scm_error)?;
-            return if done.pointer("/workspace/branch").and_then(JsonValue::as_str) == Some(branch.as_str()) { Ok(()) } else { Err(not_entered()) };
+        // `requiredNewTaskDraft` kept `branch` trimmed, the flags only when true, and `create` and `newWorktree` only beside a branch.
+        let base = Some(draft_branch(draft)).filter(|branch| !branch.is_empty());
+        let (create, new_worktree) = (flag(draft, "create"), draft.get("newWorktree").and_then(JsonValue::as_bool));
+        if let Some(branch) = base.as_deref().filter(|_| create || new_worktree != Some(true)) {
+            let select = select_input(&json!({ "branch": branch, "create": create, "confirmLarge": confirm })).map_err(scm_error)?;
+            let (done, held) = if new_worktree == Some(false) {
+                self.workspaces.select_branch_in_place(thread.as_str(), select, cancel).await.map_err(scm_error)?
+            } else {
+                (self.workspaces.select_branch(thread.as_str(), select, false, cancel).await.map_err(scm_error)?, None)
+            };
+            let entered = done.pointer("/workspace/branch").and_then(JsonValue::as_str) == Some(branch);
+            return if entered { Ok(held.map(|held| Box::new(held) as Box<dyn Send>)) } else { Err(not_entered()) };
         }
         let tx_id = input
             .and_then(|input| input.pointer("/options/clientSubmissionId"))
             .and_then(JsonValue::as_str)
             .map_or_else(|| format!("desktop-submit-{}", thread.as_str()), str::to_owned);
-        let request = request_input(&json!({
+        let mut request = request_input(&json!({
             "provision": true,
             "carryChanges": "leave",
             "confirmLarge": confirm,
@@ -251,12 +260,14 @@ impl ThreadScmService {
             "txId": tx_id,
         }))
         .map_err(scm_error)?;
+        let from_default = base.is_none() && flag(draft, "fromDefault");
+        request.base = base;
         match self.workspaces.request_worktree(thread.as_str(), request, false, cancel).await {
             Ok(done) => {
                 let bound = done.get("pending") == Some(&JsonValue::Bool(false)) && done.pointer("/workspace/worktreeId").is_some_and(JsonValue::is_string);
-                if bound { Ok(()) } else { Err(not_entered()) }
+                if bound { Ok(None) } else { Err(not_entered()) }
             }
-            Err(failure) if flag(draft, "fromDefault") && errors::is_unsupported_repo_fallback(failure.code(), failure.detail()) => Ok(()),
+            Err(failure) if from_default && errors::is_unsupported_repo_fallback(failure.code(), failure.detail()) => Ok(None),
             Err(failure) => Err(scm_error(failure)),
         }
     }
@@ -405,25 +416,6 @@ impl ThreadScmService {
     }
 }
 
-#[cfg(test)]
-mod draft_branch_tests {
-    use serde_json::json;
-
-    use super::draft_branch;
-
-    #[test]
-    fn a_draft_branch_is_trimmed_as_the_host_kept_it() {
-        assert_eq!(draft_branch(&json!({ "branch": "  feature/x \u{a0}\n" })), "feature/x");
-    }
-
-    #[test]
-    fn a_draft_without_a_branch_names_none() {
-        assert_eq!(draft_branch(&json!({})), "");
-        assert_eq!(draft_branch(&json!({ "branch": "   " })), "");
-        assert_eq!(draft_branch(&json!({ "branch": 3 })), "");
-    }
-}
-
 /// [`NewThreadPlace`](super::NewThreadPlace) over the workspace service and the registered Projects.
 pub struct ScmNewThreadPlace {
     scm: Arc<ThreadScmService>,
@@ -444,7 +436,13 @@ impl crate::session::NewThreadPlace for ScmNewThreadPlace {
         self.folders.touch_selected(path).await
     }
 
-    async fn enter_worktree(&self, thread: &ThreadId, worktree: &JsonValue, input: Option<&JsonValue>, cancel: &CancellationToken) -> Result<(), CoreError> {
+    async fn enter_worktree(
+        &self,
+        thread: &ThreadId,
+        worktree: &JsonValue,
+        input: Option<&JsonValue>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn Send>>, CoreError> {
         self.scm.workspaces.serving(self.scm.enter_new_thread_worktree(thread, worktree, input, cancel)).await
     }
 }

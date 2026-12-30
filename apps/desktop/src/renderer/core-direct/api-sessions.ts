@@ -1,3 +1,4 @@
+import type { ShellPromptReplyResponse } from '../../../../../packages/protocol/src/index.ts';
 import type { DesktopApi, DesktopAgentPoolRow, SessionSnapshot, ToolApprovalDecision } from '../../shared/contract';
 import type { DirectKey } from '../../shared/desktop-api-split';
 import { createCapabilityLane, type CapabilityLane } from '../../shared/core-lanes/capability-route.ts';
@@ -133,6 +134,10 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
       withDirectErrors(capability.releaseShellJob(trimmed(sessionId), trimmed(taskId))),
     readShellJobOutput: (sessionId, taskId, offset, waitMs) =>
       withDirectErrors(capability.readShellJobOutput(trimmed(sessionId), trimmed(taskId), offset, waitMs)),
+    answerShellPrompt: (promptId, text) =>
+      withDirectErrors(connection.call('shell/prompt/answer', { promptId, text })) as Promise<ShellPromptReplyResponse>,
+    actOnShellPrompt: (promptId, action) =>
+      withDirectErrors(connection.call('shell/prompt/act', { promptId, action })) as Promise<ShellPromptReplyResponse>,
     getTaskWorkspace: () => svc('getTaskWorkspace'),
     // The device the core stamps this window's actions with (`connection.device` of the initialize reply).
     async viewerDevice() {
@@ -180,12 +185,16 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     abortSession: (sessionId, options = {}) => svc('abortSession', [trimmed(sessionId), options]),
     // One request: the connection itself sends a lost reply's request again under the press's `opId`.
     takeOverTurn: (sessionId, takeover) => svc('takeOverTurn', [trimmed(sessionId), takeover]),
-    inheritSession: async (sourceSessionId, selection, options) =>
-      withDirectErrors(
+    inheritSession: async (sourceSessionId, selection, options) => {
+      const asked = options as { compact?: unknown; beforePosition?: string; throughPosition?: string } | null | undefined;
+      return withDirectErrors(
         (await session.chat()).inheritSession(trimmed(sourceSessionId), selection ?? null, {
-          compact: (options as { compact?: unknown } | null | undefined)?.compact === true,
+          compact: asked?.compact === true,
+          beforePosition: asked?.beforePosition,
+          throughPosition: asked?.throughPosition,
         })
-      ),
+      );
+    },
     async resolveToolApprovalForSession(sessionId, id, decision) {
       const shown: ToolApprovalDecision =
         typeof decision?.reply === 'string' ? { ...decision, reply: decision.reply.trim() } : decision;

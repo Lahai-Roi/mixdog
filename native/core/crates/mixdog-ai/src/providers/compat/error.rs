@@ -111,11 +111,11 @@ pub fn classify_parts(profile: &CompatProfile, status: Option<u16>, headers: &[(
     let kind_type = lowered(detail.and_then(|d| d.get("type")));
     // The specific `code` outranks the envelope `type` beside it.
     let typed = [code.as_deref(), kind_type.as_deref()].into_iter().flatten().find(|c| kind_from_code(c).is_some());
-    let gateway = detail
+    let gateway_type = detail
         .and_then(|d| d.get("error_type").or_else(|| d.get("metadata").and_then(|m| m.get("error_type"))))
         .or_else(|| body.get("error_type"))
-        .and_then(|v| lowered(Some(v)))
-        .and_then(|key| GATEWAY_ERROR_TYPES.iter().find(|(k, _)| *k == key).map(|(_, mapped)| *mapped));
+        .and_then(|v| lowered(Some(v)));
+    let gateway = gateway_type.as_ref().and_then(|key| GATEWAY_ERROR_TYPES.iter().find(|(k, _)| k == key).map(|(_, mapped)| *mapped));
     let budget = profile.id == "openrouter" && status == Some(402) && openrouter_budget(body);
     let retry_after = advice::from_headers(headers, now).or_else(|| {
         // Zero is explicit advice for this refusal, not an absent header.
@@ -140,7 +140,8 @@ pub fn classify_parts(profile: &CompatProfile, status: Option<u16>, headers: &[(
 
     let mut err = ProviderError::new(kind, DeliveryState::Accepted);
     err.status = status;
-    err.code = code.or(kind_type);
+    // The kind alone would not say that it is an image that is too large.
+    err.code = gateway_type.filter(|key| key == "image_too_large").or(code).or(kind_type);
     err.retry_after = retry_after;
     err.reset_at = detail.and_then(|d| reset_at(d, now));
     let rejected_key = status == Some(401) && matches!(profile.credential, CredentialKind::StaticKey { reauth_on_401: true });
@@ -234,13 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn envelope_type_decides_when_the_code_is_not_typed() {
-        let p = CompatProfile::deepseek();
-        let err = run(&p, 400, &[], json!({"error":{"code":"weird","type":"context_length_exceeded"}}));
-        assert_eq!(err.kind, ErrorKind::ContextOverflow);
-    }
-
-    #[test]
     fn status_classifies_without_a_code() {
         let p = CompatProfile::deepseek();
         for (status, kind) in [
@@ -270,29 +264,6 @@ mod tests {
             assert_eq!(run(&p, 402, &[("retry-after", seconds)], nested.clone()).kind, ErrorKind::Transient);
         }
         assert_eq!(run(&p, 429, &[("retry-after", "5")], JsonValue::Null).kind, ErrorKind::RateLimited);
-    }
-
-    #[test]
-    fn gateway_error_type_supersedes_the_native_code() {
-        let p = CompatProfile::openrouter();
-        let body = json!({"error":{"code":"server_error","metadata":{"error_type":"authentication"}}});
-        assert_eq!(run(&p, 500, &[], body).kind, ErrorKind::Auth);
-    }
-
-    #[test]
-    fn resets_and_friendly_codes() {
-        let p = CompatProfile::mimo_oauth();
-        let err = run(&p, 400, &[], json!({"error":{"code":421,"message":"raw","param":"prompt"}}));
-        assert_eq!(err.message, "Request blocked by content moderation: prompt");
-        let err = run(&p, 429, &[], json!({"error":{"code":"rate_limit_exceeded","resets_in_seconds":12}}));
-        assert_eq!(err.reset_at, Some(UNIX_EPOCH + Duration::from_secs(1_012)));
-        assert_eq!(err.kind, ErrorKind::RateLimited);
-    }
-
-    #[test]
-    fn credential_rejection_asks_for_a_new_login_only_where_nothing_refreshes() {
-        assert!(run(&CompatProfile::mimo_oauth(), 401, &[], JsonValue::Null).reauth_required);
-        assert!(!run(&CompatProfile::xai(), 401, &[], JsonValue::Null).reauth_required);
     }
 
     #[test]

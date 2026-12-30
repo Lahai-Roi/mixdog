@@ -102,6 +102,7 @@ pub async fn recalculate_for_review<E: RenderEngine>(engine: &E, handle: &Sessio
     if flag("recalculated") {
         repeat_column_fit(engine, handle, &target, &mut result).await;
         let mut session = lock(handle);
+        session.wrote_document = true;
         session.caches.render = None;
         session.design_state.rendered_version = Value::Null;
         session.design_state.review_token = Some(Value::String(String::new()));
@@ -174,6 +175,14 @@ pub async fn render<E: RenderEngine, P: WriteProof>(
     };
     // A PDF of designed pages is reviewed as the deck it was measured as: receipt and contact sheet.
     if reviewed { Ok(pptx_review_artifacts(proof, engine.fonts(), engine.note(), &session, receipts, &preview)) } else { Ok(preview) }
+}
+
+/// Whether the Office host wrote the document for the render it answers, or why it drew nothing.
+fn host_rendered(answer: &Value) -> Result<bool, String> {
+    if !answer.get("ok").is_some_and(truthy) {
+        return Err(answer.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office render failed".to_owned(), value_to_string));
+    }
+    Ok(answer.get("wroteDocument").is_some_and(truthy))
 }
 
 /// Runs `work` on `lane` and waits for its answer.
@@ -262,8 +271,8 @@ impl SystemRender {
             });
             let options = CallOptions { timeout: OFFICE_RENDER_TIMEOUT, cancel: session.cancel.clone().unwrap_or_default() };
             let answer = self.office.call(&request, options).await.value;
-            if !answer.get("ok").is_some_and(truthy) {
-                return Err(answer.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office render failed".to_owned(), value_to_string));
+            if host_rendered(&answer)? {
+                session.office_wrote.store(true, Ordering::Relaxed);
             }
             return Ok(());
         }
@@ -380,5 +389,18 @@ impl RenderEngine for SystemRender {
             Ok(results)
         })
         .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deck_counts_as_written_only_when_the_host_says_it_saved_it() {
+        assert_eq!(host_rendered(&json!({ "ok": true, "output": "a.pdf", "wroteDocument": true })), Ok(true));
+        assert_eq!(host_rendered(&json!({ "ok": true, "output": "a.pdf", "wroteDocument": false })), Ok(false));
+        assert_eq!(host_rendered(&json!({ "ok": true, "output": "a.pdf" })), Ok(false));
+        assert_eq!(host_rendered(&json!({ "ok": false, "error": "busy" })), Err("busy".to_owned()));
     }
 }

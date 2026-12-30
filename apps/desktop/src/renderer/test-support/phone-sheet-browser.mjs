@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
-import { build } from './cached-build.mjs';
+import { build, noLazyChunks } from './cached-build.mjs';
 import puppeteer from 'puppeteer-core';
-import { launchPuppeteerBrowser } from '../../../../../src/runtime/shared/browser-launch.mjs';
+import { launchPuppeteerBrowser } from './browser-launch.mjs';
 import { PREVIEW_FRAME_PATH, sendPreviewFrame } from '../../../../relay/lib/relay-preview-frame.mjs';
 import { testVirtualModules } from '../../../scripts/test-virtual-modules.mjs';
 import { freshPage } from './shared-chrome.mjs';
@@ -15,19 +15,10 @@ const BODY = `<div id="root"><div class="app-shell"><div class="pane-side-dock" 
 const VIEWPORT =
   'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
 
-const noLazyChunks = {
-  name: 'no-lazy-chunks',
-  setup(builder) {
-    builder.onResolve({ filter: /.*/ }, (args) =>
-      args.kind === 'dynamic-import' ? { path: args.path, external: true } : null
-    );
-  },
-};
-
 export const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Chrome as people run it: Puppeteer turns off the process a frame without an origin has of its own. */
-async function launchIsolatingFrames(options) {
+export async function launchIsolatingFrames(options) {
   const defaults = await puppeteer.defaultArgs(options);
   const disabled = defaults.filter((flag) => flag.startsWith('--disable-features=') && /IsolateSandbox/.test(flag));
   return launchPuppeteerBrowser(puppeteer, { ...options, ignoreDefaultArgs: disabled });

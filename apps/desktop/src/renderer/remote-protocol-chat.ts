@@ -4,6 +4,7 @@ import type {
   DesktopTurnTakeoverReceipt,
   DesktopCapabilityReadRequest,
   DesktopCapabilityReadResult,
+  DesktopInheritResult,
   DesktopModelCatalogOptions,
   DesktopModelOption,
   DesktopModelSelection,
@@ -27,6 +28,7 @@ import type {
 } from '../shared/contract';
 import { SECTION_NAMES, type DesktopSectionsSnapshot } from '../shared/contract-sections';
 import { undoParams } from '../shared/contract-session';
+import type { ShellPromptAction, ShellPromptReplyResponse } from '../../../../packages/protocol/src/index.ts';
 import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import {
   mergeToolRows,
@@ -55,6 +57,7 @@ import { findToolRecord, remoteToolOutput, remoteTranscriptSnapshot } from '../m
 import { approvalAllowIsPointerOnly } from '../shared/approval-enter-rule';
 import { normalizedProviderModels } from '../shared/desktop-transcript-limits';
 import { outputCutByCore, readWholeToolOutput, type WholeOutputReader } from './remote-item-output';
+import { unscoped } from '../../../mobile/src/phone-send-scope';
 import { record } from './record-utils';
 import { createRosterFeed, type RosterTimers, type ThreadRow } from './remote-roster-feed';
 import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
@@ -114,7 +117,7 @@ export interface ChatShared {
   /** The lane of capability-route.ts, built on the connection this client is. */
   lane: ChatLane;
   coreErrorForWindow(error: unknown): unknown;
-  /** `normalizedProviderModels` (main/desktop-support.ts): Node's host shaped the daemon's catalog rows with it. */
+  /** `normalizedProviderModels` (shared/desktop-transcript-limits.ts): Node's host shaped the daemon's catalog rows with it. */
   normalizedProviderModels(rows: unknown): DesktopModelOption[];
   /** `sessionStateOf` (protocol-client): the `SessionSnapshot` of a thread this client folds. */
   sessionStateOf(threadId: string): SessionSnapshot | undefined;
@@ -187,10 +190,9 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
     cardId: string,
     decision: Record<string, unknown>
   ): Promise<boolean> => {
-    // The phone names the approval by its card's id (room_approval.rs `card_id`); the core answers the request that carries it.
-    const id = shared.approvalRequestId(cardId);
-    const settled = shared.whenSettled(id);
-    const answered = await lane.resolveToolApproval(sessionId, id, decision);
+    // Its card names the approval (room_approval.rs `card_id`); the core resolves the request that carries it.
+    const settled = shared.whenSettled(shared.approvalRequestId(cardId));
+    const answered = await lane.resolveToolApproval(sessionId, cardId, decision);
     if (answered) await settled;
     return answered;
   };
@@ -261,6 +263,10 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
     releaseShellJob: (sessionId: string, taskId: string) => lane.releaseShellJob(sessionId, taskId),
     readShellJobOutput: (sessionId: string, taskId: string, offset?: number, waitMs?: number) =>
       lane.readShellJobOutput(sessionId, taskId, offset, waitMs),
+    answerShellPrompt: async (promptId: string, text: string): Promise<ShellPromptReplyResponse> =>
+      (await send({ method: 'shell/prompt/answer', params: { promptId, text } })) as ShellPromptReplyResponse,
+    actOnShellPrompt: async (promptId: string, action: ShellPromptAction): Promise<ShellPromptReplyResponse> =>
+      (await send({ method: 'shell/prompt/act', params: { promptId, action } })) as ShellPromptReplyResponse,
     getQuotaAutoResume: (): Promise<boolean> => lane.getQuotaAutoResume(),
     setQuotaAutoResume: (enabled: boolean): Promise<boolean> => lane.setQuotaAutoResume(enabled),
     getTaskWorkspace: async (): Promise<string> => String(record(await service('getTaskWorkspace', [])).path),
@@ -413,11 +419,12 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
     inheritSession: async (
       sourceSessionId: string,
       selection?: DesktopModelSelection | null,
-      inherit?: { compact: boolean } | null
-    ): Promise<{ sessionId: string; snapshot: SessionSnapshot | null }> => {
+      inherit?: { compact?: boolean; beforePosition?: string; throughPosition?: string } | null
+    ): Promise<DesktopInheritResult> => {
       const forked = record(await service('inheritSession', [sourceSessionId, selection ?? null, inherit ?? null]));
       const sessionId = String(record(forked.thread).id);
-      return { sessionId, snapshot: await snapshotOf(sessionId) };
+      const restoredPrompt = forked.restoredPrompt as DesktopInheritResult['restoredPrompt'];
+      return { sessionId, snapshot: await snapshotOf(sessionId), ...(restoredPrompt ? { restoredPrompt } : {}) };
     },
     listProviderModels: async (catalog: DesktopModelCatalogOptions = {}): Promise<DesktopModelOption[]> =>
       shared.normalizedProviderModels(await service('listProviderModels', [catalog])),
@@ -471,6 +478,8 @@ const CHAT_CALLS = [
   'provideSecretInput',
   'readCapabilities',
   'readShellJobOutput',
+  'answerShellPrompt',
+  'actOnShellPrompt',
   'readTranscriptHistory',
   'readTranscriptItem',
   'releaseShellJob',
@@ -769,7 +778,11 @@ export const sharedFor = (scoped: ChatClient): ChatHostShared => {
       return asked ? String(asked.id) : cardId;
     },
     transcript: foldTranscript(client),
-    moveWindow: (threadId, move) => moveTranscriptWindow(client, threadId, move),
+    moveWindow: (threadId, move) => {
+      // Every pane's moves of a thread are in one line, which is kept by the connection's client and not by the call's.
+      const { client: connection, claim } = unscoped(client);
+      return moveTranscriptWindow(connection, threadId, move, claim);
+    },
     // The client's own fold of thread items into transcript rows (`rowsOf`: a row and the compaction dividers after it, then `mergeToolRows`).
     foldRows: (items) => mergeToolRows(items.flatMap((item) => rowsOf(item as never))),
   };

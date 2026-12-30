@@ -11,7 +11,7 @@ this page explains how its pieces fit.
 
 | Part                                              | Owns                                                                                                                                                                                            | Files                                                                                                                                               |
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Service (daemon)                                  | Validates phone signals, checks the client streams the source, resolves ICE servers, mirrors the input-ownership gate in decode order, withholds JPEG images while WebRTC owns a client's view. | `main/remote-webrtc/relay.ts`, `main/remote-browser-streams.ts`                                                                                     |
+| Service (daemon)                                  | Validates phone signals, checks the client streams the source, resolves ICE servers, mirrors the input-ownership gate in decode order, withholds JPEG images while WebRTC owns a client's view. | `native/core/crates/mixdog-remote/src/webrtc/relay.rs`, `main/remote-browser-streams.ts`                                                        |
 | Window main                                       | Capture, geometry lock, the per-viewer transport state machine, input dispatch through the relay path's own guard.                                                                              | `main/remote-webrtc/viewer.ts`, `main/remote-webrtc/host.ts`, `main/browser/remote-geometry.ts`, `main/browser/remote-stream-engine.ts`             |
 | Sender renderer (hidden, trusted)                 | Every `RTCPeerConnection`, one canvas-generated track per source, encoder settings, sender stats.                                                                                               | `main/remote-webrtc/sender-window.ts`, `preload/remote-webrtc-sender.ts`, `renderer/remote-webrtc-sender/main.ts`, `shared/remote-webrtc-sender.ts` |
 | Phone (projected renderer)                        | The receiving `RTCPeerConnection`, presentation (zoom, pan, keyboard), input routing per epoch, receiver stats.                                                                                 | phone-side work                                                                                                                                     |
@@ -399,12 +399,14 @@ One reliable, ordered channel (`mixdog-input`), JSON text:
 
 ## Ordered relay input
 
-On a host that advertises `browserWebrtc` the phone may pipeline relay input:
+On a host that advertises `browserInputOrder` the phone pipelines relay input;
+an older one may swap two controls it holds at once, so there each waits for the
+answer before it:
 `browserRemoteControl([sessionId, control, order])` with
 `order = {v: 1, stream, run, seq}` (`RemoteWebrtcRelayInputOrder`). The service
-keeps `{stream, run, lastSeq, poisoned}` per client × session and judges each
-ordered control where relay page input executes — general-lane writes, one at
-a time in decode order:
+keeps `{stream, run, lastSeq, poisoned}` per client × session the client streams,
+from its first ordered control until that stream ends, and judges each ordered control where page input executes, one at a time per page in the order
+it arrived (`browser/command`'s `browserInput` scope):
 
 1. a new `stream` resets the state;
 2. `run` below the current: refused, not dispatched;
@@ -413,7 +415,8 @@ a time in decode order:
 5. `poisoned`: refused; else dispatched — a dispatch that throws sets
    `poisoned` and its error is the reply.
 
-A control without an order keeps the unordered behaviour. The WebRTC input gate
+A control without an order, or for a page its client does not stream, is applied in its turn, whatever failed
+before it. The phone's tab controls carry none: it sends what comes after one once that one is answered. The WebRTC input gate
 (relay input refused while the channel owns input) applies to both, at decode.
 
 ## Sender

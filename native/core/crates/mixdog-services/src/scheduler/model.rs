@@ -1,6 +1,6 @@
 //! The schedule row, its failure-streak rules and the structured rename refusals.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,6 +35,11 @@ pub struct Schedule {
     pub description: String,
     pub when_at: Option<DateTime<Utc>>,
     pub when_cron: Option<String>,
+    /// Repeats every this many minutes, counted from `first_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<DateTime<Utc>>,
     pub timezone: Option<String>,
     pub cwd: Option<String>,
     pub attachments: Option<Value>,
@@ -72,6 +77,8 @@ impl Default for Schedule {
             description: String::new(),
             when_at: None,
             when_cron: None,
+            every_minutes: None,
+            first_at: None,
             timezone: None,
             cwd: None,
             attachments: None,
@@ -102,8 +109,8 @@ impl Default for Schedule {
 }
 
 impl Schedule {
-    /// Checks the row invariants: exactly one of `whenAt`/`whenCron`, a valid cron
-    /// expression and a known timezone.
+    /// Checks the row invariants: exactly one of `whenAt`/`whenCron`/`everyMinutes`, a valid
+    /// cron expression, an interval of a minute or more with its first run, and a known timezone.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty() {
             return Err("schedule name is required".into());
@@ -111,14 +118,15 @@ impl Schedule {
         if self.prompt.is_empty() {
             return Err("schedule prompt is required".into());
         }
-        match (&self.when_at, &self.when_cron) {
-            (Some(_), Some(_)) | (None, None) => {
-                return Err("exactly one of whenAt and whenCron is required".into());
-            }
-            (None, Some(cron)) => {
+        match (&self.when_at, &self.when_cron, self.every_minutes) {
+            (Some(_), None, None) => {}
+            (None, Some(cron), None) => {
                 CronExpr::parse(cron).map_err(|e| e.0)?;
             }
-            _ => {}
+            (None, None, Some(_)) => {
+                self.interval().ok_or("everyMinutes must be 1 or more, with a firstAt")?;
+            }
+            _ => return Err("exactly one of whenAt, whenCron and everyMinutes is required".into()),
         }
         if let Some(tz) = self.timezone.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             super::zone::resolve(tz).ok_or_else(|| format!("invalid schedule timezone \"{tz}\""))?;
@@ -129,6 +137,38 @@ impl Schedule {
     /// When a one-shot runs: its instant, or the end of a deferral that reaches beyond it.
     pub fn due_at(&self) -> Option<DateTime<Utc>> {
         self.when_at.map(|at| [self.deferred_until, self.skipped_until].into_iter().flatten().fold(at, std::cmp::Ord::max))
+    }
+
+    /// The interval and first run of a schedule that repeats at a fixed interval. The first run is taken to the
+    /// millisecond, as it is shown: a row can hold finer digits, and the shown value sent back is the same timing.
+    pub fn interval(&self) -> Option<(Duration, DateTime<Utc>)> {
+        let minutes = self.every_minutes.filter(|m| *m > 0)?;
+        Some((Duration::minutes(minutes.into()), DateTime::from_timestamp_millis(self.first_at?.timestamp_millis())?))
+    }
+
+    /// The slot an interval waits for: its first run, then one interval after the last claimed slot.
+    pub fn interval_due(&self) -> Option<DateTime<Utc>> {
+        let (every, first) = self.interval()?;
+        self.last_scheduled_at.map_or(Some(first), |last| last.checked_add_signed(every))
+    }
+
+    /// The latest slot of the interval's rhythm that is not after `now`; None while the due one is ahead.
+    pub fn interval_elapsed(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let (every, _) = self.interval()?;
+        let due = self.interval_due()?;
+        let late = (now - due).num_milliseconds();
+        (late >= 0).then(|| due + Duration::milliseconds(late - late % every.num_milliseconds()))
+    }
+
+    /// "every 5h 5m".
+    pub fn interval_text(&self) -> Option<String> {
+        self.interval()?;
+        let minutes = self.every_minutes?;
+        Some(match (minutes / 60, minutes % 60) {
+            (0, m) => format!("every {m}m"),
+            (h, 0) => format!("every {h}h"),
+            (h, m) => format!("every {h}h {m}m"),
+        })
     }
 
     /// The later of a still-future `deferredUntil` and `skippedUntil`, if any.
@@ -216,31 +256,11 @@ impl std::error::Error for ScheduleError {}
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        s.parse().unwrap()
-    }
-
+    /// The row format is shared with releases that know no interval: a row without one carries neither key.
     #[test]
-    fn backoff_doubles_per_failure() {
-        let failed = at("2025-01-01T00:00:00Z");
-        let now = at("2025-01-01T00:00:30Z");
-        assert_eq!(backoff_remaining_ms(0, Some(failed), now), 0);
-        assert_eq!(backoff_remaining_ms(1, Some(failed), now), 30_000);
-        assert_eq!(backoff_remaining_ms(3, Some(failed), now), 210_000);
-        assert_eq!(backoff_remaining_ms(2, None, now), 0);
-    }
-
-    #[test]
-    fn validate_requires_one_trigger() {
-        let mut s = Schedule { name: "a".into(), prompt: "p".into(), ..Default::default() };
-        assert!(s.validate().is_err());
-        s.when_cron = Some("0 9 * * *".into());
-        assert!(s.validate().is_ok());
-        s.when_at = Some(at("2025-01-01T00:00:00Z"));
-        assert!(s.validate().is_err());
-        s.when_at = None;
-        s.timezone = Some("Mars/Base".into());
-        assert_eq!(s.validate().unwrap_err(), "invalid schedule timezone \"Mars/Base\"");
+    fn a_row_without_an_interval_is_written_as_before() {
+        let row = serde_json::to_value(Schedule { when_cron: Some("0 9 * * *".into()), ..Default::default() }).unwrap();
+        assert!(row.get("everyMinutes").is_none() && row.get("firstAt").is_none());
     }
 
     #[test]

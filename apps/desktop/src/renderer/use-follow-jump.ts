@@ -19,7 +19,7 @@ export function useJumpPin({
 }: {
   viewport: RefObject<HTMLDivElement | null>;
   followingRef: RefObject<boolean>;
-  scrollToEndRef?: MutableRefObject<(behavior?: ScrollBehavior) => void>;
+  scrollToEndRef?: MutableRefObject<() => void>;
 }) {
   const jumpPinFrame = useRef(0);
   const jumpPinUntil = useRef(0);
@@ -43,7 +43,7 @@ export function useJumpPin({
         cancelJumpPin();
         return;
       }
-      if (distanceFromBottom(scrollMetrics(root)) < 2) {
+      if (distanceFromBottom(scrollMetrics(root)) < END_TOLERANCE_PX) {
         jumpPinSettled.current += 1;
         if (jumpPinSettled.current >= JUMP_PIN_SETTLE_FRAMES) {
           cancelJumpPin();
@@ -51,7 +51,7 @@ export function useJumpPin({
         }
       } else {
         jumpPinSettled.current = 0;
-        scrollToEndRef?.current?.('auto');
+        scrollToEndRef?.current?.();
       }
       jumpPinFrame.current = window.requestAnimationFrame(step);
     };
@@ -81,6 +81,7 @@ export function useJumpButtonState({
   opening,
   atEnd,
   hasNewer,
+  shown,
 }: {
   followingRef: RefObject<boolean>;
   /** A selection holds follow: the end is not kept while it lasts. */
@@ -96,6 +97,8 @@ export function useJumpButtonState({
   atEnd: RefObject<() => boolean>;
   /** Newer history rows exist below the rendered stretch, so its physical bottom is not the live end. */
   hasNewer?: () => boolean;
+  /** Off screen the view is not measured: it is looked at as it is put up. */
+  shown: RefObject<boolean>;
 }) {
   const [showJump, setShowJump] = useState(false);
   const showJumpRef = useRef(false);
@@ -183,7 +186,7 @@ export function useJumpButtonState({
         scrollStateScheduled.current = false;
         const target = scrollStateTarget.current;
         scrollStateTarget.current = null;
-        if (!target || !updateScrollState(target)) return;
+        if (!target || !shown.current || !updateScrollState(target)) return;
         scrollStateTarget.current ??= target;
         if (!scrollStateScheduled.current) {
           scrollStateScheduled.current = true;
@@ -193,7 +196,7 @@ export function useJumpButtonState({
       scrollStateScheduled.current = true;
       scheduleReadFrame(scrollStateKey.current, frame);
     },
-    [followingRef, holds, updateScrollState]
+    [followingRef, holds, shown, updateScrollState]
   );
 
   useEffect(

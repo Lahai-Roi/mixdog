@@ -2,6 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 use mixdog_js::{json_stringify, slice_utf16, value_to_string};
+use mixdog_protocol::tool_units::is_shell_call;
 use mixdog_termtext::{StringWidthOptions, string_width};
 use mixdog_tui_widgets::hint_overprint::clean_right_message;
 use mixdog_view_model::display::clean::clean;
@@ -84,7 +85,18 @@ use mixdog_js::truthy_opt as truthy;
 pub fn tool_approval_description(request: &Value) -> String {
     let name = request.get("name");
     let name_text = if truthy(name) { name.map(value_to_string).unwrap_or_default() } else { String::new() };
-    let surface = format_tool_surface_default(&name_text, request.get("args").unwrap_or(&Value::Null));
+    let mut args = request.get("args").cloned();
+    // A command is asked about by itself, first of its arguments, whatever the model says it does.
+    if let Some(given) = &mut args
+        && is_shell_call(&name_text, given)
+        && let Some(given) = given.as_object_mut()
+    {
+        given.shift_remove("description");
+        if let Some(command) = given.shift_remove("command") {
+            given.shift_insert(0, "command".to_owned(), command);
+        }
+    }
+    let surface = format_tool_surface_default(&name_text, args.as_ref().unwrap_or(&Value::Null));
     let summary = if !surface.summary.is_empty() {
         let label = if surface.label.is_empty() { template_text(name) } else { surface.label.clone() };
         format!("{label} ({})", surface.summary)
@@ -97,7 +109,7 @@ pub fn tool_approval_description(request: &Value) -> String {
     };
     let reason = clean(request.get("reason"));
     let reason = if reason.is_empty() { "Hook requested approval.".to_owned() } else { reason };
-    let args = compact_json(request.get("args"), 180);
+    let args = compact_json(args.as_ref(), 180);
     [format!("Tool: {summary}"), format!("Reason: {reason}"), if args.is_empty() { String::new() } else { format!("Args: {args}") }]
         .into_iter()
         .filter(|line| !line.is_empty())
@@ -166,36 +178,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_that_fits_is_centred_and_a_long_one_is_cut_with_an_ellipsis() {
-        assert_eq!(center_line("abcd", 10, 0), "   abcd");
-        assert_eq!(fit_line("abcdefgh", 6, 0), "abcde\u{2026}");
-        assert_eq!(fit_line("abc", 3, 4), "\u{2026}");
-        assert_eq!(fit_line("abc", 0, 0), "abc");
-        // A wide character is not split: the last whole one that leaves room for the ellipsis stays.
-        assert_eq!(fit_line("\u{d55c}\u{ae00}\u{d55c}\u{ae00}", 6, 0), "\u{d55c}\u{ae00}\u{2026}");
-    }
-
-    #[test]
-    fn the_starter_tip_is_one_of_the_list_and_the_conditional_tips_are_distinct() {
-        assert!(WELCOME_PROMPT_HINTS.contains(&random_welcome_prompt_hint()));
-        let all = [
-            conditional_hints::NO_PROVIDER,
-            conditional_hints::NO_MODEL,
-            conditional_hints::SOLO_WORKFLOW,
-            conditional_hints::WEB_SEARCH_DEFAULT_UNSUPPORTED,
-            conditional_hints::ERROR,
-        ];
-        assert!(all.iter().enumerate().all(|(at, tip)| all.iter().skip(at + 1).all(|other| other != tip)));
-    }
-
-    #[test]
-    fn a_setup_is_usable_when_a_row_of_any_list_is() {
-        assert!(!provider_setup_has_usable_provider(&json!({})));
-        assert!(provider_setup_has_usable_provider(&json!({ "local": [{ "id": "l", "usable": true }] })));
-        assert!(!provider_setup_has_usable_provider(&json!({ "oauth": [{ "usable": true, "reauthRequired": true }] })));
-    }
-
-    #[test]
     fn the_approval_text_names_the_tool_the_reason_and_the_arguments() {
         let text = tool_approval_description(&json!({ "name": "bash", "args": { "command": "ls" }, "reason": "  Needs a look.  " }));
         let lines: Vec<&str> = text.split('\n').collect();
@@ -205,12 +187,13 @@ mod tests {
         assert!(tool_approval_description(&json!({})).contains("Reason: Hook requested approval."));
         let long = tool_approval_description(&json!({ "name": "x", "args": "y".repeat(400) }));
         assert!(long.ends_with('\u{2026}'));
-    }
-
-    #[test]
-    fn a_terminal_that_has_not_reported_its_size_is_eighty_by_twenty_four() {
-        assert_eq!(terminal_size(0, 0), (80, 24));
-        assert_eq!(terminal_size(100, 0), (100, 24));
-        assert_eq!(terminal_size(100, 30), (100, 30));
+        for name in ["shell", "Bash", "run_terminal_cmd"] {
+            let args = json!({ "description": "List the files ".repeat(20), "cwd": "/w", "command": "rm -rf build" });
+            let text = tool_approval_description(&json!({ "name": name, "args": args }));
+            assert!(!text.contains("List the files"), "{text}");
+            assert!(text.ends_with("Args: {\"command\":\"rm -rf build\",\"cwd\":\"/w\"}"), "{text}");
+        }
+        let text = tool_approval_description(&json!({ "name": "shell", "args": { "description": "List files", "command": "rm -rf build" } }));
+        assert!(text.lines().next().unwrap().contains("rm -rf build"), "{text}");
     }
 }

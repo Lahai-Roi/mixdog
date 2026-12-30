@@ -7,6 +7,7 @@ use mixdog_core_api::domain::provider::Role;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use mixdog_js::js_trim_start;
+use mixdog_protocol::message_class::{CONTEXT_ACK, is_context_ack_text};
 
 use crate::message::AgentMessage;
 use crate::message::Source;
@@ -17,16 +18,16 @@ use crate::project::is_protected_context_user;
 static REFERENCE_FILES: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^Reference files:\s*", "i"));
 static REFERENCE_PATH: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^###\s+(.+?)\s*$", "m"));
 
-/// The assistant `.` that closes an injected context turn so the next prompt
+/// The assistant message that closes an injected context turn so the next prompt
 /// stays its own message. Model context only.
 pub fn context_ack_message() -> AgentMessage {
-    let mut ack = AgentMessage::assistant(".", Vec::new());
+    let mut ack = AgentMessage::assistant(CONTEXT_ACK, Vec::new());
     ack.source = Some(Source::ContextAck);
     ack
 }
 
 pub fn is_protected_context_ack(m: &AgentMessage) -> bool {
-    m.role() == Role::Assistant && matches!(&m.message.content, Content::Text(text) if js_trim(text) == ".") && m.tool_calls().is_empty()
+    m.role() == Role::Assistant && matches!(&m.message.content, Content::Text(text) if is_context_ack_text(text)) && m.tool_calls().is_empty()
 }
 
 pub fn latest_actual_user_instruction_index(messages: &[AgentMessage]) -> Option<usize> {
@@ -122,11 +123,6 @@ pub(super) fn reference_files_manifest(m: &AgentMessage) -> Option<AgentMessage>
     Some(manifest)
 }
 
-pub struct ProtectedSplit {
-    pub protected_prefix: Vec<AgentMessage>,
-    pub conversation: Vec<AgentMessage>,
-}
-
 pub(super) struct IndexedProtectedSplit {
     pub(super) protected_prefix: Vec<(usize, AgentMessage)>,
     pub(super) conversation: Vec<(usize, AgentMessage)>,
@@ -164,15 +160,6 @@ pub(super) fn split_protected_context_indexed(messages: impl IntoIterator<Item =
     }
     IndexedProtectedSplit { protected_prefix, conversation }
 }
-
-pub fn split_protected_context(messages: &[AgentMessage]) -> ProtectedSplit {
-    let split = split_protected_context_indexed(messages.iter().cloned());
-    ProtectedSplit {
-        protected_prefix: split.protected_prefix.into_iter().map(|(_, m)| m).collect(),
-        conversation: split.conversation.into_iter().map(|(_, m)| m).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -61,8 +61,8 @@ pub struct Folds {
 }
 
 impl Folds {
-    pub fn of(row: &CatalogRow, labels: &PlaceholderLabels) -> Folds {
-        let (title, title_kind) = session_display_title(row.title.as_deref(), row.preview.as_deref(), labels);
+    pub fn of(row: &CatalogRow) -> Folds {
+        let (title, title_kind) = session_display_title(row.title.as_deref(), row.preview.as_deref());
         let f = |v: &Option<String>| v.as_deref().map(fold);
         Folds {
             title_kind,
@@ -261,14 +261,8 @@ pub(crate) const WITHHELD_COL: &str = "EXISTS (SELECT 1 FROM withheld_sessions w
 
 /// Writes the catalog row of `head` with the message state projected so far; the bytes
 /// of the list row.
-pub(super) fn upsert(
-    tx: &Transaction<'_>,
-    head: &CatalogHead,
-    dirty: DirtyMark,
-    labels: &PlaceholderLabels,
-    archive: Option<&ArchiveSnapshot>,
-) -> rusqlite::Result<usize> {
-    upsert_edge(tx, head, dirty, labels, false, archive).map(|(written, _)| written)
+pub(super) fn upsert(tx: &Transaction<'_>, head: &CatalogHead, dirty: DirtyMark, archive: Option<&ArchiveSnapshot>) -> rusqlite::Result<usize> {
+    upsert_edge(tx, head, dirty, false, archive).map(|(written, _)| written)
 }
 
 /// The archive state of `row` as the archive authority resolves it ([`crate::archive_state`]): an entry overrides the header's
@@ -313,30 +307,27 @@ pub(super) fn upsert_edge(
     tx: &Transaction<'_>,
     head: &CatalogHead,
     dirty: DirtyMark,
-    labels: &PlaceholderLabels,
     watch: bool,
     archive: Option<&ArchiveSnapshot>,
 ) -> rusqlite::Result<(usize, Option<RowEdge>)> {
-    upsert_edge_with_cursor(tx, head, dirty, labels, watch, archive, None)
+    upsert_edge_with_cursor(tx, head, dirty, watch, archive, None)
 }
 
 pub(super) fn upsert_edge_with_cursor(
     tx: &Transaction<'_>,
     head: &CatalogHead,
     dirty: DirtyMark,
-    labels: &PlaceholderLabels,
     watch: bool,
     archive: Option<&ArchiveSnapshot>,
     cursor: Option<super::apply::CursorPatch>,
 ) -> rusqlite::Result<(usize, Option<RowEdge>)> {
-    upsert_edge_hot(tx, head, dirty, labels, watch, archive, cursor, None).map(|(w, e, _)| (w, e))
+    upsert_edge_hot(tx, head, dirty, watch, archive, cursor, None).map(|(w, e, _)| (w, e))
 }
 
 pub(super) fn upsert_edge_hot(
     tx: &Transaction<'_>,
     head: &CatalogHead,
     dirty: DirtyMark,
-    labels: &PlaceholderLabels,
     watch: bool,
     archive: Option<&ArchiveSnapshot>,
     cursor: Option<super::apply::CursorPatch>,
@@ -393,7 +384,7 @@ pub(super) fn upsert_edge_hot(
     } else {
         None
     };
-    let (summary_or_insert_touched, raw_row) = write_row_hot(tx, &row, dirty, labels, cursor, hot.as_deref_mut())?;
+    let (summary_or_insert_touched, raw_row) = write_row_hot(tx, &row, dirty, cursor, hot.as_deref_mut())?;
     // Must follow `write_row`: `acp_sessions_invalidate_*` triggers clear the sidecar row on `sessions` header
     // upserts so older builds that do not write `acp_sessions` invalidate stale rows automatically.
     let acp_val = acp_sessions::header_acp_session(&head.header).map(|(a, s)| (Some(a.to_owned()), Some(s.to_owned()))).unwrap_or((None, None));
@@ -547,18 +538,17 @@ pub(super) fn record_offload_scan(tx: &Transaction<'_>, session: &str, ordinal: 
 
 /// Inserts the row, or sets only the columns whose value changed (`dirty` kept under [`DirtyMark::Keep`], `deleted` never
 /// cleared): an unchanged row is not written, and an index over columns that kept their values is not rewritten.
-pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark, labels: &PlaceholderLabels) -> rusqlite::Result<()> {
-    write_row_with_cursor(tx, row, dirty, labels, None)
+pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark) -> rusqlite::Result<()> {
+    write_row_with_cursor(tx, row, dirty, None)
 }
 
 pub(super) fn write_row_with_cursor(
     tx: &Transaction<'_>,
     row: &CatalogRow,
     dirty: DirtyMark,
-    labels: &PlaceholderLabels,
     cursor: Option<super::apply::CursorPatch>,
 ) -> rusqlite::Result<()> {
-    write_row_hot(tx, row, dirty, labels, cursor, None).map(drop)
+    write_row_hot(tx, row, dirty, cursor, None).map(drop)
 }
 
 /// Writes `row` (and optional `cursor`), returning `(summary_or_insert_touched, direct_raw_row)`.
@@ -568,12 +558,11 @@ fn write_row_hot(
     tx: &Transaction<'_>,
     row: &CatalogRow,
     dirty: DirtyMark,
-    labels: &PlaceholderLabels,
     cursor: Option<super::apply::CursorPatch>,
     mut hot: Option<&mut super::hot::WriterHotState>,
 ) -> rusqlite::Result<(bool, Option<super::catalog_view::RawSessionRow>)> {
     use rusqlite::ToSql;
-    let folds = Folds::of(row, labels);
+    let folds = Folds::of(row);
     let title_kind = folds.title_kind.map(TitleKind::as_str);
     let worker = row.worker.as_ref();
     let (worker_map, worker_tag) = (worker.map(|w| &w.map), worker.map(|w| &w.tag));

@@ -7,12 +7,11 @@ import { act, card, HeldRequestCard, mount, React } from './test-support/approva
 const { BrowserApprovalCard } = await import('./BrowserApprovalHost.tsx');
 const { petApproval } = await import('./desktop-pet-approval.ts');
 
-const pairs = (ui, list) =>
-  [...ui.doc.querySelectorAll(`${list} > div`)].map((row) => [
+const facts = (ui) =>
+  [...ui.doc.querySelectorAll('.approval-fields > div')].map((row) => [
     row.querySelector('dt').textContent,
     row.querySelector('dd').textContent,
   ]);
-const args = (ui) => pairs(ui, '.approval-fields[data-args]');
 const reach = (ui) => ui.doc.querySelector('.approval-reach > span')?.textContent;
 const narrower = (ui) => [...ui.doc.querySelectorAll('.approval-reach > button')].map((button) => button.textContent);
 
@@ -30,29 +29,28 @@ test("a tool card shows its call's main argument and lists every other one", asy
       },
       'https://a.test/hook',
       [
-        ['body', '{"all":true}'],
-        ['headers', JSON.stringify({ token: 'x' }, null, 2)],
-        ['retries', '0'],
-        ['tags', 'a, b'],
+        ['Body', '{"all":true}'],
+        ['Headers › Token', '••••••'],
+        ['Retries', '0'],
+        ['Tags', 'a, b'],
+        ['Details', 'None'],
       ],
     ],
-    ['mcp__files__write', { path: 'a.txt', content: 'one\ntwo' }, 'a.txt', [['content', 'one\ntwo']]],
+    ['mcp__files__write', { path: 'a.txt', content: 'one\ntwo' }, 'a.txt', [['Content', 'one\ntwo']]],
     [
       'shell',
       { command: 'rm -rf build', cwd: 'C:/work/other', background: true },
       'rm -rf build',
-      [
-        ['cwd', 'C:/work/other'],
-        ['background', 'true'],
-      ],
+      [['Background', 'On']],
     ],
     // No change to draw: the card says what happens to the file.
-    ['edit', { file_path: 'src/a.ts', op: 'delete' }, 'src/a.ts', [['op', 'delete']]],
+    ['edit', { file_path: 'src/a.ts', op: 'delete' }, 'src/a.ts', [['Op', 'delete']]],
   ]) {
     const ui = await mount(card({ id: `all-${name}`, name, kind: 'approval', args: call }).element);
     try {
       assert.equal(ui.doc.querySelector('.approval-detail').textContent, main, name);
-      assert.deepEqual(args(ui), others, name);
+      assert.deepEqual(facts(ui), others, name);
+      if (call.cwd) assert.match(ui.doc.querySelector('.approval-quiet').textContent, /C:\/work\/other/);
     } finally {
       await ui.done();
     }
@@ -63,8 +61,8 @@ test('an edit draws its change and lists only what the change does not say', asy
   const call = { file_path: 'src/a.ts', old_string: 'a', new_string: 'b', replace_all: true };
   const ui = await mount(card({ id: 'all-edit', name: 'edit', kind: 'approval', args: call }).element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-diff-file').textContent, 'src/a.ts');
-    assert.deepEqual(args(ui), [['replace_all', 'true']]);
+    assert.equal(ui.doc.querySelector('.approval-file').textContent, 'src/a.ts');
+    assert.deepEqual(facts(ui), [['Replace all', 'On']]);
   } finally {
     await ui.done();
   }
@@ -117,15 +115,15 @@ test('a mail card names every receiver, hidden copies included, and what else th
     ['Cc', 'park@example.com, lee@example.com'],
     ['Bcc', 'boss@rival.example'],
     ['Subject', 'Release'],
+    ['Account', 'me@example.com'],
   ];
   for (const [element, others] of [
-    [card(mail).element, [['attachments', 'C:/plans/secret.pdf']]],
+    [card(mail).element, [['Attachments', 'C:/plans/secret.pdf']]],
     [React.createElement(HeldRequestCard, { held, sessionId: 'sess_home' }), []],
   ]) {
     const ui = await mount(element);
     try {
-      assert.deepEqual(pairs(ui, '.approval-fields:not([data-args])'), receivers);
-      assert.deepEqual(args(ui), others);
+      assert.deepEqual(facts(ui), [...receivers, ...others]);
     } finally {
       await ui.done();
     }
@@ -141,8 +139,8 @@ test('what an outbound card shows already is not listed again', async () => {
       { action: 'pr.review', repo: 'o/r', number: 7, event: 'APPROVE', body: 'LGTM' },
       { category: 'review', target: 'o/r#7' },
       [
-        ['action', 'pr.review'],
-        ['event', 'APPROVE'],
+        ['Action', 'Review PR'],
+        ['Event', 'APPROVE'],
       ],
     ],
     [
@@ -155,20 +153,20 @@ test('what an outbound card shows already is not listed again', async () => {
     const request = { id, name: 'mcp__github__act', kind: 'outbound', args: call, outbound: { ...outbound, ...own } };
     const ui = await mount(card(request).element);
     try {
-      assert.deepEqual(args(ui), others, id);
+      assert.deepEqual(facts(ui), others, id);
     } finally {
       await ui.done();
     }
   }
 });
 
-test('the reach of Always allow is drawn, and the narrower allow beside it answers one card, once', async () => {
+test('the reach of the lasting allow is drawn, and the narrower allow beside it answers one card, once', async () => {
   const c = card(mail);
   const ui = await mount(c.element);
   try {
     assert.equal(
       reach(ui),
-      "Always allow Send an email from any tool won't ask again for secretary, in any conversation"
+      "Allow for this agent Send an email from any tool won't ask again for secretary, in any conversation"
     );
     assert.deepEqual(narrower(ui), ['Allow for this conversation']);
     const link = ui.doc.querySelector('.approval-reach > button');
@@ -204,7 +202,7 @@ test("a card whose lasting allow is the conversation's says so; one that is aske
   };
   const ui = await mount(card(tool).element);
   try {
-    assert.match(reach(ui), /^Always allow shell won't ask again in this conversation until /);
+    assert.match(reach(ui), /^Allow for this conversation shell won't ask again in this conversation until /);
     assert.deepEqual(narrower(ui), []);
     await ui.show(card({ ...tool, id: 'reach-2', remember: ['once'] }).element);
     assert.equal(reach(ui), undefined);

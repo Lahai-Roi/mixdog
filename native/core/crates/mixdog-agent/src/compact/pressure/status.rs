@@ -890,7 +890,8 @@ fn measurement(session: &Header, active: bool) -> Value {
     if get(session, "lastContextTokensStaleAfterCompact") == Some(&Value::Bool(true)) {
         return pending;
     }
-    if let Some(tokens) = get(session, "lastContextTokens").and_then(Value::as_f64).filter(|n| *n >= 0.0) {
+    // A route change resets the reading to 0, and a provider that states 0 has counted nothing.
+    if let Some(tokens) = get(session, "lastContextTokens").and_then(Value::as_f64).filter(|n| *n > 0.0) {
         json!({ "tokens": num(tokens), "source": "last_api_request", "updatedAt": if updated_at != 0.0 { num(updated_at) } else { Value::Null } })
     } else {
         pending
@@ -1059,7 +1060,9 @@ pub fn context_status(input: &StatusInput<'_>) -> Value {
         return empty_status(input);
     }
     let messages = input.messages;
-    let summary = summarize_messages(messages, input.meter);
+    let mut summary = summarize_messages(messages, input.meter);
+    // The meter prices what the compaction weighs; the row says what the request carries, whichever route's envelope holds it.
+    summary["semantic"]["reasoning"] = super::reasoning::summary(input);
     let estimated = number_or_zero(summary.get("estimatedTokens"));
     let reserve = estimate_request_reserve_tokens(&input.request_tools) as f64;
     let schema_tokens = estimate_request_tokens(&input.request_tools);
@@ -1166,6 +1169,8 @@ pub struct CompactionPlan {
     pub pressure_tokens: f64,
     pub before_tokens: f64,
     pub reserve_tokens: f64,
+    /// What `budget`, an estimate, is multiplied by to compare it with the provider's counts.
+    pub token_calibration: f64,
 }
 
 fn plan_pressure_tokens(input: &StatusInput<'_>) -> f64 {
@@ -1240,6 +1245,7 @@ pub fn compaction_plan(input: &StatusInput<'_>, auto_mode: bool, force: bool) ->
         pressure_tokens,
         before_tokens,
         reserve_tokens,
+        token_calibration: aligned.as_ref().map_or(1.0, policy_calibration),
     }))
 }
 

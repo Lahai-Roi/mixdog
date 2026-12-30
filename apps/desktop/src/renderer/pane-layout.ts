@@ -371,14 +371,21 @@ function replacePreviewTab(
   return { ...leaf, tabs, activeKey: key, previewKey: key };
 }
 
+export type DraftSelection = Extract<WorkspaceSelection, { kind: 'new' }>;
+/** Whether a New Task tab stays open beside what opens over it. */
+export type KeepDraft = (draft: DraftSelection) => boolean;
+
 function replaceLonePlaceholder(
   leaf: PaneLeaf,
   selection: WorkspaceSelection,
   key: string,
   preview: boolean,
-  replaceKey: string
+  replaceKey: string,
+  keepDraft?: KeepDraft
 ): PaneLeaf | null {
-  if (replaceKey || selection.kind === 'new' || leaf.tabs.length !== 1 || leaf.tabs[0].kind !== 'new') return null;
+  const [lone] = leaf.tabs;
+  if (replaceKey || selection.kind === 'new' || leaf.tabs.length !== 1 || lone.kind !== 'new') return null;
+  if (keepDraft?.(lone)) return null;
   return { ...leaf, tabs: [selection], activeKey: key, previewKey: preview ? key : undefined };
 }
 
@@ -405,13 +412,14 @@ function appendTab(
  *  one. `replaceKey` promotes in place (draft → its materialized session) at
  *  the replaced tab's exact strip position, dropping any older copy of the
  *  destination elsewhere in the group. `index` places the tab at that strip
- *  position (tabs-container drop index). */
+ *  position (tabs-container drop index). `keepDraft`: a lone New Task tab it
+ *  names stays open beside what opens instead of giving way to it. */
 export function openTabInPaneLeaf(
   root: PaneNode,
   leafId: string,
   selection: WorkspaceSelection,
   replaceKey = '',
-  options: { preview?: boolean; index?: number } = {}
+  options: { preview?: boolean; index?: number; keepDraft?: KeepDraft } = {}
 ): PaneNode {
   return mapPaneLeaf(root, leafId, (leaf) => {
     const key = navigationKey(selection);
@@ -422,7 +430,7 @@ export function openTabInPaneLeaf(
       promoted ??
       reactivateExistingTab(leaf, selection, key, preview, options.index) ??
       replacePreviewTab(leaf, selection, key, preview) ??
-      replaceLonePlaceholder(leaf, selection, key, preview, replaceKey) ??
+      replaceLonePlaceholder(leaf, selection, key, preview, replaceKey, options.keepDraft) ??
       appendTab(leaf, selection, key, preview, options.index)
     );
   });
@@ -746,7 +754,7 @@ function replacePaneNodeAtPath(root: PaneNode, path: string, replacement: PaneNo
   return child === root[head] ? root : { ...root, [head]: child };
 }
 
-function smallestPanePathContaining(root: PaneNode, leafIds: ReadonlySet<string>): string | null {
+export function smallestPanePathContaining(root: PaneNode, leafIds: ReadonlySet<string>): string | null {
   if (leafIds.size === 0) return null;
   const containsAll = (node: PaneNode): boolean => {
     const ids = new Set(paneLeaves(node).map((leaf) => leaf.id));
@@ -762,7 +770,7 @@ function smallestPanePathContaining(root: PaneNode, leafIds: ReadonlySet<string>
   return walk(root, '');
 }
 
-function insertPaneBesideNode(
+export function insertPaneBesideNode(
   root: PaneNode,
   targetPath: string,
   leaf: PaneLeaf,

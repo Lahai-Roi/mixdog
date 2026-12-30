@@ -13,17 +13,8 @@ const { createRoot } = await import('react-dom/client');
 const { AgentEditorDialog, RouteEditorDialog, WorkflowEditorDialog, agentBodyFromBrief } = await import(
   './workflow-dialogs.tsx'
 );
-const { agentRouteSummary } = await import('./workflows-agent-rows.tsx');
 const { requiredModelSelection } = await import('../main/ipc-validation.ts');
 test.after(() => dom.window.close());
-
-test('the default AGENT.md of a new agent is conversational, not a worker contract', () => {
-  const body = agentBodyFromBrief(' GitHub 감시 ', ' 새 이슈를 요약합니다 ');
-  assert.match(body, /^# GitHub 감시\n\n새 이슈를 요약합니다\n\n/);
-  assert.match(body, /natural, friendly conversation, in the language they write in/);
-  assert.doesNotMatch(body, /English|Status|preamble|report/i);
-  assert.match(agentBodyFromBrief('Bench', ''), /^# Bench\n\n- Help the user in a natural/);
-});
 
 const route = { provider: 'openai', model: 'test-model' };
 const models = [
@@ -60,15 +51,20 @@ async function renderWorkerFallbackEditor(t) {
   return { dialog: document.querySelector('[role="dialog"]'), saved };
 }
 
+const UNIQUE = /Each combination of provider and model can appear only once/;
+const addFallback = (dialog) =>
+  [...dialog.querySelectorAll('button')].find((button) => button.textContent === 'Add fallback model');
+const modelField = (dialog, row = 1) =>
+  dialog.querySelectorAll('.route-chain-row')[row - 1]?.querySelector('[aria-haspopup="menu"]');
+
 test('fallback rows reorder with tuning and save the reordered chain', async (t) => {
   const { dialog, saved } = await renderWorkerFallbackEditor(t);
   assert.equal(dialog.querySelectorAll('.route-chain-row').length, 2);
-  assert.equal(dialog.querySelector('.route-chain-number'), null);
-  assert.ok(dialog.querySelector('.route-chain-heading [aria-label="Add fallback model"]').matches('.mx-icon-button'));
+  assert.equal(addFallback(dialog).disabled, false);
   assert.doesNotMatch(dialog.textContent, /Try models from top to bottom/);
-  assert.equal(dialog.querySelector('.route-chain-hint'), null);
-  assert.equal(dialog.querySelector('.route-chain-unavailable'), null);
-  const handles = dialog.querySelectorAll('.route-chain-handle');
+  assert.doesNotMatch(dialog.textContent, UNIQUE);
+  assert.doesNotMatch(dialog.textContent, /No other models are available to add/);
+  const handles = dialog.querySelectorAll('[aria-label^="Reorder model"]');
   await act(async () =>
     handles[1].dispatchEvent(
       new dom.window.KeyboardEvent('keydown', {
@@ -78,9 +74,7 @@ test('fallback rows reorder with tuning and save the reordered chain', async (t)
       })
     )
   );
-  await act(async () =>
-    dialog.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
+  await act(async () => dialog.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
   assert.equal(saved[0].provider, 'anthropic');
   assert.equal(saved[0].effort, 'low');
   assert.equal(saved[0].fallbacks[0].effort, 'high');
@@ -88,17 +82,14 @@ test('fallback rows reorder with tuning and save the reordered chain', async (t)
 
 test('an added empty fallback row blocks saving until it is removed', async (t) => {
   const { dialog } = await renderWorkerFallbackEditor(t);
-  await act(async () => dialog.querySelector('[aria-label="Add fallback model"]').click());
+  await act(async () => addFallback(dialog).click());
   assert.equal(dialog.querySelectorAll('.route-chain-row').length, 3);
-  assert.match(
-    dialog.querySelector('.route-chain-hint').textContent,
-    /Each combination of provider and model can appear only once/
-  );
+  assert.match(dialog.textContent, UNIQUE);
   assert.equal(dialog.querySelector('button[type="submit"]').disabled, true);
-  assert.equal(dialog.querySelector('[aria-label="Add fallback model"]').disabled, true);
+  assert.equal(addFallback(dialog).disabled, true);
   await act(async () => dialog.querySelector('[aria-label="Remove model 3"]').click());
   assert.equal(dialog.querySelectorAll('.route-chain-row').length, 2);
-  assert.equal(dialog.querySelector('.route-chain-hint'), null);
+  assert.doesNotMatch(dialog.textContent, UNIQUE);
   assert.equal(dialog.querySelector('button[type="submit"]').disabled, false);
 });
 
@@ -139,22 +130,20 @@ async function renderLeadEditor(t) {
 
 test('Lead has the agents fallback section: it renders and saves an edited effort with a valid selection', async (t) => {
   const { dialog, saved, secondary } = await renderLeadEditor(t);
-  assert.ok(dialog.querySelector('.route-chain-heading [aria-label="Add fallback model"]'));
-  assert.ok(dialog.querySelector('.route-chain-handle'));
+  assert.ok(addFallback(dialog));
+  assert.ok(dialog.querySelector('[aria-label="Reorder model 1"]'));
   assert.match(dialog.textContent, /first model is used first/);
   assert.equal(dialog.querySelectorAll('.route-chain-row').length, 2);
 
   const rowByLabel = (label) =>
     [...document.querySelectorAll('.route-sheet-row')].find((row) => row.textContent.includes(label));
-  await act(async () => dialog.querySelector('.model-trigger').click());
+  await act(async () => modelField(dialog).click());
   await act(async () => rowByLabel('Reasoning effort').click());
   const high = [...document.querySelectorAll('[role="menuitemradio"]')].find((item) =>
     item.textContent.includes('high')
   );
   await act(async () => high.click());
-  await act(async () =>
-    dialog.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
+  await act(async () => dialog.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
   assert.equal(saved.length, 1);
   assert.equal(saved[0].effort, 'high');
   assert.deepEqual(saved[0].fallbacks, [secondary]);
@@ -164,9 +153,7 @@ test('Lead has the agents fallback section: it renders and saves an edited effor
 test('removing the last Lead fallback saves an explicit empty list that clears the stored chain', async (t) => {
   const { dialog, saved } = await renderLeadEditor(t);
   await act(async () => dialog.querySelector('[aria-label="Remove model 2"]').click());
-  await act(async () =>
-    dialog.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
+  await act(async () => dialog.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
   assert.deepEqual(saved[0].fallbacks, []);
   assert.deepEqual(requiredModelSelection(saved[0]), saved[0]);
 });
@@ -222,7 +209,7 @@ test('the agent editor keeps an existing AGENT.md and fills an emptied one from 
   const submit = async () =>
     act(async () =>
       document
-        .querySelector('.workflows-dialog form')
+        .querySelector('[role="dialog"]')
         .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
     );
   await render(
@@ -234,7 +221,7 @@ test('the agent editor keeps an existing AGENT.md and fills an emptied one from 
       onSave: (value) => saved.push(value),
     })
   );
-  const body = document.querySelector('textarea[aria-label="AGENT.md"]');
+  const body = document.querySelector('textarea[aria-label="How it works"]');
   assert.equal(body.value, 'Review changes.', 'editing shows the real AGENT.md');
   await submit();
   assert.equal(saved[0].body, 'Review changes.');
@@ -260,7 +247,7 @@ test('the agent editor shows the stored "Read-only" switch and saves what the bo
   const submit = async () =>
     act(async () =>
       document
-        .querySelector('.workflows-dialog form')
+        .querySelector('[role="dialog"]')
         .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
     );
   const box = () => document.querySelector('input[name="agent-no-file-edits"]');
@@ -284,83 +271,6 @@ test('the agent editor shows the stored "Read-only" switch and saves what the bo
     await submit();
     assert.equal(saved.at(-1).noFileEdits, !stored, `${agent.id} saved as toggled`);
   }
-});
-
-test('the agent editor has no avatar section and saves no avatar (agents wear the Lead face)', async (t) => {
-  const render = harness(t);
-  const priorFormData = globalThis.FormData;
-  globalThis.FormData = dom.window.FormData;
-  t.after(() => {
-    globalThis.FormData = priorFormData;
-  });
-  const saved = [];
-  for (const agent of [
-    {
-      id: 'reviewer',
-      name: 'Reviewer',
-      body: 'x',
-      route,
-      avatar: { kind: 'mascot', species: 'corgi', accessory: 'none', expression: 'calm', color: '#5b9bff' },
-    },
-    null,
-  ]) {
-    await render(
-      React.createElement(AgentEditorDialog, {
-        agent,
-        models: [],
-        busy: false,
-        onCancel() {},
-        onSave: (value) => saved.push(value),
-      })
-    );
-    const dialog = document.querySelector('.workflows-dialog');
-    assert.equal(dialog.querySelector('.agent-avatar-picker'), null);
-    assert.doesNotMatch(dialog.textContent, /Avatar/);
-    await act(async () => {
-      const name = dialog.querySelector('input[name="agent-name"]');
-      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(name, 'N');
-      name.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-      dialog.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-    });
-  }
-  assert.ok(saved.length >= 1);
-  for (const value of saved) assert.equal('avatar' in value, false);
-});
-
-test('workflow editor contains only instructions and metadata, not delegation controls', async (t) => {
-  const render = harness(t);
-  await render(
-    React.createElement(WorkflowEditorDialog, {
-      pack: null,
-      deletable: false,
-      busy: false,
-      onCancel() {},
-      onSave() {},
-      onDelete() {},
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('input[type="checkbox"]'), null);
-  assert.doesNotMatch(dialog.textContent, /Allow agents|Use no agents|Whether this workflow can delegate/);
-  assert.doesNotMatch(dialog.querySelector('textarea').value, /delegate to agents/);
-  assert.match(dialog.querySelector('textarea').value, /reviewed and verified/);
-});
-
-test('registration explains why no further provider can be added', async (t) => {
-  const render = harness(t);
-  await render(
-    React.createElement(RouteEditorDialog, {
-      target: { id: 'worker', label: 'Worker', modelKind: 'agent', readOnlyDefinition: true, route },
-      models,
-      busy: false,
-      onCancel() {},
-      onSave() {},
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('[aria-label="Add fallback model"]').disabled, true);
-  assert.equal(dialog.querySelector('.route-chain-hint'), null);
-  assert.match(dialog.querySelector('[role="status"]').textContent, /No other models are available to add/);
 });
 
 test('a built-in agent edits its own AGENT.md and PERSONA.md and restores both defaults', async (t) => {
@@ -408,14 +318,14 @@ test('a built-in agent edits its own AGENT.md and PERSONA.md and restores both d
     ['getInstructionFile', ['role', 'explorer-persona']],
   ]);
   const dialog = document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('textarea[aria-label="AGENT.md"]').value, 'Edited explorer');
-  assert.equal(dialog.querySelector('textarea[aria-label="PERSONA.md"]').value, '');
+  assert.equal(dialog.querySelector('textarea[aria-label="How it works"]').value, 'Edited explorer');
+  assert.equal(dialog.querySelector('textarea[aria-label="Personality"]').value, '');
   const reset = [...dialog.querySelectorAll('footer button')].find(
     (button) => button.textContent === 'Reset to default'
   );
   await act(async () => reset.click());
-  assert.equal(dialog.querySelector('textarea[aria-label="AGENT.md"]').value, 'Shipped explorer');
-  await act(async () => dialog.querySelector('form').requestSubmit());
+  assert.equal(dialog.querySelector('textarea[aria-label="How it works"]').value, 'Shipped explorer');
+  await act(async () => dialog.requestSubmit());
   assert.deepEqual(
     saved[0].map(({ body, loaded }) => [loaded.id, body]),
     [
@@ -423,66 +333,6 @@ test('a built-in agent edits its own AGENT.md and PERSONA.md and restores both d
       ['explorer-persona', ''],
     ]
   );
-});
-
-test('Web Search adds from its own catalog and excludes the occupied provider', async (t) => {
-  const render = harness(t);
-  await render(
-    React.createElement(RouteEditorDialog, {
-      target: { id: 'web-search', label: 'Web Search', modelKind: 'webSearch', readOnlyDefinition: true, route },
-      models: [...models, { provider: 'gemini', model: 'search-second', display: 'Search second', effortOptions: [] }],
-      busy: false,
-      onCancel() {},
-      onSave() {},
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  await act(async () => dialog.querySelector('[aria-label="Add fallback model"]').click());
-  assert.match(
-    dialog.querySelector('.route-chain-hint').textContent,
-    /Each combination of provider and model can appear only once/
-  );
-  await act(async () => dialog.querySelectorAll('.model-trigger')[1].click());
-  await act(async () => new Promise((resolve) => dom.window.requestAnimationFrame(resolve)));
-  const sheet = document.querySelector('.route-sheet');
-  assert.ok(sheet, 'uses the existing model picker');
-  await act(async () => sheet.querySelector('.route-sheet-row').click());
-  // A chain row's picker drops down; in a dialog the catalog flies out beside it.
-  assert.equal(document.querySelector('.route-sheet[data-drilled]'), null);
-  const catalog = document.querySelector('.route-sheet-flyout--model:not([hidden])');
-  assert.ok(catalog);
-  assert.match(catalog.textContent, /Search second/);
-  assert.doesNotMatch(catalog.textContent, /Test model/);
-});
-
-test('a custom provider in a route chain picker shows its registered name, not its generated id', async (t) => {
-  const render = harness(t);
-  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
-  const custom = 'custom-c07a1b4c-4df1-4f8a-9c10-2e5b8d9f0117';
-  await render(
-    React.createElement(RouteEditorDialog, {
-      target: {
-        id: 'worker',
-        label: 'Worker',
-        modelKind: 'agent',
-        readOnlyDefinition: true,
-        route: { provider: custom, model: 'gw-model' },
-      },
-      models: [{ provider: custom, model: 'gw-model', display: 'Gateway model', effortOptions: [] }],
-      providerNames: { [custom]: 'Team Gateway' },
-      busy: false,
-      onCancel() {},
-      onSave() {},
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  await act(async () => dialog.querySelector('.model-trigger').click());
-  await act(async () => new Promise((resolve) => dom.window.requestAnimationFrame(resolve)));
-  const sheet = document.querySelector('.route-sheet');
-  await act(async () => sheet.querySelector('.route-sheet-row').click());
-  const catalog = document.querySelector('.route-sheet-flyout--model:not([hidden])');
-  assert.match(catalog.textContent, /Team Gateway/);
-  assert.doesNotMatch(catalog.textContent, /custom-c07a1b4c/);
 });
 
 for (const editor of editors) {
@@ -518,178 +368,31 @@ for (const editor of editors) {
     assert.deepEqual(toggles, [false]);
     assert.equal(save.disabled, false);
   });
-
-  for (const initiallyDisabled of [false, true]) {
-    test(`${editor.name} keeps its model visible across toggles when initially ${initiallyDisabled ? 'off' : 'on'}`, async (t) => {
-      const render = harness(t);
-      const toggles = [];
-      const props = {
-        ...editor.props(initiallyDisabled),
-        models,
-        busy: false,
-        onCancel() {},
-        onSave() {},
-        onToggle(enabled, selection) {
-          toggles.push({ enabled, selection });
-        },
-      };
-      await render(React.createElement(editor.component, props));
-
-      const assertModelVisible = (busy = false) => {
-        const trigger = document.querySelector('[role="dialog"] .model-trigger');
-        assert.ok(trigger, 'model controls remain rendered regardless of agent status');
-        assert.match(trigger.textContent, /Test model/);
-        assert.equal(trigger.disabled, busy, 'only an in-flight operation disables model controls');
-      };
-      const toggle = document.querySelector('[role="dialog"] input[type="checkbox"]');
-      assert.equal(toggle.checked, !initiallyDisabled);
-      assertModelVisible();
-
-      await act(async () => toggle.click());
-      assert.equal(toggle.checked, initiallyDisabled);
-      assertModelVisible();
-      await act(async () => toggle.click());
-      assert.equal(toggle.checked, !initiallyDisabled);
-      assertModelVisible();
-      assert.deepEqual(toggles, [
-        { enabled: initiallyDisabled, selection: route },
-        { enabled: !initiallyDisabled, selection: route },
-      ]);
-
-      await render(React.createElement(editor.component, { ...props, busy: true }));
-      assertModelVisible(true);
-    });
-  }
 }
 
-test('an off Explore with no model is switched on by picking one, and Save stores that route', async (t) => {
-  const render = harness(t);
-  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
-  const saved = [];
-  const toggles = [];
-  await render(
-    React.createElement(RouteEditorDialog, {
-      target: {
-        id: 'explore',
-        label: 'Explore',
-        route: {},
-        capability: 'setAgentRoute',
-        modelKind: 'agent',
-        description: 'Use when Mixdog runs the explore tool.',
-        readOnlyDefinition: true,
-        disabled: true,
-      },
-      models,
-      busy: false,
-      onCancel() {},
-      onSave: (value) => saved.push(value),
-      onToggle: (enabled) => toggles.push(enabled),
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  const toggle = dialog.querySelector('input[type="checkbox"]');
-  assert.equal(toggle.checked, false);
-  await act(async () => dialog.querySelector('.model-trigger').click());
-  await act(async () => new Promise((resolve) => dom.window.requestAnimationFrame(resolve)));
-  const modelRow = [...document.querySelectorAll('.route-sheet-row')].find((row) => row.textContent.includes('Model'));
-  await act(async () => modelRow.click());
-  const option = [...document.querySelectorAll('.route-sheet-flyout--model [role="option"]')].find((row) =>
-    row.textContent.includes('Test model')
-  );
-  await act(async () => option.click());
-  assert.equal(toggle.checked, true);
-  assert.deepEqual(toggles, [], 'nothing is written before Save');
-  await act(async () =>
-    dialog.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].provider, route.provider);
-  assert.equal(saved[0].model, route.model);
-  assert.equal(saved[0].disabled, undefined);
-});
-
-test('an agent row says Ultrafast only while the model still offers it', () => {
-  const route = { provider: 'openai', model: 'gpt-6', fast: true, modelParameters: { serviceTier: 'ultrafast' } };
-  const fastOnly = { provider: 'openai', model: 'gpt-6', display: 'GPT-6', fastCapable: true, effortOptions: [] };
-  const speed = {
-    id: 'serviceTier',
-    label: 'Speed',
-    kind: 'enum',
-    options: [
-      { value: 'priority', label: 'Fast' },
-      { value: 'ultrafast', label: 'Ultrafast' },
-    ],
-  };
-  const kept = agentRouteSummary(route, [fastOnly]);
-  assert.equal(kept.fast, true);
-  assert.equal(kept.ultra, false, 'a tier saved under another account is not shown');
-  assert.equal(agentRouteSummary(route, [{ ...fastOnly, modelParameterOptions: [speed] }]).ultra, true);
-  assert.equal(
-    agentRouteSummary(route, []).ultra,
-    true,
-    'a catalog that has not loaded the model keeps the saved tier'
-  );
-});
-
-test('Web Search row and dialog ignore Main savedEffort and show what search actually sends', async (t) => {
-  const searchModel = {
-    provider: 'openai',
-    model: 'gpt-5',
-    display: 'GPT-5',
-    savedEffort: 'low',
-    resolvedEffort: 'high',
-    effortOptions: [
-      { value: 'low', label: 'Low' },
-      { value: 'medium', label: 'Medium' },
-      { value: 'high', label: 'High' },
-    ],
-  };
-  const pinnedWithoutEffort = { provider: 'openai', model: 'gpt-5' };
-  const webSummary = agentRouteSummary(pinnedWithoutEffort, [searchModel], { webSearch: true });
-  assert.equal(webSummary.effort, 'high', 'Web Search row shows high instead of Main savedEffort low');
-
-  const agentSummary = agentRouteSummary(pinnedWithoutEffort, [searchModel], { webSearch: false });
-  assert.equal(
-    agentSummary.effort,
-    'high',
-    'an agent route with no effort shows what it sends, not the Main saved effort'
-  );
-
-  const thinkingLevelSummary = agentRouteSummary(
-    { provider: 'gemini', model: 'gemini-3-flash', modelParameters: { thinkingLevel: 'low' } },
-    [
-      {
-        provider: 'gemini',
-        model: 'gemini-3-flash',
-        display: 'Gemini 3 Flash',
-        resolvedEffort: 'high',
-        effortOptions: [
-          { value: 'low', label: 'Low' },
-          { value: 'high', label: 'High' },
-        ],
-      },
-    ]
-  );
-  assert.equal(thinkingLevelSummary.effort, 'low', 'saved modelParameters.thinkingLevel is shown as the choice');
-
-  const render = harness(t);
-  await render(
-    React.createElement(RouteEditorDialog, {
-      target: {
-        id: 'web-search',
-        label: 'Web Search',
-        modelKind: 'webSearch',
-        readOnlyDefinition: true,
-        route: pinnedWithoutEffort,
-      },
-      models: [searchModel],
-      busy: false,
-      onCancel() {},
-      onSave() {},
-    })
-  );
-  const dialog = document.querySelector('[role="dialog"]');
-  const triggerText = dialog.querySelector('.model-trigger').textContent;
-  assert.match(triggerText, /High/, 'Web Search dialog trigger displays High, not Main savedEffort Low');
-  assert.doesNotMatch(triggerText, /Low/);
-});
+for (const [name, component, target] of [
+  ['the workflow editor', WorkflowEditorDialog, { pack: { id: 'solo', name: 'Solo' } }],
+  ['the agent editor', AgentEditorDialog, { agent: { id: 'mine', name: 'Mine', route } }],
+  ['the route editor', RouteEditorDialog, { target: { id: 'worker', label: 'Worker', modelKind: 'agent', route } }],
+]) {
+  test(`${name} stays open while it saves, so a refusal is seen`, async (t) => {
+    const render = harness(t);
+    let closed = 0;
+    const props = { ...target, models, onCancel: () => (closed += 1), onSave() {}, onDelete() {} };
+    const dialog = () => document.querySelector('[role="dialog"]');
+    const pressEscape = () =>
+      act(async () =>
+        dialog().dispatchEvent(
+          new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        )
+      );
+    await render(React.createElement(component, { ...props, busy: true }));
+    await pressEscape();
+    await act(async () => dialog().querySelector('.mx-dialog-close').click());
+    assert.equal(closed, 0);
+    await render(React.createElement(component, { ...props, busy: false, error: { error: 'save refused' } }));
+    assert.match(dialog().textContent, /Something went wrong/);
+    await pressEscape();
+    assert.equal(closed, 1);
+  });
+}

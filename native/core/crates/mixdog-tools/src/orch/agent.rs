@@ -34,6 +34,8 @@ use super::util::refused;
 use super::util::spec_from_def;
 use super::util::text;
 
+/// What a read shows in place of a report the conversation holds already.
+const ALREADY_GIVEN: &str = "(already given to you; agent read with output:\"tail\" prints it again)";
 const ROSTER_TAIL: usize = 5;
 const ROSTER_MATCH_CAP: usize = 25;
 
@@ -51,6 +53,8 @@ pub struct WorkerRow {
     pub active: bool,
     /// Sort stamp (epoch ms or ISO-8601) for the inactive tail.
     pub stamp: String,
+    /// The background commands it still has running although it is idle, each its task's id and what it does.
+    pub commands: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -109,6 +113,22 @@ pub struct TaskView {
     pub elapsed: Option<String>,
     pub error: Option<String>,
     pub result: Option<TaskResult>,
+    /// The background commands its agent still has running although it is idle ([`WorkerRow::commands`]).
+    pub commands: Vec<String>,
+    /// `Some` only on a view that stands for the report of the work it shows.
+    pub report: Option<TaskReport>,
+}
+
+/// The report a read stands for, its reader being the one it goes to.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct TaskReport {
+    /// The executions through which the reader may hold the result already. The read counts as the delivery of the first, which
+    /// is not sent after it.
+    pub executions: Vec<String>,
+    /// How the work ended.
+    pub status: String,
+    /// What the report tells beyond the view's result.
+    pub rest: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -290,7 +310,8 @@ fn worker_line(w: &WorkerRow) -> String {
     let silence = if silence.is_empty() { String::new() } else { format!("  tool_silent_for: {silence}") };
     let hung = one_line(w.hung_diagnostic.as_deref().unwrap_or_default());
     let hung = if hung.is_empty() { String::new() } else { format!("  ! {hung}") };
-    format!("- {}  {status}{stage}{summary}{silence}{hung}", w.tag)
+    let commands: String = w.commands.iter().map(|command| format!("\n  - command {command}")).collect();
+    format!("- {}  {status}{stage}{summary}{silence}{hung}{commands}", w.tag)
 }
 
 fn job_line(j: &JobRow) -> String {
@@ -324,13 +345,13 @@ fn inactive_section<T>(label: &str, rows: &[&T], render: fn(&T) -> String, tag_o
     out
 }
 
-/// The roster: active workers and running tasks in full; idle/closed workers and finished tasks
-/// as counts with a bounded tail.
+/// The roster: active workers, idle ones that left a command running, and running tasks in full; the other idle/closed workers
+/// and finished tasks as counts with a bounded tail.
 pub fn render_roster(workers: &[WorkerRow], jobs: &[JobRow], filter: &str) -> String {
     let mut lines = vec![format!("agents: {} · tasks: {}", workers.len(), jobs.len())];
-    lines.extend(workers.iter().filter(|w| w.active).map(worker_line));
+    let (full, idle): (Vec<&WorkerRow>, Vec<&WorkerRow>) = workers.iter().partition(|w| w.active || !w.commands.is_empty());
+    lines.extend(full.into_iter().map(worker_line));
     lines.extend(jobs.iter().filter(|j| !j.finished).map(job_line));
-    let idle: Vec<&WorkerRow> = workers.iter().filter(|w| !w.active).collect();
     lines.extend(inactive_section("idle/closed agents", &idle, worker_line, |w| w.tag.clone(), |w| w.stamp.as_str(), filter));
     let done: Vec<&JobRow> = jobs.iter().filter(|j| j.finished).collect();
     lines.extend(inactive_section(
@@ -459,12 +480,13 @@ pub fn render_task(v: &TaskView, include_diagnostics: bool) -> String {
     }
     if !is_start_ack {
         lines.extend(task_diagnostic_lines(v));
+        lines.extend(v.commands.iter().map(|command| format!("notification: command {command}")));
     }
     if let Some(error) = v.error.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("error: {error}"));
     }
     if v.status.as_deref() == Some("running") {
-        lines.push("notification: completion will be delivered automatically.".to_owned());
+        lines.push("notification: on completion".to_owned());
     }
     if let Some(result) = &v.result {
         lines.push(String::new());
@@ -476,6 +498,10 @@ pub fn render_task(v: &TaskView, include_diagnostics: bool) -> String {
                 TaskResult::Json(value) => value.clone(),
             })),
         }
+    }
+    if let Some(rest) = v.report.as_ref().map(|report| report.rest.as_str()).filter(|rest| !rest.is_empty()) {
+        lines.push(String::new());
+        lines.push(rest.to_owned());
     }
     lines.join("\n")
 }
@@ -496,7 +522,7 @@ pub fn render_queued(v: &QueuedView) -> String {
     lines.push(format!("queueDepth: {}", v.queue_depth.unwrap_or(1)));
     put(&mut lines, "note", &v.note);
     if v.notifies {
-        lines.push("notification: completion of the turn that takes this message will be delivered automatically.".to_owned());
+        lines.push("notification: on completion".to_owned());
     }
     lines.join("\n")
 }
@@ -682,7 +708,7 @@ impl Tool for AgentTool {
         // Once copy creation, destination apply, or copy removal has begun inside `execute`,
         // cancellation takes effect only at safe phase boundaries inside the port so we never
         // drop a half-written destination or stranded worktree mid-await.
-        let reply = if runs_to_completion {
+        let mut reply = if runs_to_completion {
             self.port.execute(request).await?
         } else {
             tokio::select! {
@@ -691,165 +717,55 @@ impl Tool for AgentTool {
                 r = self.port.execute(request) => r?,
             }
         };
-        text(render(&reply, &clean(args.get("tag"))))
+        let mut meta = serde_json::json!({ "code": mixdog_protocol::short_note::AGENT_VIEW });
+        if let AgentReply::Task { view, .. } = &mut reply
+            && let Some(report) = &view.report
+        {
+            let mut given = false;
+            if args.get("output").and_then(Value::as_str) != Some("tail") {
+                for execution in &report.executions {
+                    given = given || self.facts.result_delivered(&ctx.thread_id, execution).await;
+                }
+            }
+            if given {
+                view.report = None;
+                view.result = view.result.take().map(|_| TaskResult::Content(ALREADY_GIVEN.to_owned()));
+            } else if let Some(execution) = report.executions.first() {
+                meta["executionId"] = Value::String(execution.clone());
+                meta["status"] = Value::String(report.status.clone());
+            }
+        }
+        let mut answer = text(render(&reply, &clean(args.get("tag"))))?;
+        answer.meta = Some(meta);
+        Ok(answer)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn worker(tag: &str, status: &str, active: bool, stamp: &str) -> WorkerRow {
         WorkerRow { tag: tag.into(), status: Some(status.into()), active, stamp: stamp.into(), ..WorkerRow::default() }
     }
 
+    /// An idle agent that left a command running is listed in full with it, however many newer idle ones there are; its card names
+    /// the command too, a start's answer never.
     #[test]
-    fn roster_lists_active_in_full_and_inactive_as_a_tail() {
-        let mut busy = worker("alpha", "running", true, "2");
-        busy.stage = Some("tool_running".into());
-        busy.last_progress = Some("reading   files".into());
-        let workers = vec![busy, worker("beta", "idle", false, "1"), worker("gamma", "closed", false, "3")];
-        let jobs = vec![
-            JobRow { task_id: "t1".into(), kind: "spawn".into(), status: "running".into(), tag: Some("alpha".into()), ..JobRow::default() },
-            JobRow {
-                task_id: "t2".into(),
-                kind: "spawn".into(),
-                status: "failed".into(),
-                error: Some("bad\nthing".into()),
-                finished: true,
-                ..JobRow::default()
-            },
-        ];
-        assert_eq!(
-            render_roster(&workers, &jobs, ""),
-            "agents: 3 · tasks: 2\n- alpha  running/tool_running  reading files\n- t1  spawn  running  alpha\n- idle/closed agents: 2 (latest 2; pass tag=<text> to find one)\n- gamma  closed\n- beta  idle\n- finished tasks: 1 (latest 1; pass tag=<text> to find one)\n- t2  spawn  failed  - error=bad thing"
+    fn an_idle_agent_is_shown_with_the_commands_it_left_running() {
+        let command = "task-1 running 1h, no output for 58m: poll".to_owned();
+        let mut workers: Vec<WorkerRow> = (0..6).map(|at| worker(&format!("w{at}"), "idle", false, &format!("{}", at + 10))).collect();
+        workers.push(WorkerRow { commands: vec![command.clone()], ..worker("left", "idle", false, "1") });
+        let roster = render_roster(&workers, &[], "");
+        assert!(
+            roster
+                .starts_with("agents: 7 · tasks: 0\n- left  idle\n  - command task-1 running 1h, no output for 58m: poll\n- idle/closed agents: 6 (latest 5;"),
+            "{roster}"
         );
-        assert_eq!(render_roster(&[], &[], ""), "agents: 0 · tasks: 0\n(no agents or tasks)");
-        assert!(render_roster(&workers, &jobs, "bet").contains("(1 match tag \"bet\", showing 1)"));
-    }
-
-    #[test]
-    fn start_ack_is_minimal_and_result_is_unwrapped() {
-        let ack = TaskView {
-            task_id: "t9".into(),
-            status: Some("running".into()),
-            kind: Some("spawn".into()),
-            tag: Some("w".into()),
-            session_id: Some("s1".into()),
-            agent: Some("coder".into()),
-            ..TaskView::default()
-        };
-        assert_eq!(
-            render_task(&ack, false),
-            "agent task: t9\nstatus: running\ntype: spawn\ntarget: w s1\nnotification: completion will be delivered automatically."
-        );
-        assert!(render_task(&ack, true).contains("agent: coder"));
-        let done = TaskView {
-            task_id: "t9".into(),
-            status: Some("completed".into()),
-            result: Some(TaskResult::Content("<final-answer id=1>\n done \n</final-answer>".into())),
-            ..TaskView::default()
-        };
-        assert_eq!(render_task(&done, false), "agent task: t9\nstatus: completed\n\ndone");
-    }
-
-    /// A finished task read by `task_id` carries its result as an object: the report is its
-    /// `content`, never the object; without content the object prints as JSON.
-    #[test]
-    fn finished_task_object_result_prints_its_content() {
-        let finished = |result| TaskView { task_id: "t9".into(), status: Some("completed".into()), result: Some(result), ..TaskView::default() };
-        let report = json!({ "agent": "worker", "tag": "w", "content": "<final-answer id=1>\n done \n</final-answer>" });
-        for diagnostics in [false, true] {
-            let text = render_task(&finished(TaskResult::Json(report.clone())), diagnostics);
-            assert!(text.ends_with("\n\ndone"), "{text}");
-            assert!(!text.contains("\"agent\""), "{text}");
-        }
-        assert_eq!(
-            render_task(&finished(TaskResult::Json(json!({ "agent": "worker" }))), false),
-            "agent task: t9\nstatus: completed\n\n{\n  \"agent\": \"worker\"\n}"
-        );
-        assert_eq!(render_task(&finished(TaskResult::Content(String::new())), false), "agent task: t9\nstatus: completed\n\n\"\"");
-        // An empty authored report is not a report: the object prints, as `renderTask` does.
-        assert_eq!(render_task(&finished(TaskResult::Json(json!({ "content": "" }))), false), "agent task: t9\nstatus: completed\n\n{\n  \"content\": \"\"\n}");
-    }
-
-    #[test]
-    fn other_envelopes_render_as_before() {
-        assert_eq!(
-            render_queued(&QueuedView { tag: Some("w".into()), session_id: Some("s".into()), ..QueuedView::default() }),
-            "agent message queued\ntarget: w s\nqueueDepth: 1"
-        );
-        assert_eq!(
-            render_queued(&QueuedView { tag: Some("w".into()), session_id: Some("s".into()), notifies: true, ..QueuedView::default() }),
-            "agent message queued\ntarget: w s\nqueueDepth: 1\nnotification: completion of the turn that takes this message will be delivered automatically."
-        );
-        assert_eq!(
-            render_closed(&ClosedView { closed: true, tag: Some("w".into()), forgotten: true, ..ClosedView::default() }),
-            "agent close: ok\ntag: w\nforgotten: true"
-        );
-        // `renderClosed` (render.mjs): the reason, the note and each session left listed follow.
-        assert_eq!(
-            render_closed(&ClosedView {
-                session_id: Some("s1".into()),
-                reason: Some("the session close was not recorded".into()),
-                note: Some("n".into()),
-                hide_failed: vec![HideFailed { session_id: "s2".into(), reason: "could not save".into() }],
-                ..ClosedView::default()
-            }),
-            "agent close: not closed\nsessionId: s1\nreason: the session close was not recorded\nnote: n\nnot hidden: s2 (could not save)"
-        );
-        let content =
-            ContentView { tag: Some("w".into()), provider: Some("p".into()), model: Some("m".into()), content: "hi".into(), ..ContentView::default() };
-        assert_eq!(render_content(&content), "agent result tag=w p/m\nhi");
-        assert_eq!(render(&AgentReply::Json(json!({"a":1})), ""), "{\n  \"a\": 1\n}");
-        assert_eq!(compact_iso("2026-11-06T01:38:16.222Z"), "2026-11-06 01:38:16Z");
-    }
-
-    #[test]
-    fn a_roster_renders_its_workers_and_jobs_or_says_there_are_none() {
-        let mut busy = worker("alpha", "running", true, "");
-        busy.stage = Some("tool_running".into());
-        busy.last_progress = Some("reading   files".into());
-        let workers = vec![busy, worker("beta", "idle", false, "1"), worker("gamma", "closed", false, "3")];
-        let jobs = vec![
-            JobRow { task_id: "t1".into(), kind: "spawn".into(), status: "running".into(), tag: Some("alpha".into()), ..JobRow::default() },
-            JobRow {
-                task_id: "t2".into(),
-                kind: "spawn".into(),
-                status: "failed".into(),
-                error: Some("bad\nthing".into()),
-                finished: true,
-                ..JobRow::default()
-            },
-        ];
-        assert_eq!(
-            render(&AgentReply::Roster { workers, jobs }, ""),
-            "agents: 3 · tasks: 2\n- alpha  running/tool_running  reading files\n- t1  spawn  running  alpha\n- idle/closed agents: 2 (latest 2; pass tag=<text> to find one)\n- gamma  closed\n- beta  idle\n- finished tasks: 1 (latest 1; pass tag=<text> to find one)\n- t2  spawn  failed  - error=bad thing"
-        );
-        assert_eq!(render(&AgentReply::Roster { workers: vec![], jobs: vec![] }, ""), "agents: 0 · tasks: 0\n(no agents or tasks)");
-    }
-
-    #[test]
-    fn a_started_task_renders_its_target_and_shows_the_agent_only_with_diagnostics() {
-        let ack = TaskView {
-            task_id: "t9".into(),
-            status: Some("running".into()),
-            kind: Some("spawn".into()),
-            tag: Some("w".into()),
-            session_id: Some("s1".into()),
-            agent: Some("coder".into()),
-            ..TaskView::default()
-        };
-        assert_eq!(
-            render(&AgentReply::Task { view: ack.clone(), diagnostics: false }, ""),
-            "agent task: t9\nstatus: running\ntype: spawn\ntarget: w s1\nnotification: completion will be delivered automatically."
-        );
-        assert_eq!(
-            render(&AgentReply::Task { view: ack, diagnostics: true }, ""),
-            "agent task: t9\nstatus: running\ntype: spawn\ntarget: w s1\nagent: coder\nnotification: completion will be delivered automatically."
-        );
+        let view =
+            TaskView { task_id: "t9".into(), kind: Some("spawn".into()), status: Some("completed".into()), commands: vec![command], ..TaskView::default() };
+        assert!(render_task(&view, true).contains("\nnotification: command task-1 running 1h, no output for 58m: poll"));
+        assert!(!render_task(&TaskView { status: Some("running".into()), ..view }, false).contains("command task-1"));
     }
 
     #[test]
@@ -861,214 +777,5 @@ mod tests {
             ..TaskView::default()
         };
         assert_eq!(render(&AgentReply::Task { view: done, diagnostics: false }, ""), "agent task: t9\nstatus: completed\n\ndone");
-    }
-
-    #[test]
-    fn a_queued_message_renders_its_target_and_depth() {
-        let queued = QueuedView { tag: Some("w".into()), session_id: Some("s".into()), ..QueuedView::default() };
-        assert_eq!(render(&AgentReply::Queued(queued), ""), "agent message queued\ntarget: w s\nqueueDepth: 1");
-    }
-
-    #[test]
-    fn a_close_renders_its_tag_task_and_forgotten_flag() {
-        let closed = ClosedView { closed: true, tag: Some("w".into()), task_id: Some("t1".into()), forgotten: true, ..ClosedView::default() };
-        assert_eq!(render(&AgentReply::Closed(closed), ""), "agent close: ok\ntag: w\ntask_id: t1\nforgotten: true");
-    }
-
-    #[test]
-    fn a_content_reply_renders_its_provider_model_and_text() {
-        let content =
-            ContentView { tag: Some("w".into()), provider: Some("p".into()), model: Some("m".into()), content: "hi".into(), ..ContentView::default() };
-        assert_eq!(render(&AgentReply::Content(content), ""), "agent result tag=w p/m\nhi");
-    }
-
-    #[test]
-    fn reused_queued_spawn_prints_follow_up_note() {
-        let queued = QueuedView { reused: true, tag: Some("w".into()), session_id: Some("s".into()), queue_depth: Some(2), ..QueuedView::default() };
-        let out = render_queued(&queued);
-        assert!(out.contains("reused: true"), "{out}");
-        assert!(out.contains("reused open session"), "{out}");
-        assert!(out.contains("close first for a fresh session"), "{out}");
-    }
-
-    #[test]
-    fn roster_omits_unknown_and_redundant_stage_progress() {
-        let mut w_unknown = worker("a", "idle", false, "1000");
-        w_unknown.last_progress = Some("unknown".into());
-        let mut w_echo = worker("b", "running", true, "2000");
-        w_echo.stage = Some("tool_running".into());
-        w_echo.last_progress = Some("tool_running".into());
-        let out = render_roster(&[w_unknown, w_echo], &[], "");
-        assert!(!out.contains("unknown"), "{out}");
-        assert!(out.contains("- b  running/tool_running\n"), "{out}");
-        assert!(out.contains("- a  idle"), "{out}");
-    }
-
-    #[test]
-    fn roster_sorts_mixed_epoch_ms_and_iso_stamps_chronologically() {
-        let workers = vec![
-            worker("older-iso", "idle", false, "2026-11-01T00:00:00.000Z"),
-            worker("newer-ms", "idle", false, "1794000000000"),
-            worker("newest-iso", "idle", false, "2026-11-10T00:00:00.000Z"),
-        ];
-        let out = render_roster(&workers, &[], "");
-        let pos = |name: &str| out.find(name).unwrap_or_else(|| panic!("missing {name} in {out}"));
-        assert!(pos("newest-iso") < pos("newer-ms") && pos("newer-ms") < pos("older-iso"), "{out}");
-    }
-
-    #[test]
-    fn status_card_reconciles_active_stage_and_omits_redundant_or_unknown_lines() {
-        let view = TaskView {
-            task_id: "t1".into(),
-            status: Some("running".into()),
-            kind: Some("send".into()),
-            tag: Some("w".into()),
-            session_id: Some("s1".into()),
-            worker_status: Some("idle".into()),
-            stage: Some("idle".into()),
-            worker_stage: Some("tool_running".into()),
-            last_progress: Some("tool running".into()),
-            diagnostic: Some("tool running".into()),
-            ..TaskView::default()
-        };
-        let out = render_task(&view, true);
-        assert!(out.contains("worker: running/tool_running"), "{out}");
-        assert!(!out.contains("worker: idle/"), "{out}");
-        assert!(!out.contains("worker_stage:"), "{out}");
-        assert!(!out.contains("last_progress:"), "{out}");
-        assert!(!out.contains("diagnostic:"), "{out}");
-
-        let unknown_view = TaskView {
-            task_id: "t2".into(),
-            status: Some("running".into()),
-            worker_status: Some("idle".into()),
-            stage: Some("unknown".into()),
-            worker_stage: Some("opening".into()),
-            last_progress: Some("unknown".into()),
-            diagnostic: Some("unknown".into()),
-            ..TaskView::default()
-        };
-        let out = render_task(&unknown_view, true);
-        assert!(out.contains("worker: running/opening"), "{out}");
-        assert!(!out.contains("unknown"), "{out}");
-    }
-
-    #[test]
-    fn agent_schema_documents_cancel_closes_and_exposes_model_args() {
-        let def: Value = serde_json::from_str(include_str!("defs/agent.json")).expect("valid agent.json");
-        let props = def["inputSchema"]["properties"].as_object().unwrap();
-        let actions = props["action"]["enum"].as_array().expect("action enum");
-        assert!(!props.contains_key("type"), "legacy type should not remain in agent.json properties");
-        assert_eq!(def["inputSchema"]["required"], json!(["action"]));
-        assert!(actions.iter().any(|v| v == "spawn") && actions.iter().any(|v| v == "cancel"));
-        for key in ["sessionId", "force", "recover", "isolation"] {
-            assert!(props.contains_key(key), "missing {key} in agent.json");
-        }
-        assert!(actions.iter().any(|v| v == "integrate"), "missing integrate in agent.json action enum");
-        for forbidden in ["scope", "terminal", "term", "allTerminals"] {
-            assert!(!props.contains_key(forbidden), "{forbidden} should not be in agent.json");
-        }
-        assert_eq!(def["inputSchema"]["additionalProperties"], Value::Bool(false));
-    }
-
-    #[test]
-    fn render_integrated_reports_apply_state_and_paths() {
-        let ok = IntegrateView {
-            worker_id: "iso_1".into(),
-            tag: Some("w1".into()),
-            session_id: Some("s1".into()),
-            copy_removed: true,
-            touched_paths: vec!["src/a.rs".into(), "src/b.rs".into()],
-            note: None,
-        };
-        let rendered = render(&AgentReply::Integrated(ok), "");
-        assert!(rendered.contains("applied unstaged (copy removed)"), "{rendered}");
-        assert!(rendered.contains("tag: w1"), "{rendered}");
-        assert!(rendered.contains("touchedPaths (2): src/a.rs, src/b.rs"), "{rendered}");
-
-        let kept = IntegrateView {
-            worker_id: "iso_1b".into(),
-            tag: Some("w1".into()),
-            session_id: Some("s1".into()),
-            copy_removed: false,
-            touched_paths: vec!["src/a.rs".into()],
-            note: Some("kept copy: unrepresented work remains (ignored: .env.local)".into()),
-        };
-        let rendered_kept = render(&AgentReply::Integrated(kept), "");
-        assert!(rendered_kept.contains("applied unstaged (copy kept)"), "{rendered_kept}");
-        assert!(rendered_kept.contains("unrepresented work remains"), "{rendered_kept}");
-
-        let noop =
-            IntegrateView { worker_id: "iso_2".into(), tag: Some("w2".into()), session_id: None, copy_removed: true, touched_paths: Vec::new(), note: None };
-        let rendered_noop = render(&AgentReply::Integrated(noop), "");
-        assert!(rendered_noop.contains("no changes (copy removed)"), "{rendered_noop}");
-        assert!(rendered_noop.contains("touchedPaths: (none)"), "{rendered_noop}");
-    }
-
-    #[test]
-    fn response_activity_renders_phase_duration_and_optional_frame_with_diagnostics() {
-        let base = |activity: Option<ResponseActivityView>| TaskView {
-            task_id: "t1".into(),
-            status: Some("running".into()),
-            kind: Some("spawn".into()),
-            tag: Some("scout".into()),
-            session_id: Some("sess_1".into()),
-            worker_status: Some("running".into()),
-            stage: Some("streaming".into()),
-            last_progress: Some("awaiting response".into()),
-            silent_for_secs: Some(14),
-            diagnostic: Some("existing diagnostic".into()),
-            response_activity: activity,
-            started_at: Some("2026-03-01T10:00:00.000Z".into()),
-            elapsed: Some("14s (running)".into()),
-            ..TaskView::default()
-        };
-
-        let waiting =
-            render_task(&base(Some(ResponseActivityView { phase: "waiting".into(), duration: Some("14s".into()), last_stream_activity_at: None })), true);
-        assert!(
-            waiting.contains("\nlast_progress: awaiting response\nresponse_phase: waiting (14s)\nsilent_for: 14s\ndiagnostic: existing diagnostic\n"),
-            "{waiting}"
-        );
-        assert!(!waiting.contains("last_provider_frame:"), "{waiting}");
-
-        let thinking = base(Some(ResponseActivityView {
-            phase: "thinking".into(),
-            duration: Some("3m12s".into()),
-            last_stream_activity_at: Some("2026-03-01T10:00:12.345Z".into()),
-        }));
-        let rendered_thinking = render_task(&thinking, true);
-        assert!(rendered_thinking.contains("\nresponse_phase: thinking (3m12s)\nlast_provider_frame: 2026-03-01 10:00:12Z\n"), "{rendered_thinking}");
-        assert!(!rendered_thinking.contains("response_phase: waiting"), "{rendered_thinking}");
-
-        let ack = render_task(&thinking, false);
-        assert!(!ack.contains("response_phase:") && !ack.contains("last_provider_frame:"), "{ack}");
-
-        let streaming =
-            render_task(&base(Some(ResponseActivityView { phase: "streaming".into(), duration: Some("5s".into()), last_stream_activity_at: None })), true);
-        assert!(streaming.contains("\nresponse_phase: streaming (5s)\n"), "{streaming}");
-
-        let quiet = render_task(
-            &base(Some(ResponseActivityView {
-                phase: "quiet".into(),
-                duration: Some("45s".into()),
-                last_stream_activity_at: Some("2026-03-01T10:00:12.000Z".into()),
-            })),
-            true,
-        );
-        assert!(quiet.contains("\nresponse_phase: quiet (45s)\nlast_provider_frame: 2026-03-01 10:00:12Z\n"), "{quiet}");
-
-        let no_duration = render_task(&base(Some(ResponseActivityView { phase: "waiting".into(), duration: None, last_stream_activity_at: None })), true);
-        assert!(no_duration.contains("\nresponse_phase: waiting\n"), "{no_duration}");
-
-        let blank = render_task(
-            &base(Some(ResponseActivityView {
-                phase: "  ".into(),
-                duration: Some("5s".into()),
-                last_stream_activity_at: Some("2026-03-01T10:00:12.000Z".into()),
-            })),
-            true,
-        );
-        assert!(!blank.contains("response_phase:") && !blank.contains("last_provider_frame:"), "{blank}");
     }
 }

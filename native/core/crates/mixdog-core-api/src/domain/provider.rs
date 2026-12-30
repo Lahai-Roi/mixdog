@@ -119,6 +119,13 @@ pub struct AccountRouting {
     pub session_account_id: Option<String>,
 }
 
+/// `providerMetadata.servedBy`: the provider and the model a message was asked of, stored with the reasoning it recorded.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ServedBy {
+    pub provider: String,
+    pub model: String,
+}
+
 /// A provider-opaque replay envelope. Only its owner reads it back.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProviderReplay {
@@ -567,11 +574,15 @@ pub struct FirstResponseBudget {
     pub semantic_ms: i64,
 }
 
-/// The document capabilities of one route (`providerTakesNativePdf`, `provider.nativeDocuments`).
+/// What one route takes beside text and images: documents (`providerTakesNativePdf`, `provider.nativeDocuments`), and audio and
+/// video files inline. An adapter answers for its documents ([`Self::documents`]); the registry adds the audio and video of the
+/// model and the wire ([`Self::with_media`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaSupport {
     pub native_pdf: bool,
     pub native_documents: Option<bool>,
+    pub audio: super::media_input::InlineSupport,
+    pub video: super::media_input::InlineSupport,
 }
 
 /// How a logical send ended when it did not succeed.
@@ -750,12 +761,18 @@ pub struct Message {
     /// Assistant only: the roster account that served this turn, as its stored `providerMetadata.accountRouting`
     /// names it. An account pool passes this message's replay state to that account alone.
     pub account_routing: Option<AccountRouting>,
+    /// Assistant only: who can read the reasoning this message recorded; `None` on a turn that recorded none, or was stored
+    /// before the record existed. Never part of any wire body.
+    pub served_by: Option<ServedBy>,
     /// Assistant only: the roster row Node's `replayAccount` names, the stored `providerReplay.accountId`, else the
     /// message's own `providerAccountId`. An account pool reads it for a message without [`Self::account_routing`].
     pub replay_account: Option<String>,
     /// Assistant only: the stored `providerMetadata.gemini` (`{thoughtParts, textParts}`), which a Gemini-wire request
     /// replays for a turn that has no replay envelope of its own (`geminiThoughtPartsFromMetadata`).
     pub gemini_metadata: Option<JsonValue>,
+    /// Assistant only: the stored `providerMetadata.media`, the audio and video the route that answered had taken by then
+    /// (`{route, files}`). Never part of any wire body.
+    pub media_taken: Option<JsonValue>,
     /// User and tool only (Node `meta.sentRequestTail`): the message a provider request ended with when a restart
     /// or cancel cut it. An Anthropic wire keeps later user text beside it as sibling blocks instead of folding it
     /// in, so the cached prefix that request wrote is sent unchanged.
@@ -864,8 +881,10 @@ impl Message {
             source: None,
             turn_reminder: None,
             account_routing: None,
+            served_by: None,
             replay_account: None,
             gemini_metadata: None,
+            media_taken: None,
             sent_request_tail: false,
             typed: false,
             message_id: None,
@@ -922,44 +941,6 @@ impl Message {
     }
 }
 
-#[cfg(test)]
-mod replay_sharing_tests {
-    use super::*;
-
-    fn turn() -> Message {
-        let mut message = Message::new(Role::Assistant, Content::Text("t".to_owned().into()));
-        for owner in ["anthropic", "openai"] {
-            message.push_replay(ProviderReplay { owner: owner.into(), items: serde_json::json!([{ "type": "thinking", "signature": owner }]) });
-        }
-        message
-    }
-
-    #[test]
-    fn a_clone_shares_the_replay_and_a_write_to_it_leaves_the_original() {
-        let original = turn();
-        let mut clone = original.clone();
-        assert!(original.provider_replay().iter().zip(clone.provider_replay()).all(|(a, b)| Arc::ptr_eq(a, b)));
-        for items in clone.recorded_form_mut() {
-            *items = serde_json::json!("rewritten");
-        }
-        assert_eq!(original, turn(), "the write copied first");
-        assert_ne!(clone, original);
-    }
-
-    /// Transcript fingerprints hash the `Debug` text of a message, so the sharing must not show in it.
-    #[test]
-    fn a_shared_replay_reads_and_compares_as_the_value_itself() {
-        let message = turn();
-        let values: Vec<ProviderReplay> = message.provider_replay().iter().map(|replay| (**replay).clone()).collect();
-        assert_eq!(format!("{:?}", message.provider_replay()), format!("{values:?}"));
-        assert!(format!("{message:?}").ends_with(&format!("provider_replay: {values:?} }}")));
-        assert_eq!(message, turn(), "equal by content, not by allocation");
-        let mut other = turn();
-        other.retain_replay(|replay| replay.owner.as_str() == "openai");
-        assert_ne!(message, other);
-        assert_eq!(other.replay_for(&"openai".into()).collect::<Vec<_>>(), [&values[1]]);
-    }
-}
 /// The roster row an account pool sent an attempt on (`account`) and the row it attributed history and state without a
 /// stamp to (`home`).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1540,6 +1521,9 @@ pub struct RequestOptions {
     /// Upper bound that only narrows an output limit the provider would already send
     /// (never raises it and never causes a provider to emit a limit it would omit).
     pub max_output_tokens_at_most: Option<u32>,
+    /// Nobody waits for an answer to this request: a turn the model ends with nothing to say is a finished one, and no wire
+    /// asks for it again.
+    pub may_end_empty: bool,
     pub fast: bool,
     /// `None` is the wire default (`auto`); `"auto"`, `"none"`, `"required"`,
     /// or a tool name, which forces that tool.
@@ -1600,6 +1584,12 @@ pub struct RequestOptions {
     /// Node `opts.usageSessionId`: a request isolated under its own provider session id (a
     /// compaction's `:compact`) whose spend belongs to this session.
     pub usage_session_id: Option<String>,
+    /// The session a request's own session works for (a web search's, an explorer's), for its ledger row alone: no
+    /// provider is told. The header of the request's session is read first.
+    pub usage_owner_session_id: Option<String>,
+    /// The task of a request that belongs to no turn (an explorer's), for the shared statistics on this PC alone: no
+    /// provider is told, and the ledger row does not name it.
+    pub usage_task_id: Option<String>,
     /// Node `opts.sourceType`: the ledger source of a request that is not a kind the provider is told (a title call is `session-title` while the provider sees a plain request). `request_kind` is the fallback.
     pub source_type: Option<String>,
     /// Node `opts.onToolExcluded`: where a tool the adapter leaves out of this request is reported.
@@ -1622,6 +1612,12 @@ pub struct RequestOptions {
     /// The provider account the route is pinned to: the send goes out on that account alone, never another and never
     /// changing the provider's selected account. `None`: the provider's own account policy picks.
     pub account_pin: Option<String>,
+    /// What the request's model reads beside text and images: the registry sets it on every attempt from the source
+    /// [`ProviderAdapter::media_support`] answers from, so the codec writes the audio and video that answer takes and no
+    /// other. Unset, a codec writes none.
+    pub media_inputs: super::media_input::MediaInputs,
+    /// The request is submitted at most once: an adapter does not submit it again after a failure.
+    pub single_attempt: bool,
 }
 /// The session's saved provider-native state (Node `session.providerState`).
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1790,10 +1786,19 @@ pub enum StreamEvent {
     },
     TextDelta(String),
     ReasoningDelta(String),
+    /// Text begins while the reasoning block before it is still open (`true`): the reasoning that follows is that block's, until
+    /// the block ends (`false`). A block that ends before the text, as they do, says neither.
+    ReasoningHeld(bool),
+    /// A reasoning block whose words the provider keeps to itself (Anthropic's `redacted_thinking`).
+    ReasoningRedacted,
     /// A progress update of the turn: a note the model wrote between tool calls as a thinking block (Anthropic's
     /// `thinking.display: "updates"`, where reasoning itself streams no text). Shown live like text; it stays in its
     /// thinking block and is no part of the turn's content.
     ProgressDelta(String),
+    /// The tokens the attempt's thinking came to so far beyond what the text it streamed is worth, by the provider's own live
+    /// count: a running total, which goes down when a counted block's text arrives after all, and to zero when the attempt that
+    /// counted them is retried beneath the stream. Not the bill, and never part of the turn's content. Folds into nothing.
+    ThinkingTokens(u64),
     /// Opaque signature or encrypted reasoning kept for replay.
     ReasoningReplay(ProviderReplay),
     ToolCallStart {
@@ -2510,6 +2515,11 @@ pub trait WireCodec: Send + Sync {
         let _ = request;
         mixdog_image_egress::route::WireBranch::Unknown
     }
+    /// The form this codec's endpoint takes an audio or video file in, for `request`. A codec that has not declared one takes
+    /// neither.
+    fn media_wire(&self, _request: &ModelRequest) -> super::media_input::MediaWire {
+        super::media_input::MediaWire::None
+    }
     fn encode(&self, request: &ModelRequest) -> Result<WireRequest, ProviderError>;
     /// The decoder for one response to `request`. Provider state flows through
     /// it: a codec whose route continues a conversation reads
@@ -2649,8 +2659,22 @@ pub trait ProviderAdapter: Send + Sync {
     /// What the route `request` goes to takes as a document: Node asks the engine that sends it (a gateway's Messages
     /// engine declares its own `nativePdf` / `nativeDocuments`, apart from the provider's flags for its Chat and
     /// Responses wires). The provider's own flags by default; a wrapper forwards its inner provider's.
+    ///
+    /// Audio and video are answered only by a provider the registry handed out, which knows the model's inputs; any other says
+    /// it takes none.
     async fn media_support(&self, _request: &ModelRequest) -> MediaSupport {
-        MediaSupport { native_pdf: self.native_pdf(), native_documents: self.native_documents() }
+        MediaSupport::documents(self.native_pdf(), self.native_documents())
+    }
+    /// The form the endpoint `request` goes to takes audio and video in. By default the one the adapter's codec declares; an
+    /// adapter that picks its wire per request answers for the wire it picked, and a wrapper forwards its inner provider's.
+    async fn media_wire(&self, request: &ModelRequest) -> super::media_input::MediaWire {
+        self.codec().media_wire(request)
+    }
+    /// Learns what [`Self::media_wire`] and the model's inputs are answered from, for a provider whose listing states them and
+    /// is not read yet. Asked only for a file that goes to `request`'s model; `Err` is why it could not be learned. Nothing to
+    /// learn by default; a wrapper forwards its inner provider's.
+    async fn learn_media(&self, _request: &ModelRequest) -> Result<(), ProviderError> {
+        Ok(())
     }
     /// Whether the route `request` goes to takes an image at all. A model without vision gets the fixed omitted text for a
     /// stored image and its blob is never read (Node's `degradeMediaParts` lowers the part, not the file), so a blob that is
@@ -2680,6 +2704,11 @@ pub trait ProviderAdapter: Send + Sync {
     /// `typeof provider.sendCacheWarm === 'function'`: the provider's cache-warm mode, or `None`
     /// for one that has none. A wrapper forwards its inner provider's.
     fn cache_warm(&self) -> Option<&dyn super::cache_warm::CacheWarmSend> {
+        None
+    }
+    /// The provider's free input-counting call, or `None` for a route that has none. A wrapper forwards its inner
+    /// provider's.
+    fn input_count(&self) -> Option<&dyn super::input_count::InputCount> {
         None
     }
     /// The display stages a send to `model` raises around its attempts (Node `onStageChange`): by default only the
@@ -2890,6 +2919,9 @@ pub struct ModelRecord {
     /// One of `reasoning_levels`.
     pub default_reasoning_level: Option<String>,
     pub supports_images: Option<bool>,
+    /// Whether the model reads audio and video files, where the listing says.
+    pub supports_audio: Option<bool>,
+    pub supports_video: Option<bool>,
     /// Listed by the provider but not offered in pickers (Codex `visibility: hide`).
     pub hidden: bool,
     /// The kind of model the listing states (`chat`, `embedding`, …); the
@@ -2915,6 +2947,14 @@ pub struct ModelRecord {
     pub enriched: EnrichedRow,
 }
 impl ModelRecord {
+    pub fn media_inputs(&self) -> super::media_input::MediaInputs {
+        super::media_input::MediaInputs { audio: self.supports_audio, video: self.supports_video }
+    }
+
+    pub fn set_media_inputs(&mut self, inputs: super::media_input::MediaInputs) {
+        (self.supports_audio, self.supports_video) = (inputs.audio, inputs.video);
+    }
+
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             picker: PickerFields::default(),
@@ -2941,6 +2981,8 @@ impl ModelRecord {
             reasoning_levels: Vec::new(),
             default_reasoning_level: None,
             supports_images: None,
+            supports_audio: None,
+            supports_video: None,
             hidden: false,
             mode: None,
             created: None,

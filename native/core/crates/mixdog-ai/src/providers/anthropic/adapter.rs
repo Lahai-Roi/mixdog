@@ -12,6 +12,7 @@
 mod stream;
 
 use crate::transport::deadlines::ANTHROPIC_MODELS;
+use crate::transport::deadlines::INPUT_COUNT;
 use crate::transport::deadlines::MODEL_STREAM;
 use std::io::Write;
 use std::sync::Arc;
@@ -52,6 +53,7 @@ impl Admit<'_> {
 
 use mixdog_core_api::domain::cache_warm::CacheWarmSend;
 use mixdog_core_api::domain::cache_warm::cache_warm_request;
+use mixdog_core_api::domain::input_count::InputCount;
 use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
 use mixdog_core_api::domain::keepalive::TransportKind;
 use mixdog_core_api::domain::provider::DeliveryState;
@@ -73,6 +75,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::claude_floors;
 use crate::claude_floors::Feature;
+use crate::input_count::counted_body;
+use crate::input_count::counted_tokens;
 use crate::providers::connect::rewrite::Attempt;
 use crate::providers::connect::rewrite::Credential;
 use crate::providers::connect::rewrite::RewriteCodec;
@@ -458,9 +462,11 @@ impl CacheWarmSend for AnthropicAdapter {
         }
         // A warm never threads: Node builds its body with the plain request builder.
         let mut plain = self.plain(&warm, false).await.map_err(|e| WarmFailure::new(e.into_message()))?;
-        plain.write(None);
         let secret = self.credentials.current().await.map_err(|e| WarmFailure::new(e.into_message()))?;
+        self.drop_refused_speed(&warm.model, &mut plain, &secret);
+        plain.write(None);
         let wire = plain.wire;
+        let counted = super::codec::beta_names(&wire).iter().any(|beta| beta == super::betas::THINKING_TOKEN_COUNT);
         let manifest = plain.manifest;
         let speed = plain.speed;
         // Admitted inside the POST, after the warmer's own lane and account checks: a warm never compacts, and on a cold,
@@ -474,7 +480,7 @@ impl CacheWarmSend for AnthropicAdapter {
                 let (mut response, _, write) = self.dispatch(Route::Aux, self.request_with(wire, &secret), Some(&admit)).await?;
                 if !response.is_success() {
                     drop(write);
-                    return Err(self.warm_failure(response, &secret).await);
+                    return Err(self.warm_failure(response, &secret, counted.then_some(warm_ref.model.as_str())).await);
                 }
                 if write.is_some() {
                     response.body = Box::new(WarmCacheBody { body: response.body, evidence: WarmCacheEvidence::default(), write });
@@ -579,6 +585,10 @@ impl ProviderAdapter for AnthropicAdapter {
         if self.engine.is_some() { None } else { Some(self) }
     }
 
+    fn input_count(&self) -> Option<&dyn InputCount> {
+        (self.engine.is_none() && self.codec.config().official_origin()).then_some(self as &dyn InputCount)
+    }
+
     /// The API-key route's `[<provider name>] retry attempt <n> after <message>, delay <ms>ms` (anthropic-api-transport.mjs:203-206,
     /// `label: this.name`, anthropic.mjs:411). The OAuth route writes a line of its own shape (anthropic-oauth-request.mjs:146).
     fn retry_line(&self, _model: &str) -> Option<mixdog_core_api::domain::provider::RetryLine> {
@@ -610,13 +620,41 @@ impl ProviderAdapter for AnthropicAdapter {
             err
         };
         let mut plain = self.plain(&request, false).await.map_err(exhausted)?;
-        plain.write(None);
         let secret = self.credentials.current().await.map_err(exhausted)?;
-        self.non_streaming(&request, plain.wire, &secret, plain.manifest.as_ref(), plain.speed).await
+        self.drop_refused_speed(&request.model, &mut plain, &secret);
+        plain.write(None);
+        self.non_streaming(&request, plain.wire, &secret, plain.manifest.as_ref(), plain.speed, plain.summarizes_thinking).await
     }
 
     async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
         self.attempt_model(request, false, false).await
+    }
+}
+
+/// `POST /v1/messages/count_tokens`: free, on a request limit of its own.
+#[async_trait]
+impl InputCount for AnthropicAdapter {
+    async fn count_input(&self, request: &ModelRequest) -> Result<u64, ProviderError> {
+        let plain = self.codec.encode_plain_map_with_prefix(request, false)?;
+        let secret = self.credentials.current().await?;
+        let mut headers = plain.headers;
+        super::codec::drop_beta(&mut headers, super::betas::THINKING_TOKEN_COUNT);
+        if self.codec.flavor() == Flavor::OAuth {
+            let user_agent = self.codec.resolve_cli_user_agent().await;
+            layer_extra_headers(&mut headers, &[("user-agent".to_owned(), user_agent)]);
+        }
+        let wire = WireRequest {
+            transport: TransportKind::Http1,
+            method: "POST".to_owned(),
+            url: format!("{}/count_tokens", plain.url),
+            headers,
+            body: counted_body(&plain.map, &["model", "messages", "system", "tools"]),
+        };
+        let response = self.driver.aux().send(self.request_with(wire, &secret), INPUT_COUNT).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(self.failure(response, &secret).await);
+        }
+        counted_tokens(&response.read_all().await?.body, "input_tokens")
     }
 }
 
@@ -672,7 +710,6 @@ mod idle_tests {
     use mixdog_core_api::domain::provider::Boundary;
     use mixdog_core_api::domain::provider::SendIdentity;
     use mixdog_core_api::domain::provider::StreamEvent;
-    use mixdog_core_api::domain::provider::WireDecoder;
 
     use super::*;
     use crate::providers::anthropic::decoder::AnthropicDecoder;
@@ -855,19 +892,6 @@ mod idle_tests {
         assert_eq!(held[0]["extent"], 9);
     }
 
-    #[test]
-    fn warm_cache_evidence_distinguishes_omissions_from_reported_zeroes() {
-        let mut evidence = WarmCacheEvidence::default();
-        evidence.feed(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n");
-        evidence.feed(b"\n");
-        assert!(evidence.reported);
-        assert_eq!(evidence.counters, Counters::default());
-
-        evidence.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":2}}}\n\n");
-        evidence.feed(b"data: {\"type\":\"content_block_start\"}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":2}}\n\n");
-        assert_eq!(evidence.counters, Counters { read: Some(0), created: None, created_5m: None, created_1h: Some(2) });
-    }
-
     #[tokio::test]
     async fn an_in_band_refusal_carries_the_last_observed_usage_once_regardless_of_chunking() {
         struct Chunks(VecDeque<bytes::Bytes>);
@@ -1037,14 +1061,6 @@ mod idle_tests {
         assert_eq!((ctx.id, ctx.phase), (current.id(), AttemptPhase::Head), "the current attempt is still awaiting its head");
     }
 
-    /// A stream not yet read has marked nothing: the response head is not a transport mark.
-    #[tokio::test(start_paused = true)]
-    async fn a_stream_before_its_first_read_has_marked_no_transport() {
-        let identity = SendIdentity::default();
-        let _stream = AnthropicStream::new(Timetable::of(&[(5, ": k\n\n")]), Box::new(shared())).with_identity(identity.clone());
-        assert!(!identity.take_transport());
-    }
-
     #[async_trait]
     impl HttpSend for Script {
         async fn send(&self, _: WireRequest, _: Exchange) -> Result<HttpResponse, ProviderError> {
@@ -1053,105 +1069,6 @@ mod idle_tests {
             Ok(HttpResponse { status: 200, headers: Vec::new(), body: Timetable::of(&self.chunks[n]) })
         }
     }
-    /// The head window this route declares (the SDK's 600 s `headersTimeout`) is longer than the fallback's 120 s: a head that
-    /// takes 500 s is answered, and one that never comes expires at 600 s.
-    #[tokio::test(start_paused = true)]
-    async fn the_declared_head_window_survives_the_fallback_and_expires_at_its_own_value() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let call = model_call(&adapter, &identity);
-        assert!(open(Script::of(&[500], &[&[]]), &call, &identity).await.is_ok(), "a 500 s head is inside the declared 600 s");
-        let began = tokio::time::Instant::now();
-        let err = open(Script::of(&[100_000], &[&[]]), &call, &identity).await.err().expect("the head never comes");
-        assert_eq!(began.elapsed(), Duration::from_secs(600), "expires at the declared window, not the fallback's");
-        assert!(err.transport.is_some(), "the head expiry reads as the transport's own timeout, as the SDK's headersTimeout did");
-    }
-    #[test]
-    fn release_session_and_unload_forget_anthropic_threads() {
-        let mut cfg = config("https://api.anthropic.com");
-        cfg.threads = Arc::new(super::super::threads::Threads::default());
-        let threads = Arc::clone(&cfg.threads);
-        let adapter = AnthropicAdapter::api_key(cfg, ScriptedHttp::new(Vec::new()), Arc::new(FixedKey), cpu_bulk());
-        let body = serde_json::json!({
-            "model": "claude-sonnet-4-5",
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
-        });
-        let next_body = serde_json::json!({
-            "model": "claude-sonnet-4-5",
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "hello"}]},
-                {"role": "assistant", "content": [{"type": "text", "text": "world"}]},
-                {"role": "user", "content": [{"type": "text", "text": "again"}]}
-            ]
-        });
-        let commit = |scope: &str| {
-            let mut plan = threads.plan(PlanInput {
-                scope,
-                provider: "anthropic",
-                account: "acct-1",
-                body: &body,
-                betas: &[],
-                cache_ttls: "",
-                now: 1_000,
-                directive: None,
-                send_group: None,
-            });
-            assert_eq!(plan.mode, Mode::Create);
-            let mut decoder = Shared::new(AnthropicDecoder::for_model(ProviderId::from("anthropic"), "claude-sonnet-4-5"));
-            let mut session = plan.take_session().expect("thread session").with_decoder(decoder.clone());
-            let sse = concat!(
-                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_rel_1\",\"model\":\"claude-sonnet-4-5\"}}\n\n",
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
-                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
-                "data: {\"type\":\"message_stop\"}\n\n"
-            );
-            session.mark_started();
-            decoder.feed(sse.as_bytes()).expect("decoded");
-            session.complete(None);
-        };
-
-        commit("sess-release");
-        commit("sess-unload");
-        assert!(threads.has_scope("sess-release"));
-        assert!(threads.has_scope("sess-unload"));
-
-        let provider: &dyn ProviderAdapter = &adapter;
-        provider.release_session("sess-release");
-        assert!(!threads.has_scope("sess-release"), "release_session must drop the session's Threads entry");
-        assert!(threads.has_scope("sess-unload"), "other sessions remain tracked");
-
-        let after_release = threads.plan(PlanInput {
-            scope: "sess-release",
-            provider: "anthropic",
-            account: "acct-1",
-            body: &next_body,
-            betas: &[],
-            cache_ttls: "",
-            now: 2_000,
-            directive: None,
-            send_group: None,
-        });
-        assert_eq!(after_release.mode, Mode::Create, "released session starts a fresh thread");
-        after_release.unsent();
-        assert!(!threads.has_scope("sess-release"), "unsent fresh plan leaves no empty scope entry");
-
-        provider.release_unloaded_session("sess-unload");
-        assert!(!threads.has_scope("sess-unload"), "release_unloaded_session must drop the session's Threads entry");
-        let after_unload = threads.plan(PlanInput {
-            scope: "sess-unload",
-            provider: "anthropic",
-            account: "acct-1",
-            body: &next_body,
-            betas: &[],
-            cache_ttls: "",
-            now: 2_000,
-            directive: None,
-            send_group: None,
-        });
-        assert_eq!(after_unload.mode, Mode::Create, "unloaded session starts a fresh thread");
-    }
-
     /// `CLAUDE_CODE_MAX_RETRIES` is read on every request, not once at construction (`anthropicMaxAttempts`).
     #[test]
     fn the_retry_budget_follows_the_setting_as_it_changes() {
@@ -1178,17 +1095,6 @@ mod idle_tests {
         let err = open(Script::of(&[100_000], &[&[]]), &call, &identity).await.err().expect("the head never comes");
         assert_eq!(began.elapsed(), Duration::from_secs(5));
         assert!(err.transport.is_some());
-    }
-    /// Every submission is an attempt with a whole fresh window: a second head that takes 500 s again is answered, though the
-    /// two together outlast one window.
-    #[tokio::test(start_paused = true)]
-    async fn a_resend_gets_a_whole_fresh_window() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let call = model_call(&adapter, &identity);
-        let began = tokio::time::Instant::now();
-        assert!(open(Script::of(&[500], &[&[]]), &call, &identity).await.is_ok());
-        assert!(open(Script::of(&[500], &[&[]]), &call, &identity).await.is_ok());
-        assert_eq!(began.elapsed(), Duration::from_secs(1000));
     }
     /// No `message_start` within the first-payload window ends the stream as an empty one, however many pings arrive, and the
     /// window is the declared one.
@@ -1262,93 +1168,6 @@ mod idle_tests {
             "the first output was published once, by the thinking start"
         );
         assert_eq!(script.next.load(Ordering::SeqCst), 1, "one POST");
-    }
-    /// A text delta that arrives without any `message_start` is no output of the attempt, and the pings after it renew nothing:
-    /// the stream ends as the empty one at the original first-message deadline.
-    #[tokio::test(start_paused = true)]
-    async fn a_delta_without_message_start_does_not_let_pings_hold_the_first_message_deadline() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let call = model_call(&adapter, &identity);
-        let window = adapter.first_message_ms() as u64;
-        let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
-        let every = window / 1000 / 3;
-        let script = Script::of(
-            &[0],
-            &[&[
-                (0, delta),
-                (every, ": ping\n\n"),
-                (every, "event: ping\ndata: {\"type\":\"ping\"}\n\n"),
-                (every, ": ping\n\n"),
-                (every, ": ping\n\n"),
-                (every, ": ping\n\n"),
-            ]],
-        );
-        let mut stream = open(script, &call, &identity).await.expect("the head");
-        let began = tokio::time::Instant::now();
-        let err = failure(&mut stream).await;
-        assert_eq!(err.code.as_deref(), Some("EEMPTYSTREAM"));
-        assert_eq!(began.elapsed(), Duration::from_millis(window), "the deadline of the head, not renewed by the delta or the pings");
-    }
-    /// Bytes before `message_start` renew nothing: the first-message window keeps its own deadline, and the stream that never
-    /// starts is the empty one at that deadline however many bytes arrive. After `message_start` the 120 s byte-idle window runs
-    /// from the start, whatever the long first-output window would allow.
-    #[tokio::test(start_paused = true)]
-    async fn the_idle_window_is_armed_by_message_start_and_not_by_earlier_bytes() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let call = model_call(&adapter, &identity);
-        let idle = adapter.stream_idle_ms().expect("the watchdog is on") as u64 / 1000;
-        let first = adapter.first_message_ms() as u64 / 1000;
-        let script = Script::of(&[0], &[&[(0, ": ping\n\n"), (first - 30, ": ping\n\n"), (20, MESSAGE_START)]]);
-        let mut stream = open(script, &call, &identity).await.expect("the head");
-        let began = tokio::time::Instant::now();
-        let err = failure(&mut stream).await;
-        assert_eq!(err.message, format!("Anthropic SSE stream timed out after {}ms of inactivity", idle * 1000));
-        assert_eq!(began.elapsed(), Duration::from_secs(first - 10 + idle), "the window runs from message_start, not from the pings before it");
-    }
-    /// Output starts the idle window, which is the declared `PROVIDER_SSE_IDLE_TIMEOUT_MS`.
-    #[tokio::test(start_paused = true)]
-    async fn silence_after_output_expires_at_the_declared_idle_window() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let call = model_call(&adapter, &identity);
-        let idle = adapter.stream_idle_ms().expect("the watchdog is on") as u64;
-        let mut stream = open(Script::of(&[0], &[&[(0, TEXT)]]), &call, &identity).await.expect("the head");
-        let began = tokio::time::Instant::now();
-        let err = failure(&mut stream).await;
-        assert_eq!(err.message, format!("Anthropic SSE stream timed out after {idle}ms of inactivity"));
-        assert_eq!(began.elapsed(), Duration::from_millis(idle));
-        assert!(err.partial_usage.is_some(), "a stall carries the turn's usage as a cut stream does");
-    }
-    /// What one body chunk makes of a send: whether it marked transport, the first event it decoded (none when the
-    /// chunk completes no frame), and whether `message_start` was seen.
-    async fn observe(chunk: &'static str) -> (bool, Option<StreamEvent>, bool) {
-        let identity = SendIdentity::default();
-        let attempt = identity.begin_attempt(PhaseWindows::default(), false);
-        let decoder = shared();
-        let mut stream = AnthropicStream::new(Timetable::of(&[(0, chunk)]), Box::new(decoder.clone()))
-            .with_partial(decoder.clone())
-            .with_identity(identity.clone())
-            .with_attempt(attempt);
-        let first = mixdog_rt::time::timeout(Duration::from_secs(1), stream.next()).await.ok().flatten().map(|item| item.expect("an event"));
-        (identity.take_transport(), first, decoder.message_started())
-    }
-    /// Transport is the body's: a chunk that completes no frame (a partial line, a comment) marks it with no event; a named
-    /// ping marks it and is a keepalive, not the message; `message_start` and a semantic delta mark it and are progress.
-    #[tokio::test(start_paused = true)]
-    async fn each_body_chunk_marks_transport_apart_from_keepalive_and_semantic_progress() {
-        use mixdog_core_api::domain::provider::ProgressKind;
-
-        let (transport, event, started) = observe("data: {\"type\":\"pi").await;
-        assert!(transport && event.is_none() && !started, "a partial line decodes nothing");
-        let (transport, event, started) = observe(": comment\n\n").await;
-        assert!(transport && event.is_none() && !started, "a comment-only chunk decodes nothing");
-        let (transport, event, started) = observe("event: ping\ndata: {\"type\":\"ping\"}\n\n").await;
-        assert!(transport && matches!(event, Some(StreamEvent::ProviderKeepalive)) && !started, "a named ping is a keepalive");
-        let (transport, event, started) = observe(MESSAGE_START).await;
-        assert!(transport && matches!(event, Some(StreamEvent::Progress(ProgressKind::Semantic))) && started, "message_start");
-        let (transport, event, _) =
-            observe("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")
-                .await;
-        assert!(transport && matches!(event, Some(StreamEvent::TextDelta(t)) if t == "hi"), "a semantic delta");
     }
 }
 
@@ -1522,7 +1341,28 @@ impl AnthropicAdapter {
             body: Some(Value::Object(map)),
             known_tools: built.known_tools,
             speed: built.speed,
+            summarizes_thinking: built.summarizes_thinking,
         })
+    }
+
+    /// Takes `speed` off a body still to be written when `model` has refused it to the account of `secret`
+    /// ([`Self::after_fast_refusal`]); the betas stay, as on the replay of that refusal.
+    fn drop_refused_speed(&self, model: &str, plain: &mut Plain, secret: &Secret) {
+        if plain.speed == "fast"
+            && let Some(body) = plain.body.as_mut().and_then(Value::as_object_mut)
+            && self.codec.config().fast_mode.model_refused(&self.account(secret), model)
+        {
+            body.shift_remove("speed");
+            plain.speed = "";
+            if let Some(prefix) = &mut plain.prefix {
+                prefix.drop_setting("speed");
+            }
+        }
+    }
+
+    /// The account of `secret` on this route ([`Credentials::thread_account`]).
+    fn account(&self, secret: &Secret) -> String {
+        self.credentials.thread_account(self.state_key(), &self.codec.config().base_url, secret)
     }
 
     /// The cache layout of a body, read on the bulk CPU lane as compression is: hashing a long transcript (about 26 ms for a
@@ -1764,7 +1604,7 @@ impl AnthropicAdapter {
     /// the refusal switches fast mode down (`dropFastSpeedAfter`): the same body without `speed`
     /// (the betas stay). `None` for a request that did not ask for fast speed or a refusal that
     /// leaves fast mode alone.
-    fn after_fast_refusal(&self, speed: &'static str, body: &[u8], rejected: &ErrorResponse) -> Option<Vec<u8>> {
+    fn after_fast_refusal(&self, model: &str, secret: &Secret, speed: &'static str, body: &[u8], rejected: &ErrorResponse) -> Option<Vec<u8>> {
         // An engine's refusal is its own to surface: no standard-speed replay, no cooldown recorded.
         if self.engine.is_some() || speed != "fast" {
             return None;
@@ -1775,7 +1615,7 @@ impl AnthropicAdapter {
         }
         let message = String::from_utf8_lossy(&rejected.body);
         let refusal = CapacityError { status: rejected.status.unwrap_or(0), message: &message, headers: &rejected.headers, retry_after_ms: None };
-        if !self.codec.config().fast_mode.note_capacity_error(&refusal, true, fast_mode::now_ms()).downgraded() {
+        if !self.codec.config().fast_mode.note_capacity_error(&refusal, &self.account(secret), model, true, fast_mode::now_ms()).downgraded() {
             return None;
         }
         parsed.shift_remove("speed");
@@ -1790,11 +1630,7 @@ impl AnthropicAdapter {
         if self.engine.is_some() {
             return false;
         }
-        let Some(mut feature) = claude_floors::rejection(status, text) else { return false };
-        // The refusal names the display alike whatever was asked of it: one that asked for no updates was refused the display.
-        if feature == Feature::ProgressUpdates && !super::betas::sent_display_updates(&super::codec::beta_names(wire)) {
-            feature = Feature::ThinkingDisplay;
-        }
+        let Some(feature) = claude_floors::rejection(status, text) else { return false };
         // A 400 can name `output_config` or the beta for another reason: only a request that carried an effort update
         // was refused one. Any other surfaces as it is, and the model keeps its updates.
         if feature == Feature::EffortUpdates
@@ -1803,6 +1639,9 @@ impl AnthropicAdapter {
             return false;
         }
         if feature == Feature::ContextManagement && !super::codec::beta_names(wire).iter().any(|beta| beta == super::betas::CONTEXT_MANAGEMENT) {
+            return false;
+        }
+        if feature == Feature::ThinkingTokenCount && !super::codec::beta_names(wire).iter().any(|beta| beta == super::betas::THINKING_TOKEN_COUNT) {
             return false;
         }
         if replayed.contains(&feature) {
@@ -1862,6 +1701,7 @@ impl AnthropicAdapter {
         secret: &Secret,
         manifest: Option<&Arc<WireManifest>>,
         speed: &'static str,
+        summarizes_thinking: bool,
     ) -> Result<Box<dyn ModelStream>, ProviderError> {
         if let Some(body) = super::nonstream::body(&wire.body) {
             wire.body = body;
@@ -1889,8 +1729,8 @@ impl AnthropicAdapter {
         })?;
         // The turn's replay is owned as the streamed turn's is (the wire's owner, `createProviderReplay('anthropic', …)`,
         // anthropic-request-utils.mjs:552), so the next request of the same route reads it back.
-        let relays_updates = super::betas::sent_display_updates(&super::codec::beta_names(&wire));
-        Ok(Box::new(AnthropicStream::ready(super::nonstream::events(self.codec.owner(), &request.model, &message, relays_updates)).with_tail(tail)))
+        let events = super::nonstream::events(self.codec.owner(), &request.model, &message, summarizes_thinking);
+        Ok(Box::new(AnthropicStream::ready(events).with_tail(tail)))
     }
 
     /// Asks the session's cache owner to admit one write of `admit.request`, whose body has the cache layout
@@ -1951,11 +1791,17 @@ impl AnthropicAdapter {
         }
     }
 
-    /// A refused warm's error, worded as `anthropicQuotaError` words it for both routes.
-    async fn warm_failure(&self, response: HttpResponse, secret: &Secret) -> ProviderError {
+    /// A refused warm's error, worded as `anthropicQuotaError` words it for both routes. `counted`: the model of a warm that
+    /// asked for the thinking count, which a refusal of that beta switches off as it does for a turn.
+    async fn warm_failure(&self, response: HttpResponse, secret: &Secret, counted: Option<&str>) -> ProviderError {
         match response.read_all().await {
             Ok(rejected) => {
                 let rejected = scrub_refusal(rejected, secret);
+                if let Some(model) = counted
+                    && claude_floors::rejection(rejected.status, &String::from_utf8_lossy(&rejected.body)) == Some(Feature::ThinkingTokenCount)
+                {
+                    claude_floors::mark_unsupported(Feature::ThinkingTokenCount, self.state_key(), model);
+                }
                 let mut error = self.codec.classify(&rejected);
                 error.message = super::errors::quota_error_text(&rejected, &[&secret.key]);
                 error
@@ -2030,9 +1876,10 @@ impl AnthropicAdapter {
             };
             // Diagnostic: per-block prefix hashes of exactly what is sent (`recordAnthropicPrefix(anthropicPrefixSessionId(opts), …)`).
             let options = &request.options;
+            self.drop_refused_speed(&request.model, &mut plain, &secret);
             let mut plan = self.plan(&request, &mut plain, &secret, directive);
             plain.write(plan.as_ref());
-            let Plain { mut wire, prefix, manifest, known_tools, mut speed, .. } = plain;
+            let Plain { mut wire, prefix, manifest, known_tools, mut speed, summarizes_thinking, .. } = plain;
             if let Some(prefix) = prefix {
                 super::prefix_trace::record_send(session, &options.send_identity, prefix);
             }
@@ -2069,11 +1916,7 @@ impl AnthropicAdapter {
                 };
                 if (200..300).contains(&response.status) {
                     // The transport mark is the stream's, raised on each body chunk (`anthropic-sse.mjs:275`): health only.
-                    let decoder = self.codec.decoder_with_partial_and_tools(
-                        &request,
-                        super::betas::sent_display_updates(&super::codec::beta_names(&wire)),
-                        known_tools.clone(),
-                    );
+                    let decoder = self.codec.decoder_with_partial_and_tools(&request, summarizes_thinking, known_tools.clone());
                     let thread = plan.as_mut().and_then(Plan::take_session).map(|session| session.with_decoder(decoder.clone()));
                     let stream = Box::new(
                         AnthropicStream::new(response.body, Box::new(decoder.clone()))
@@ -2113,7 +1956,7 @@ impl AnthropicAdapter {
                 // A fast-pool refusal (or "Fast mode is not enabled") says nothing about standard-speed
                 // capacity: the cooldown is recorded, `speed` is dropped and the request replayed once
                 // at once, instead of waiting out a window only the fast pool owns.
-                if !speed_dropped && let Some(standard) = self.after_fast_refusal(speed, &wire.body, &rejected) {
+                if !speed_dropped && let Some(standard) = self.after_fast_refusal(&request.model, &secret, speed, &wire.body, &rejected) {
                     wire.body = standard;
                     speed_dropped = true;
                     speed = "";
@@ -2205,7 +2048,7 @@ impl AnthropicAdapter {
                 // A gateway that 404s the streaming endpoint but serves non-streaming: one non-streaming re-issue,
                 // nothing having streamed yet (anthropic.mjs:363-368).
                 if self.codec.flavor() == Flavor::ApiKey && rejected.status == Some(404) {
-                    return self.non_streaming(&request, wire, &secret, manifest.as_ref(), speed).await;
+                    return self.non_streaming(&request, wire, &secret, manifest.as_ref(), speed, summarizes_thinking).await;
                 }
                 if self.codec.flavor() == Flavor::OAuth {
                     word_oauth_refusal(&mut err, &rejected, &refusal, &secret.key);

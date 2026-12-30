@@ -80,9 +80,8 @@ pub(super) async fn build_channels(b: &Built, inputs: ChannelInputs<'_>) -> Resu
         Arc::new(crate::domain_seams::channel_stack::HookIdentityBase::new(b.tokens.durability_io, b.data_dir.clone(), relay_url_env.clone()));
     let channel_agent_runtime: Arc<dyn mixdog_services::channels::AgentRuntime> =
         Arc::new(crate::domain_seams::channel_stack::RegistryAgentRuntime::new(readiness.clone()));
-    // The webhook event rules (`channels.events`): the queue under `<data>/events`, the pipeline, and the sink that hands a fired event to the Lead as a `webhook` channel notification.
-    // The Lead `webhook` channel injection (flip-channel-router-1): `injectAndRecord` + the daemon's channel router over the late directory. A webhook has no target session, as in Node's
-    // daemon (`getSessionId: () => null`), so the sink is not pinned.
+    // The webhook event rules (`channels.events`): the queue under `<data>/events`, the pipeline, and the sink (`injectAndRecord` + the channel router over the late directory).
+    // No conversation is set for a rule's event, as in Node's daemon (`getSessionId: () => null`): it starts no turn and is filed as failed with that reason.
     let event_sink: Arc<dyn crate::event_pipeline::EventSink> = crate::channel_router::ChannelEventSink::over_directory(late.clone());
     let event_pipeline = channel_config.event_pipeline(
         crate::event_pipeline::QueueFiles {
@@ -132,9 +131,14 @@ pub(super) async fn build_channels(b: &Built, inputs: ChannelInputs<'_>) -> Resu
         base: public_base,
         probe: Arc::new(mixdog_services::channels::ports::ReqwestProbe::new(reqwest::Client::new())),
         clock: channel_clock.clone(),
+        interactive: b.tokens.interactive_io,
         local_tz,
         channel_start_disabled: mixdog_services::memory::cycles::config::env_flag((b.env)("MIXDOG_DISABLE_CHANNEL_START").as_deref(), false),
         close_requested: close_requested.clone(),
+        routines_changed: Arc::new({
+            let config = config.clone();
+            move || config.announce_kept_elsewhere()
+        }),
     });
     // The effects' channel cell: the stack exists now (it was the cycle with `definitions`).
     agent_channels

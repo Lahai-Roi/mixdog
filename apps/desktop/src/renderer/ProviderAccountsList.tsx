@@ -1,5 +1,5 @@
 import { Check, Pencil, RefreshCw } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useState, type HTMLAttributes, type ReactNode } from 'react';
 import { ErrorNotice, screenNoticeProps } from './ErrorNotice';
 import { t } from './i18n';
 import type { UsageApi } from './usage-dashboard-store';
@@ -15,6 +15,9 @@ import {
 import { AccountUsage } from './provider-account-usage';
 import { AccountPolicyMenu } from './provider-account-policy-menu';
 import { usePointerReorder } from './pointer-reorder';
+import { Chip } from './ui/chip';
+import { TextField } from './ui/fields';
+import { Button, IconButton } from './ui/primitives';
 import './provider-accounts.css';
 
 export { PROVIDER_ACCOUNTS_CHANGED } from './usage-account-pools';
@@ -30,6 +33,7 @@ export function ProviderAccountsList({
   provider,
   title,
   listOnly = false,
+  headingProps,
   renderActions,
   headerAction,
   onChange,
@@ -41,6 +45,8 @@ export function ProviderAccountsList({
   provider: string;
   title?: string;
   listOnly?: boolean;
+  /** Added to the heading line (the provider's own drag, provider-reorder.ts). */
+  headingProps?: HTMLAttributes<HTMLElement>;
   renderActions?(account: ProviderAccount): ReactNode;
   headerAction?: ReactNode;
   onChange?(): void;
@@ -54,7 +60,7 @@ export function ProviderAccountsList({
   const [editing, setEditing] = useState<string | null>(null);
   const [name, setName] = useState('');
   const reorder = (from: number, to: number) => {
-    if (!pool || from === to) return;
+    if (!pool) return;
     const order = pool.accounts.map((row) => row.id);
     const [moved] = order.splice(from, 1);
     order.splice(to, 0, moved);
@@ -66,21 +72,19 @@ export function ProviderAccountsList({
     setEditing(null);
   };
 
-  const { drag, listRef, beginDrag, moveDrag, endDrag, clearGesture, keyDown, rowStyle } =
+  const { listRef, beginDrag, holdDrag, clickCapture, keyDown, rowMarks, refusedId } =
     usePointerReorder<HTMLOListElement>({
       ids: pool ? pool.accounts.map((account) => account.id) : null,
       disabled: pending,
       onReorder: reorder,
       ignore: '.settings-resource-actions, input',
+      touch: 'hold',
     });
 
   return (
-    <section
-      className={`provider-accounts ${listOnly ? 'is-list-only' : ''} ${drag?.moved ? 'is-dragging' : ''}`.trim()}
-      data-account-provider={provider}
-    >
+    <section className={`provider-accounts ${listOnly ? 'is-list-only' : ''}`.trim()} data-account-provider={provider}>
       {title && (
-        <header className="provider-accounts-heading">
+        <header className="provider-accounts-heading" {...headingProps}>
           <span className="provider-accounts-icon">
             <ProviderIcon provider={provider} />
           </span>
@@ -97,16 +101,13 @@ export function ProviderAccountsList({
               />
             )}
             {!listOnly && pool && pool.accounts.length > 0 && (
-              <button
-                type="button"
-                className="provider-account-add-button provider-accounts-refresh"
+              <IconButton
+                icon={<RefreshCw size={16} aria-hidden="true" />}
+                label={t('Refresh usage')}
                 disabled={refreshing}
-                aria-label={t('Refresh usage')}
-                title={t('Refresh usage')}
+                aria-busy={refreshing || undefined}
                 onClick={() => void refreshUsage()}
-              >
-                <RefreshCw size={16} aria-hidden="true" />
-              </button>
+              />
             )}
             {headerAction}
           </span>
@@ -122,11 +123,10 @@ export function ProviderAccountsList({
           {t('No connected accounts.')}
         </div>
       )}
-      <ol className={`provider-accounts-list${drag?.moved ? ' mx-drop-zone' : ''}`} ref={listRef}>
+      <ol className="provider-accounts-list" ref={listRef}>
         {pool?.accounts.map((account, index) => {
           const selected = pool.selectedId === account.id;
           const selectable = !selected && account.authenticated && !account.reauthRequired;
-          const lifted = drag?.moved && drag.from === index;
           const usage = listOnly ? null : resolveAccountUsage(provider, account);
           const identity = account.email || account.identity;
           const meta = [identity !== account.label && identity, account.plan].filter(Boolean).join(' · ');
@@ -137,24 +137,19 @@ export function ProviderAccountsList({
             <li
               key={account.id}
               data-account-id={account.id}
-              className={[
-                selected && 'is-selected',
-                lifted && 'is-lifted',
-                !listOnly && account.reauthRequired && 'is-dim',
-              ]
+              className={[selected && 'is-selected', !listOnly && account.reauthRequired && 'is-dim']
                 .filter(Boolean)
                 .join(' ')}
-              style={rowStyle(index)}
+              {...rowMarks(index)}
             >
               {/* biome-ignore lint/a11y/noStaticElementInteractions: the row's own controls stay the interactive elements; the row adds only the mouse drag and Alt+arrow from whichever of them has focus. */}
               <div
                 className="provider-account-row"
-                data-drag-handle={pool.accounts.length > 1 && !pending ? '' : undefined}
-                data-drag-invalid={pool.accounts.length > 1 && pending ? '' : undefined}
+                data-drag-handle={pool.accounts.length > 1 && !pending ? 'hold' : undefined}
+                data-drag-invalid={(pool.accounts.length > 1 && pending) || refusedId === account.id ? '' : undefined}
                 onPointerDown={(event) => beginDrag(event, account.id)}
-                onPointerMove={moveDrag}
-                onPointerUp={endDrag}
-                onPointerCancel={clearGesture}
+                onContextMenu={holdDrag}
+                onClickCapture={clickCapture}
                 onKeyDown={(event) => keyDown(event, account.id)}
               >
                 {listOnly && (
@@ -191,14 +186,13 @@ export function ProviderAccountsList({
                                 commitName(account);
                               }}
                             >
-                              <input
-                                // biome-ignore lint/a11y/noAutofocus: inline rename opens from an explicit action and should take typing at once.
+                              <TextField
                                 autoFocus
+                                size="sm"
                                 value={name}
                                 maxLength={80}
-                                aria-label={t('Account name')}
-                                onChange={(event) => setName(event.target.value)}
-                                onInput={(event) => setName(event.currentTarget.value)}
+                                label={t('Account name')}
+                                onChange={setName}
                                 onKeyDown={(event) => {
                                   if (event.key === 'Escape') {
                                     event.stopPropagation();
@@ -230,30 +224,26 @@ export function ProviderAccountsList({
                             </button>
                           )}
                           {selected && (
-                            <span className="settings-status settings-status--positive">
-                              <i aria-hidden="true" />
+                            <Chip tone="ok" dot>
                               {t('In use')}
-                            </span>
+                            </Chip>
                           )}
                           {!account.reauthRequired && account.capReached && (
-                            <span className="settings-status settings-status--warning">
-                              <i aria-hidden="true" />
+                            <Chip tone="warn" dot>
                               {t('Usage cap reached')}
-                            </span>
+                            </Chip>
                           )}
                           {!account.reauthRequired && !account.capReached && account.limit && (
-                            <span className="settings-status settings-status--danger">
-                              <i aria-hidden="true" />
+                            <Chip tone="bad" dot>
                               {account.limit.scope === 'model'
                                 ? t('{{name}} limit', { name: account.limit.families.join(', ') })
                                 : t('Limit reached')}
-                            </span>
+                            </Chip>
                           )}
                           {account.reauthRequired && (
-                            <span className="settings-status settings-status--danger">
-                              <i aria-hidden="true" />
+                            <Chip tone="bad" dot>
                               {t('Reauth required')}
-                            </span>
+                            </Chip>
                           )}
                         </div>
                         {meta && (
@@ -275,14 +265,13 @@ export function ProviderAccountsList({
                     )}
                     <div className="settings-resource-actions">
                       {selectable && (
-                        <button
-                          type="button"
-                          className="settings-action provider-account-use"
+                        <Button
+                          data-account-use=""
                           disabled={pending}
                           onClick={() => void change({ selectedId: account.id })}
                         >
                           {t('Use')}
-                        </button>
+                        </Button>
                       )}
                       {renderActions?.(account)}
                     </div>

@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 /// The longest session title a notification carries (UTF-16 units, the last of them an ellipsis when cut).
 const TITLE_UNITS: usize = 80;
 const SHOW: Method = Method("host/notification/show");
+const CLOSE: Method = Method("host/notification/close");
 /// The body of an error notification the phones read: this process has no UI language, so it is English.
 const TURN_FAILED_PUSH_TEXT: &str = "The turn stopped with an error.";
 /// The body of a question's push.
@@ -96,6 +97,14 @@ pub struct SessionWait {
     pub replay: bool,
 }
 
+/// A question a running command asks the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandPrompt {
+    pub id: String,
+    /// The conversation that shows it.
+    pub thread: String,
+}
+
 enum Msg {
     Row(Box<ThreadSummary>),
     SeedRow(Box<ThreadSummary>),
@@ -111,6 +120,8 @@ enum Msg {
         session_id: String,
         key: Option<String>,
     },
+    /// The questions running commands ask now.
+    Prompts(Vec<CommandPrompt>),
     HostAttached,
     /// The final-answer watcher's own timers and reads.
     Watch(WatchWake),
@@ -330,6 +341,11 @@ impl NotifierInput {
         let _ = self.0.send(Msg::Goal { session_id: session_id.to_owned(), key });
     }
 
+    /// The questions running commands ask now, all of them: a new one is told as an agent's question is, one that is gone no more.
+    pub fn command_prompts(&self, prompts: Vec<CommandPrompt>) {
+        let _ = self.0.send(Msg::Prompts(prompts));
+    }
+
     /// A desktop host attached: the toasts that waited for one are shown.
     pub fn host_attached(&self) {
         let _ = self.0.send(Msg::HostAttached);
@@ -484,13 +500,15 @@ impl Completion {
 #[derive(Clone)]
 struct Delivery {
     target: String,
+    /// The approval or question told, which its toast is closed by ([`Ctx::close_toast`]).
+    wait: Option<String>,
     live: Arc<Mutex<bool>>,
     cancel: CancellationToken,
 }
 
 impl Delivery {
     fn new(target: String) -> Self {
-        Self { target, live: Arc::new(Mutex::new(true)), cancel: CancellationToken::new() }
+        Self { target, wait: None, live: Arc::new(Mutex::new(true)), cancel: CancellationToken::new() }
     }
     fn invalidate(&self) {
         *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
@@ -615,13 +633,22 @@ impl Ctx {
         Conversation::of(session_id, &SessionFields { run_owner, ..fields.clone() })
     }
 
-    fn show(&self, toast: &HostToast) {
-        let sent = serde_json::to_value(toast)
-            .map_err(|error| error.to_string())
-            .and_then(|params| self.env.host.notify(HostCapability::Notifications, SHOW, params).map_err(|error| format!("{error:?}")));
+    fn show(&self, toast: &HostToast, delivery: &Delivery) {
+        let sent = serde_json::to_value(toast).map_err(|error| error.to_string()).and_then(|mut params| {
+            if let Some(wait) = &delivery.wait {
+                params["waitId"] = json!(wait);
+            }
+            self.env.host.notify(HostCapability::Notifications, SHOW, params).map_err(|error| format!("{error:?}"))
+        });
         if let Err(error) = sent {
             self.log(&format!("failed {error}"));
         }
+    }
+
+    /// Nothing waits for `wait` any more: the toast this PC's host shows of it goes. Its delivery is no longer current, so none
+    /// follows. With no host there is no toast.
+    fn close_toast(&self, wait: &str) {
+        let _ = self.env.host.notify(HostCapability::Notifications, CLOSE, json!({ "waitId": wait }));
     }
 
     fn clear_pending_toast(&self, thread_id: &str) {
@@ -699,7 +726,7 @@ impl Ctx {
                 }
                 drop(pending);
                 for (_, shown) in shown {
-                    self.show(&shown);
+                    self.show(&shown, &due);
                 }
             });
         }
@@ -817,6 +844,8 @@ struct Notifier {
     waits: HashMap<String, String>,
     /// The approvals already told (or refused), for as long as some session shows them.
     told: HashSet<String>,
+    /// The questions running commands ask now, by id, with what tells each.
+    prompts: HashMap<String, Delivery>,
     /// The blocked goal each session's state shows now.
     goals: HashMap<String, String>,
     results_live: HashMap<String, Delivery>,
@@ -829,7 +858,14 @@ struct Notifier {
 
 impl Drop for Notifier {
     fn drop(&mut self) {
-        for delivery in self.results_live.values().chain(self.waits_live.values()).chain(self.goals_live.values()).chain(self.pool_ends_live.values()) {
+        for delivery in self
+            .results_live
+            .values()
+            .chain(self.waits_live.values())
+            .chain(self.prompts.values())
+            .chain(self.goals_live.values())
+            .chain(self.pool_ends_live.values())
+        {
             delivery.invalidate();
         }
     }
@@ -856,6 +892,7 @@ impl Notifier {
             pending_work: HashSet::new(),
             waits: HashMap::new(),
             told: HashSet::new(),
+            prompts: HashMap::new(),
             goals: HashMap::new(),
             results_live: HashMap::new(),
             waits_live: HashMap::new(),
@@ -888,6 +925,7 @@ impl Notifier {
                     self.on_goal(&session_id, key.as_deref());
                 }
             }
+            Msg::Prompts(prompts) => self.on_prompts(&prompts),
             Msg::HostAttached => self.on_host_attached(),
             Msg::Watch(wake) => {
                 if let Some(settled) = self.watch.on_wake(wake) {
@@ -896,7 +934,7 @@ impl Notifier {
             }
             Msg::WaitNamed { tell, name } => {
                 // Answered while the bot's name was read: nothing to tell.
-                if self.ctx.enabled() && tell.delivery.current() && self.waits.get(&tell.origin) == Some(&tell.key) {
+                if self.ctx.enabled() && tell.delivery.current() && (self.waits.get(&tell.origin) == Some(&tell.key) || self.prompts.contains_key(&tell.key)) {
                     let ctx = self.ctx.clone();
                     drop(tokio::spawn(async move {
                         let delivery = tell.delivery.clone();
@@ -928,7 +966,7 @@ impl Notifier {
         };
         // Do not hold the queue lock while taking a delivery lock: tell takes them in the reverse order.
         for (toast, delivery) in ready {
-            delivery.while_current(|| self.ctx.show(&toast));
+            delivery.while_current(|| self.ctx.show(&toast, &delivery));
         }
     }
 
@@ -1141,8 +1179,8 @@ impl Notifier {
             self.ctx.clear_pending_toast_if(&delivery);
         }
         // An approval no session shows any more is done with; its id is forgotten.
-        if !previous.is_empty() && previous != key && !self.waits.values().any(|shown| *shown == previous) {
-            self.told.remove(&previous);
+        if !previous.is_empty() && previous != key && !self.waits.values().any(|shown| *shown == previous) && self.told.remove(&previous) {
+            self.ctx.close_toast(&previous);
         }
         if update.replay {
             return;
@@ -1156,21 +1194,42 @@ impl Notifier {
         if approval.get("takeover").and_then(|takeover| takeover.get("suppressNotify")) == Some(&Value::Bool(true)) {
             return;
         }
-        self.tell_wait(session_id, approval, key);
+        let delivery = self.tell_wait(session_id, approval, key);
+        self.waits_live.insert(session_id.to_owned(), delivery);
     }
 
-    fn tell_wait(&mut self, session_id: &str, approval: &Value, key: String) {
+    fn on_prompts(&mut self, prompts: &[CommandPrompt]) {
+        let ctx = self.ctx.clone();
+        let told = &mut self.told;
+        self.prompts.retain(|id, delivery| {
+            let open = prompts.iter().any(|prompt| prompt.id == *id);
+            if !open {
+                delivery.invalidate();
+                ctx.clear_pending_toast_if(delivery);
+                told.remove(id);
+                ctx.close_toast(id);
+            }
+            open
+        });
+        for prompt in prompts {
+            if !self.prompts.contains_key(&prompt.id) {
+                let delivery = self.tell_wait(&prompt.thread, &json!({ "id": prompt.id, "kind": "question" }), prompt.id.clone());
+                self.prompts.insert(prompt.id.clone(), delivery);
+            }
+        }
+    }
+
+    fn tell_wait(&mut self, session_id: &str, approval: &Value, key: String) -> Delivery {
         let announce = self.told.insert(key.clone());
         let wait = if approval.get("kind").and_then(Value::as_str) == Some("question") { Wait::Question } else { Wait::Approval };
         // A sub-agent's request is answered in the top-level chat it shows in.
         let target = approval.get("surfaceSessionId").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(session_id).to_owned();
         let row = self.rows.get(&target).cloned();
         let origin_row = self.rows.get(session_id).cloned();
-        let delivery = Delivery::new(target.clone());
-        self.waits_live.insert(session_id.to_owned(), delivery.clone());
+        let delivery = Delivery { wait: Some(key.clone()), ..Delivery::new(target.clone()) };
         let mut tell = WaitTell {
             origin: session_id.to_owned(),
-            delivery,
+            delivery: delivery.clone(),
             target: target.clone(),
             key,
             wait,
@@ -1211,6 +1270,7 @@ impl Notifier {
                 })
                 .await;
         }));
+        delivery
     }
 
     /// One push per distinct blocked goal: the key is remembered until the goal clears.

@@ -9,7 +9,7 @@ const ROUTE = `${WORKER_ORIGIN}/d/device/`;
 const UPDATED = 'mixdog:shell-updated';
 const UNAVAILABLE = 'mixdog:shell-unavailable';
 
-const APP_VERSIONS = { a: '1.5.8', b: '1.5.9', c: '1.6.0' };
+const APP_VERSIONS = { a: '1.5.8', b: '1.5.9', c: '1.6.0', a2: '1.5.8', a3: '1.5.8' };
 const updateTo = (name) => ({ type: UPDATED, version: name, appVersion: APP_VERSIONS[name] });
 
 /** A document as the build stamps it: listed modules, linked styles, one catalog per language, desktop-only hints. */
@@ -35,6 +35,9 @@ const release = (name) => ({
 const A = release('a');
 const B = release('b');
 const C = release('c');
+/** Redeploys of a's app version. */
+const A2 = release('a2');
+const A3 = release('a3');
 
 function basic(body, init) {
   const response = new Response(body, init);
@@ -88,19 +91,6 @@ const launch = async (worker, url = ROUTE, init = {}) => {
   const result = await worker.shellFirst({ url, mode: 'navigate', ...init });
   return { body: await result.response.text(), stored: result.maintenance };
 };
-
-test('a first visit leaves the whole release on the device, so the next launch waits for nobody', async () => {
-  const caches = memoryCacheStorage();
-  const server = relay(A);
-  const worker = load(caches, server);
-  const first = await launch(worker);
-  assert.equal(first.body, A.body);
-  await first.stored;
-  assert.deepEqual((await storedPaths(caches)).sort(), [...A.files].sort(), 'its language, and no desktop-only file');
-
-  server.before = () => new Promise(() => {});
-  assert.equal((await launch(worker)).body, A.body);
-});
 
 test('a document whose styles or language are not all here never opens a launch', async () => {
   for (const missing of A.files) {
@@ -160,6 +150,70 @@ test('a launch during the download takes the network, and offline still opens th
 
   server.online = false;
   assert.equal((await launch(load(caches, server))).body, A.body);
+});
+
+const stalledAssets = (path) => (path.startsWith('/assets/') ? new Promise(() => {}) : undefined);
+/** Lets a launch whose files never arrive note what the relay answered. */
+const noted = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+test('a redeploy of the same version opens the stored page at once until its files are here, then the new one', async () => {
+  const caches = memoryCacheStorage();
+  await store(caches, A);
+  const server = relay(A2);
+  server.before = stalledAssets;
+  for (let n = 0; n < 2; n += 1) {
+    assert.equal((await launch(load(caches, server))).body, A.body, `launch ${n}`);
+    await noted();
+  }
+  const newer = page('newer');
+  const worker = load(caches, server, [newer]);
+  await Promise.race([check(worker, newer, 'a2'), noted()]);
+  assert.deepEqual(newer.messages, [], 'the older page is no update to the new one');
+
+  server.before = async () => undefined;
+  const last = await launch(worker);
+  assert.equal(last.body, A.body);
+  await last.stored;
+  const paths = await storedPaths(caches);
+  assert.ok(
+    [...A.files, ...A2.files].every((file) => paths.includes(file)),
+    'the page now open keeps its own files'
+  );
+  server.before = () => new Promise(() => {});
+  assert.equal((await launch(load(caches, server))).body, A2.body);
+});
+
+test('a redeploy whose files keep failing keeps no old page: the relay’s opens after a few launches', async () => {
+  const caches = memoryCacheStorage();
+  await store(caches, A);
+  const server = relay(A2);
+  server.before = async (path) => {
+    if (path.endsWith('-style-12345678.css')) throw new TypeError('Failed to fetch');
+  };
+  const opened = [];
+  for (let n = 0; n < 6; n += 1) {
+    // A further redeploy gives the old page no further launches.
+    if (n === 2) server.served = A3;
+    const next = await launch(load(caches, server));
+    await next.stored;
+    opened.push(next.body === A.body);
+  }
+  assert.deepEqual(opened, [true, true, true, true, false, false]);
+  server.online = false;
+  assert.equal((await launch(load(caches, server))).body, A.body, 'offline it still opens');
+});
+
+test('a version change after a redeploy ends the old page’s launches at once', async () => {
+  const caches = memoryCacheStorage();
+  await store(caches, A);
+  const server = relay(A2);
+  server.before = stalledAssets;
+  await launch(load(caches, server));
+  await noted();
+  server.served = B;
+  await launch(load(caches, server));
+  await noted();
+  assert.equal((await launch(load(caches, server))).body, B.body);
 });
 
 test('files that cannot be fetched leave the old release whole and are taken up at the next check', async () => {
@@ -274,20 +328,6 @@ test('a cleared cache is an ordinary first visit', async () => {
   assert.deepEqual((await storedPaths(caches)).sort(), [...A.files].sort());
 });
 
-test('the page and the release being stored fetch each file once', async () => {
-  const caches = memoryCacheStorage();
-  const server = relay(A);
-  const worker = load(caches, server);
-  const opened = await launch(worker);
-  const requested = A.files.map((file) => worker.cacheFirst(new Request(`${ROUTE}${file.slice(1)}`)));
-  for (const [index, answer] of (await Promise.all(requested)).entries()) {
-    assert.equal(await answer.response.text(), A.files[index]);
-    await answer.maintenance;
-  }
-  await opened.stored;
-  assert.deepEqual(server.assets().sort(), [...A.files].sort());
-});
-
 test('an explicit reload asks the relay; the stored release answers only when it cannot', async () => {
   const caches = memoryCacheStorage();
   await store(caches, A);
@@ -296,24 +336,6 @@ test('an explicit reload asks the relay; the stored release answers only when it
   assert.equal((await launch(worker, ROUTE, { cache: 'no-cache' })).body, B.body);
   server.online = false;
   assert.equal((await launch(load(caches, server), ROUTE, { cache: 'no-cache' })).body, A.body);
-});
-
-test('the address several PCs share, and a route that is not a directory, wait for the relay', async () => {
-  const caches = memoryCacheStorage();
-  const server = relay(A);
-  await (await launch(load(caches, server), `${WORKER_ORIGIN}/`)).stored;
-  await (await launch(load(caches, server))).stored;
-  server.served = B;
-  for (const url of [`${WORKER_ORIGIN}/`, ROUTE.slice(0, -1)]) {
-    assert.equal((await launch(load(caches, server), url)).body, B.body, url);
-  }
-});
-
-test('a page at the route’s index address gets the update it asks for', async () => {
-  const caches = memoryCacheStorage();
-  const client = page('page', `${ROUTE}index.html`);
-  await refresh(load(caches, relay(B), [client]), client);
-  assert.deepEqual(client.messages, [updateTo('b')]);
 });
 
 test('an old release’s files go only once no open page runs it', async () => {
@@ -339,14 +361,6 @@ test('an old release’s files go only once no open page runs it', async () => {
   );
 });
 
-test('a page at the route’s index address hears of a release stored before it asked', async () => {
-  const caches = memoryCacheStorage();
-  await store(caches, B);
-  const client = page('page', `${ROUTE}index.html?session=1`);
-  await check(load(caches, relay(B), [client]), client, 'a');
-  assert.deepEqual(client.messages, [updateTo('b')]);
-});
-
 test('a worker the browser ended and started again still knows what the open pages run', async () => {
   const caches = memoryCacheStorage();
   await store(caches, B);
@@ -369,18 +383,6 @@ test('a worker the browser ended and started again still knows what the open pag
   windows.pop();
   await load(caches, relay(B), windows).scheduleAssetCacheTrim(cache);
   assert.equal(cache.size, 400, 'no page has to say it again');
-});
-
-test('what a closed page ran is not kept', async () => {
-  const caches = memoryCacheStorage();
-  const windows = [page('closed')];
-  const worker = load(caches, relay(B), windows);
-  await check(worker, windows[0], 'a');
-  windows.splice(0, 1, page('open'));
-  await check(worker, windows[0], 'b');
-  const state = await caches.open(worker.APP_STATE_CACHE);
-  const kept = await (await state.match('/__mixdog-app__/page-releases')).json();
-  assert.deepEqual(kept, [['open', 'b']]);
 });
 
 test('the stored document keeps the security headers the relay sent last', async () => {

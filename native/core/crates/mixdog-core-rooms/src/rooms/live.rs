@@ -27,7 +27,7 @@ use super::config::{AskError, MemberName, parse_room_ask};
 use super::exchange::Decision;
 use super::exchange_run::{RoomExchangeHost, RoomHosts, SupervisorStep};
 use super::maintainer::Maintainer;
-use super::member_turn::{MemberHost, PersistFuture, SubmitOptions};
+use super::member_turn::{MemberHost, PersistFuture, SubmitOptions, SubmitRefusal};
 use super::records::{RoomDoc, RoomRecord as Stored, RoomStore, Rooms, Running, TurnFields};
 use super::row_message::{normalize_room_row, room_row_message};
 use super::runner::RoomRowsSource;
@@ -54,7 +54,7 @@ pub trait RoomDaemon: Send + Sync {
     /// The room rows of a log session in log order (`roomRowsOfItems` of `readItems`).
     async fn room_rows(&self, session_id: &str) -> Result<Vec<Value>, String>;
     /// A member's turn; false when the daemon did not accept it.
-    async fn submit(&self, session_id: &str, prompt: &RoomPrompt, options: &SubmitOptions) -> Result<bool, String>;
+    async fn submit(&self, session_id: &str, prompt: &RoomPrompt, options: &SubmitOptions) -> Result<bool, SubmitRefusal>;
     /// The member's session as the turn wait reads it, with the `toolApproval` it shows
     /// (`agent-room-turn.ts:270`, `:278`).
     async fn read_snapshot(&self, session_id: &str) -> Result<Value, String>;
@@ -133,7 +133,7 @@ pub trait RoomLabels: Send + Sync {
 /// take in comes back as it is.
 #[async_trait]
 pub trait RoomFiles: Send + Sync {
-    async fn take_in(&self, room_id: &str, row: Value) -> Result<Value, String>;
+    async fn take_in(&self, room_id: &str, row: Value) -> Result<Value, SubmitRefusal>;
 }
 
 /// `plainPreviewText(text).slice(0, 200)`.
@@ -212,6 +212,7 @@ impl Live {
                 members: stored.config.members.clone(),
                 cursors: stored.cursors.clone(),
                 seen,
+                refused: HashMap::new(),
                 share_tools: stored.config.share_tools,
                 last_speaker: stored.last_speaker.clone(),
                 last_at: stored.last_at,
@@ -246,6 +247,7 @@ impl Live {
         if let Some(seen) = record.seen.as_mut() {
             seen.retain(|id, _| members.contains(id));
         }
+        record.refused.retain(|id, _| members.contains(id));
         let mut extra = lock(&self.extra);
         extra.max_rounds = stored.config.max_rounds;
         extra.max_messages = stored.config.max_messages;
@@ -266,6 +268,7 @@ impl Live {
         let mut record = lock(&self.record);
         record.cursors.clear();
         record.seen = None;
+        record.refused.clear();
         record.last_speaker = None;
         record.last_at = stored.last_at;
         let mut extra = lock(&self.extra);
@@ -359,11 +362,6 @@ impl LiveRooms {
         } else {
             live.release_on_idle.store(true, Ordering::SeqCst);
         }
-    }
-
-    #[cfg(test)]
-    fn recent_held(&self, room_id: &str) -> usize {
-        lock(&self.shared.live).get(room_id).map_or(0, |live| lock(&live.recent).len())
     }
 
     /// `rooms.approve(sessionId, approvalId, decision)` (`agent-rooms.ts:439-451`): a request the
@@ -495,7 +493,10 @@ impl LiveRooms {
             wait.await;
         }
         live.release_on_idle.store(false, Ordering::SeqCst);
-        view.post(vec![Value::Object(row)]).await.map_err(RoomError::Refused)?;
+        view.post_with(vec![Value::Object(row)], None).await.map_err(|refusal| match refusal.code.is_empty() {
+            true => RoomError::Refused(refusal.reason),
+            false => RoomError::FileRefused(refusal),
+        })?;
         {
             let mut record = lock(&live.record);
             record.last_speaker = Some("user".into());
@@ -777,11 +778,11 @@ impl RoomTurnHost for View {
     /// `roomLog.post`: the rows' files taken in, each row stored in its canonical shape, and the
     /// list preview following the last spoken line.
     async fn post(&self, rows: Vec<Value>) -> Result<(), String> {
-        self.post_with(rows, None).await
+        self.post_with(rows, None).await.map_err(|refusal| refusal.reason)
     }
 
     async fn post_ending_turn(&self, rows: Vec<Value>, state: &TurnState) -> Result<(), String> {
-        self.post_with(rows, Some(state)).await
+        self.post_with(rows, Some(state)).await.map_err(|refusal| refusal.reason)
     }
 
     fn retire_turn(&self, state: &TurnState) {
@@ -809,7 +810,7 @@ impl View {
 
     /// `post`, and `ending` (the speaker whose words or pass these rows are) retired in the same update: the retirement is
     /// made inside the room's one publication, and the log takes the rows with the view that results.
-    async fn post_with(&self, rows: Vec<Value>, ending: Option<&TurnState>) -> Result<(), String> {
+    async fn post_with(&self, rows: Vec<Value>, ending: Option<&TurnState>) -> Result<(), SubmitRefusal> {
         let ports = &self.shared.ports;
         // Every post takes its place in the room's one publication before its rows are prepared (their files taken in), so a
         // later post of any kind cannot overtake it meanwhile (`append` of `agent-room-delivery.mjs` reserves the place in
@@ -899,7 +900,7 @@ impl MemberHost for View {
         Ok(self.labels().await?.get(agent_id).is_some_and(|label| label.disabled))
     }
 
-    async fn submit(&self, session_id: &str, prompt: &RoomPrompt, options: &SubmitOptions) -> Result<bool, String> {
+    async fn submit(&self, session_id: &str, prompt: &RoomPrompt, options: &SubmitOptions) -> Result<bool, SubmitRefusal> {
         self.shared.ports.daemon.submit(session_id, prompt, options).await
     }
 

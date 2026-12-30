@@ -408,7 +408,7 @@ async fn late_agent_completion_preview_retains_no_listened_ids_and_preserves_del
     let (preview, meta) = failed_preview("task-mid", error);
     assert!(completions.notify(mid.id.as_str(), &preview, &meta));
     mixdog_rt::time::sleep(Duration::from_millis(50)).await;
-    directory.queue_completion(&mid.id, "agent", "task-mid", "failed", mid_body).await;
+    directory.queue_completion(&mid.id, "agent", "task-mid", "failed", mid_body, None).await;
     eventually_on!(&[&mid.cell.stepped, &rig.store.committed], || {
         (queued_entry(&rig, &mid.id, "task-mid").is_some() && mid.cell.unacked.load(SeqCst) == 0).then_some(())
     })

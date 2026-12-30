@@ -7,8 +7,10 @@ use std::time::Instant;
 
 use mixdog_fsio::WriteProof;
 use mixdog_js::js_to_lowercase;
-use mixdog_office_base::values::truthy;
+use mixdog_office_base::formats::document_format;
+use mixdog_office_base::values::{sha256, truthy};
 use mixdog_office_base::working_copy::{Replace, build_name, fingerprint, land};
+use mixdog_office_base::write_note::NoWriteNote;
 use mixdog_ooxml::package::load_package;
 use mixdog_ooxml::soffice::awaits_calculation;
 use mixdog_rt::CancellationToken;
@@ -20,77 +22,145 @@ use super::finalize::review_stage::briefed_document;
 use super::finalize::session_save::{close_session, failure, save_session};
 use super::{Host, Machine};
 use crate::batch::BatchHost;
+use crate::hwp;
 use crate::render::{RenderEngine, recalculate_for_review};
 use crate::session::open::{SessionCloser, free_output};
 use crate::session::registry::lock;
 use crate::session::working_copy::{
-    assert_document_output, dirname, exists, full_path, holds_own_file, materialize_working_copy, note_own_write, output_exists,
+    assert_document_output, dirname, exists, full_path, holds_own_file, materialize_working_copy, note_own_write, output_exists, remember_edit,
+    settle_on_output,
 };
 use crate::session::{Backend, SessionHandle, document_session_key};
 use crate::transactions::TransactionError;
 
+fn js_extension(extension: &std::ffi::OsStr) -> String {
+    js_to_lowercase(&extension.to_string_lossy())
+}
 impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Machine<'_, P, H, C, R, B> {
     /// `save(session)`.
-    /// With `output`, the saved document is also written there as a copy and the session stays on its own file. A file that is there is
-    /// replaced only with `overwrite:true`, or when it still is the copy this session saved there before.
+    /// With `output`, the saved document is also written there. A working copy nobody asked for then goes, and the session goes on from
+    /// `output` ([`settle_on_output`]); else it stays on its own file. A file that is there is replaced only with `overwrite:true`, when
+    /// it still is the copy this session saved there before, or when it is the Hangul document the session was opened from, unchanged.
     pub async fn save(&self, handle: &SessionHandle, args: &Value, signal: Option<&CancellationToken>) -> Result<Value, TransactionError> {
-        let own_file = holds_own_file(self.design().lane, handle);
+        let (lane, env) = (self.design().lane, self.environment());
+        let own_file = holds_own_file(lane, handle);
         let mut saved = save_session(self.host(), handle).await?;
         if own_file {
-            note_own_write(self.design().lane, handle);
+            note_own_write(lane, handle);
         }
+        remember_edit(lane, env, handle);
         let output = args.get("output").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|output| !output.is_empty());
-        let Some(output) = output else { return Ok(saved) };
+        let Some(output) = output else {
+            // The caller asked for the copy itself: it stays, edited or not.
+            lock(handle).working_copy_created = false;
+            return Ok(saved);
+        };
         let output = &full_path(output, self.author.env.cwd)?;
+        let (source, target, hangul) = {
+            let session = lock(handle);
+            (session.source.clone(), session.target.clone(), session.format == "hwp")
+        };
+        if !hangul && document_format(output) == Ok("hwp") {
+            return Err(hwp::NO_CREATE.into());
+        }
+        let path = Path::new(output);
+        let there = exists(lane, &assert_document_output(lane, output.to_owned(), &target)?);
+        let key = document_session_key(env, output);
+        let same_file = key == document_session_key(env, &target);
+        let overwrite = args.get("overwrite") == Some(&Value::Bool(true));
+        let held = fingerprint(lane, path);
+        let saved_there = lock(handle).saved_copies.get(&key).cloned();
+        if hangul && (same_file || !overwrite) {
+            let known = lock(handle).known_files.clone();
+            known.assert_unchanged(lane, path)?;
+        }
+        let mut settled = false;
+        if same_file {
+            // The session's own file was just saved; there is no copy to make of it onto itself.
+            if !hangul && lock(handle).reads_source && saved_there.is_some() && saved_there != held {
+                return Err(format!(
+                    "{output} was changed by another program since this session saved it there, and the session has no other copy that overwrite:true could put in its place: open {output} again to go on from it as it is now"
+                )
+                .into());
+            }
+        } else {
+            let own = if hangul && key == document_session_key(env, &source) { held.clone() } else { saved_there.filter(|copy| held.as_ref() == Some(copy)) };
+            let replace = match own {
+                _ if !there => Replace::Nothing,
+                _ if overwrite => Replace::Any,
+                Some(copy) => Replace::Own(copy),
+                None => return Err(output_exists(output).into()),
+            };
+            let (copy, lost) = self.save_copy(handle, path, &replace, signal).await?;
+            // The output holds all the copy does.
+            let whole = lost.is_empty() && (hangul || path.extension().map(js_extension) == Path::new(&target).extension().map(js_extension));
+            if !lost.is_empty()
+                && let Some(fields) = saved.as_object_mut()
+            {
+                fields.insert("lost".to_owned(), json!(lost));
+            }
+            settled = whole && fingerprint(lane, path).as_ref() == Some(&copy) && settle_on_output(lane, self.note(), env, self.registry(), handle, output);
+            lock(handle).saved_copies.insert(key, copy);
+        }
+        if let Some(fields) = saved.as_object_mut() {
+            if settled {
+                fields.insert("path".to_owned(), Value::String(output.clone()));
+            }
+            fields.insert("output".to_owned(), Value::String(output.clone()));
+        }
+        Ok(saved)
+    }
+
+    /// Writes the document of the session as the file `path`, over one there as `replace` allows. Answers the fingerprint of what was
+    /// written, and what the format of that name could not take of a Hangul document.
+    async fn save_copy(
+        &self,
+        handle: &SessionHandle,
+        path: &Path,
+        replace: &Replace,
+        signal: Option<&CancellationToken>,
+    ) -> Result<(String, Vec<String>), TransactionError> {
+        let lane = self.design().lane;
         let (id, format, mode, target, microsoft_office) = {
             let session = lock(handle);
             (session.id.clone(), session.format.clone(), session.mode.as_str(), session.target.clone(), session.is_microsoft_office())
         };
-        // The session's own file was just saved; there is no copy to make of it onto itself.
-        let key = document_session_key(self.environment(), output);
-        if key != document_session_key(self.environment(), &target) {
-            let (lane, path) = (self.design().lane, Path::new(output));
-            let there = exists(lane, &assert_document_output(lane, output.to_owned(), &target)?);
-            let own_copy = lock(handle).saved_copies.get(&key).filter(|copy| fingerprint(lane, path).as_ref() == Some(*copy)).cloned();
-            let replace = match own_copy {
-                _ if !there => Replace::Nothing,
-                _ if args.get("overwrite") == Some(&Value::Bool(true)) => Replace::Any,
-                Some(copy) => Replace::Own(copy),
-                None => return Err(output_exists(output).into()),
-            };
-            mixdog_fsio::create_dir_all(lane, dirname(output)).map_err(|error| error.to_string())?;
-            free_output(self.registry(), self.environment(), output)?;
+        let output = path.to_string_lossy();
+        mixdog_fsio::create_dir_all(lane, dirname(&output)).map_err(|error| error.to_string())?;
+        free_output(self.registry(), self.environment(), &output)?;
+        let built = build_name(path);
+        let filled = if format == "hwp" {
+            hwp::save_as(lane, &NoWriteNote, &mut hwp::KnownFiles::default(), Path::new(&target), &built)
+        } else if microsoft_office {
+            let request = json!({ "action": "save_copy", "session": id, "format": format, "mode": mode, "path": target, "output": built.to_string_lossy() });
+            let answer = self.host().call(&request, signal, Some(std::time::Duration::from_millis(120_000))).await;
+            if answer.get("ok").is_some_and(truthy) { Ok(Vec::new()) } else { Err(failure(&answer, "Microsoft Office save-copy failed")) }
+        } else {
+            mixdog_fsio::copy(lane, &target, &built).map(|_| Vec::new()).map_err(|error| error.to_string())
+        };
+        let landed = filled.and_then(|lost| {
+            let bytes = mixdog_fsio::read(lane, &built).map_err(|error| error.to_string())?;
             self.note().note_write(path);
-            let built = build_name(path);
-            let copied = if microsoft_office {
-                let request =
-                    json!({ "action": "save_copy", "session": id, "format": format, "mode": mode, "path": target, "output": built.to_string_lossy() });
-                let answer = self.host().call(&request, signal, Some(std::time::Duration::from_millis(120_000))).await;
-                if answer.get("ok").is_some_and(truthy) { Ok(()) } else { Err(failure(&answer, "Microsoft Office save-copy failed")) }
-            } else {
-                mixdog_fsio::copy(lane, &target, &built).map(drop).map_err(|error| error.to_string())
-            };
-            let landed = copied.and_then(|()| {
-                land(lane, &built, path, &replace).map_err(|error| {
-                    if error.kind() == ErrorKind::AlreadyExists && replace != Replace::Any { output_exists(output) } else { error.to_string() }
-                })
-            });
-            match landed {
-                Ok(Some(earlier)) => earlier.let_go(lane),
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = mixdog_fsio::remove_file(lane, &built);
-                    return Err(error.into());
+            let earlier = land(lane, &built, path, replace).map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists && *replace != Replace::Any { output_exists(&output) } else { error.to_string() }
+            })?;
+            Ok((earlier, bytes, lost))
+        });
+        match landed {
+            Ok((earlier, bytes, lost)) => {
+                if let Some(earlier) = earlier {
+                    earlier.let_go(lane);
                 }
+                if format == "hwp" {
+                    lock(handle).known_files.learn(path, &bytes);
+                }
+                Ok((sha256(bytes), lost))
             }
-            if let Some(copy) = fingerprint(lane, path) {
-                lock(handle).saved_copies.insert(key, copy);
+            Err(error) => {
+                let _ = mixdog_fsio::remove_file(lane, &built);
+                Err(error.into())
             }
         }
-        if let Some(fields) = saved.as_object_mut() {
-            fields.insert("output".to_owned(), Value::String(output.to_owned()));
-        }
-        Ok(saved)
     }
 
     /// `closeSession(session, { save, signal })`: the session closed and forgotten.

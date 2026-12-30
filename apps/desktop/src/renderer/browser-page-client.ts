@@ -187,9 +187,10 @@ export function createBrowserPageClient(options: {
     return pendingMetadata;
   }
 
-  async function poll(): Promise<void> {
+  /** `pixels`: read them although the page draws itself natively. */
+  async function poll(pixels = false): Promise<void> {
     if (disposed || !options.api.browserPageFrame) return;
-    if (options.metadataOnly?.() && options.api.browserPageMetadata) return pollMetadata();
+    if (!pixels && options.metadataOnly?.() && options.api.browserPageMetadata) return pollMetadata();
     if (pendingRead) return pendingRead;
     const generation = pixelGeneration;
     const capture = async (): Promise<DesktopBrowserPageFrame> => {
@@ -380,6 +381,7 @@ export function createBrowserPageClient(options: {
     return (
       action.type === 'wheel' ||
       browserTypingInput(action) ||
+      action.type === 'choose-option' ||
       action.type === 'answer-dialog' ||
       action.type === 'choose-files'
     );

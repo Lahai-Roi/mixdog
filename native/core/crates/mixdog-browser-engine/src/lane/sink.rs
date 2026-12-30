@@ -48,15 +48,9 @@ impl EngineSink for EngineSinkImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::page_facts;
     use crate::queue::key::QueueKey;
     use mixdog_app_protocol_host::v2::browser_engine::BrowserUserInputReason;
-    use mixdog_app_protocol_host::v2::browser_engine::PageFacts;
     use serde_json::json;
-
-    fn facts(page: &str, seq: u64) -> PageFacts {
-        serde_json::from_value(page_facts(page, seq)).expect("facts")
-    }
 
     fn events(page: &str, seq: u64) -> HostBrowserEventsParams {
         serde_json::from_value(json!({"pageId": page, "seq": seq, "events": []})).expect("events")

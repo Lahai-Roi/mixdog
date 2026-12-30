@@ -58,6 +58,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { refreshStaleLocalBinaries } from '../../../scripts/native-release-status.mjs';
+import { CdpClient } from './cdp-client.mjs';
 import {
   JS_RUNTIME_MANIFEST,
   OFFICE_TEMPLATES_DIR,
@@ -138,7 +139,8 @@ const HELP_TEXT = `Usage (from apps/desktop):
     [--owner-pid=<pid|none>] [--foreground]
     [--config-overlay=<json>] [--pass-env=NAME,...] [--inspect-main=<port>]
   npm run dev:isolated:ensure -- [--name <tag>] [--phone-relay] [--hmr] [--copy-auth] [--require-fresh-core]
-  npm run dev:isolated:capture -- --out <file-or-dir> [--phone] [--eval <file> ...] [--require-fresh-core]
+  npm run dev:isolated:capture -- --out <file.png> [--eval <file> ...] [--url <page-url>] [--require-fresh-core]
+  npm run dev:isolated:capture -- --phone --out <dir> [--eval <file> ...] [--width=412[,...]] [--height] [--scale]
   npm run dev:isolated:list
   npm run dev:isolated:stop -- --name <tag> | --all [--all-sessions]
   npm run dev:isolated:sweep [-- --all] [--all-sessions]
@@ -1662,12 +1664,6 @@ function inspectCoreBinaryFreshness(binPath, { repo = repoDir, gatePath = null, 
   return null;
 }
 
-/** Throws if `binPath` is older than its Rust core sources (used when `--require-fresh-core` is set). */
-export function assertFreshCoreBinary(binPath, options = {}) {
-  const warning = inspectCoreBinaryFreshness(binPath, options);
-  if (warning) throw new Error(warning.message);
-}
-
 const canRunOn = (platform) => (path) => {
   try {
     if (!statSync(path).isFile()) return false;
@@ -1715,10 +1711,6 @@ export function resolveDevCore(
     if (canRun(candidate)) return checkFreshness ? checked(candidate) : { binary: candidate, staleWarning: null };
   }
   return { binary: null, staleWarning: null };
-}
-
-export function resolveDevCoreBinary(env, options = {}) {
-  return resolveDevCore(env, options).binary;
 }
 
 function findOrtLibrary(repo = repoDir, desktop = desktopDir, platform = process.platform, arch = process.arch) {
@@ -1832,6 +1824,21 @@ export function assertCoreBinary(
   );
 }
 
+/** Runs in the page: waits until the start's cover has gone, or stands there to say why the app could not start. */
+function startCoverGone() {
+  return new Promise((done) => {
+    const look = () => {
+      if (!document.querySelector('.desktop-boot-gate[data-ready="true"], .desktop-boot-failure')) return;
+      watch.disconnect();
+      done(true);
+    };
+    const watch = new MutationObserver(look);
+    watch.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-ready'] });
+    look();
+  });
+}
+
+/** The page target of the app, once its window shows the app and not the start's cover. */
 async function waitForRenderer({ cdpPort, rendererPort, launcher, timeoutMs, logPath }) {
   const deadline = Date.now() + timeoutMs;
   const rendererOrigin = `http://127.0.0.1:${rendererPort}/`;
@@ -1846,9 +1853,18 @@ async function waitForRenderer({ cdpPort, rendererPort, launcher, timeoutMs, log
         (response) => response.json()
       );
       const page = targets.find((target) => target.type === 'page' && target.url.startsWith(rendererOrigin));
-      if (page) return page;
+      if (page) {
+        const client = new CdpClient(page.webSocketDebuggerUrl);
+        try {
+          await client.connect();
+          await client.evaluate(`(${startCoverGone})()`, Math.max(1, deadline - Date.now()));
+          return page;
+        } finally {
+          client.close();
+        }
+      }
     } catch {
-      // CDP is not listening yet.
+      // CDP is not listening yet, or the page loaded anew.
     }
     await sleep(500);
   }
@@ -2124,10 +2140,16 @@ function waitForLockReleaseOrHolderExit(
     };
 
     if (Number.isFinite(remainingMs) && remainingMs > 0) {
-      timer = setTimeout(
-        () => finish(rejectWait, new Error(`Timed out waiting for lock ${file} held by PID ${holder.pid}.`)),
-        remainingMs
-      );
+      timer = setTimeout(async () => {
+        // On a busy PC this deadline can run before the notice of an exit or release that already happened.
+        if (!isSameProcess(holder.pid, holder.created, { alive, getCreated })) {
+          finish(resolveWait, 'holder-exited');
+          return;
+        }
+        const current = await readJson(file).catch(() => null);
+        if (!lockStillMatches(current, holder)) finish(resolveWait, 'lock-released');
+        else finish(rejectWait, new Error(`Timed out waiting for lock ${file} held by PID ${holder.pid}.`));
+      }, remainingMs);
     } else if (Number.isFinite(remainingMs) && remainingMs <= 0) {
       finish(rejectWait, new Error(`Timed out waiting for lock ${file} held by PID ${holder.pid}.`));
       return;
@@ -2840,6 +2862,8 @@ async function main() {
   }
   if (command === 'capture') {
     if (!values.out) throw new Error('capture requires --out <png-file-or-dir>.');
+    const misplaced = (values.phone ? ['url'] : ['width', 'height', 'scale', 'chrome']).find((name) => values[name]);
+    if (misplaced) throw new Error(`--${misplaced} works only ${values.phone ? 'without' : 'with'} --phone.`);
     const { ttlMs, idleMs, inspectMain, ownerPid } = parseTimingAndOwner();
     const info = await ensureInstance({
       ...(values.name ? { name: values.name } : {}),
@@ -2858,30 +2882,19 @@ async function main() {
       inspectMain,
       ownerPid,
     });
-    const warningField = info.coreStaleWarning ? { coreStaleWarning: info.coreStaleWarning } : {};
-    if (values.phone) {
-      const args = [
-        `--port=${info.cdpPort}`,
-        `--out=${resolve(values.out)}`,
-        ...values.eval.map((file) => `--eval=${file}`),
-        ...(values.width ? [`--width=${values.width}`] : []),
-        ...(values.height ? [`--height=${values.height}`] : []),
-        ...(values.scale ? [`--scale=${values.scale}`] : []),
-        ...(values.chrome ? [`--chrome=${values.chrome}`] : []),
-      ];
-      const { stdout } = await runProbeScript(join(desktopDir, 'scripts', 'probes', 'phone-shot.mjs'), args);
-      const result = JSON.parse(
-        stdout
-          .split(/\r?\n/)
-          .reverse()
-          .find((line) => line.startsWith('{')) || '{}'
-      );
-      console.log(JSON.stringify({ reused: info.reused, ...warningField, instance: info, capture: result }));
-    } else {
-      const args = [String(info.cdpPort), resolve(values.out), ...(values.url ? [`--url=${values.url}`] : [])];
-      await runProbeScript(join(desktopDir, 'scripts', 'probes', 'dev-window-shot.mjs'), args);
-      console.log(JSON.stringify({ reused: info.reused, ...warningField, instance: info, out: resolve(values.out) }));
-    }
+    const args = [
+      ...(values.phone
+        ? [`--port=${info.cdpPort}`, `--out=${resolve(values.out)}`]
+        : [String(info.cdpPort), resolve(values.out)]),
+      ...values.eval.map((file) => `--eval=${resolve(file)}`),
+      ...['url', 'width', 'height', 'scale', 'chrome']
+        .filter((name) => values[name])
+        .map((name) => `--${name}=${values[name]}`),
+    ];
+    const script = values.phone ? 'phone-shot.mjs' : 'dev-window-shot.mjs';
+    const { stdout } = await runProbeScript(join(desktopDir, 'scripts', 'probes', script), args);
+    const capture = JSON.parse(stdout.split(/\r?\n/).findLast((line) => line.startsWith('{')));
+    console.log(JSON.stringify({ reused: info.reused, instance: info, capture }));
     process.exit(0);
   }
   if (command === 'stop') {

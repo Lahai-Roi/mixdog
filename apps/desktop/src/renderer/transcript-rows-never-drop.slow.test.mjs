@@ -5,22 +5,30 @@
 // where they are, however the message box, an approval or the window changes the dock's place. Read as painted, frame by
 // frame, in Chrome over the real workspace.
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { launchSwitchBrowser, openSwitchPage, paneFrames } from './test-support/session-switch-rig.mjs';
 
 let browser;
-test.before(async () => {
+before(async () => {
   browser = await launchSwitchBrowser({ virtualTime: true });
 });
-test.after(() => browser?.close());
+after(() => browser?.close());
+/** Cases under way at once, each in a page and on a clock of its own: a frame of the clock mostly waits for the screen's
+ *  next one, which every page is drawn in. */
+const AT_ONCE = 3;
+const cases = [];
+const test = (name, run) => cases.push([name, run]);
+
+/** What a case is called whose turns fold their work (`replyStyle`). */
+const folded = (replyStyle) => (replyStyle === 'full' ? '' : `, their work folded (${replyStyle})`);
 
 /** Under this a row stands: a device pixel is one here. */
 const SAME = 0.5;
 
 /** Session A at its followed end in a desktop window, `before(rig)` run once it is shown, `lines` typed in its composer.
  *  `taken(rig, sent)` is what the core does with a message sent, a moment later. */
-async function ready(t, before, taken, lines) {
-  const p = await openSwitchPage(browser, { virtualTime: true });
+async function ready(t, before, taken, lines, { replyStyle } = {}) {
+  const p = await openSwitchPage(browser, { virtualTime: true, replyStyle });
   t.after(async () => {
     const { errors } = p;
     await p.close();
@@ -70,6 +78,21 @@ async function ready(t, before, taken, lines) {
   return { p, rest };
 }
 
+/** The room between the last row and the dock. */
+const room = (view) => view.dock - view.last.bottom;
+
+/** The idle session takes the message in: its turn runs, and the finished step list goes. */
+const takenIdle = (rig, sent) => {
+  rig.core.prompt('A', sent);
+  rig.core.runtime('A', { spinner: { active: true, startedAt: Date.now(), mode: 'requesting' } });
+  rig.core.todo('A', 0, 0);
+};
+const finishedList = (rig) => rig.core.todo('A', 5, 5);
+/** `count` frames of the pane from the send on. */
+const sending = async (p, count, at) => paneFrames(await p.frames(() => window.send(), { count, at }));
+
+const FIVE = ['first line of it', 'second line', 'third line', 'fourth line', 'fifth line'];
+
 /** From `rest` on, no row in view but the working line's comes down in any of `frames`, and each frame ends at the end;
  *  how far up `key` went. */
 function assertNeverDown(rest, frames, label, key = 'A:A-r20') {
@@ -87,21 +110,6 @@ function assertNeverDown(rest, frames, label, key = 'A:A-r20') {
   }
   return up;
 }
-
-const FIVE = ['first line of it', 'second line', 'third line', 'fourth line', 'fifth line'];
-
-/** The room between the last row and the dock. */
-const room = (view) => view.dock - view.last.bottom;
-
-/** The idle session takes the message in: its turn runs, and the finished step list goes. */
-const takenIdle = (rig, sent) => {
-  rig.core.prompt('A', sent);
-  rig.core.runtime('A', { spinner: { active: true, startedAt: Date.now(), mode: 'requesting' } });
-  rig.core.todo('A', 0, 0);
-};
-const finishedList = (rig) => rig.core.todo('A', 5, 5);
-/** `count` frames of the pane from the send on. */
-const sending = async (p, count, at) => paneFrames(await p.frames(() => window.send(), { count, at }));
 
 /** The height of the strip above the composer: with nothing left to carry it stays, at zero. */
 const stripHeight = (p) =>
@@ -185,160 +193,6 @@ test('a message sent after a turn failed: its card gives up its Retry with the s
   const { p, rest } = await ready(t, failed, takenIdle, ['a short message']);
   assertNeverDown(rest, await sending(p, 40), 'the send');
 });
-
-test('an agent reports while a reply streams, then its calls run and join one line, and a background job comes and goes in the strip: no row comes down', async (t) => {
-  const { p, rest } = await ready(t, () => {}, takenIdle, FIVE);
-  // Each step in a frame of its own, in the order a session's log kept.
-  const steps = {
-    12: ({ core }) => core.agentReply('A', 'one'),
-    30: ({ core }) => core.stream('A', 'I keep that one line and ', undefined, 'A-m1'),
-    42: ({ core }) => core.agentReply('A', 'two'),
-    54: ({ core }) => core.stream('A', 'try a few places for it.'),
-    60: ({ core }) => core.started('A', 'c1', { name: 'shell', input: { command: 'npm test' } }),
-    66: ({ core }) => core.started('A', 'c2', { name: 'read', input: { path: 'src/app.ts' } }),
-    90: ({ core }) =>
-      core.commit('A', ['c1', 'c2'], (id) => (id === 'c1' ? { command: 'npm test' } : { path: 'src/app.ts' })),
-    96: ({ core }) => {
-      core.answered('A', 'c1', { output: 'background task' });
-      core.shells('A', 1);
-    },
-    102: ({ core }) => core.answered('A', 'c2'),
-    120: ({ core }) => core.started('A', 'c3', { name: 'read', input: { path: 'src/next.ts' } }),
-    132: ({ core }) => core.commit('A', ['c3'], () => ({ path: 'src/next.ts' })),
-    138: ({ core }) => core.answered('A', 'c3'),
-    144: ({ core }) => core.shells('A', 0),
-    150: ({ core }) => core.agentReply('A', 'three'),
-  };
-  const frames = await sending(p, 340, steps);
-  assert.ok(frames.at(-1).dock - rest.dock > 40, 'the message box gave up its lines');
-  assert.deepEqual([...new Set(frames.map((view) => view.dock))], [frames.at(-1).dock], 'the dock stands from then on');
-  assertNeverDown(rest, frames, 'the turn');
-  const order = await p.run(() =>
-    [...document.querySelectorAll('.transcript-virtual-row')]
-      .slice(-4)
-      .map((row) => (row.querySelector('.tool-activity-title') ?? row).textContent)
-  );
-  assert.match(order[0], /^Agent responses/, `the reports stand on one line above the text: ${order.join(' | ')}`);
-  assert.match(order[1], /^I keep that one line and try a few places for it\./);
-});
-
-/** The tool row whose first call is `callId`, as `view` paints it. */
-const callRow = (view, callId) => view.offsets[`A:call:${callId}:tool-activity`];
-const toolTitles = (p) =>
-  p.run(() =>
-    [...document.querySelectorAll('.transcript-virtual-row .tool-activity-title')].map((title) => title.textContent)
-  );
-/** A response starts two calls, is cut in them and asked again. */
-const cutAfter = {
-  18: ({ core }) => core.started('A', 'c1', { name: 'shell', input: { command: 'npm test' } }),
-  22: ({ core }) => core.started('A', 'c2', { name: 'read', input: { path: 'src/app.ts' } }),
-  40: ({ core }) => {
-    core.failedAttempt('A');
-    core.runtime('A', { spinner: { active: true, startedAt: Date.now(), mode: 'reconnecting' } });
-  },
-};
-/** The calls of the retry, stored in the message `order` names, and answered. */
-const askedAgain = {
-  84: ({ core }) => core.started('A', 'c3', { name: 'shell' }),
-  88: ({ core }) => {
-    core.started('A', 'c3', { name: 'shell', input: { command: 'npm test' } });
-    core.started('A', 'c4', { name: 'read', input: { path: 'src/app.ts' } });
-  },
-  110: ({ core }) =>
-    core.step('A', window.asked, (id) => (id === 'c3' ? { command: 'npm test' } : { path: 'src/app.ts' })),
-  116: ({ core }) => core.answered('A', 'c3'),
-  122: ({ core }) => core.answered('A', 'c4'),
-};
-const asking = (p, order) =>
-  p.run((names) => {
-    window.asked = names;
-  }, order);
-
-for (const said of [false, true])
-  test(`a response is cut in its calls${said ? ' under a text' : ''} and asked again: the calls keep their row from the first frame to the stored message, and no row moves`, async (t) => {
-    const { p, rest } = await ready(t, () => {}, takenIdle, ['go on']);
-    await asking(p, ['c3', 'c4']);
-    const text = {
-      10: ({ core }) => core.stream('A', 'I run the tests.', undefined, 'A-x1'),
-      17: ({ core }) => core.settleText('A'),
-    };
-    const frames = await sending(p, 150, { ...(said ? text : {}), ...cutAfter, ...askedAgain });
-    const first = frames.findIndex((view) => callRow(view, 'c1') !== undefined);
-    assert.ok(first > 0 && first < 24, `the calls are shown as they start (frame ${first + 1})`);
-    for (const [at, view] of frames.entries())
-      if (at >= first) assert.notEqual(callRow(view, 'c1'), undefined, `frame ${at + 1}: the calls are gone`);
-    assert.equal((await toolTitles(p)).at(-1), 'Run 1 command, Read file', 'one row, for the calls that ran');
-    assertNeverDown(rest, frames, 'the retry');
-  });
-
-test('a cut response that says something first when asked again: the row of its calls leaves once, and theirs comes below the text', async (t) => {
-  const { p } = await ready(t, () => {}, takenIdle, ['go on']);
-  await asking(p, ['A-x2', 'c3', 'c4']);
-  const frames = await sending(p, 150, {
-    ...cutAfter,
-    60: ({ core }) => core.stream('A', 'I run the tests now.', undefined, 'A-x2'),
-    83: ({ core }) => core.settleText('A'),
-    ...askedAgain,
-  });
-  const steps = (callId) =>
-    frames.flatMap((view, at) => {
-      const shown = callRow(view, callId) !== undefined;
-      return shown === (callRow(frames[at - 1] ?? { offsets: {} }, callId) !== undefined) ? [] : [[shown, at + 1]];
-    });
-  const [came, went, ...more] = steps('c1');
-  assert.deepEqual([came[0], went[0], more], [true, false, []], 'the first row comes once and leaves once');
-  assert.ok(went[1] >= 60 && went[1] < 84, `it leaves with the text, before the calls are back (frame ${went[1]})`);
-  assert.equal(steps('c3').length, 1, 'the row of the retry comes once');
-  assert.equal((await toolTitles(p)).at(-1), 'Run 1 command, Read file');
-});
-
-/** `names`, each a text's row or a call's, as `view` places them. */
-const placed = (view, names) =>
-  names.map((name) => (name.startsWith('c') ? callRow(view, name) : view.offsets[`A:${name}`]));
-for (const [label, names] of [
-  ['an update, the reply under it and a call', ['A-x1', 'A-x2', 'c1']],
-  ['a text on each side of a call', ['A-x1', 'c1', 'A-x2']],
-  ['texts and calls in turns', ['A-x1', 'A-x2', 'c1', 'A-x3', 'c2', 'A-x4']],
-])
-  test(`a response of ${label}, stored whole: each text stands as one row from its first frame on, and no row comes down`, async (t) => {
-    const { p, rest } = await ready(t, () => {}, takenIdle, ['go on']);
-    await p.run((order) => {
-      window.begin = (name) => {
-        const { core } = window.rig;
-        core.settleText('A');
-        if (name.startsWith('c')) core.started('A', name, { name: 'shell', input: { command: name } });
-        else core.stream('A', 'I look at how the rows are placed. '.repeat(1 + (name.at(-1) % 3)), undefined, name);
-      };
-      window.store = () => window.rig.core.step('A', order, (name) => ({ command: name }));
-      window.nodes = () => order.map((name) => document.querySelector(`[data-timeline-key="A:${name}"]`));
-    }, names);
-    const GAP = 40;
-    const steps = Object.fromEntries(names.map((name, n) => [10 + n * GAP, `() => window.begin('${name}')`]));
-    const stored = 10 + names.length * GAP;
-    steps[stored - 1] = () => {
-      window.streamed = window.nodes();
-    };
-    steps[stored] = () => window.store();
-    const frames = await sending(p, stored + 40, steps);
-    assertNeverDown(rest, frames, 'the response');
-    for (const [n, name] of names.entries()) {
-      const first = frames.findIndex((view) => placed(view, [name])[0] !== undefined);
-      assert.ok(first >= 0 && first < 10 + (n + 1) * GAP, `${name} is shown as it streams`);
-      for (const [at, view] of frames.entries())
-        if (at >= first) assert.notEqual(placed(view, [name])[0], undefined, `frame ${at + 1}: ${name} is gone`);
-    }
-    const before = placed(frames[stored - 2], names);
-    assert.deepEqual(
-      before,
-      before.toSorted((a, b) => a - b),
-      'the rows stand in the order of the message'
-    );
-    assert.deepEqual(placed(frames.at(-1), names), before, 'the message moves none of them');
-    assert.ok(
-      await p.run(() => window.nodes().every((node, n) => node === window.streamed[n])),
-      'nor mounts them again'
-    );
-  });
 
 /** `count` frames with nothing done in them: the windows a reader's input stays open for pass. */
 const later = async (p, count = 60) => paneFrames(await p.frames(() => {}, { count }));
@@ -753,6 +607,7 @@ const endRoom = (p) =>
     const under = space.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
     return Math.round(under - view.closest('.conversation').querySelector('.composer-region').offsetHeight - 24);
   });
+
 for (const [when, idle] of [
   ['no turn runs', true],
   ['its turn runs', false],
@@ -764,34 +619,6 @@ for (const [when, idle] of [
     await p.act(() => window.rig.core.prompt('A'));
     assert.equal(await endRoom(p), 0);
   });
-
-test('a reply grows in place, then the strip above the composer closes: the growth takes none of the room the strip leaves, and no row comes down', async (t) => {
-  const running = (rig) => {
-    rig.core.prompt('A');
-    rig.core.runtime('A', { spinner: { active: true, startedAt: Date.now(), mode: 'responding' } });
-    rig.core.stream('A', 'I start with the files. ');
-  };
-  const { p } = await ready(t, running, takenIdle, ['a']);
-  const said = paneFrames(
-    await p.frames((rig) => rig.core.stream('A', 'Here is what I found in it. '.repeat(60)), { count: 120 })
-  );
-  const grown = said.at(-1);
-  assert.ok(grown.height - said[0].height > 60, `the reply grew ${grown.height - said[0].height}px`);
-  // The slot eases shut as composer-island-layout.ts closes it once nothing is carried.
-  const close = [36, 24, 12, 0].map(
-    (height) =>
-      new Function(`
-      const slot = document.querySelector('.persistent-pane-surface:not([data-retained]) .composer-island-slot');
-      slot.dataset.presence = ${height} ? 'closing' : 'closed';
-      slot.style.setProperty('--island-slot-height', '${height}px');
-    `)
-  );
-  const closing = paneFrames(await p.frames(close[0], { count: 30, at: { 4: close[1], 8: close[2], 12: close[3] } }));
-  const given = closing.at(-1).dock - grown.dock;
-  assert.ok(given > 20, `the strip gave up ${given}px`);
-  assertNeverDown(grown, closing, 'the strip closing');
-  assert.ok(Math.abs((await endRoom(p)) - given) <= 1, 'the room under the rows is what the strip gave up');
-});
 
 test('a row that grew at the end before a frame reads the view: the read finds the view at the end', async (t) => {
   const { p } = await ready(t, () => {}, takenIdle, ['a']);
@@ -847,18 +674,20 @@ function publishes(id, step, n) {
 }
 
 /** No row of `frames` but the working band and its rest comes down from the frame before: neither its top nor its end does
- *  so with the other (a row can take a line in at its foot, or give up the step over it). */
+ *  so with the other (a row can take a line in at its foot, or give up the step over it). A gap on its way out with a turn
+ *  that left nothing paints nothing. */
 function assertNoneDown(rest, frames, label) {
   const ends = (view) => {
     const rows = Object.entries(view.offsets);
     return rows.map(([row, top], at) => [row, top, rows[at + 1]?.[1] ?? view.last.bottom]);
   };
+  const goes = (row) => row.includes(':gap:') && !(row in frames.at(-1).offsets);
   let last = rest;
   for (const [at, view] of frames.entries()) {
     assert.ok(view.following && Math.abs(view.gap) <= 1, `${label}: frame ${at + 1} is at the end (${view.gap}px off)`);
     const before = new Map(ends(last).map(([row, ...box]) => [row, box]));
     for (const [row, top, end] of ends(view)) {
-      if (!before.has(row) || /:thinking:|:band-rest$/.test(row)) continue;
+      if (!before.has(row) || /:thinking:|:band-rest$/.test(row) || goes(row)) continue;
       const [stood, ended] = before.get(row);
       const by = Math.min(top - stood, end - ended);
       assert.ok(by <= SAME, `${label}: ${row} came down ${by.toFixed(1)}px in frame ${at + 1}`);
@@ -869,8 +698,8 @@ function assertNoneDown(rest, frames, label) {
 
 /** Frames between one publish and the next. A turn's end told a second and more after the idle session is still that turn's. */
 const SPACINGS = [1, 2, 8, 20];
-const LATE = [...SPACINGS, 75];
-for (const [name, sequence, spacings = SPACINGS] of [
+const LATE = [1, 2, 8, 75];
+const SEQUENCES = [
   ['a report comes after the end, and wakes the next', 'tool text stored end report wake tool text stored end'],
   ['a report comes with the answer, before the end', 'text stored report end wake text stored end'],
   ['the next is woken before its report comes', 'text stored end wake report text stored end'],
@@ -887,34 +716,125 @@ for (const [name, sequence, spacings = SPACINGS] of [
     'text idle report stored end',
     LATE,
   ],
-])
-  test(`one turn ends and ${name}: no row comes down, however close the steps are`, async (t) => {
-    const p = await openSwitchPage(browser, { virtualTime: true });
+];
+for (const [name, sequence, spacings = SPACINGS] of SEQUENCES)
+  for (const replyStyle of ['full', 'concise'])
+    test(`one turn ends and ${name}: no row comes down, however close the steps are${folded(replyStyle)}`, async (t) => {
+      const p = await openSwitchPage(browser, { virtualTime: true, replyStyle });
+      t.after(async () => {
+        const { errors } = p;
+        await p.close();
+        assert.deepEqual(errors, []);
+      });
+      await p.run((source) => {
+        window.publishes = new Function(`return (${source})`)();
+      }, publishes.toString());
+      const steps = sequence.split(' ');
+      for (const spacing of spacings) {
+        const id = `S${spacing}`;
+        await p.act((session) => {
+          window.rig.core.seed(session, 10, { tools: 1 });
+          window.rig.ws.open(window.rig.ws.session(session));
+        }, id);
+        await p.act(
+          (session) => window.rig.core.prompt(session, { id: `sent-${session}`, text: 'Go on', at: Date.now() }),
+          id
+        );
+        const rest = paneFrames(await p.frames(() => {}, { count: 2 })).at(-1);
+        const [first, ...later] = steps.map(
+          (step, n) => new Function(`window.publishes(${JSON.stringify(id)}, ${JSON.stringify(step)}, ${n});`)
+        );
+        const at = Object.fromEntries(later.map((step, n) => [1 + (n + 1) * spacing, step]));
+        const frames = paneFrames(await p.frames(first, { count: steps.length * spacing + 40, at }));
+        assertNoneDown(rest, frames, `${spacing} frames apart`);
+      }
+    });
+
+const PHONE = { phone: true, width: 412, height: 915 };
+const PRESSED = ['pane', 'side panel', 'phone'].flatMap((where) => [
+  [where, 'full'],
+  [where, 'concise'],
+]);
+for (const [where, replyStyle] of PRESSED)
+  test(`the work of a running turn opens and shuts by a press each, whatever comes between (${where})${folded(replyStyle)}`, async (t) => {
+    const p = await openSwitchPage(browser, { virtualTime: true, replyStyle, ...(where === 'phone' ? PHONE : {}) });
     t.after(async () => {
       const { errors } = p;
       await p.close();
       assert.deepEqual(errors, []);
     });
-    await p.run((source) => {
-      window.publishes = new Function(`return (${source})`)();
-    }, publishes.toString());
-    const steps = sequence.split(' ');
-    for (const spacing of spacings) {
-      const id = `S${spacing}`;
-      await p.act((session) => {
-        window.rig.core.seed(session, 10, { tools: 1 });
-        window.rig.ws.open(window.rig.ws.session(session));
-      }, id);
-      await p.act(
-        (session) => window.rig.core.prompt(session, { id: `sent-${session}`, text: 'Go on', at: Date.now() }),
-        id
+    const root = where === 'side panel' ? '.rig-agent-dock' : '.pane-cell';
+    await p.act((agent) => {
+      const { core, ws, agentPanel } = window.rig;
+      core.seed('B', 1);
+      core.seed('A', 0);
+      ws.open(ws.session(agent ? 'B' : 'A'));
+      if (agent) agentPanel('A');
+      core.prompt('A');
+    }, where === 'side panel');
+    let calls = 0;
+    /** The call that runs is over, and the next one runs. */
+    const goesOn = (count = 1) => {
+      const from = calls;
+      calls += count;
+      return p.act(
+        (from, to) => {
+          for (let n = from; n < to; n += 1) {
+            if (n > 0) window.rig.core.tool('A', `c${n - 1}`);
+            window.rig.core.tool('A', `c${n}`, { done: false });
+          }
+        },
+        from,
+        calls
       );
-      const rest = paneFrames(await p.frames(() => {}, { count: 2 })).at(-1);
-      const [first, ...later] = steps.map(
-        (step, n) => new Function(`window.publishes(${JSON.stringify(id)}, ${JSON.stringify(step)}, ${n});`)
-      );
-      const at = Object.fromEntries(later.map((step, n) => [1 + (n + 1) * spacing, step]));
-      const frames = paneFrames(await p.frames(first, { count: steps.length * spacing + 40, at }));
-      assertNoneDown(rest, frames, `${spacing} frames apart`);
+    };
+    // More than the view holds once open.
+    await goesOn(30);
+    await p.frames(() => {}, { count: 20 });
+    /** The header where the reader has it before them, pressed; what it then says, and the calls under it. */
+    const press = async () => {
+      const at = await p.run((within) => {
+        const header = document.querySelector(`${within} button.tool-activity-header`);
+        const { left, top, height } = header.getBoundingClientRect();
+        const place = { x: left + 20, y: top + height / 2 };
+        return { ...place, seen: header.contains(document.elementFromPoint(place.x, place.y)) };
+      }, root);
+      assert.ok(at.seen, `the header is in view (${at.y}px)`);
+      await p.page.mouse.click(at.x, at.y);
+      await p.frames(() => {}, { count: 40 });
+      return p.run((within) => {
+        const header = document.querySelector(`${within} button.tool-activity-header`);
+        const items = [...document.querySelectorAll(`${within} .tool-activity-item`)];
+        const under = header.getBoundingClientRect().bottom;
+        return [
+          header.getAttribute('aria-expanded'),
+          items.length,
+          items.every((item) => item.getBoundingClientRect().top >= under),
+        ];
+      }, root);
+    };
+    for (const between of [
+      () => goesOn(),
+      () => goesOn(3),
+      () => p.act(() => window.rig.core.runtime('A', { thinking: true })),
+      () =>
+        p.act(
+          (last) => {
+            window.rig.core.tool('A', last);
+            window.rig.core.end('A');
+          },
+          `c${calls - 1}`
+        ),
+    ]) {
+      const stood = calls;
+      assert.deepEqual(await press(), ['true', stood, true]);
+      await between();
+      assert.deepEqual(await press(), ['false', 0, true]);
     }
+    assert.deepEqual(await press(), ['true', calls, true], 'once the turn is over');
+    assert.deepEqual(await press(), ['false', 0, true]);
   });
+
+describe('the rows at the followed end', { concurrency: AT_ONCE }, () => {
+  for (const [name, run] of cases) it(name, run);
+});

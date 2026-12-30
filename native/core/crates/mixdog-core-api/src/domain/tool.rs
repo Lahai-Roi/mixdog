@@ -563,7 +563,7 @@ pub struct CallOptions {
     /// notes it with the rows its answer delivers, and `edit` takes line numbers without `view` only from a read that an
     /// earlier response delivered. `None`, a caller that does not number responses, gets no such edit.
     pub response: Option<u64>,
-    /// Passive tool waits (`shell` foreground hold, `task wait`) ignore queued `UserInput` wakes because the active
+    /// Passive tool waits (a `shell` foreground hold) ignore queued user input because the active
     /// caller cannot receive mid-turn user steering (for example, an ACP agent without `_meta.steering.supported`).
     pub ignore_user_input_wake: bool,
     /// The calling conversation's pinned harness knobs (Freedog); `Default` is upstream behaviour.
@@ -749,10 +749,22 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// The action kind this call performs outside the machine where a bot acts or a run owns the session (a schedule, a
-    /// webhook, a room), the only sessions the policy judges it in; an interactive coding session's call stays unclassified.
-    fn bot_outbound_kind(&self, _args: &JsonValue) -> Option<ActionKind> {
+    /// Every action kind this call performs outside the machine where a bot acts or a run owns the session (a schedule, a
+    /// webhook, a room), each once and a deletion first: the only sessions the policy judges it in; an interactive coding
+    /// session's call stays unclassified.
+    fn bot_outbound_kinds(&self, _args: &JsonValue) -> Vec<ActionKind> {
+        Vec::new()
+    }
+
+    /// What the card asks about a call [`Self::bot_outbound_kinds`] classified, where that says more than the kind it is judged by.
+    fn outbound_question(&self, _args: &JsonValue) -> Option<ActionKind> {
         None
+    }
+
+    /// `args` as this tool reads them, where it takes looser ones than its schema declares (a null for "not sent", a number cut to
+    /// its maximum): what a check against the schema judges. [`Self::call`] is still given the arguments as sent.
+    fn settled_args(&self, args: &JsonValue) -> JsonValue {
+        args.clone()
     }
 
     /// Set by a tool that is only the name of another tool's call (the bridge's `call_tool`): the

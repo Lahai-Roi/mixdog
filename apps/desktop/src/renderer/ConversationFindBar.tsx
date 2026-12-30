@@ -10,7 +10,14 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { createFindPainter } from './conversation-find-highlight';
-import { type FindMatch, type FindPass, FindReading, findPass, stepMatch } from './conversation-find-model';
+import {
+  type FindMatch,
+  type FindPass,
+  FindReading,
+  findPass,
+  holdsLiveThought,
+  stepMatch,
+} from './conversation-find-model';
 import { offerConversationFind } from './conversation-find-store';
 import { publishedPagesVersion, subscribePublishedPages } from './markdown-document';
 import {
@@ -41,6 +48,11 @@ import {
   useReaderPane,
 } from './transcript-list-reader-place';
 import type { TranscriptRowModel } from './transcript-rows';
+import { defaultSessionLaneStore } from './session-lane-store';
+import { lineOver, searchedRows } from './turn-fold';
+import { chooseWork } from './chosen-work';
+import { liveThoughtOf } from './working-line';
+
 const BODY_PENDING = '[data-transcript-pending]:not([data-transcript-pending="read"])';
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
 /** Surfaces a conversation may hold that keep a find of their own. */
@@ -72,7 +84,7 @@ const noVersion = (): number => 0;
  *  Follow: a move lets go of the end as a reader scrolling away does. Closing the bar leaves the view at the current
  *  match and holds nothing: the transcript takes follow back as for any reader, once the view stands at the end again. */
 export function useConversationFind({
-  rows,
+  rows: shownRows,
   sessionKey,
   sessionId,
   viewport,
@@ -110,6 +122,7 @@ export function useConversationFind({
     setCurrentKey(null);
   }
   const searching = open && shown;
+  const rows = useMemo(() => (searching ? searchedRows(shownRows).rows : shownRows), [searching, shownRows]);
   // Replies are read as they render: the bar waits for the resident markdown parser, and reads again once it is in.
   const parser = useSyncExternalStore(subscribeSyncMarkdownParser, syncMarkdownParserLoad, syncMarkdownParserLoad);
   // A live reply is read as its row rendered it (publishedPages): the live rows are read again when a row renders anew.
@@ -117,6 +130,15 @@ export function useConversationFind({
   const published = useSyncExternalStore(
     watchesLive ? subscribePublishedPages : subscribeNothing,
     watchesLive ? publishedPagesVersion : noVersion
+  );
+  // The thought under way grows in the session's lane alone: its row is read again with every piece.
+  const watchesThought = searching && sessionId !== '' && rows.some(holdsLiveThought);
+  const followThought = useCallback(
+    (listener: () => void) => (watchesThought ? defaultSessionLaneStore.subscribe(sessionId, listener) : () => {}),
+    [watchesThought, sessionId]
+  );
+  const thought = useSyncExternalStore(followThought, () =>
+    watchesThought ? defaultSessionLaneStore.get(sessionId)?.streamingThought : null
   );
   // A paste of a row never mounted is read back for the search: every loaded row is searched, not only those drawn.
   const pasteIds = useMemo(
@@ -141,6 +163,8 @@ export function useConversationFind({
   const barRef = useRef<HTMLDivElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const composing = useRef(false);
+  const shownRowsRef = useRef(shownRows);
+  shownRowsRef.current = shownRows;
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const currentRef = useRef(currentKey);
@@ -151,7 +175,7 @@ export function useConversationFind({
     rows: readonly TranscriptRowModel[];
     query: string;
     read: readonly unknown[];
-    live: number;
+    live: readonly unknown[];
     pass: FindPass;
   } | null>(null);
   const [reading] = useState(() => new FindReading());
@@ -170,13 +194,14 @@ export function useConversationFind({
       if (!text) return NO_MATCHES;
       const held = scan.current;
       const same = held && held.rows === inRows && held.query === text && held.read === readRef.current;
-      if (same && held.live === published) return held.pass.matches;
+      if (same && held.live[0] === published && held.live[1] === thought) return held.pass.matches;
       const [, session] = readRef.current as [unknown, string];
-      const pass = findPass(inRows, text, { session, reading }, same ? held.pass : null);
-      scan.current = { rows: inRows, query: text, read: readRef.current, live: published, pass };
+      const live = (id: unknown) => liveThoughtOf(defaultSessionLaneStore.get(session), id);
+      const pass = findPass(inRows, text, { session, reading, live }, same ? held.pass : null);
+      scan.current = { rows: inRows, query: text, read: readRef.current, live: [published, thought], pass };
       return pass.matches;
     },
-    [reading, published]
+    [reading, published, thought]
   );
   const matches = searching ? matchesFor(rows, query) : NO_MATCHES;
   // biome-ignore lint/correctness/useExhaustiveDependencies: sessionKey resets FindReading cache on session switch
@@ -193,10 +218,17 @@ export function useConversationFind({
   const pendingCenterRef = useRef<{ key: string; liveEnd: boolean; nonce: number; readySince: number | null } | null>(
     null
   );
-  const view = useCallback(() => (viewport.current ? readerRows(viewport.current) : null), [viewport]);
+  const view = useCallback(() => {
+    const seen = viewport.current ? readerRows(viewport.current) : null;
+    if (!seen) return null;
+    const { rows: searched, first } = searchedRows(shownRowsRef.current);
+    return { from: first[seen.from] ?? searched.length, to: (first[seen.to + 1] ?? searched.length) - 1 };
+  }, [viewport]);
   const jump = useCallback(
     (match: FindMatch, text: string) => {
       setCurrentKey(match.key);
+      const line = lineOver(shownRowsRef.current, match.key);
+      if (line) chooseWork(line.rows.map(({ key }) => [key, true]));
       const nextNonce = jumpNonceRef.current + 1;
       jumpNonceRef.current = nextNonce;
       setJumpNonce(nextNonce);
@@ -460,9 +492,12 @@ export function useConversationFind({
     }
     tryCenter();
   }, [searching, query, currentKey, jumpNonce, readerPane, sessionKey, root]);
-  useLayoutEffect(() => () => {
-    pendingCenterRef.current = null;
-  }, []);
+  useLayoutEffect(
+    () => () => {
+      pendingCenterRef.current = null;
+    },
+    []
+  );
   const toggleRef = useRef(() => {});
   toggleRef.current = () => (open ? close() : openFind());
   useLayoutEffect(() => {

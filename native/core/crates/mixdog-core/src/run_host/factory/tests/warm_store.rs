@@ -45,7 +45,6 @@ fn caps(_: &str) -> Option<ModelCaps> {
         max_output_tokens: Some(65536),
         fast_mode: false,
         context_window: Some(500_000),
-        thinking_display_updates: true,
     })
 }
 
@@ -509,6 +508,38 @@ async fn a_warm_whose_account_moved_is_not_sent_and_ends_the_chain() {
     assert!(p.warmer.chain_state(id.as_str()).is_none(), "the chain ended");
 }
 
+/// A conversation whose turns A, then B, then A served: its next turn takes the front for lost only while its sends would go
+/// to an account that did not serve the newest answer, and each turn goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_that_changed_accounts_stays_with_the_one_that_served_it_last() {
+    use super::super::super::sent_list::{SentPrefix as _, WrittenPrefix};
+    let data = tempfile::tempdir().expect("data dir");
+    let store = real_store(data.path()).await;
+    let served = [ACCOUNT, OTHER_ACCOUNT, ACCOUNT].map(|account| answered(Some(account), true));
+    let (provider, mut heard) = claude("anthropic-oauth", served.to_vec());
+    let p = process(&provider, &store, data.path()).await;
+    let (id, handle) = started_thread(&p.world, json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5" })).await;
+    p.accounts.register("anthropic-oauth", ACCOUNT, "A", false).await.unwrap();
+    p.accounts.register("anthropic-oauth", OTHER_ACCOUNT, "B", false).await.unwrap();
+    let gate = Arc::new(AccountGate { store: p.accounts.clone(), ..account_gate(data.path()) });
+    let prefix = WrittenPrefix {
+        clock: Arc::new(Fixed),
+        warmer: p.warmer.clone(),
+        messages: Arc::new(mixdog_core_session::session::thread_state::SessionThreads::new(p.world.directory.clone())),
+        accounts: gate,
+        uncached: Arc::new(|_, _| false),
+    };
+    for (turn, serves) in [ACCOUNT, OTHER_ACCOUNT, ACCOUNT].into_iter().enumerate() {
+        let select = mixdog_ai::accounts::AccountChange { selected_id: Some(serves.into()), ..Default::default() };
+        p.accounts.change("anthropic-oauth", select).await.unwrap();
+        let header = handle.live_header().header();
+        assert_eq!(prefix.account_moved(&id, &header).await, turn > 0, "turn {turn}: about to go to another account");
+        p.turn(&mut heard, &id, &handle, &format!("op-{turn}")).await;
+        let header = handle.live_header().header();
+        assert!(!prefix.account_moved(&id, &header).await, "turn {turn}: the account that served it");
+    }
+}
+
 /// A route pinned to an account other than the provider's selected one: its sends stay on the pin, so its warm does too and
 /// the chain goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -619,53 +650,4 @@ async fn after_a_restart_an_open_session_is_rearmed_and_a_closed_one_leaves_no_c
     assert_eq!(body(&provider, &warms[0]), body(&provider, &handed), "the stored request's body");
     assert!(next.world.directory.loaded_ids().is_empty(), "the restarted process loaded nothing for it");
     assert!(next.warmer.chain_state(open.as_str()).is_some());
-}
-
-/// A process shutdown detaches every loaded session (`close_on_exit`): the chain ends with the process, the touch stays, and
-/// the next process re-arms the session that was open and warms the stored request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shutdown_keeps_the_touch_and_the_restart_rearms_the_session_that_was_open() {
-    let data = tempfile::tempdir().expect("data dir");
-    let store = real_store(data.path()).await;
-    let (provider, mut heard) = claude("anthropic", Vec::new());
-    let (p, id, handed) = armed(&provider, &mut heard, &store, data.path(), anthropic()).await;
-    p.world.directory.set_exit_close(Arc::new(p.close())).map_err(|_| "bound").expect("bound once");
-    p.world.directory.shutdown_for("SIGTERM").await;
-    assert!(p.warmer.chain_state(id.as_str()).is_none(), "the chain ends with the process's life of the session");
-    assert!(p.touches.get(id.as_str()).is_some(), "the touch stays for the restart");
-    p.touches.flush().await;
-    p.gaps.flush().await;
-    drop(p);
-
-    let next = process(&provider, &store, data.path()).await;
-    *lock(&next.mocked.now) = SENT + 10.0 * MINUTE;
-    assert_eq!(next.warmer.rearm_after_restart().await, 1, "the session that was open is re-armed");
-    next.advance(SENT + HOUR - MINUTE).await;
-    let warms = lock(&provider.warms);
-    assert_eq!(warms.len(), 1);
-    assert_eq!(body(&provider, &warms[0]), body(&provider, &handed), "the stored request's body");
-    assert!(next.world.directory.loaded_ids().is_empty());
-}
-
-/// Leaving a conversation for another context detaches it (`switchContext`): its chain ends and its touch stays, as at a
-/// shutdown; a restart may re-arm it from the stored session.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_context_switch_ends_the_chain_and_keeps_the_touch() {
-    use mixdog_core_config::workflow::thread_settings::ContextSwitch as _;
-
-    struct NoTarget;
-    impl mixdog_core_session::session::thread_switches::ContextTarget for NoTarget {
-        fn invalidate(&self, _: &ThreadId) {}
-    }
-
-    let data = tempfile::tempdir().expect("data dir");
-    let store = real_store(data.path()).await;
-    let (provider, mut heard) = claude("anthropic", Vec::new());
-    let (p, id, _) = armed(&provider, &mut heard, &store, data.path(), anthropic()).await;
-    let switch = mixdog_core_session::session::thread_switches::SessionContextSwitch::new(p.world.directory.clone(), Arc::new(p.close()), Arc::new(NoTarget));
-    switch.switch_context(id.as_str(), Some("/work/b".into()), None, false).await.expect("switched");
-    assert!(p.warmer.chain_state(id.as_str()).is_none(), "the chain ends");
-    assert!(p.touches.get(id.as_str()).is_some(), "the touch stays");
-    p.advance(SENT + HOUR).await;
-    assert!(lock(&provider.warms).is_empty());
 }

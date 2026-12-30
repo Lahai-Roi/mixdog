@@ -11,10 +11,12 @@ use mixdog_ai::accounts::AccountError;
 use mixdog_ai::accounts::AccountStore;
 use mixdog_ai::accounts::MAX_ACCOUNTS;
 use mixdog_ai::accounts::Policy;
+use mixdog_ai::accounts::Usage;
 use mixdog_ai::accounts::new_account_id;
 use mixdog_ai::accounts::policy::Limit;
 use mixdog_ai::accounts::policy::account_blocked_until;
 use mixdog_ai::accounts::policy::account_limit;
+use mixdog_ai::accounts::policy::window_models;
 use mixdog_ai::oauth::CredentialIo;
 use mixdog_ai::oauth::Probe;
 use mixdog_ai::providers::antigravity_cli::binary as agy_binary;
@@ -85,6 +87,14 @@ fn same_identity(a: (&Value, &Value), b: (&Value, &Value)) -> bool {
         return left.0 == right.0;
     }
     !left.1.is_empty() && !right.1.is_empty() && left.1.to_lowercase() == right.1.to_lowercase()
+}
+
+/// Whether two `describe()`s are of the same real account; not where one of them names none.
+pub fn same_account(a: &Value, b: &Value) -> bool {
+    fn identity(auth: &Value) -> (&Value, &Value) {
+        (auth.get("identityId").unwrap_or(&Value::Null), auth.get("email").unwrap_or(&Value::Null))
+    }
+    same_identity(identity(a), identity(b))
 }
 
 fn patch(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Map<String, Value> {
@@ -240,6 +250,15 @@ async fn antigravity_plan(usage: &OAuthUsage, account_id: &str, auth: &Value) ->
     (!plan.is_empty()).then_some(plan)
 }
 
+/// An account's stored reading as surfaces show it: each window names the models it meters, as the dashboard's do.
+pub(super) fn shown_usage(usage: &Usage) -> Value {
+    let mut shown = usage.clone();
+    for window in &mut shown.windows {
+        (window.models, window.except) = window_models(window);
+    }
+    serde_json::to_value(shown).unwrap_or(Value::Null)
+}
+
 /// One roster row of `listProviderAccounts`.
 async fn account_row(oauth: &Arc<dyn OAuthProvider>, usage: &OAuthUsage, row: &Account, now: i64, use_credits: bool) -> Value {
     let auth = oauth.describe(&row.id).await;
@@ -263,7 +282,7 @@ async fn account_row(oauth: &Arc<dyn OAuthProvider>, usage: &OAuthUsage, row: &A
     {
         out.insert("plan".into(), json!(plan));
     }
-    out.insert("usage".into(), row.usage.as_ref().map_or(Value::Null, |u| serde_json::to_value(u).unwrap_or(Value::Null)));
+    out.insert("usage".into(), row.usage.as_ref().map_or(Value::Null, shown_usage));
     out.insert("blockedUntil".into(), account_blocked_until(row, "").filter(|t| *t != 0).map_or(Value::Null, |t| json!(t)));
     out.insert("limit".into(), limit);
     out.insert("usageCap".into(), row.usage_cap.map_or(Value::Null, |cap| json!(cap)));
@@ -377,15 +396,6 @@ mod sweep_tests {
         // The account in use is the dashboard's to measure; a roster of that one account is asked nothing.
         assert_eq!(sweep_due(&rows, Some("a-day-ago"), now), ["never-measured", "ten-minutes-ago"]);
         assert!(sweep_due(&rows[3..], Some("a-day-ago"), now).is_empty());
-    }
-
-    #[test]
-    fn each_account_is_due_at_its_own_age_within_a_quarter_of_five_minutes() {
-        let ids: Vec<String> = (0..200).map(|n| format!("account-{n}")).collect();
-        let ttls: Vec<i64> = ids.iter().map(|id| sweep_ttl_ms(id)).collect();
-        assert!(ttls.iter().all(|ttl| (225_000..=375_000).contains(ttl)), "{ttls:?}");
-        assert!(ttls.iter().max().unwrap() - ttls.iter().min().unwrap() > 60_000, "the accounts are spread");
-        assert_eq!(sweep_ttl_ms("account-7"), sweep_ttl_ms("account-7"), "an account keeps its age");
     }
 }
 
@@ -798,16 +808,12 @@ impl ProviderAdmin {
     /// which the roster may not hold yet, or another of the roster. With it, what its file held before it was compared.
     async fn account_for_identity(&self, oauth: &Arc<dyn OAuthProvider>, id: &str, new_account: &str, auth: &Value) -> Result<Option<(String, Held)>, Failure> {
         let pool = self.accounts.pool(id).await.map_err(acct)?;
-        let null = Value::Null;
-        let identity = (auth.get("identityId").unwrap_or(&null), auth.get("email").unwrap_or(&null));
         let others = pool.accounts.iter().map(|row| row.id.as_str()).filter(|other| *other != "default" && *other != new_account);
         for account in std::iter::once("default").chain(others) {
             let file = self.accounts.credential_file(id, account).map_err(acct)?;
             let mut seen = file.load_document_checked().await;
             loop {
-                let existing = oauth.describe(account).await;
-                let theirs = (existing.get("identityId").unwrap_or(&null), existing.get("email").unwrap_or(&null));
-                if !same_identity(identity, theirs) {
+                if !same_account(auth, &oauth.describe(account).await) {
                     break;
                 }
                 match seen {

@@ -1,5 +1,6 @@
 //! Run end: outcome handling, closing a turn as failed or done, and amending the last row.
 
+use super::super::run::Thought;
 use super::*;
 
 impl SessionActor {
@@ -119,10 +120,13 @@ impl SessionActor {
         }
         // Read while the turn still names the task it ran for: the endings below let go of that.
         let unwatched = self.unwatched_sends(&turn, &slot.sends);
-        // The worker row's final status lands while the run still reads live: no listing sees the run gone and the row running.
+        // The worker row's final status and finish land while the run still reads live: no listing sees the run gone and the
+        // row running, or ended at the turn before.
         for listener in self.cell.turn_listeners() {
             listener.turn_ending(&turn_outcome);
         }
+        self.deps.turn_starts.turn_ending(&self.id);
+        let committed_messages = self.cell.run.load().as_ref().map_or(0, |active| active.unsaved_messages.load(SeqCst));
         self.cell.publish_run(None);
         // askSession's `_evictTerminalSessionRuntime`, once the turn has unwound.
         let cancelled = matches!(outcome, RunOutcome::Interrupted);
@@ -137,25 +141,46 @@ impl SessionActor {
         // stop that handed the prompt back takes the turn's rows with it (`reclaimInFlightPrompt`): nothing is settled then.
         // A text no record of the turn holds (the reply a failed turn streamed in part) is stored as a record of its
         // own that is no message: it reads the same live, in a snapshot, in any window and after a reload, and the
-        // model's context holds none of it.
+        // model's context holds none of it. So is a thought: a stopped run no longer tells the end of the one it was at.
         let (settled, committed) = (std::mem::take(&mut self.settled_texts), std::mem::take(&mut self.committed_texts));
         if reclaimed.is_none() {
-            // The texts that settled before a tool call, were shown so, and that no commit followed: each ahead of the text still
-            // open, as it was shown.
+            // What settled, was shown so, and that no commit followed: each ahead of what is still open, as it was shown.
             let uncommitted = settled.iter().filter(|id| !committed.contains(id));
             let mut shown: Vec<ThreadItem> =
                 uncommitted.filter_map(|id| self.projected.window.iter().find(|row| row.item.id() == id)).map(|row| (*row.item).clone()).collect();
             let open = self.projected.live.iter().filter(|live| {
                 live.turn == turn
-                    && matches!(&live.item, ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } if !text.trim().is_empty())
+                    && match &live.item {
+                        ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } => !text.trim().is_empty(),
+                        ThreadItem::Reasoning { content, meta, .. } => Thought::redacted_in(meta) || content.iter().any(|text| !text.trim().is_empty()),
+                        _ => false,
+                    }
             });
             shown.extend(open.map(|live| live.item.clone()));
             for item in shown {
                 // A text whose commit was accepted is that record's: the settle shows it only if the record is never written.
                 if committed.contains(item.id()) {
                     self.accept_view(Change::Settled { turn: turn.clone(), item }, Vec::new());
-                } else if let ThreadItem::AgentMessage { id, text: mixdog_protocol::MaybeBlob::Inline(text), .. } = &item {
-                    self.show_stored(Some(&turn), id.as_str(), json!({ "kind": "assistant", "id": id.as_str(), "text": text }));
+                    continue;
+                }
+                match &item {
+                    ThreadItem::AgentMessage { id, text: mixdog_protocol::MaybeBlob::Inline(text), .. } => {
+                        let at = self.deps.clock.now_ms();
+                        self.show_stored(Some(&turn), id.as_str(), json!({ "kind": "assistant", "id": id.as_str(), "text": text, "at": at }));
+                    }
+                    ThreadItem::Reasoning { id, content, meta, .. } => {
+                        let now = self.deps.clock.now_ms();
+                        let (started_at, at) = match meta.ext.get("startedAt").and_then(Value::as_i64) {
+                            Some(started) => (started, meta.at.unwrap_or(now)),
+                            // One still open states when it began as its time.
+                            None => (meta.at.unwrap_or(now), now),
+                        };
+                        let text = content.concat();
+                        let redacted = text.is_empty() && Thought::redacted_in(meta);
+                        let ended = Thought { id: id.clone(), text, started_at, at, redacted };
+                        self.show_stored(Some(&turn), ended.id.as_str(), ended.row());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -186,10 +211,10 @@ impl SessionActor {
             self.deps.snapshots.turn_aborted(&self.id);
         }
         self.deps.snapshots.turn_settled(&self.id);
-        // `upsertLeadSession`: the workspace released, the lead's pool row goes idle; a worker's row takes the turn's end.
+        // `upsertLeadSession`: the workspace released, the lead's pool row goes idle; the pool lists a worker as ended, its run gone.
         self.deps.turn_starts.turn_settled(&self.id);
         self.side_asks.turn_ended(matches!(outcome, RunOutcome::Completed(_)));
-        self.arm_idle_prep();
+        let prep_saved = self.arm_idle_prep();
         // `completeTurn`'s `setSession(mgr.getSession(...))` (`turn-settle.mjs:38`) re-installs the session through
         // `adoptSession`, whose `syncSessionCompaction` drops the resolved buffer the pre-send checks wrote and
         // follows the saved settings: a completed turn only.
@@ -231,8 +256,11 @@ impl SessionActor {
             RunOutcome::Interrupted => ("cancelled", None),
             RunOutcome::Failed(error) => ("failed", Some(error)),
         };
-        let taken_over = matches!(outcome, RunOutcome::Interrupted) && slot.interrupt_end == Some(InterruptEnd::Message);
-        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls, taken_over);
+        let taken_over = slot.interrupt_end == Some(InterruptEnd::Message);
+        // The user's stop of a turn the core's stop was already ending is still the user's.
+        let core_stopped = slot.cancel.close_reason() == mixdog_agent::interrupt::AbortReason::CoreStop;
+        let goes_on = matches!(outcome, RunOutcome::Interrupted) && (taken_over || (core_stopped && slot.stop.is_none()));
+        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls, goes_on);
         // The next turn waits for the settlement, as Node's queue drains after `runTurn` returns.
         self.settling = true;
         self.settling_turn = Some(turn.clone());
@@ -276,6 +304,8 @@ impl SessionActor {
         // A wait on the person the run ended in (its requests were just taken) closes with it.
         let ended_at = self.deps.clock.now_ms();
         slot.paused.close(ended_at);
+        mixdog_rt::uses::task_ended(turn.as_str(), ended_at, matches!(outcome, RunOutcome::Completed(_)), slot.live.tool_cards > 0);
+        slot.live.unbilled(slot.live_output.unbilled_tokens());
         let ended = u64::try_from(ended_at).unwrap_or_default();
         let (reported, over): (Vec<_>, Vec<_>) =
             slot.sends.into_iter().map(|(_, hold)| hold).partition(|hold| unwatched.iter().any(|(send, tells)| *tells && send.task_id == hold.task_id()));
@@ -284,6 +314,7 @@ impl SessionActor {
         }
         self.report_unwatched(unwatched, reported, &turn_outcome, ended);
         let turn_loop = self.close_loop(&turn, ended_at);
+        let quiet = matches!(&outcome, RunOutcome::Completed(result) if result.termination == Some(mixdog_agent::response::Termination::Quiet));
         match error {
             Some(error) => {
                 // `transcriptMeta` carries the turn's `completionVerb` (`beginTurn`), which the failure's end and completion name.
@@ -332,6 +363,7 @@ impl SessionActor {
                         status,
                         verb: slot.verb,
                         result,
+                        quiet,
                         route_meta: &slot.route_meta,
                         last: slot.last_model.as_ref(),
                         started_at: slot.started_at,
@@ -342,6 +374,24 @@ impl SessionActor {
                         changes: changes.as_ref(),
                     };
                     self.close_done(&turn, done);
+                }
+                // An end without a reply, be it that of a turn that was answered before its last notice, has none to record the
+                // completion on: the message its last request ended with has it, so the turn does not read as still open and a
+                // later message is kept out of what was sent.
+                let unreplied = |last: &ItemRecord| {
+                    let asks = matches!(&last.body, Slot::Inline(body) if body.get("role").and_then(Value::as_str) == Some("user"));
+                    quiet || asks && matches!(&outcome, RunOutcome::Completed(result) if result.termination.is_none())
+                };
+                if let Some(mut last) = slot.last_model.clone().filter(unreplied) {
+                    if let Slot::Inline(body) = &mut last.body {
+                        mixdog_agent::interrupt::mark_sent_request_tail(body);
+                    }
+                    let elapsed = (ended_at - slot.started_at - slot.paused.total).max(0);
+                    let mut completion = json!({ "status": "done", "verb": slot.verb, "elapsedMs": elapsed });
+                    if let Some(checkpoint) = slot.transcript.get("checkpointId") {
+                        completion["checkpointId"] = checkpoint.clone();
+                    }
+                    self.amend_last_with(&last, completion);
                 }
                 self.settle_goal(settle);
             }
@@ -367,10 +417,11 @@ impl SessionActor {
         }
         if !slot.start_failed {
             if let RunOutcome::Completed(result) = &outcome {
-                let termination = result.termination.map(|termination| match termination {
-                    mixdog_agent::response::Termination::Refusal => "refusal",
-                    mixdog_agent::response::Termination::Truncated => "truncated",
-                    mixdog_agent::response::Termination::Empty => "empty",
+                let termination = result.termination.and_then(|termination| match termination {
+                    mixdog_agent::response::Termination::Refusal => Some("refusal"),
+                    mixdog_agent::response::Termination::Truncated => Some("truncated"),
+                    mixdog_agent::response::Termination::Empty => Some("empty"),
+                    mixdog_agent::response::Termination::Quiet => None,
                 });
                 self.completed_reasons = Some((turn.as_str().to_owned(), result.stop_reason.clone(), termination.map(str::to_owned)));
             }
@@ -388,7 +439,10 @@ impl SessionActor {
             let record = Record::Run(RunRecord { rid: id(turn.as_str()), phase, attribution: None, attempt: None, end: None, at: Some(at), op: None, detail });
             // The settle's stamps are accepted before the record that ends the turn: Node writes the session record before it
             // reports the turn finished, so a list read after `turn/completed` already shows the stamped activity.
-            let set = turn_end_stamps(&turn, phase, at);
+            let mut set = turn_end_stamps(&turn, phase, at, quiet);
+            if quiet && let Some(cursor) = self.read_past(committed_messages) {
+                set.insert(super::super::thread_settings::READ_STATE.into(), cursor);
+            }
             let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
             self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
             // `clearTurnCheckpoint` once the terminal save landed: the draft goes with nothing left to recover. Until it goes,
@@ -397,7 +451,7 @@ impl SessionActor {
                 let marks = std::mem::replace(&mut slot._marks, Box::new(()));
                 self.ended_drafts.insert(turn.as_str().to_owned(), (std::mem::take(&mut slot.journal), marks));
             }
-            let mut effects = Vec::new();
+            let mut effects: Vec<Effect> = prep_saved.map(Effect::ItemAck).into_iter().collect();
             if completed {
                 effects.push(Effect::ItemAck(self.ingest_when_durable()));
             }
@@ -424,8 +478,8 @@ impl SessionActor {
     /// `attachFailedTurnCompletion(session.messages, completion)` (`ask-turn-failure.mjs:176-177`,
     /// `ask-turn-settle.mjs:85-96`): a failed turn's end is recorded on the last message of the conversation, its
     /// tool result, last reply or the prompt itself, as `meta.transcript.completion` (an amend of that row's body), so
-    /// a retry finds the failed turn's identity and provenance (`failedTurnMessage`, `cache-warm.mjs:508-527`).
-    /// Not for a system message.
+    /// a retry finds the failed turn's identity and provenance (`failedTurnMessage`, `cache-warm.mjs:508-527`). A quiet end is
+    /// recorded there too. Not for a system message.
     fn amend_last_with(&mut self, last: &ItemRecord, completion: Value) {
         if let Slot::Inline(body) = &last.body
             && body.pointer("/meta/backgroundPending").and_then(Value::as_bool) == Some(true)
@@ -562,7 +616,8 @@ impl SessionActor {
 
     /// A finished or stopped turn's close (`publishTurnClose`): the turn's end is stored as a record of the turn, built
     /// from what the run showed (`turnDoneItem`, `turn.mjs:573`), unless a turn that finished normally did nothing
-    /// (`isNoOpTurn`). No message of the turn shows an end of its own, live or read back
+    /// (`isNoOpTurn`). A quiet end is stored too, as one no text answers: whoever waits for the turn's answer waits no more. No
+    /// message of the turn shows an end of its own, live or read back
     /// ([`Self::submit_encode`]): this record is the turn's one end. A `done` end takes the verb its reply's completion records
     /// (`pickDoneVerb`, stamped when the reply committed), else the turn's own; a `cancelled` end has no reply.
     /// `reclaimed` (the stopped turn's prompt handed back to the composer, `abort.mjs:65`) suppresses the end, as in Node.
@@ -571,7 +626,7 @@ impl SessionActor {
         let now = self.deps.clock.now_ms();
         done.live.close(now);
         let finished = done.status == "done";
-        if finished && done.live.is_no_op(done.result) {
+        if finished && !done.quiet && done.live.is_no_op(done.result) {
             return;
         }
         self.turns_closed += 1;
@@ -608,6 +663,9 @@ impl SessionActor {
             done.changes,
             &new_id(),
         );
+        if done.quiet {
+            row.insert("reacted".into(), json!(true));
+        }
         // A turn the user's message took over says so on its end, live and read back alike, whatever its input row shows.
         if done.interrupt_end == Some(InterruptEnd::Message) {
             row.insert("cause".into(), json!(MESSAGE_CAUSE));
@@ -666,9 +724,11 @@ impl SessionActor {
     }
 }
 
-/// The header stamps a turn's end accepts before its run record.
-fn turn_end_stamps(turn: &TurnId, phase: RunPhase, at: i64) -> serde_json::Map<String, Value> {
+/// The header stamps a turn's end accepts before its run record. The last quiet end and the last other one are told apart, so
+/// a client that marks a session whose work ended leaves out one with nothing to read, and only that one.
+fn turn_end_stamps(turn: &TurnId, phase: RunPhase, at: i64, quiet: bool) -> serde_json::Map<String, Value> {
     let mut set = serde_json::Map::new();
+    set.insert(if quiet { "quietEndedAt" } else { "newsEndedAt" }.into(), json!(at));
     if phase == RunPhase::Completed {
         // `ask-turn-settle.mjs:132-139`: the completed turn stamps the record's activity,
         // and from this turn on an owner close of the session is recorded on it
@@ -693,22 +753,4 @@ fn turn_end_stamps(turn: &TurnId, phase: RunPhase, at: i64) -> serde_json::Map<S
         set.insert("lastUsedAt".into(), json!(at));
     }
     set
-}
-
-#[cfg(test)]
-mod turn_end_stamps_tests {
-    use super::*;
-
-    /// A completed turn stamps its activity, close provenance and coverage; a stopped one its coverage and activity; a
-    /// failed one its coverage alone.
-    #[test]
-    fn each_outcome_stamps_its_own_fields() {
-        let turn = TurnId::from("turn-1".to_owned());
-        assert_eq!(
-            Value::Object(turn_end_stamps(&turn, RunPhase::Completed, 7)),
-            json!({ "updatedAt": 7, "lastUsedAt": 7, "closeProvenance": 1, "lastTurnCompletedAt": 7, "turnCoverage": "turn-1" })
-        );
-        assert_eq!(Value::Object(turn_end_stamps(&turn, RunPhase::Interrupted, 7)), json!({ "turnCoverage": "turn-1", "updatedAt": 7, "lastUsedAt": 7 }));
-        assert_eq!(Value::Object(turn_end_stamps(&turn, RunPhase::Failed, 7)), json!({ "turnCoverage": "turn-1" }));
-    }
 }

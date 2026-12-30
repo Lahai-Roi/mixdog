@@ -611,18 +611,6 @@ impl ProcessFeeds {
         })
     }
 
-    /// The terminal lane's source, for a reader that makes the pump fill the relay buffer. Tests only.
-    #[cfg(test)]
-    pub(crate) fn lane_source(&self) -> Arc<dyn FeedSource> {
-        self.lane.source()
-    }
-
-    /// How many frames the terminal lane has published. Tests only.
-    #[cfg(test)]
-    pub(crate) fn lane_seq(&self) -> u64 {
-        self.lane.feed.position().seq
-    }
-
     /// A new terminal of the tab `handle`, opened by its spawn once and before the tab is listed, so the spawns of an id open their
     /// terminals in their own order. Its feed carries that terminal's own process output (`output`) and is the handle's feed from now
     /// on; the earlier terminal's (ended, or still publishing its end) is retired, as a disposed tab's is.
@@ -950,11 +938,6 @@ impl ProcessFeeds {
         self.entries.lock().unwrap().contains_key(handle)
     }
 
-    /// The output offset the pump of the current feed of `handle` has published up to, as it changes.
-    pub(crate) fn published_of(&self, handle: &str) -> tokio::sync::watch::Receiver<u64> {
-        self.entries.lock().unwrap().get(handle).expect("the feed exists").published.subscribe()
-    }
-
     /// How often the pump of the current feed of `handle` has stopped for a hold, as it changes.
     pub(crate) fn stops_of(&self, handle: &str) -> tokio::sync::watch::Receiver<u64> {
         self.entries.lock().unwrap().get(handle).expect("the feed exists").stopped.subscribe()
@@ -999,19 +982,6 @@ mod tests {
         let queued: Vec<Arc<Entry>> = feeds.finished.lock().unwrap().iter().cloned().collect();
         assert!(queued.iter().all(|queued| !Arc::ptr_eq(queued, &replacement)), "the old pump queued the new tab's live feed for eviction");
         assert_eq!(queued.len(), 1, "the retired feed is queued once");
-    }
-
-    /// A feed whose pump finished and which a dispose then closes is queued for eviction once: it takes one slot of the retained feeds.
-    #[tokio::test]
-    async fn a_finished_then_closed_feed_is_queued_once() {
-        let manager = LocalProcessManager::new(mixdog_rt::testing::tokens().spawn_io, crate::manager::ProcessConfig::default());
-        let feeds = ProcessFeeds::new(manager, Arc::new(mixdog_core_api::mock::MockScopedFeeds::new(mixdog_core_api::mock::MockLimits::default())));
-        feeds.terminal_opened("term_twice", terminal(1), ended_output(), Box::new(|| None));
-        let entry = feeds.entries.lock().unwrap().get("term_twice").cloned().unwrap();
-        // The shell has ended: the pump ends as soon as it runs and queues its (current) feed.
-        feeds.pump(&entry).await;
-        feeds.close("term_twice", &terminal(1));
-        assert_eq!(feeds.finished.lock().unwrap().len(), 1, "the feed is queued once");
     }
 
     /// A caller that still names an earlier terminal of the id (an attach or ensure that read the tab before its shell was respawned)

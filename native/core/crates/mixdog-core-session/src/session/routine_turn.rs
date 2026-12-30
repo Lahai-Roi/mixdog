@@ -6,6 +6,7 @@
 //! `mixdog_services::bots`.
 
 use mixdog_app_protocol::v2::thread::TurnInput;
+use mixdog_core_api::CoreError;
 use mixdog_core_api::Reply;
 use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::call::CallContext;
@@ -83,7 +84,7 @@ async fn enqueue(
     start: RoutineStart,
     options: SubmitOptions,
     ctx: &CallContext,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, CoreError> {
     let content = start.content.clone();
     handle.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), start);
     let input = TurnInput { prompt: prompt_of(&content), options: Some(options) };
@@ -91,9 +92,9 @@ async fn enqueue(
     let started = handle.request(CoreRequest { method: Method("turn/start"), params, op: Some(op.clone()), ctx: ctx.clone() }).await;
     match started {
         Ok(Reply::Value(value)) => Ok(value["queuedId"].as_str().map(str::to_owned)),
-        _ => {
+        refused => {
             handle.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
-            Err(())
+            Err(refused.err().unwrap_or_else(|| mixdog_core_base::support::failed("session", "The turn was not accepted.")))
         }
     }
 }
@@ -148,6 +149,21 @@ impl SessionDirectory {
         meta: &Map<String, Value>,
         room_row: &str,
     ) -> Option<oneshot::Receiver<SendSettle>> {
+        self.accept_chained_turn(thread, content, id, hop, bot_chain, meta, room_row).await.ok()
+    }
+
+    /// [`Self::submit_chained_turn`] with why the thread did not accept it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_chained_turn(
+        &self,
+        thread: &ThreadId,
+        content: &Value,
+        id: &str,
+        hop: u32,
+        bot_chain: &[String],
+        meta: &Map<String, Value>,
+        room_row: &str,
+    ) -> Result<oneshot::Receiver<SendSettle>, CoreError> {
         self.submit_message(thread, content, id, hop, bot_chain, meta, room_row, None).await
     }
 
@@ -155,7 +171,7 @@ impl SessionDirectory {
     /// `transcriptMeta: { sender: 'lead', fromAgent?, hop?, botChain? }` (`from_agent`: the bot writing into another's chat).
     /// It runs at once on an idle thread, else rides the queue; false when the thread did not accept it.
     pub async fn submit_session_message(&self, thread: &ThreadId, content: &Value, id: &str, hop: u32, bot_chain: &[String], from_agent: Option<&str>) -> bool {
-        self.submit_message(thread, content, id, hop, bot_chain, &Map::new(), "", Some(from_agent)).await.is_some()
+        self.submit_message(thread, content, id, hop, bot_chain, &Map::new(), "", Some(from_agent)).await.is_ok()
     }
 
     /// `sender`: `Some(from_agent)` stamps `sender: 'lead'` (and `fromAgent`); `None` stamps neither.
@@ -170,9 +186,9 @@ impl SessionDirectory {
         meta: &Map<String, Value>,
         room_row: &str,
         sender: Option<Option<&str>>,
-    ) -> Option<oneshot::Receiver<SendSettle>> {
+    ) -> Result<oneshot::Receiver<SendSettle>, CoreError> {
         let ctx = CallContext::internal("room-turn");
-        let handle = self.open_handle(thread, &ctx).await.ok()?;
+        let handle = self.open_handle(thread, &ctx).await?;
         let (done, outcome) = oneshot::channel();
         let start = RoutineStart {
             hop: (hop > 0).then_some(hop),
@@ -183,14 +199,18 @@ impl SessionDirectory {
             meta: meta.clone(),
             ..plain_start(content.clone(), done)
         };
-        let options = SubmitOptions { client_submission_id: Some(id.to_owned()).filter(|id| !id.is_empty()), ..SubmitOptions::default() };
+        let options = SubmitOptions {
+            client_submission_id: Some(id.to_owned()).filter(|id| !id.is_empty()),
+            submitted_at: Some(self.deps().clock.now_ms()),
+            ..SubmitOptions::default()
+        };
         let op = OpId::from(format!("room-turn:{}", uuid::Uuid::new_v4()));
-        enqueue(&handle, id, &op, start, options, &ctx).await.ok()?;
+        enqueue(&handle, id, &op, start, options, &ctx).await?;
         let (settled, settle) = oneshot::channel();
         drop(mixdog_rt::spawn("room-turn-settle", mixdog_rt::TaskClass::Work, async move {
             let _ = settled.send(SendSettle::of(outcome.await.ok()));
         }));
-        Some(settle)
+        Ok(settle)
     }
 
     /// `liveSessionBusy`: the thread is loaded here and runs a turn or holds queued input.
@@ -312,6 +332,43 @@ mod tests {
         assert!(!directory.home_thread_open(&ThreadId::from("sess_none")).await.unwrap());
     }
 
+    /// A person's send and a routine's fire give the model their files as the intake placed them, and the row holds none of
+    /// their bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_reaches_the_model_placed_whichever_way_it_was_sent() {
+        let rig = Rig::new();
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let record = seen.clone();
+        rig.set_script(Arc::new(move |run| {
+            let record = record.clone();
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                record.lock().unwrap().push(run.input_body["content"].clone());
+                crate::session::RunOutcome::Completed(Box::default())
+            })
+        }));
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.prompt_intake = Arc::new(crate::session::testing::PlacesFiles);
+        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
+        let directory = Arc::new(SessionDirectory::new(Arc::new(deps)));
+        let handle = start_thread(&directory).await;
+        let content =
+            json!([{ "type": "text", "text": "read it" }, { "type": "file", "data": "JVBERi0xLjQ=", "mimeType": "application/pdf", "filename": "a.pdf" }]);
+
+        let params = json!({ "threadId": handle.id, "opId": "op-file", "input": { "prompt": content } });
+        handle
+            .request(CoreRequest { method: Method("turn/start"), params, op: Some(OpId::from("op-file")), ctx: CallContext::internal("test") })
+            .await
+            .expect("sent");
+        eventually_on!(&[&handle.cell.stepped], || (seen.lock().unwrap().len() == 1 && idle(&handle)).then_some(())).await;
+        directory.run_routine_turn(RoutineTurn { content, ..routine("routine_1", &handle.id) }, Box::new(|| {}), CancellationToken::new()).await;
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        for content in &sent {
+            assert_eq!((&content[1]["reference"], content[1].get("data")), (&json!("[kept on disk]"), None), "{content}");
+        }
+    }
+
     /// A wake is one turn with the prompt as its input row, the submission id and the hop in its
     /// transcript meta (no marker row); its receiver answers with the end status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,6 +431,40 @@ mod tests {
         assert!(!directory.submit_session_message(&ThreadId::from("sess_none"), &json!("x"), "send_2", 0, &[], None).await);
     }
 
+    /// A `session` tool's send that waits behind a running turn keeps the time it was sent: its row does not take the time its
+    /// own turn starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_session_tool_send_keeps_the_time_it_was_sent() {
+        let rig = Rig::new();
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let (record, gate) = (seen.clone(), hold.clone());
+        rig.set_script(Arc::new(move |run| {
+            let (record, gate) = (record.clone(), gate.clone());
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                record.lock().unwrap().push(run.input_body.clone());
+                if run.input_body["content"] == "user work" {
+                    gate.notified().await;
+                }
+                crate::session::RunOutcome::Completed(Box::default())
+            })
+        }));
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
+        let directory = SessionDirectory::new(Arc::new(deps));
+        let handle = start_thread(&directory).await;
+        turn(&handle, "user work", "op-1").await;
+        rig.clock.0.store(5_000, SeqCst);
+        assert!(directory.submit_session_message(&handle.id, &json!("From the lead"), "send_1", 0, &[], None).await);
+        eventually_on!(&[&handle.cell.stepped], || (handle.cell.queued.load().len() == 1 && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
+        rig.clock.0.store(9_000, SeqCst);
+        hold.notify_one();
+        eventually_on!(&[&handle.cell.stepped], || (seen.lock().unwrap().len() == 2 && idle(&handle)).then_some(())).await;
+        let body = seen.lock().unwrap()[1].clone();
+        assert_eq!((&body["content"], &body["meta"]["transcript"]["at"]), (&json!("From the lead"), &json!(5_000)));
+    }
+
     /// A turn that takes what is queued for it at each boundary the test opens (`open`), and ends at one where nothing is;
     /// `took` is told when the input is durable and after each boundary.
     fn take_at_each_boundary(rig: &Rig) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>) {
@@ -424,29 +515,9 @@ mod tests {
         eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
     }
 
-    /// Bob's send starts the turn and the person types new work into it: the person is back between the bots, so the turn
-    /// goes on at no hop and no chain and may hand the person's work to bob.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_persons_message_joining_a_turn_a_bot_started_lets_it_hand_their_work_to_that_bot() {
-        let rig = Rig::new();
-        let (open, took) = take_at_each_boundary(&rig);
-        let directory = SessionDirectory::new(rig.deps());
-        let handle = start_thread(&directory).await;
-        assert!(directory.submit_session_message(&handle.id, &json!("From bob"), "send_1", 1, &["bob".to_owned()], Some("bob")).await);
-        took.notified().await;
-        assert!(hand_back_refused(&handle, "bob"));
-        assert_eq!(turn(&handle, "Give bob the new report to write", "op-2").await["kind"], "queued");
-        eventually_on!(&[&handle.cell.stepped], || (!handle.cell.queued.load().is_empty() && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        open.add_permits(1);
-        took.notified().await;
-        assert_eq!((handle.cell.turn_chain.hop(), handle.cell.turn_chain.bots()), (0, Vec::<String>::new()));
-        assert!(!hand_back_refused(&handle, "bob"));
-        open.add_permits(1);
-        eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    }
-
-    /// Bob's send starts the turn, the person types into it, then cid's message joins: the person's message took bob out of
-    /// the turn, so bob is no hand-back at all, while cid, whose message came after, is.
+    /// Bob's send starts the turn and the person types new work into it: the person is back between the bots, so the turn goes on
+    /// at no hop and no chain and may hand the person's work to bob. Then cid's message joins: bob is still no hand-back at all,
+    /// while cid, whose message came after the person's, is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bots_message_after_a_persons_reset_keeps_only_that_bot_from_a_hand_back() {
         let rig = Rig::new();
@@ -461,6 +532,7 @@ mod tests {
         open.add_permits(1);
         took.notified().await;
         assert_eq!((handle.cell.turn_chain.hop(), handle.cell.turn_chain.bots()), (0, Vec::<String>::new()));
+        assert!(!hand_back_refused(&handle, "bob"), "the person's work may go to bob");
         assert!(directory.submit_session_message(&handle.id, &json!("From cid"), "send_3", 2, &["cid".to_owned()], Some("cid")).await);
         eventually_on!(&[&handle.cell.stepped], || (!handle.cell.queued.load().is_empty() && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
         open.add_permits(1);

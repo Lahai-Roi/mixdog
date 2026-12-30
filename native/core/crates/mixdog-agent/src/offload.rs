@@ -62,6 +62,7 @@ impl OffloadLimits {
 }
 
 /// A stored artifact: content-addressed, verified, owner-only.
+#[derive(Clone)]
 pub struct Artifact {
     /// The path as shown to the model by an offload pointer (Node `normalizeOutputPath`).
     pub display_path: String,
@@ -443,7 +444,6 @@ mod tests {
             assert!(u16_len(tail) <= tail_max, "a break {at} from the end kept a tail of {}", u16_len(tail));
         }
     }
-
     #[tokio::test]
     async fn a_large_result_becomes_a_pointer_and_a_head_tail_preview() {
         let store = Store(Mutex::new(Vec::new()));
@@ -472,6 +472,7 @@ mod tests {
         assert!(out.ends_with("full output: /art/x.txt]"), "{out}");
         assert!(!out.contains("narrow:") && !out.contains("offset/limit"), "{out}");
     }
+
     /// An error is the text that reads as one: an `Error:` result stays inline over the
     /// tool's own limit, other text of the same size does not.
     #[tokio::test]
@@ -483,6 +484,7 @@ mod tests {
         let out = offload_result(&store, "grep", &dump, false, &OffloadLimits::default()).await;
         assert!(matches!(&out, Content::Text(t) if t.starts_with(OFFLOAD_PREFIX)));
     }
+
     #[tokio::test]
     async fn cancelling_a_batch_during_persistence_keeps_the_inline_body() {
         struct Pending;

@@ -31,15 +31,18 @@ use crate::period::PeriodRequest;
 use crate::period::resolve_usage_stats_period;
 use crate::rollup::Hourly;
 use crate::rollup::RollupQuery;
-use crate::rollup::rollup_usage;
+use crate::rollup::rollup_with_sessions;
 use crate::time::add_local_days;
 use crate::time::day_key;
 use crate::time::local_fields;
 use crate::time::local_midnight_ms;
+use crate::uses::Spent;
+use crate::uses::Uses;
 use mixdog_js::math::round;
 
 const MAX_MODEL_LIMIT: f64 = 50.0;
 const MAX_DAYS: f64 = 3650.0;
+const CONVERSATIONS_PAGE: usize = 5;
 
 /// What `getUsageStats` accepts. `days` and `model_limit` stay JSON because the service coerces
 /// them with `Number(...)` (`"all"`, numeric text and numbers are all valid spellings).
@@ -64,6 +67,12 @@ pub struct UsageStatsOptions {
     pub start_time: Option<String>,
     #[serde(default)]
     pub end_time: Option<String>,
+    /// Asks for one page of the period's conversations instead of the statistics.
+    #[serde(default)]
+    pub page: Option<f64>,
+    /// The `generatedAt` of the statistics the page belongs to: it is read for the same period bounds.
+    #[serde(default)]
+    pub as_of: Option<f64>,
 }
 
 impl UsageStatsOptions {
@@ -78,6 +87,16 @@ impl UsageStatsOptions {
             start_time: self.start_time.clone(),
             end_time: self.end_time.clone(),
         })
+    }
+
+    /// The clock the period is resolved by: the caller's, or the one of the statistics a page belongs to.
+    pub(crate) fn clock(&self, now: i64) -> Result<i64> {
+        past(self.as_of, now).map(|as_of| as_of.map_or(now, |at| at as i64))
+    }
+
+    /// The statistics a page belongs to.
+    pub(crate) fn whole(&self) -> Self {
+        Self { page: None, as_of: None, ..self.clone() }
     }
 }
 
@@ -161,6 +180,45 @@ impl Tally {
 
     fn tokens(&self) -> f64 {
         self.input + self.output + self.cache_read + self.cache_write
+    }
+
+    /// What is left of these after `part`.
+    fn without(&self, part: &Tally) -> Tally {
+        let left = |all: f64, part: f64| (all - part).max(0.0);
+        Tally {
+            turns: left(self.turns, part.turns),
+            input: left(self.input, part.input),
+            output: left(self.output, part.output),
+            cache_read: left(self.cache_read, part.cache_read),
+            cache_write: left(self.cache_write, part.cache_write),
+            cost_usd: left(self.cost_usd, part.cost_usd),
+            cost_billed: left(self.cost_billed, part.cost_billed),
+            cost_estimated: left(self.cost_estimated, part.cost_estimated),
+            cost_known_turns: left(self.cost_known_turns, part.cost_known_turns),
+            unmeasured_turns: left(self.unmeasured_turns, part.unmeasured_turns),
+            speed_output: left(self.speed_output, part.speed_output),
+            speed_ms: left(self.speed_ms, part.speed_ms),
+        }
+    }
+}
+
+impl From<&Spent> for Tally {
+    fn from(spent: &Spent) -> Self {
+        let bucket = &spent.bucket;
+        Tally {
+            turns: bucket.turns,
+            input: bucket.input,
+            output: bucket.output,
+            cache_read: bucket.cache_read,
+            cache_write: bucket.cache_write,
+            cost_usd: bucket.cost_usd,
+            cost_billed: bucket.cost_billed,
+            cost_estimated: bucket.cost_estimated,
+            cost_known_turns: bucket.cost_known_turns,
+            unmeasured_turns: bucket.unmeasured_turns,
+            speed_output: spent.speed_output,
+            speed_ms: spent.speed_ms,
+        }
     }
 }
 
@@ -431,6 +489,22 @@ fn measured_ratio(unmeasured: f64, numerator: f64, denominator: f64, digits: i32
     js_number(if denominator > 0.0 { round_to(numerator / denominator, digits) } else { 0.0 })
 }
 
+/// The prompt share read from the cache, over the requests whose input was measured: one of unknown input carries no
+/// input and no cache, so it stands on neither side. `null` while requests ran and none was measured.
+fn cache_hit_rate(tally: &Tally) -> Value {
+    let prompt = tally.input + tally.cache_read + tally.cache_write;
+    if prompt > 0.0 {
+        return js_number(hit_share(tally.cache_read, prompt));
+    }
+    if num(tally.unmeasured_turns) > 0.0 { Value::Null } else { js_number(0.0) }
+}
+
+/// `read / prompt` in four digits: 1 is for a prompt read whole, never for one rounded up to it.
+pub(crate) fn hit_share(read: f64, prompt: f64) -> f64 {
+    let share = round_to(read / prompt, 4);
+    if read < prompt { share.min(0.9999) } else { share }
+}
+
 fn output_speed(tally: &Tally) -> Value {
     let ms = num(tally.speed_ms);
     if ms > 0.0 { js_number(round_to(num(tally.speed_output) * 1000.0 / ms, 1)) } else { Value::Null }
@@ -467,7 +541,7 @@ pub fn session_usage_snapshot(bucket: &Value) -> Value {
     out.insert("costUsd".into(), js_number(round_to(tally.cost_usd, 6)));
     out.insert("costKnownTurns".into(), js_number(tally.cost_known_turns));
     out.insert("costUnpricedTurns".into(), js_number((tally.turns - tally.cost_known_turns).max(0.0)));
-    out.insert("cacheHitRate".into(), measured_ratio(tally.unmeasured_turns, tally.cache_read, tally.input + tally.cache_read + tally.cache_write, 4));
+    out.insert("cacheHitRate".into(), cache_hit_rate(&tally));
     Value::Object(out)
 }
 
@@ -475,7 +549,6 @@ fn export_route(route: &Route, total_tokens: f64) -> Map<String, Value> {
     let t = &route.tally;
     let tokens = t.tokens();
     let fresh = t.input + t.output;
-    let prompt = t.input + t.cache_read + t.cache_write;
     let unmeasured = num(t.unmeasured_turns);
     let unknown = unmeasured > 0.0 && unmeasured == t.turns;
     let mut out = Map::new();
@@ -499,7 +572,7 @@ fn export_route(route: &Route, total_tokens: f64) -> Map<String, Value> {
     put("costUnpricedTurns", js_number((t.turns - num(t.cost_known_turns)).max(0.0)));
     put("costCoverage", js_number(if t.turns > 0.0 { num(t.cost_known_turns) / t.turns } else { 0.0 }));
     put("share", measured_ratio(unmeasured, tokens, total_tokens, 6));
-    put("cacheHitRate", measured_ratio(unmeasured, t.cache_read, prompt, 4));
+    put("cacheHitRate", cache_hit_rate(t));
     put("costPerMTokens", js_number(if fresh > 0.0 { round_to(t.cost_usd / (fresh / 1_000_000.0), 4) } else { 0.0 }));
     put("outputPerTurn", js_number(if t.turns > 0.0 { round(t.output / t.turns) } else { 0.0 }));
     put("outputTokensPerSecond", output_speed(t));
@@ -666,7 +739,7 @@ fn export_totals(state: &State, effective_days: f64, session_totals: &[f64]) -> 
     put("cacheWrite", js_number(t.cache_write));
     put("cacheTokens", js_number(cache_tokens));
     put("totalTokens", js_number(total_tokens));
-    put("cacheHitRate", measured_ratio(t.unmeasured_turns, t.cache_read, t.input + t.cache_read + t.cache_write, 4));
+    put("cacheHitRate", cache_hit_rate(t));
     put("costUsd", js_number(round_to(t.cost_usd, 6)));
     put("costKnownTurns", js_number(t.cost_known_turns));
     put("costUnpricedTurns", js_number((t.turns - t.cost_known_turns).max(0.0)));
@@ -700,8 +773,69 @@ fn export_coverage(state: &State) -> Value {
     coverage.insert("partialDays".into(), state.partial_days.into());
     Value::Object(coverage)
 }
-/// The snapshot for a rollup document (`{days}`) and the rollup's hourly records.
-pub fn usage_stats_snapshot(rollup: &Value, hourly_records: Option<&Hourly>, options: &UsageStatsOptions, period: Option<&Value>, now: i64) -> Value {
+
+/// A spend as a table row shows it: a route's figures, without the sessions it does not count.
+fn export_spend(tally: Tally, total_tokens: f64) -> Map<String, Value> {
+    let (tokens, unmeasured, unused) = (tally.tokens(), num(tally.unmeasured_turns), tally.turns <= 0.0);
+    let mut out = export_route(&Route { tally, ..Route::new() }, total_tokens);
+    out.retain(|key, _| !key.starts_with("sessions"));
+    // One unmeasured request among a conversation's thousands leaves its share known as well as its tokens.
+    let unknown = if tokens > 0.0 { 0.0 } else { unmeasured };
+    out.insert("share".into(), measured_ratio(unknown, tokens, total_tokens, 6));
+    if unused {
+        out.insert("cacheHitRate".into(), Value::Null);
+    }
+    out
+}
+
+/// What the period's requests were for. The last part is all the others leave of the totals, a historical day's usage of
+/// unknown purpose included, and the costs shown add up to the total shown.
+fn export_uses(total: &Tally, uses: &Uses) -> Value {
+    let (mut conversation, mut agent) = (Tally::from(&uses.conversation), Tally::from(&uses.agent));
+    let mut whole = total.clone();
+    for part in [&mut conversation, &mut agent, &mut whole] {
+        part.cost_usd = round_to(part.cost_usd, 6);
+    }
+    let rest = whole.without(&conversation).without(&agent);
+    let part = |name: &str, tally: Tally| {
+        let mut out = export_spend(tally, total.tokens());
+        out.insert("part".into(), name.into());
+        Value::Object(out)
+    };
+    Value::Array(vec![part("conversation", conversation), part("agent", agent), part("other", rest)])
+}
+
+fn export_conversations(uses: &Uses, total_tokens: f64, page: f64) -> Value {
+    let pages = uses.conversations.len().div_ceil(CONVERSATIONS_PAGE);
+    // A page past the end is the last one: the list can have grown shorter since it was asked for.
+    let page = (num(page) as usize).min(pages.saturating_sub(1));
+    let rows = uses
+        .conversations
+        .iter()
+        .skip(page * CONVERSATIONS_PAGE)
+        .take(CONVERSATIONS_PAGE)
+        .map(|(session, spent)| {
+            let mut out = export_spend(Tally::from(spent), total_tokens);
+            out.insert("sessionId".into(), session.as_str().into());
+            Value::Object(out)
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("page".into(), page.into());
+    out.insert("pageCount".into(), pages.into());
+    out.insert("rows".into(), Value::Array(rows));
+    Value::Object(out)
+}
+
+/// The snapshot for a rollup document (`{days}`), the rollup's hourly records and what its requests were for.
+pub(crate) fn usage_stats_snapshot(
+    rollup: &Value,
+    hourly_records: Option<&Hourly>,
+    uses: Option<&Uses>,
+    options: &UsageStatsOptions,
+    period: Option<&Value>,
+    now: i64,
+) -> Value {
     let conversation_only = options.source.as_deref() == Some("conversation");
     let days = normalize_days(&options.days);
     let model_limit = normalize_model_limit(&options.model_limit);
@@ -755,6 +889,9 @@ pub fn usage_stats_snapshot(rollup: &Value, hourly_records: Option<&Hourly>, opt
     out.insert("range".into(), Value::Object(range));
 
     out.insert("totals".into(), export_totals(&state, effective_days, &session_totals));
+    if let Some(uses) = uses.filter(|_| !conversation_only) {
+        out.insert("uses".into(), export_uses(&state.tally, uses));
+    }
 
     out.insert("previous".into(), prior.map_or(Value::Null, |p| export_previous(&p)));
     out.insert("daily".into(), Value::Array(daily));
@@ -793,18 +930,20 @@ pub struct UsageRequestsOptions {
     pub limit: Option<f64>,
 }
 
+/// An earlier answer's time a caller asks to be read by again.
+fn past(as_of: Option<f64>, real_now: i64) -> Result<Option<f64>> {
+    match as_of {
+        Some(at) if !(at > 0.0 && at <= real_now as f64) => Err(crate::error::LedgerError::Period { range: true, message: "asOf must be a past timestamp" }),
+        as_of => Ok(as_of),
+    }
+}
+
 /// `getUsageRequests`: one page of requests in a statistics period (the 24-hour view by
 /// default), newest first, optionally of one status and one answering model, with the models
 /// that answered in the period. Each request still carries `ownerSessionId` and `sourceType`;
 /// the caller names its sessions (it owns session titles) and drops those two fields.
 pub(crate) fn requests_plan(options: &UsageRequestsOptions, real_now: i64) -> Result<RequestsPlan> {
-    let as_of = options.as_of.map(|a| if a.is_nan() { f64::NAN } else { a });
-    if let Some(as_of) = as_of
-        && !(as_of > 0.0 && as_of <= real_now as f64)
-    {
-        return Err(crate::error::LedgerError::Period { range: true, message: "asOf must be a past timestamp" });
-    }
-    let generated_at = as_of.filter(|a| *a > 0.0).unwrap_or(real_now as f64);
+    let generated_at = past(options.as_of, real_now)?.unwrap_or(real_now as f64);
     let now = generated_at as i64;
     let period = resolve_usage_stats_period(
         &PeriodRequest {
@@ -877,16 +1016,44 @@ pub(crate) struct StatsData {
     rollup: Value,
     hourly: Option<Hourly>,
     live: Option<f64>,
+    uses: Option<Uses>,
 }
 
 impl StatsData {
     pub(crate) fn read(conn: &Connection, query: &RollupQuery, now: i64) -> Result<Self> {
-        let (rollup, hourly) = if query.from_ms.is_some() { rollup_usage(conn, query)?.into_parts() } else { cached_rollup(conn, query, now)? };
-        Ok(Self { rollup, hourly, live: live_since(conn)? })
+        let ((rollup, hourly), window) = if query.from_ms.is_some() {
+            let (rollup, sessions) = rollup_with_sessions(conn, query)?;
+            (rollup.into_parts(), Some(sessions))
+        } else {
+            (cached_rollup(conn, query, now)?, None)
+        };
+        // The `days` API names no period: its query covers all time, and nothing it shows is split.
+        let uses = if *query == RollupQuery::default() { None } else { Uses::read(conn, query, window)? };
+        Ok(Self { rollup, hourly, live: live_since(conn)?, uses })
+    }
+
+    /// One page of the period's conversations, `null` when it is not known what its requests were for.
+    fn conversations(&self, period: Option<&Value>, now: i64, page: f64) -> Value {
+        let total: f64 = self
+            .rollup
+            .get("days")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::values)
+            .flat_map(|day| ["input", "output", "cacheRead", "cacheWrite"].map(|name| amount(day.get(name))))
+            .sum();
+        let mut out = Map::new();
+        out.insert("generatedAt".into(), now.into());
+        out.insert("period".into(), period.cloned().unwrap_or(Value::Null));
+        out.insert("conversations".into(), self.uses.as_ref().map_or(Value::Null, |uses| export_conversations(uses, total, page)));
+        Value::Object(out)
     }
 
     pub(crate) fn snapshot(&self, options: &UsageStatsOptions, period: Option<&Value>, now: i64) -> Value {
-        let mut snapshot = usage_stats_snapshot(&self.rollup, self.hourly.as_ref(), options, period, now);
+        if let Some(page) = options.page {
+            return self.conversations(period, now, page);
+        }
+        let mut snapshot = usage_stats_snapshot(&self.rollup, self.hourly.as_ref(), self.uses.as_ref(), options, period, now);
         if let Some(Value::Object(coverage)) = snapshot.get_mut("coverage") {
             coverage.insert("ledger".into(), true.into());
             coverage.insert("liveSince".into(), self.live.map_or(Value::Null, js_number));

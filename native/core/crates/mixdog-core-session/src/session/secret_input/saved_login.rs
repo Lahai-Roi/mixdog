@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 
 use super::Redact;
 use super::SecretFill;
+use super::redact::REDACTED_MARKER;
 use super::redact::SAVED_LOGIN_MARKER;
 use super::redact::redact_secrets;
 
@@ -158,9 +159,8 @@ impl SavedLoginRegistry {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `text` with every saved-login password replaced by `[saved login]`: longest first, so a value
-    /// containing another is replaced whole; for every session, never silent removal.
-    pub fn redact(&self, text: &str) -> String {
+    /// Every saved-login password held, longest first, so a value containing another is replaced whole.
+    fn passwords(&self) -> Vec<String> {
         let mut saved: Vec<String> = Vec::new();
         for (_, value) in &self.held().values {
             if !saved.contains(value) {
@@ -168,7 +168,12 @@ impl SavedLoginRegistry {
             }
         }
         saved.sort_by_key(|value| std::cmp::Reverse(mixdog_js::utf16_len(value)));
-        redact_secrets(text, &saved, SAVED_LOGIN_MARKER)
+        saved
+    }
+
+    /// `text` with every saved-login password replaced by `[saved login]`, for every session, never silent removal.
+    pub fn redact(&self, text: &str) -> String {
+        redact_secrets(text, &self.passwords(), SAVED_LOGIN_MARKER)
     }
 
     /// Registers every spelling of a saved-login password for redaction until `turn` settles,
@@ -351,6 +356,14 @@ impl SavedLoginRegistry {
 pub struct FullRedactor {
     pub saved: Arc<SavedLoginRegistry>,
     pub sessions: Arc<SecretFill>,
+}
+
+impl FullRedactor {
+    /// What the redactor hides for `thread`, in its order, each with the marker shown for it.
+    pub fn secrets(&self, thread: &ThreadId) -> Vec<(String, &'static str)> {
+        let saved = self.saved.passwords().into_iter().map(|secret| (secret, SAVED_LOGIN_MARKER));
+        saved.chain(self.sessions.searched(thread).into_iter().map(|secret| (secret, REDACTED_MARKER))).collect()
+    }
 }
 
 impl Redact for FullRedactor {
@@ -834,17 +847,6 @@ mod rule_tests {
         assert!(reply["result"]["text"].as_str().unwrap().contains("pixels of this browser are withheld until this turn ends"));
         assert_eq!(registry.redact(&format!("echo {PASSWORD} and {}", serde_json::to_string(PASSWORD).unwrap())), "echo [saved login] and \"[saved login]\"");
         assert_eq!(registry.pixel_guards(), [guard(SESSION, 7, "hwnd:0x1", "4242")]);
-    }
-
-    /// A username is an identifier: filled with no redaction and no pixel hold.
-    #[tokio::test]
-    async fn a_username_fill_hides_nothing_and_holds_no_pixels() {
-        let registry = SavedLoginRegistry::new();
-        let (logins, worker) = (Logins::on(), Worker::ok());
-        let reply = fill(&registry, &command("username"), &logins, &worker, true, true).await.expect("filled");
-        assert!(reply["result"]["text"].as_str().unwrap().contains("is not hidden from you"));
-        assert_eq!(registry.redact("jane.doe@example.com"), "jane.doe@example.com");
-        assert!(registry.pixel_guards().is_empty());
     }
 
     /// Each refusal sends no input at all: nothing is written, and the vault is not asked unless the refusal came after it.

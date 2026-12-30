@@ -27,6 +27,7 @@ import { subscribeSetupChanges } from './setup-change-refresh';
 import { useSurfaceActive } from './surface-activity';
 import { TOUCH_LONG_PRESS_MS } from './touch-constants';
 import { holdsUnsentInput } from './unsent-input';
+import { useStableEvent } from './use-stable-event';
 
 // `preparing` runs from the tap until audio is actually captured: a phone
 // takes a noticeable moment to open the mic, and words spoken before capture
@@ -87,6 +88,81 @@ function takeParkedNotice(home: string): DictationNotice | undefined {
   const parked = parkedDictationNotices.get(home);
   parkedDictationNotices.delete(home);
   return parked;
+}
+
+export type CarriedTake = { audio: VoiceAudio } | { words: string };
+type VoiceAudio = { data: string; mimeType: string };
+
+/** A take from its recording until its words land or go out. */
+type Take = TakeOrigin & {
+  /** Its conversation goes to another window, and what was spoken with it: nothing lands or is told here. */
+  left: boolean;
+  /** Ends what runs of it: the recording, or the transcription. */
+  stop(): void;
+  /** Settled once its audio is read, or known to hold none. */
+  captured: ReturnType<typeof settledLater>;
+  /** Its audio, until it is kept (`keptTakes`). */
+  recording?: Blob;
+  /** Transcribed, and not landed yet: a send still waits with them. */
+  words?: string;
+};
+
+function settledLater(): { promise: Promise<void>; resolve(): void } {
+  let resolve = (): void => undefined;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+const newTake = (origin: TakeOrigin): Take => ({
+  ...origin,
+  left: false,
+  stop: () => undefined,
+  captured: settledLater(),
+});
+
+async function carriedAudio(recording: Blob): Promise<VoiceAudio> {
+  const bytes = new Uint8Array(await recording.arrayBuffer());
+  let binary = '';
+  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return { data: btoa(binary), mimeType: recording.type };
+}
+
+const carriedBlob = ({ data, mimeType }: VoiceAudio): Blob =>
+  new Blob([Uint8Array.from(atob(data), (char) => char.charCodeAt(0))], { type: mimeType });
+
+const liveTakes = new Set<Take>();
+const arrivedTakes = new Map<string, CarriedTake[]>();
+const arrivalListeners = new Set<() => void>();
+
+/** Ends the takes of `home` and answers what was spoken, the recordings kept there included, for the window its conversation
+ *  moves to. */
+export async function leaveTakes(home: string): Promise<CarriedTake[]> {
+  const waiting = arrivedTakes.get(home) ?? [];
+  arrivedTakes.delete(home);
+  const kept = keptTakes.get(home) ?? [];
+  keptTakes.delete(home);
+  for (const { release } of kept) release();
+  const recordings = kept.map(async ({ audio }): Promise<CarriedTake[]> => [{ audio: await carriedAudio(audio) }]);
+  const spoken = [...liveTakes]
+    .filter((take) => take.home === home)
+    .map(async (take): Promise<CarriedTake[]> => {
+      take.left = true;
+      take.stop();
+      await take.captured.promise;
+      liveTakes.delete(take);
+      if (take.words) return [{ words: take.words }];
+      return take.recording ? [{ audio: await carriedAudio(take.recording) }] : [];
+    });
+  return [...waiting, ...(await Promise.all([...recordings, ...spoken])).flat()];
+}
+
+/** The composer of `home` transcribes them into its draft, now or once it is mounted. */
+export function arriveTakes(home: string, takes: readonly CarriedTake[]): void {
+  if (!takes.length) return;
+  arrivedTakes.set(home, [...takes]);
+  for (const listener of [...arrivalListeners]) listener();
 }
 
 /** Stopping a recorder that has already stopped throws; every stop path here
@@ -277,23 +353,22 @@ export function useComposerDictation({
     },
     [showKept]
   );
-  const dictationSession = useRef<{
-    recorder: DictationRecorder;
-    /** The browser mic; `null` while the phone app records natively. */
-    stream: MediaStream | null;
-    cancelled: boolean;
-    submitOnStop: boolean;
-    stopTimer: number;
-    meter: DictationMeter | null;
-    /** Audio is actually being captured (state `recording`). */
-    live: boolean;
-    /** `clock()` when the take went live. */
-    liveAt: number;
-    /** The conversation the take was started in: its words land in that one's draft. */
-    home: string;
-    sessionId?: string;
-    projectPath?: string;
-  } | null>(null);
+  const dictationSession = useRef<
+    | (Take & {
+        recorder: DictationRecorder;
+        /** The browser mic; `null` while the phone app records natively. */
+        stream: MediaStream | null;
+        cancelled: boolean;
+        stopTimer: number;
+        meter: DictationMeter | null;
+        /** Audio is actually being captured (state `recording`). */
+        live: boolean;
+        /** `clock()` when the take went live. */
+        liveAt: number;
+        generation: number;
+      })
+    | null
+  >(null);
   // The latest take, kept until its words land (the recording session above ends when the recorder stops).
   const latestTake = useRef<{ home: string } | null>(null);
   // The upload and transcription in flight. Cancelling aborts the RPC end-to-end so server inference and
@@ -368,7 +443,7 @@ export function useComposerDictation({
    *  away. */
   const transcribe = useCallback(
     async (
-      take: TakeOrigin,
+      take: Take,
       recorded: Blob | Promise<Blob | null>,
       own: boolean,
       generation: number
@@ -378,8 +453,9 @@ export function useComposerDictation({
       /** Its recording is wanted no more: the words came, or it is kept already. */
       let done = false;
       const keep = () => {
-        if (done || !audio) return;
+        if (done || !audio || take.left) return;
         done = true;
+        take.recording = undefined;
         keepTake(take, audio);
       };
       const run = { cancelled: false, setAside: false, abort: () => controller.abort(), keep };
@@ -387,9 +463,22 @@ export function useComposerDictation({
         setDictationState('transcribing');
         transcription.current = run;
       }
+      const release = () => {
+        if (transcription.current !== run) return;
+        transcription.current = null;
+        setDictationState('idle');
+      };
+      take.stop = () => {
+        run.cancelled = true;
+        controller.abort();
+        release();
+      };
+      const dropped = () => take.left || run.cancelled || generation !== voiceGeneration.current;
       /** The words join the draft of the conversation they were spoken in, parked when another is shown or the
        *  composer is gone. */
       const land = (text: string, sent = false) => {
+        if (take.left) return;
+        take.words = take.recording = undefined;
         if (mounted.current && take.home === conversation.current) {
           onWords?.(sent);
           setDraft((current) => withTranscript(current, text));
@@ -399,8 +488,10 @@ export function useComposerDictation({
       try {
         const blob = await recorded;
         audio = blob;
+        take.recording = blob ?? undefined;
+        take.captured.resolve();
         if (run.setAside || (!run.cancelled && generation !== voiceGeneration.current)) keep();
-        if (run.cancelled || generation !== voiceGeneration.current) return;
+        if (dropped()) return;
         // The take was live, so the phone captured audio: none back means its encoding or the reply failed.
         if (!blob) {
           deliverNotice(take.home, t('Recorded audio could not be read.'), 'error');
@@ -408,16 +499,15 @@ export function useComposerDictation({
         }
         // One that does not load fails as the transcription does: the recording is kept, and a new try loads it again.
         const engine = dictationEngine.peek() ?? (await dictationEngine.load());
-        const text =
-          run.cancelled || generation !== voiceGeneration.current
-            ? null
-            : await engine.transcribeDictationBlob(blob, {
-                sessionId: take.sessionId,
-                projectPath: take.projectPath,
-                signal: controller.signal,
-                isCancelled: () => run.cancelled || generation !== voiceGeneration.current,
-              });
-        if (text === null || run.cancelled || generation !== voiceGeneration.current) {
+        const text = dropped()
+          ? null
+          : await engine.transcribeDictationBlob(blob, {
+              sessionId: take.sessionId,
+              projectPath: take.projectPath,
+              signal: controller.signal,
+              isCancelled: dropped,
+            });
+        if (text === null || dropped()) {
           if (!run.cancelled) keep();
           return;
         }
@@ -437,6 +527,7 @@ export function useComposerDictation({
         // go to the send, never through the editor first.
         if (take.submitOnStop && onTranscriptSubmit) {
           handedOff = true;
+          take.words = text;
           const releaseWords = holdsUnsentInput(() => true);
           let settled = false;
           onTranscriptSubmit(text, {
@@ -444,11 +535,10 @@ export function useComposerDictation({
               if (settled) return;
               settled = true;
               releaseWords();
-              if (!sent) land(text, true);
-              if (transcription.current === run) {
-                transcription.current = null;
-                setDictationState('idle');
-              }
+              if (sent) take.words = undefined;
+              else land(text, true);
+              liveTakes.delete(take);
+              release();
             },
             // Cancelled, moved away from or closed while the send waited.
             cancelled: () => transcription.current !== run,
@@ -465,19 +555,16 @@ export function useComposerDictation({
         }
       } catch (reason) {
         // A discarded or superseded take stays silent; an active or away take tells the user in its composer.
-        if (run.cancelled) return;
+        if (run.cancelled || take.left) return;
         const code = voiceErrorCode(reason);
         if (!code || !UNKEEPABLE_VOICE_CODES.has(code)) keep();
         if (generation !== voiceGeneration.current) return;
         const engine = dictationEngine.peek() ?? (await dictationEngine.load().catch(() => null));
-        if (run.cancelled || generation !== voiceGeneration.current) return;
+        if (dropped()) return;
         const message = engine ? engine.transcriptionFailureText(reason) : t('Transcription failed. Try again.');
         if (message) deliverNotice(take.home, message, 'error');
       } finally {
-        if (!handedOff && transcription.current === run) {
-          transcription.current = null;
-          setDictationState('idle');
-        }
+        if (!handedOff) release();
       }
     },
     [deliverNotice, keepTake, onTranscriptSubmit, onWords, setDraft, textarea]
@@ -499,12 +586,14 @@ export function useComposerDictation({
       showKept();
       releaseTouch();
       // Its words join the draft: what they were meant to go out with may have changed since.
-      const take = { ...kept.take, submitOnStop: false };
+      const take = newTake({ ...kept.take, submitOnStop: false });
+      liveTakes.add(take);
       latestTake.current = take;
       const releaseConnection = holdsConnection();
       try {
         await transcribe(take, kept.audio, true, voiceGeneration.current);
       } finally {
+        liveTakes.delete(take);
         kept.release();
         releaseConnection();
       }
@@ -576,7 +665,11 @@ export function useComposerDictation({
         recorder,
         stream,
         cancelled: false,
+        left: false,
+        stop: () => stopRecorder(recorder),
+        captured: settledLater(),
         submitOnStop: false,
+        words: undefined as string | undefined,
         stopTimer: 0,
         meter: null as DictationMeter | null,
         live: false,
@@ -629,9 +722,13 @@ export function useComposerDictation({
             session,
             native ? native.audio : new Blob(chunks, { type: media?.mimeType || 'audio/webm' }),
             own,
-            session.generation
+            generation
           );
-        })().finally(releaseTake);
+        })().finally(() => {
+          if (!session.words) liveTakes.delete(session);
+          session.captured.resolve();
+          releaseTake();
+        });
       };
       recorder.start();
       const releaseInput = holdsUnsentInput(() => true);
@@ -642,6 +739,7 @@ export function useComposerDictation({
       };
       dictationSession.current = session;
       latestTake.current = session;
+      liveTakes.add(session);
       const attachMeter = (engine: DictationEngine): void => {
         if (dictationSession.current !== session || session.cancelled) return;
         if (native) native.onlevel = (rms) => engine.easeLevel(dictationLevelRef, rms);
@@ -781,6 +879,40 @@ export function useComposerDictation({
     const session = dictationSession.current;
     if (session) stopRecorder(session.recorder);
   }, [surfaceActive, cancelPendingAttempt]);
+
+  /** What was spoken in the window this conversation comes from: it lands in the draft, never sent. */
+  const resumeTakes = useStableEvent((home: string) => {
+    const takes = arrivedTakes.get(home) ?? [];
+    arrivedTakes.delete(home);
+    for (const spoken of takes) {
+      if ('words' in spoken) {
+        onWords?.(false);
+        setDraft((current) => withTranscript(current, spoken.words));
+        continue;
+      }
+      const take = newTake({
+        home,
+        sessionId: activeSessionId.current,
+        projectPath: activeProjectScope.current,
+        submitOnStop: false,
+      });
+      liveTakes.add(take);
+      const releaseInput = holdsUnsentInput(() => true);
+      const own = !dictationSession.current && !transcription.current && !dictationAttempt.current;
+      void transcribe(take, carriedBlob(spoken.audio), own, voiceGeneration.current).finally(() => {
+        liveTakes.delete(take);
+        releaseInput();
+      });
+    }
+  });
+  useEffect(() => {
+    const resume = () => resumeTakes(identityScope);
+    resume();
+    arrivalListeners.add(resume);
+    return () => {
+      arrivalListeners.delete(resume);
+    };
+  }, [identityScope, resumeTakes]);
 
   // A closed composer detaches its take as a switch does; mounting drains any notice parked while away.
   useEffect(() => {

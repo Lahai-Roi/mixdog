@@ -76,7 +76,8 @@ test('the pages and the deploy script accept the versions the phone app takes', 
   );
   const deploy = readFileSync(new URL('../deploy/deploy-release.sh', import.meta.url), 'utf8');
   const link = new RegExp(deploy.match(/=~ (\^\S+\\\.apk\$) \]\]/)[1]);
-  const url = (version) => `https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v${version}/Freedog-${version}.apk`;
+  const url = (version) =>
+    `https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v${version}/Freedog-${version}.apk`;
   for (const { version } of valid) {
     assert.equal(latest(url(version)).status, 200, version);
     assert.match(url(version), link);
@@ -127,7 +128,9 @@ test('/app falls back to the releases list without a usable deployed link', () =
       JSON.stringify({ androidUrl: 'https://evil.example/releases/tag/mobile-v1.0.0' }),
       JSON.stringify({ androidUrl: `${RELEASE_URL}"><script>` }),
       JSON.stringify({ androidUrl: 'https://github.com/Lahai-Roi/mixdog/releases/tag/mobile-v0.1.13' }),
-      JSON.stringify({ androidUrl: 'https://github.com/tribgames/mixdog/releases/download/mobile-v0.1.13/Mixdog-0.1.13.apk' }),
+      JSON.stringify({
+        androidUrl: 'https://github.com/tribgames/mixdog/releases/download/mobile-v0.1.13/Mixdog-0.1.13.apk',
+      }),
       JSON.stringify({ androidUrl: 'https://github.com/tribgames/mixdog/releases' }),
       JSON.stringify({ androidUrl: 'https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v1.05.9/a.apk' }),
       JSON.stringify({ androidUrl: 'https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v21.0.0/a.apk' }),

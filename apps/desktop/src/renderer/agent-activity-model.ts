@@ -790,15 +790,6 @@ export function agentPlaceGeneration(ownerSessionId: string): number {
   return hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS).get(ownerSessionId) ?? 0;
 }
 
-export function agentPlaceStats(): { owners: number; places: number; kinds: number; clears: number } {
-  return {
-    owners: hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS).size,
-    places: agentPlacesMap().size,
-    kinds: kindPlacesMap().size,
-    clears: CLEARS_SEEN.size,
-  };
-}
-
 const agentPlacesMap = () => hostPlaces(HOST_AGENT_PLACES, FALLBACK_AGENT_PLACES);
 const kindPlacesMap = () => hostPlaces(HOST_KIND_PLACES, FALLBACK_KIND_PLACES);
 

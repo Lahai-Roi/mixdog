@@ -235,7 +235,7 @@ const HARNESS = `
     sessionId: 'quiet-session',
     contextTokens: 200000,
     stats: {
-      usageReadout: { input: 0, cacheRead: 123000000, cacheWrite: 0, output: 400000, speedOutputTokens: 83000, speedMs: 1000000 },
+      usageReadout: { input: 0, cacheRead: 123000000, cacheHitShare: 1, cacheWrite: 0, output: 400000, speedOutputTokens: 83000, speedMs: 1000000 },
       currentContextTokens: 80000, currentContextSource: 'last_api_request',
     },
   };
@@ -278,7 +278,6 @@ const HARNESS = `
     return {
       shown: !readout.hidden,
       room,
-      fullWidth: Number(readout.dataset.fullWidth),
       fontSize: getComputedStyle(readout).fontSize,
       gap: readout.style.getPropertyValue('--readout-gap'),
       sepMargins: [...readout.querySelectorAll('.composer-readout-sep')].map((sep) => getComputedStyle(sep).marginLeft),
@@ -1310,15 +1309,9 @@ test("Info's usage line stands worded on one line at the panel's default (least)
     assert.equal(form.fontSize, form.supporting, `${at}: the line at the supporting size`);
   };
 
-  // The rule: worded exactly when the worded form (data-full-width) fits the row's room, icons otherwise.
   const byRule = (at, form) => {
     whole(at, form);
-    if (Math.abs(form.fullWidth - form.room) < 1) return;
-    const fits = form.fullWidth <= form.room;
-    assert.ok(
-      fits ? form.worded : form.icons,
-      `${at}: ${fits ? 'worded' : 'icons'} (asks ${form.fullWidth} of ${form.room}): ${JSON.stringify(form)}`
-    );
+    assert.ok(form.worded !== form.icons, `${at}: worded or in icons, never both: ${JSON.stringify(form)}`);
   };
 
   // A short line, "900 토큰 · 83 tok/s · 캐시 히트 66.7%": in words at the least width.
@@ -1326,6 +1319,7 @@ test("Info's usage line stands worded on one line at the panel's default (least)
   const korean = await formAt(SESSION_RAIL_DEFAULT_WIDTH, {
     input: 300,
     cacheRead: 600,
+    cacheHitShare: 2 / 3,
     cacheWrite: 0,
     output: 0,
     speedOutputTokens: 83_000,

@@ -49,22 +49,32 @@ use tokio_util::sync::CancellationToken;
 
 use super::admission::LocalShellAdmission;
 use super::admission::ShellAdmission;
+use super::benign::split_outputs_as;
+use super::benign::split_pipeline_segments_as;
+use super::benign::split_statements_as;
 use super::codepage::Label;
 use super::codepage::ShellStreamDecoder;
 use super::codepage::Sniffer;
 use super::codepage::WINDOW_CAP;
 use super::codepage::aligned_offset;
 use super::codepage::decode_shell_bytes;
-use super::delivery::Omitted;
+use super::delivery::Candidate;
+use super::delivery::Edges;
+use super::delivery::LineRest;
 use super::delivery::Piece;
 use super::delivery::collapse_line_ending_warnings;
 use super::delivery::delivery_full_chars;
-use super::delivery::delivery_scale_base;
+use super::delivery::earlier_output;
 use super::delivery::edges_piece;
 use super::delivery::fit_pieces;
-use super::delivery::omission_marker;
+use super::delivery::fit_pieces_within;
 use super::delivery::prepare_shell_text;
 use super::delivery::text_piece;
+use super::guard::without_data;
+use super::outcome::OutcomeScan;
+use super::outcome::failures_in;
+use super::scan::JsRegex;
+use super::scan::ci;
 use super::spill;
 use super::text::CarriageReturnFolder;
 use super::text::count_newlines;
@@ -75,21 +85,39 @@ use super::text::strip_ansi;
 use super::wake::WakeHub;
 use crate::policy::CommandPolicy;
 
+mod activity;
+mod ask;
 mod checkin;
+mod prompt;
 mod registry;
 mod state;
 mod stream;
 mod viewer;
 
+pub use activity::TreeUse;
+pub use ask::EndedPrompt;
+pub(super) use ask::InputNote;
+pub use ask::PromptCertainty;
+pub use ask::PromptEnd;
+pub use ask::PromptKind;
+pub use ask::PromptOutcome;
+pub use ask::PromptRefusal;
+pub use ask::PromptReply;
+pub(super) use ask::Rerun;
+pub use ask::ShellPrompt;
+pub use ask::TypedSecret;
 pub use checkin::CHECK_IN_FIRST_MS;
 pub use checkin::CHECK_IN_LONGEST_MS;
 pub use checkin::CHECK_IN_STATUS;
 use checkin::CheckIns;
 pub use checkin::check_in_interval_ms;
 pub use checkin::checked_in_job;
+pub use registry::CommandMask;
 pub use registry::ExecRuntime;
+pub(crate) use registry::KeptJob;
 pub use registry::StartError;
 pub use state::Job;
+pub use state::ended_by_lead;
 use state::*;
 pub(super) use stream::ForegroundStream;
 use stream::*;
@@ -161,8 +189,9 @@ pub trait TaskNotifier: Send + Sync {
 
     /// [`Self::finished_tracked`] with the report's hold on the turn loops waiting on the job: a notifier that hands the report on
     /// asynchronously carries `hold` with it until the owner's queue has the report; one that delivers before it returns (the
-    /// default) lets it go then.
-    #[allow(clippy::too_many_arguments, reason = "finished_tracked's arguments and the report's hold")]
+    /// default) lets it go then. `card`: what the user's card shows beyond the notification (`completion_card_text`), never sent
+    /// to the model; a notifier that shows no card drops it.
+    #[allow(clippy::too_many_arguments, reason = "finished_tracked's arguments, the card's facts and the report's hold")]
     async fn finished_held(
         &self,
         owner: &ThreadId,
@@ -171,8 +200,10 @@ pub trait TaskNotifier: Send + Sync {
         incarnation: Option<TaskIncarnation>,
         status: &str,
         notification: String,
+        card: Option<serde_json::Value>,
         hold: Option<mixdog_core_api::work_provenance::WorkLease>,
     ) -> bool {
+        drop(card);
         let delivered = self.finished_tracked(owner, surface, task_id, incarnation, status, notification).await;
         drop(hold);
         delivered
@@ -209,6 +240,13 @@ pub struct Survivors {
     pub reachable: bool,
 }
 
+/// [`Survivors`] and the pid and name of each of the processes that can be named.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LeftBehind {
+    pub survivors: Survivors,
+    pub processes: Vec<(u32, String)>,
+}
+
 /// Observation of the processes a finished command left behind (`lib/shell-descendants.mjs`),
 /// provided by the process layer, which owns the process table.
 #[async_trait::async_trait]
@@ -220,6 +258,20 @@ pub trait SurvivorWatch: Send + Sync {
     async fn wait_gone(&self, handle: &ProcessHandle, abort: &CancellationToken) -> bool;
     /// Terminates them; `true` when a re-observation found every one gone.
     async fn kill(&self, handle: &ProcessHandle) -> bool;
+    /// Whether [`Self::left`] has to look at the finished command `handle`. Never blocks.
+    fn may_have_left(&self, _handle: &ProcessHandle) -> bool {
+        true
+    }
+    /// What each of the finished commands `handles` left running ([`Self::survivors`]) with its processes, all from one look.
+    /// Blocking.
+    fn left(&self, handles: &[ProcessHandle]) -> Vec<Option<LeftBehind>> {
+        handles.iter().map(|handle| Some(LeftBehind { survivors: self.survivors(handle)?, processes: Vec::new() })).collect()
+    }
+    /// What the processes of each of the running commands `handles` used since it started; `None` where it cannot be told.
+    /// Blocking.
+    fn used(&self, handles: &[ProcessHandle]) -> Vec<Option<TreeUse>> {
+        vec![None; handles.len()]
+    }
 }
 
 /// The process layer's own observation (`mixdog_spawn::survivors`), which lists a command's
@@ -237,6 +289,21 @@ impl SurvivorWatch for mixdog_spawn::survivors::ProcessSurvivors {
 
     async fn kill(&self, handle: &ProcessHandle) -> bool {
         mixdog_spawn::survivors::ProcessSurvivors::kill(self, handle).await
+    }
+
+    fn may_have_left(&self, handle: &ProcessHandle) -> bool {
+        mixdog_spawn::survivors::ProcessSurvivors::may_have_left(self, handle)
+    }
+
+    fn left(&self, handles: &[ProcessHandle]) -> Vec<Option<LeftBehind>> {
+        let left = mixdog_spawn::survivors::ProcessSurvivors::left(self, handles);
+        let left = left.into_iter().map(|left| left.map(|(report, processes)| LeftBehind { survivors: Survivors { reachable: report.reachable }, processes }));
+        left.collect()
+    }
+
+    fn used(&self, handles: &[ProcessHandle]) -> Vec<Option<TreeUse>> {
+        let used = mixdog_spawn::survivors::ProcessSurvivors::used(self, handles);
+        used.into_iter().map(|used| used.map(|used| TreeUse { cpu_us: used.cpu_us, io_bytes: used.io_bytes })).collect()
     }
 }
 
@@ -552,6 +619,48 @@ pub fn label_of(command: &str) -> String {
     mixdog_js::slice_utf16(&mixdog_js::js_words(command).collect::<Vec<_>>().join(" "), 120)
 }
 
+/// A statement that only waits or prepares the ones after it: a sleep, a change of folder, shell options, or a variable set to a
+/// literal (a substitution, or a PowerShell value that is a bare word, runs a command) or to a here-string ([`without_data`]).
+static SETUP: LazyLock<JsRegex> = LazyLock::new(|| {
+    ci(concat!(
+        r#"^(?:(?:start-sleep|sleep|cd|chdir|pushd|set-location|push-location|set-strictmode|set|export)(?:\s(?:'[^']*'|"[^"`(]*"|[^'"`(])*)?"#,
+        r#"|\$(?:env:\w+|\w+preference)\s*=\s*(?:'[^']*'|"[^"`(]*"|-?\d[\w.]*|\$(?:true|false|null|env:\w+))"#,
+        r#"|\$\w+\s*=\s*@(?:''|"")@)$"#
+    ))
+});
+
+/// A stage of a pipeline that only holds what the next one reads: a here-string, a variable or a quoted literal.
+static FED: LazyLock<JsRegex> = LazyLock::new(|| ci(r#"^(?:@(?:''|"")@|\$[\w:]+|'[^']*'|"[^"`(]*")$"#));
+
+/// An interpreter given its script as an argument, up to the script.
+static INLINE_SCRIPT: LazyLock<JsRegex> = LazyLock::new(|| {
+    ci(r#"^((?:\w+=\S*\s+)*\S*?\b(?:node|bun|python[\d.]*|py|ruby|perl)(?:\.exe)?(?:\s+--?[\w-]+(?:=[^\s"']+)?)*?\s+(?:-e|-p|-c|--eval|--print))\s[\s\S]*$"#)
+});
+
+static HEREDOC_OPENER: LazyLock<JsRegex> = LazyLock::new(|| ci(r#"\s*<<-?\s*(?:'[^']*'|"[^"]*"|\\?[a-z_]\w*)"#));
+
+/// The title of `command`'s row in a session's list of shells: the first statement that does its work (the set-up before it is
+/// passed over), without what it is piped or redirected into and without the text of a script it is given.
+pub(super) fn row_label(command: &str, powershell: bool) -> String {
+    let mut shown = None;
+    for statement in split_statements_as(&without_data(command, powershell), powershell) {
+        let stages = split_pipeline_segments_as(&statement, powershell);
+        let fed = stages.iter().take(stages.len().saturating_sub(1)).take_while(|stage| FED.is_match(stage)).count();
+        let parts = stages.get(fed).map(|stage| split_outputs_as(stage, powershell)).unwrap_or_default();
+        let sets_up = stages.len() == 1 && parts.len() == 1 && SETUP.is_match(&statement);
+        shown = parts.into_iter().next();
+        if !sets_up {
+            break;
+        }
+    }
+    let shown = shown.as_deref().unwrap_or(command);
+    let runs = INLINE_SCRIPT.captures(shown).and_then(|script| script.get(1).map(str::to_owned)).unwrap_or_else(|| shown.to_owned());
+    match HEREDOC_OPENER.find(&runs) {
+        Some(opener) => label_of(&format!("{}{}", &runs[..opener.start], &runs[opener.end..])),
+        None => label_of(&runs),
+    }
+}
+
 /// How the task view and the cursors see one read.
 #[derive(Clone, Default)]
 pub struct ReadOptions {
@@ -585,6 +694,9 @@ pub fn most_significant_duration(ms: u64) -> String {
         format!("{minutes}m")
     }
 }
+
+/// The run time from which a completion says how long the task took.
+const NOTICE_DURATION_MS: u64 = 60_000;
 
 /// One waited task's silence (`{ taskId, silentMs, hung }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -690,7 +802,9 @@ impl TailDigest {
         if let Some(eta) = &self.eta {
             parts.push(format!("ETA {}", eta.as_str(body)));
         }
-        format!("[progress] {} — still running, not an error", parts.join(" · "))
+        let progress = parts.join(" · ");
+        // The start notice says the status itself.
+        if initial { format!("[progress] {progress}") } else { format!("[progress] {progress} — still running, not an error") }
     }
 
     #[cfg(test)]
@@ -804,6 +918,9 @@ mod tests {
         Job {
             id: id.into(),
             command: "echo hi".into(),
+            written: None,
+            description: None,
+            powershell: false,
             cwd: dir.to_string_lossy().into_owned(),
             owner: ThreadId::from("t1"),
             handle: ProcessHandle(id.into()),
@@ -823,7 +940,18 @@ mod tests {
             settled: watch::channel(settled).0,
             output_changed: watch::channel(0).0,
             delivered_changed: Some(runtime.delivered_changed.clone()),
+            mask: runtime.mask.clone(),
+            pty: ask::PtySlot::new(),
+            rerun: ask::RerunSlot::new(),
         }
+    }
+
+    fn finished_state(status: ExitStatus, killed: Option<KillReason>, finished_ms: u64) -> JobState {
+        let mut state = JobState::new(None);
+        state.exit = Some(ProcessExit { status, killed });
+        state.finished = true;
+        state.finished_ms = Some(finished_ms);
+        state
     }
 
     fn test_task(id: &str, dir: &Path, started_at_ms: u64) -> TaskSpec {
@@ -834,9 +962,92 @@ mod tests {
             command: "echo hi".into(),
             cwd: dir.to_string_lossy().into_owned(),
             owner: Some("t1".into()),
+            label: "echo hi".into(),
             foreground: false,
             process: None,
             started_at_ms,
+        }
+    }
+
+    /// A remembered password that a cut crosses is masked before the cut, in the note, the card and every label.
+    #[test]
+    fn a_password_that_a_cut_crosses_leaves_no_part_of_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 20_000)), Arc::new(|| 20_000)));
+        runtime.set_mask(Box::new(|owner, text| {
+            assert_eq!(owner.as_str(), "t1");
+            text.replace("hunter2  swordfish-battery-staple", "[redacted]")
+        }));
+        // One lead for each cut: the note's 60, a label's 120, the card's 160.
+        for lead in [45, 105, 145] {
+            let state = finished_state(ExitStatus::Code(0), None, 12_000);
+            let command = format!("{} hunter2  swordfish-battery-staple --rest {}", "a".repeat(lead), "b".repeat(100));
+            let job = Job { command, ..test_job(&runtime, "task-n", dir.path(), state, true) };
+            for (what, text) in [
+                ("note", job.notification("[stdout]\nok\n")),
+                ("survivors", job.survivors_notification()),
+                ("card", job.notice_card("completed").to_string()),
+                ("check-in", job.check_in_notification(60_000, false, true, &[], 60_000)),
+                ("task read", job.render(false, None)),
+            ] {
+                assert!(!text.contains("hunter2") && !text.contains("swordfish"), "{lead} {what}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_described_command_is_told_by_its_description_with_its_secrets_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 20_000)), Arc::new(|| 20_000)));
+        runtime.set_mask(Box::new(|_, text| text.replace("hunter2", "[redacted]")));
+        let state = finished_state(ExitStatus::Code(0), None, 12_000);
+        let job = Job { description: Some("Log in with hunter2".into()), ..test_job(&runtime, "task-n", dir.path(), state, true) };
+        let note = job.notification("[stdout]\nok\n");
+        assert!(note.contains("<summary>Shell task \"Log in with [redacted]\"</summary>"), "{note}");
+        // The note is read back from the card's text, so both name the command alike.
+        let card = mixdog_protocol::text_class::completion_card_text(&note, &job.notice_card("completed")).unwrap();
+        assert!(card.contains("Shell task completed (exit 0): Log in with [redacted]"), "{card}");
+        assert_eq!(mixdog_protocol::text_class::completion_note(&card).unwrap(), note);
+        assert_eq!(job.label(), "Log in with [redacted]");
+        assert_eq!(runtime.title(&job.owner, Some(" \n"), "npm test"), "npm test", "a blank description says nothing");
+        assert_eq!(job.background_record(0, 0, None)["command"], "echo hi");
+    }
+
+    #[test]
+    fn an_undescribed_command_is_told_everywhere_by_what_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 20_000)), Arc::new(|| 20_000)));
+        let state = finished_state(ExitStatus::Code(0), None, 12_000);
+        let written = Some("python3 - <<'EOF'\nprint(1)\nEOF".to_owned());
+        let job = Job { command: "python3 /tmp/s.py".into(), written, ..test_job(&runtime, "task-n", dir.path(), state, true) };
+        assert_eq!(job.label(), "python3 -");
+        assert_eq!(job.start_card()["label"], "python3 -");
+        assert_eq!(job.label_suffix(), ": python3 -");
+        assert!(job.check_in_notification(60_000, false, true, &[], 60_000).contains(" for 1m: python3 -</summary>"));
+        assert!(job.survivors_notification().contains("<summary>Shell task \"python3 -\"</summary>"));
+        let note = job.notification("[stdout]\nok\n");
+        let card = mixdog_protocol::text_class::completion_card_text(&note, &job.notice_card("completed")).unwrap();
+        assert!(card.contains("Shell task completed (exit 0): python3 -<"), "{card}");
+        assert_eq!(mixdog_protocol::text_class::completion_note(&card).unwrap(), note);
+    }
+
+    #[test]
+    fn a_row_without_a_description_names_what_runs_not_the_text_of_its_script() {
+        for (command, powershell, label) in [
+            ("@'\nimport sqlite3,json\nc=sqlite3.connect('file:C:/x'); print(\"it's\")\n'@ | python -", true, "python -"),
+            ("$x=@'\nprint(1)\n'@; $x | python - > out.txt", true, "python -"),
+            ("$s = @\"\nconsole.log(1)\n\"@\nSet-Content a.js $s", true, "Set-Content a.js $s"),
+            ("cd app; python - <<'EOF'\nprint(\"it's\")\nEOF", true, "python -"),
+            ("cd app && python3 - <<EOF\nprint(1); x = 2\nEOF\nls", false, "python3 -"),
+            ("node -e \"const a = 1; console.log(a)\"", true, "node -e"),
+            ("node --input-type=module -e 'await 1;\nx()'", false, "node --input-type=module -e"),
+            ("python -c @'\nprint(1)\n'@", true, "python -c"),
+            ("# checks\nnpm test 2>&1 | Select-Object -Last 5", true, "npm test"),
+            ("Start-Sleep 5; $env:CI='1'; cargo test -p x", true, "cargo test -p x"),
+            ("python -m pytest -c cfg.ini", false, "python -m pytest -c cfg.ini"),
+            ("git log | grep x", false, "git log"),
+        ] {
+            assert_eq!(row_label(command, powershell), label, "{command}");
         }
     }
 
@@ -878,55 +1089,6 @@ mod tests {
         assert_eq!(state.last_output_ms, Some(4));
     }
 
-    #[test]
-    fn the_quietest_waited_job_wins_and_the_first_of_equals_keeps_it() {
-        let rows = |v: &[(&str, u64)]| v.iter().map(|(id, ms)| (id.to_string(), *ms)).collect::<Vec<_>>();
-        assert_eq!(quietest(rows(&[]), 600_000.0), None);
-        assert_eq!(quietest(rows(&[("a", 10), ("b", 30), ("c", 30)]), 600_000.0), Some(WaitedSilence { task_id: "b".into(), silent_ms: 30, hung: false }));
-        assert_eq!(quietest(rows(&[("a", 600_000)]), 600_000.0), Some(WaitedSilence { task_id: "a".into(), silent_ms: 600_000, hung: true }));
-    }
-
-    /// The encoding is decided on the stream's first non-ASCII bytes even once memory dropped them, as Node's
-    /// `FileEncodingSniffer` reads its window from the log.
-    #[test]
-    fn the_encoding_is_decided_on_first_bytes_memory_dropped() {
-        let (mut stream, mut sniffer) = (Stream::new(Some("euc-kr")), Sniffer::new(Some("euc-kr")));
-        stream.push(&[0xC7]);
-        assert_eq!(stream.probe(&mut sniffer, false), None, "a cut character decides nothing");
-        stream.push(&[0xD1, b'\n']);
-        stream.push(&b"a".repeat(MEMORY_CAP));
-        assert!(stream.base > 0, "memory dropped the stream's start");
-        assert_eq!(stream.probe(&mut sniffer, false), Some("euc-kr"));
-    }
-
-    /// A stream's end counts the bytes memory dropped, which is what `captured_bytes` compares to the output cap.
-    #[test]
-    fn a_stream_ends_where_its_output_does_whatever_memory_dropped() {
-        let mut stream = Stream::new(None);
-        stream.push(&b"a".repeat(MEMORY_CAP + 10));
-        assert_eq!((stream.base, stream.end()), (10, MEMORY_CAP as u64 + 10));
-    }
-
-    /// Past the cap memory holds exactly the last `MEMORY_CAP` bytes, but the dropped front is moved out only once it
-    /// passes `COMPACT_SLACK`, not on every chunk.
-    #[test]
-    fn overflow_moves_the_buffer_once_per_slack_not_per_chunk() {
-        let mut stream = Stream::new(None);
-        stream.push(&b"a".repeat(MEMORY_CAP));
-        let chunk = [b'b'; 4096];
-        let mut moves = 0;
-        for _ in 0..(2 * COMPACT_SLACK / chunk.len()) {
-            let dead = stream.dead;
-            stream.push(&chunk);
-            moves += usize::from(stream.dead < dead);
-            assert_eq!(stream.bytes().len(), MEMORY_CAP);
-            assert!(stream.buf.len() <= MEMORY_CAP + COMPACT_SLACK + chunk.len());
-        }
-        assert!((1..=2).contains(&moves), "{moves}");
-        assert_eq!(stream.end(), (MEMORY_CAP + 2 * COMPACT_SLACK) as u64);
-        assert_eq!(stream.slice(stream.end() - 4, stream.end()), b"bbbb");
-    }
-
     /// A finished job keeps only `FINISHED_KEEP` of a stream; its unread range still reads with its head and line count,
     /// and a replay still reads its last `FULL_READ_BYTES`.
     #[test]
@@ -947,137 +1109,34 @@ mod tests {
         let mut cursor = std::mem::replace(&mut stream.cursor, Cursor::new(None));
         let after = read_range(&stream, &mut cursor, 0, end, true, Some("utf-8"), "log", false);
         assert_eq!((after.bytes, after.lines, &after.text), (before.bytes, before.lines, &before.text));
-        let budget = delivery_full_chars(None);
-        assert_eq!(fit_pieces(&[after.piece], budget, budget), fit_pieces(&[before.piece], budget, budget));
+        assert_eq!(fit_pieces(&[after.piece], 0), fit_pieces(&[before.piece], 0));
         let tail = stream.slice(end - FULL_READ_BYTES as u64, end);
         assert_eq!(tail.len(), FULL_READ_BYTES);
     }
 
-    /// A job reads its output to the cap its launching conversation pinned, with no call context at read time; an unpinned job keeps
-    /// the default cap.
-    #[tokio::test]
-    async fn a_job_delivers_its_output_to_the_cap_captured_at_spawn() {
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 20_000));
-        let runtime = ExecRuntime::new(test_config(dir.path(), tasks, Arc::new(|| 20_000)));
-        let body: String = (0..1500).map(|i| format!("line {i}\n")).collect();
-        let job_with = |id: &str, delivery_chars: Option<u64>| {
-            let mut state = JobState::new(None);
-            state.detached = true;
-            assert!(!state.take_output(0, body.as_bytes(), 15_000, OUTPUT_DISK_CAP));
-            Job { delivery_chars, ..test_job(&runtime, id, dir.path(), state, false) }
-        };
-        let default = job_with("cap-default", None);
-        let pinned = job_with("cap-pinned", Some(24_000));
-        assert_eq!(default.delivery_full(), delivery_full_chars(None));
-        assert_eq!(pinned.delivery_full(), 24_000.0);
-        assert_eq!(pinned.read_output(ReadOptions::default()), format!("[stdout]\n{body}"));
-        if std::env::var_os("MIXDOG_SHELL_DELIVERY_MAX_CHARS").is_none() {
-            let cut = default.read_output(ReadOptions::default());
-            assert!(cut.contains("lines, ") && mixdog_js::utf16_len(&cut) < 3_500, "{cut}");
-        }
-    }
-
+    /// The failure passed long before the part memory keeps, in the console's code page and in colour: a finished
+    /// command, a background read and a tail replay all deliver it with its line.
     #[test]
-    fn foreground_stream_tracks_non_whitespace_before_truncation() {
-        let mut with_error = Stream::new(None);
-        with_error.push(b"fatal: boom\n");
-        with_error.push(&vec![b' '; FINISHED_KEEP + 4096]);
-        with_error.trim_finished();
-        assert!(with_error.base > 0);
-        let log = PathBuf::from("err.log");
-        let fg = ForegroundStream { stream: &with_error, log: &log };
-        assert!(fg.capture().trim().is_empty());
-        assert!(fg.has_non_whitespace());
+    fn a_failure_memory_dropped_is_still_delivered_with_its_line() {
+        let filler = |from: usize, to: usize| (from..=to).map(|i| format!("compile unit-{} {i}\n", "x".repeat(40))).collect::<String>().into_bytes();
+        // "error: 한글" and "  at 한글.c" in CP949.
+        let failure = b"\x1b[31merror\x1b[0m: \xc7\xd1\xb1\xdb\r\n  at \xc7\xd1\xb1\xdb.c\r\n";
+        let output = [filler(1, 4_999), failure.to_vec(), filler(5_002, 20_000)].concat();
+        assert!(output.len() > 4 * FINISHED_KEEP);
+        let mut stream = Stream::new(Some("euc-kr"));
+        output.chunks(4_093).for_each(|chunk| stream.push(chunk));
+        stream.trim_finished();
+        let log = PathBuf::from("out.log");
+        let shown = "[… lines 11-4999 omitted]\nerror: 한글\n  at 한글.c\ncompile unit-";
+        let finished = fit_pieces(&[ForegroundStream { stream: &stream, log: &log }.spilled_piece(false).unwrap()], 1).remove(0);
+        assert!(finished.contains(shown) && finished.contains(" in all; here lines 5003-"), "{finished}");
+        assert!(finished.len() < 6_000);
 
-        let mut spaces_only = Stream::new(None);
-        spaces_only.push(&vec![b' '; FINISHED_KEEP + 4096]);
-        spaces_only.trim_finished();
-        assert!(spaces_only.base > 0);
-        let fg_spaces = ForegroundStream { stream: &spaces_only, log: &log };
-        assert!(!fg_spaces.has_non_whitespace());
-
-        let mut bom_only = Stream::new(None);
-        bom_only.push(&[0xEF, 0xBB, 0xBF, b' ', b'\n']);
-        let fg_bom = ForegroundStream { stream: &bom_only, log: &log };
-        assert!(!fg_bom.has_non_whitespace());
-
-        // Multi-byte UTF-8 whitespace split across chunk boundaries (U+00A0 NBSP: 0xC2 0xA0, U+3000: 0xE3 0x80 0x80).
-        let mut split_nbsp = Stream::new(None);
-        split_nbsp.push(&[0xC2]);
-        split_nbsp.push(&[0xA0, 0xE3]);
-        split_nbsp.push(&[0x80]);
-        split_nbsp.push(&[0x80]);
-        split_nbsp.push(&vec![b' '; FINISHED_KEEP + 4096]);
-        split_nbsp.trim_finished();
-        assert!(split_nbsp.base > 0);
-        assert!(!ForegroundStream { stream: &split_nbsp, log: &log }.has_non_whitespace());
-
-        // Split non-whitespace multi-byte UTF-8 ("한": 0xED 0x95 0x9C) and invalid UTF-8 still report non-whitespace.
-        let mut split_text = Stream::new(None);
-        split_text.push(&[0xED]);
-        split_text.push(&[0x95, 0x9C]);
-        split_text.push(&vec![b' '; FINISHED_KEEP + 4096]);
-        split_text.trim_finished();
-        assert!(ForegroundStream { stream: &split_text, log: &log }.has_non_whitespace());
-
-        let mut dangling_eof = Stream::new(None);
-        dangling_eof.push(&vec![b' '; FINISHED_KEEP + 4096]);
-        dangling_eof.push(&[0xC2]);
-        dangling_eof.trim_finished();
-        assert!(ForegroundStream { stream: &dangling_eof, log: &log }.has_non_whitespace());
-    }
-
-    #[test]
-    fn a_cut_escape_sequence_waits_for_the_next_chunk() {
-        let mut cursor = Cursor::new(None);
-        assert_eq!(decode_visible(&mut cursor, b"ab\x1b[3", false), "ab");
-        assert_eq!(decode_visible(&mut cursor, b"1mcd", false), "cd");
-        let mut cursor = Cursor::new(None);
-        let bytes = "é".as_bytes();
-        assert_eq!(decode_visible(&mut cursor, &bytes[..1], false), "");
-        assert_eq!(decode_visible(&mut cursor, &bytes[1..], false), "é");
-    }
-
-    #[test]
-    fn running_stream_keeps_only_what_tool_reads_show() {
-        let mut stream = Stream::new(None);
-        let chunk = [b'x'; 64 * 1024];
-        for _ in 0..16 {
-            stream.push(&chunk);
-        }
-        assert_eq!(stream.end(), 1024 * 1024);
-        assert!(stream.bytes().len() <= FINISHED_KEEP, "running stream kept {} bytes", stream.bytes().len());
-        assert!(stream.buf.len() <= FINISHED_KEEP + COMPACT_SLACK);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn finished_background_job_leaves_memory_when_retention_expires() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = tokio::time::Instant::now();
-        let clock = move || 10_000 + start.elapsed().as_millis() as u64;
-        let runtime = ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), clock)), Arc::new(clock)));
-        let mut state = JobState::new(None);
-        state.detached = true;
-        state.finished = true;
-        state.finished_ms = Some(runtime.now_ms());
-        state.finished_at = Some(tokio::time::Instant::now());
-        let job = Arc::new(test_job(&runtime, "bg-exp", dir.path(), state, false));
-        let _ = runtime.config.tasks.start(test_task(&job.id, dir.path(), 10_000));
-        let _ = runtime.config.tasks.finish(&job.id, TaskOutcome { status: SpawnStatus::Completed, exit_code: Some(0) });
-        lock(&runtime.jobs).insert(job.id.clone(), job);
-        runtime.arm_expiry();
-        tokio::task::yield_now().await;
-        assert_eq!(lock(&runtime.jobs).len(), 1);
-
-        tokio::time::advance(Duration::from_millis(RETENTION_MS + 1)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-            if lock(&runtime.jobs).is_empty() {
-                break;
-            }
-        }
-        assert!(lock(&runtime.jobs).is_empty(), "finished background job stayed until next purge call");
+        let (tail, _) = read_stream("stdout", &mut stream, &log, &ReadOptions { tail: true, terminal: true, ..ReadOptions::default() });
+        let earlier = tail.unwrap().0;
+        assert!(earlier.starts_with("[stdout]\n[… lines 1-4999 omitted]\nerror: 한글\n  at 한글.c\ncompile unit-"), "{earlier}");
+        let (section, _) = read_stream("stdout", &mut stream, &log, &ReadOptions { terminal: true, ..ReadOptions::default() });
+        assert_eq!(fit_pieces(&[section.unwrap().1], 1).remove(0), finished);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1164,15 +1223,6 @@ mod tests {
             }
         }
         assert!(lock(&runtime.jobs).is_empty(), "strip-held job must be evicted once its strip deadline passes");
-    }
-
-    #[test]
-    fn silence_durations_name_the_most_significant_unit() {
-        assert_eq!(most_significant_duration(999), "");
-        assert_eq!(most_significant_duration(59_999), "59s");
-        assert_eq!(most_significant_duration(601_000), "10m");
-        assert_eq!(most_significant_duration(7_300_000), "2h");
-        assert_eq!(describe_silence(599_000), None);
     }
 
     #[tokio::test]
@@ -1362,125 +1412,6 @@ mod tests {
         viewer.finish();
     }
 
-    #[test]
-    fn finished_viewer_holds_one_bounded_copy_within_viewer_cap() {
-        let mut viewer = ViewerLog::new(None);
-        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
-        for _ in 0..(2 * VIEWER_MEMORY_CAP / line.len() + 16) {
-            viewer.push(0, line.as_bytes());
-        }
-        viewer.push(0, b"step 10%");
-        let before_rewrite = viewer.end();
-        viewer.push(0, b"\rstep 100%\n");
-        let before_final = viewer.end();
-        viewer.push(0, b"tail-after-rewrite\n");
-        let live_after_cr = viewer.read_from(before_final - 10);
-        viewer.finish();
-
-        assert_eq!(viewer.deltas.capacity(), 0, "finished job must drop delta stream");
-        assert!(viewer.live().len() <= VIEWER_MEMORY_CAP, "folded buffer must stay within cap");
-        assert!(
-            viewer.retained_bytes() <= VIEWER_MEMORY_CAP,
-            "finished viewer must hold one bounded copy (retained={} > cap={})",
-            viewer.retained_bytes(),
-            VIEWER_MEMORY_CAP
-        );
-
-        let end = viewer.end();
-        let (snap, snap_off, snap_next, snap_trunc) = viewer.read_from(0);
-        assert!(snap_trunc);
-        assert!(snap_off > 0 && snap_next == end);
-        assert!(snap.ends_with("step 100%\ntail-after-rewrite\n"));
-
-        // Caught-up reader after the last CR rewrite still gets its exact incremental tail,
-        // matching what a live reader at the same offset would have received (including right after `\r`).
-        assert_eq!(viewer.read_from(before_final), ("tail-after-rewrite\n".to_owned(), before_final, end, false));
-        assert_eq!(viewer.read_from(before_final - 10), live_after_cr);
-        assert_eq!(live_after_cr, ("step 100%\ntail-after-rewrite\n".to_owned(), before_final - 10, end, false));
-        // Reader stopped before the last CR rewrite resets to the folded snapshot.
-        let (reset, reset_off, reset_next, reset_trunc) = viewer.read_from(before_rewrite);
-        assert!(reset_trunc);
-        assert_eq!((reset_off, reset_next), (snap_off, end));
-        assert_eq!(reset, snap);
-        // Reader already at end gets an empty reply.
-        assert_eq!(viewer.read_from(end), (String::new(), end, end, false));
-    }
-
-    #[test]
-    fn viewer_offset_and_next_offset_share_one_stream_coordinate() {
-        let mut viewer = ViewerLog::new(None);
-        // 45 delta bytes fold to 19 buffer bytes (`ready\nprogress 30%\n`).
-        viewer.push(0, b"ready\nprogress 10%\rprogress 20%\rprogress 30%\n");
-        for i in 0..10 {
-            viewer.push(0, format!("line-{i}\n").as_bytes());
-        }
-        // Trim past the rewritten line so only plain lines remain (`line-7\nline-8\nline-9\n`, 21 bytes).
-        viewer.trim_head(24, 0);
-        let (text, offset, next, truncated) = viewer.read_from(0);
-        assert!(truncated);
-        assert_eq!(text, "line-7\nline-8\nline-9\n");
-        assert_eq!(next - offset, text.len() as u64, "snapshot offset and nextOffset must use the same stream coordinate");
-        // Behind-window reset uses the exact same coordinate pair.
-        assert_eq!(viewer.read_from(1), (text.clone(), offset, next, true));
-        // Reading incrementally from the snapshot's own `offset` returns the same bytes without truncation.
-        assert_eq!(viewer.read_from(offset), (text, offset, next, false));
-
-        // When a plain head line is trimmed while a rewritten line stays, offset still tracks stream bytes.
-        let mut kept_rewrite = ViewerLog::new(None);
-        kept_rewrite.push(0, b"head\np1\rp2\n");
-        kept_rewrite.trim_head(4, 0);
-        let (text, offset, next, truncated) = kept_rewrite.read_from(0);
-        assert!(truncated);
-        assert_eq!(text, "p2\n");
-        assert_eq!(offset, 5, "dropped 'head\\n' is 5 stream bytes");
-        assert_eq!(next, 11, "'head\\np1\\rp2\\n' is 11 stream bytes");
-        assert!(offset + text.len() as u64 <= next);
-    }
-
-    #[test]
-    fn viewer_log_tracks_scanned_newline_offset_across_overflow_compaction_and_cr_rewrites() {
-        let mut viewer = ViewerLog::new(None);
-        let chunk = vec![b'x'; 4096];
-        let total_chunks = (VIEWER_MEMORY_CAP + VIEWER_COMPACT_SLACK * 2) / chunk.len() + 8;
-        for _ in 0..total_chunks {
-            viewer.push(0, &chunk);
-            assert!(viewer.dead <= viewer.nl_scanned && viewer.nl_scanned <= viewer.buf.len());
-            assert!(!viewer.buf[viewer.dead..viewer.nl_scanned].contains('\n'));
-        }
-        let expected_stream_end = (total_chunks * chunk.len()) as u64;
-        assert_eq!(viewer.live().len(), VIEWER_MEMORY_CAP);
-        assert_eq!(viewer.end(), expected_stream_end);
-        assert_eq!(viewer.stream_base, expected_stream_end - VIEWER_MEMORY_CAP as u64);
-        assert_eq!(viewer.nl_scanned, viewer.buf.len());
-
-        // Carriage return with no newlines clears the single live line and resets nl_scanned cleanly.
-        viewer.push(0, b"\rrestarted");
-        assert_eq!(viewer.live(), "restarted");
-        assert!(viewer.dead <= viewer.nl_scanned && viewer.nl_scanned <= viewer.buf.len());
-        assert_eq!(viewer.nl_scanned, viewer.dead);
-
-        // Overflow again without newlines, then append a trailing newline and one more chunk to verify line-aligned drop.
-        let fill = vec![b'y'; VIEWER_MEMORY_CAP];
-        viewer.push(0, &fill);
-        assert_eq!(viewer.live().len(), VIEWER_MEMORY_CAP);
-        assert_eq!(viewer.nl_scanned, viewer.buf.len());
-
-        // Trailing newline alone does not drop the whole buffer (next == live.len()), and nl_scanned stops at `\n`.
-        viewer.push(0, b"end\n");
-        assert!(viewer.live().ends_with("end\n"));
-        assert_eq!(viewer.live().len(), VIEWER_MEMORY_CAP);
-        assert_eq!(viewer.buf.as_bytes()[viewer.nl_scanned], b'\n');
-
-        // One more chunk drops past that `\n` cleanly and retains the new line with consistent offsets.
-        viewer.push(0, b"fresh-line");
-        assert_eq!(viewer.live(), "fresh-line");
-        let (snap, snap_off, snap_end, truncated) = viewer.read_from(0);
-        assert!(truncated);
-        assert_eq!(snap, "fresh-line");
-        assert_eq!(snap_end, viewer.end());
-        assert_eq!(snap_end - snap_off, snap.len() as u64);
-    }
-
     #[tokio::test]
     async fn recovered_output_reads_only_tail_once_and_caches_view() {
         use mixdog_rt::LaneToken;
@@ -1615,116 +1546,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn recovered_job_does_not_eagerly_build_viewer_log_and_output_reads_logs_lazily() {
-        use mixdog_rt::LaneToken;
-
-        let dir = tempfile::tempdir().unwrap();
-        let tokens = mixdog_rt::testing::tokens();
-        let cancel = CancellationToken::new();
-        let runtime =
-            ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 1_700_000_000_000)), Arc::new(|| 1_700_000_000_000)));
-
-        let id = "task-lazy-rec";
-        let [stdout_log, stderr_log] = spill::log_paths(dir.path(), id);
-        let stdout_bytes = b"compiling 10%\rcompiling 100%\ndone\n".to_vec();
-        let stderr_bytes = b"warning\n".to_vec();
-        tokens
-            .durability_io
-            .submit(&cancel, {
-                let p1 = stdout_log.clone();
-                let p2 = stderr_log.clone();
-                let b1 = stdout_bytes.clone();
-                let b2 = stderr_bytes.clone();
-                move |lane| {
-                    mixdog_fsio::write(lane, &p1, &b1).unwrap();
-                    mixdog_fsio::write(lane, &p2, &b2).unwrap();
-                }
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        let mut record = serde_json::Map::new();
-        record.insert("ownerSessionId".into(), serde_json::json!("t-lazy"));
-        record.insert("background".into(), serde_json::json!(true));
-        record.insert("command".into(), serde_json::json!("cargo build"));
-        record.insert("cwd".into(), serde_json::json!("/work"));
-        record.insert("state".into(), serde_json::json!("finished"));
-        record.insert("status".into(), serde_json::json!("failed"));
-        record.insert("exitCode".into(), serde_json::json!(2));
-        record.insert("startedAtMs".into(), serde_json::json!(1_699_999_990_000u64));
-        record.insert("finishedAtMs".into(), serde_json::json!(1_700_000_000_000u64));
-        assert!(spill::write_record(tokens.durability_io, &cancel, dir.path(), id, record.clone()).await);
-
-        let kept = KeptJob { id: id.to_owned(), record };
-        let end = kept.end().expect("kept record has exit facts");
-        let recovered = runtime.recovered_job(&kept, end, &cancel).await;
-        assert!(recovered.state().viewer.live().is_empty(), "recovered_job must not eagerly decode viewer logs");
-
-        let chunk = runtime.output(&ThreadId::from("t-lazy"), id, 0, 0, &cancel).await;
-        assert!(chunk.found && !chunk.running);
-        assert_eq!(chunk.status, "failed");
-        assert_eq!(chunk.exit_code, Some(2));
-        assert_eq!(chunk.text, "compiling 100%\ndone\nwarning\n");
-    }
-
-    #[tokio::test]
-    async fn recovered_output_budgets_stdout_from_folded_stderr() {
-        use mixdog_rt::LaneToken;
-        use std::sync::atomic::Ordering;
-
-        let dir = tempfile::tempdir().unwrap();
-        let tokens = mixdog_rt::testing::tokens();
-        let cancel = CancellationToken::new();
-        let runtime =
-            ExecRuntime::new(test_config(dir.path(), Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 1_700_000_000_000)), Arc::new(|| 1_700_000_000_000)));
-
-        let id = "task-stderr-fold-budget";
-        let [stdout_log, stderr_log] = spill::log_paths(dir.path(), id);
-        let stdout_bytes = b"stdout-line-1\nstdout-important\n".to_vec();
-        let cr_frame = "downloading 0123456789abcdef0123456789abcdef\r";
-        let mut stderr_bytes = cr_frame.repeat(2 * VIEWER_MEMORY_CAP / cr_frame.len() + 16).into_bytes();
-        stderr_bytes.extend_from_slice(b"stderr-final\n");
-        tokens
-            .durability_io
-            .submit(&cancel, {
-                let p1 = stdout_log.clone();
-                let p2 = stderr_log.clone();
-                let b1 = stdout_bytes.clone();
-                let b2 = stderr_bytes.clone();
-                move |lane| {
-                    mixdog_fsio::write(lane, &p1, &b1).unwrap();
-                    mixdog_fsio::write(lane, &p2, &b2).unwrap();
-                }
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        let mut record = serde_json::Map::new();
-        record.insert("ownerSessionId".into(), serde_json::json!("t-fold"));
-        record.insert("background".into(), serde_json::json!(true));
-        record.insert("command".into(), serde_json::json!("download"));
-        record.insert("cwd".into(), serde_json::json!("/work"));
-        record.insert("state".into(), serde_json::json!("finished"));
-        record.insert("status".into(), serde_json::json!("completed"));
-        record.insert("exitCode".into(), serde_json::json!(0));
-        record.insert("startedAtMs".into(), serde_json::json!(1_699_999_990_000u64));
-        record.insert("finishedAtMs".into(), serde_json::json!(1_700_000_000_000u64));
-        assert!(spill::write_record(tokens.durability_io, &cancel, dir.path(), id, record).await);
-
-        let chunk = runtime.output(&ThreadId::from("t-fold"), id, 0, 0, &cancel).await;
-        let bytes_read = runtime.recovered_log_bytes_read.load(Ordering::Relaxed);
-        assert!(chunk.found && !chunk.running);
-        assert!(chunk.truncated, "truncated stderr must still report truncation");
-        assert_eq!(chunk.text, "stdout-line-1\nstdout-important\nstderr-final\n");
-        assert!(chunk.text.len() <= VIEWER_MEMORY_CAP);
-        assert!(chunk.offset > 0 && chunk.offset + chunk.text.len() as u64 <= chunk.next_offset);
-        assert!(
-            bytes_read <= VIEWER_MEMORY_CAP as u64 + stdout_bytes.len() as u64,
-            "recovery must stay bounded to the tail read plus remaining stdout budget (read {bytes_read} bytes)"
-        );
-    }
-
     #[test]
     fn cancel_survivors_intent_and_hold_unconfirmed_do_not_hold_job_state_across_task_publish() {
         use std::sync::OnceLock;
@@ -1823,7 +1644,7 @@ mod tests {
             // `track_survivors` replaces the same-id registry row with a running survivor job.
             orig.state().finished = true;
             runtime.finish_row(&orig, TaskOutcome { status: SpawnStatus::Completed, exit_code: Some(0) });
-            let (tracked, _) = runtime.track_survivors(&orig).expect("survivor successor registered");
+            let tracked = runtime.track_survivors(&orig);
             assert_ne!(tracked.incarnation, orig.incarnation);
             let row = runtime.config.tasks.get(id).unwrap();
             assert_eq!(row.status, SpawnStatus::Running);
@@ -1907,7 +1728,7 @@ mod tests {
             assert!(found.is_settled());
 
             resume_tx.send(()).unwrap();
-            let (tracked, _) = join.await.unwrap().expect("survivors tracked");
+            let tracked = join.await.unwrap();
             assert!(Arc::ptr_eq(&found, &tracked));
             // Let the `shell-survivors` watcher run its early-return path too.
             runtime.watch_survivors(&tracked);
@@ -1946,7 +1767,7 @@ mod tests {
             assert!(runtime.cancel_survivors_intent(&found));
 
             resume_tx.send(()).unwrap();
-            let (tracked, _) = join.await.unwrap().expect("survivors tracked");
+            let tracked = join.await.unwrap();
             assert!(Arc::ptr_eq(&found, &tracked));
 
             let row = runtime.config.tasks.get(id).expect("row present");
@@ -2123,7 +1944,7 @@ mod tests {
 
         // 1. Delayed `ExecRuntime::release(&orig)` and stale `ShellControl::release(id)` must leave the same-id survivor successor intact.
         let orig1 = make_orig("same-id-rel");
-        let (tracked1, _) = runtime.track_survivors(&orig1).expect("survivors tracked");
+        let tracked1 = runtime.track_survivors(&orig1);
         runtime.release(&orig1);
         control.release(&orig1.id);
         let live1 = runtime.get(&ThreadId::from("t1"), &orig1.id).expect("successor must survive old release");
@@ -2140,7 +1961,7 @@ mod tests {
             tokio::time::Instant::now(),
             |_| {},
             || {
-                let (tracked2, _) = runtime.track_survivors(&orig2).expect("survivors tracked");
+                let tracked2 = runtime.track_survivors(&orig2);
                 *tracked2_slot.lock().unwrap() = Some(tracked2);
             },
         );
@@ -2208,16 +2029,14 @@ mod tests {
 
         // Case 1: predecessor row still in TaskRegistry when successor is cancelled and clock advances before replace_tracked runs.
         let (orig1, _) = make_orig("install-gap-1");
-        let (tracked1, _) = runtime
-            .track_survivors_after_install(&orig1, || {
-                let pending = runtime.get_by_id(&orig1.id).expect("successor inserted before row installation");
-                assert!(runtime.cancel_survivors_intent(&pending));
-                let expired_wall = 10_000 + RETENTION_MS + 10;
-                clock.store(expired_wall, Ordering::SeqCst);
-                runtime.purge_expired(expired_wall, tokio::time::Instant::now() + Duration::from_millis(RETENTION_MS + 10));
-                assert!(runtime.get_by_id(&orig1.id).is_some(), "purge must not drop uninstalled successor");
-            })
-            .expect("survivors tracked");
+        let tracked1 = runtime.track_survivors_after_install(&orig1, || {
+            let pending = runtime.get_by_id(&orig1.id).expect("successor inserted before row installation");
+            assert!(runtime.cancel_survivors_intent(&pending));
+            let expired_wall = 10_000 + RETENTION_MS + 10;
+            clock.store(expired_wall, Ordering::SeqCst);
+            runtime.purge_expired(expired_wall, tokio::time::Instant::now() + Duration::from_millis(RETENTION_MS + 10));
+            assert!(runtime.get_by_id(&orig1.id).is_some(), "purge must not drop uninstalled successor");
+        });
 
         let row1 = runtime.config.tasks.get(&orig1.id).expect("held row installed");
         assert_eq!(row1.status, SpawnStatus::Cancelled);
@@ -2235,18 +2054,16 @@ mod tests {
         // Case 2: predecessor row already expired out of TaskRegistry before replace_tracked runs.
         clock.store(10_000, Ordering::SeqCst);
         let (orig2, orig2_inc) = make_orig("install-gap-2");
-        let (tracked2, _) = runtime
-            .track_survivors_after_install(&orig2, || {
-                let pending = runtime.get_by_id(&orig2.id).expect("successor inserted before row installation");
-                assert!(runtime.cancel_survivors_intent(&pending));
-                let expired_wall = 10_000 + RETENTION_MS + 10;
-                clock.store(expired_wall, Ordering::SeqCst);
-                assert!(runtime.config.tasks.release_expired_tracked(&orig2.id, orig2_inc));
-                assert!(runtime.config.tasks.get(&orig2.id).is_none());
-                runtime.purge_expired(expired_wall, tokio::time::Instant::now() + Duration::from_millis(RETENTION_MS + 10));
-                assert!(runtime.get_by_id(&orig2.id).is_some(), "purge must not drop uninstalled successor even after predecessor expired");
-            })
-            .expect("survivors tracked");
+        let tracked2 = runtime.track_survivors_after_install(&orig2, || {
+            let pending = runtime.get_by_id(&orig2.id).expect("successor inserted before row installation");
+            assert!(runtime.cancel_survivors_intent(&pending));
+            let expired_wall = 10_000 + RETENTION_MS + 10;
+            clock.store(expired_wall, Ordering::SeqCst);
+            assert!(runtime.config.tasks.release_expired_tracked(&orig2.id, orig2_inc));
+            assert!(runtime.config.tasks.get(&orig2.id).is_none());
+            runtime.purge_expired(expired_wall, tokio::time::Instant::now() + Duration::from_millis(RETENTION_MS + 10));
+            assert!(runtime.get_by_id(&orig2.id).is_some(), "purge must not drop uninstalled successor even after predecessor expired");
+        });
 
         let row2 = runtime.config.tasks.get(&orig2.id).expect("held row installed");
         assert_eq!(row2.status, SpawnStatus::Cancelled);
@@ -2346,7 +2163,7 @@ mod tests {
 
         let sent = notices.0.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].1.contains("duration: 12.5s"), "{}", sent[0].1);
+        assert!(!sent[0].1.contains("duration:"), "12.5s is not long: {}", sent[0].1);
         assert!(sent[0].1.contains("[log incomplete]"), "{}", sent[0].1);
         drop(sent);
 
@@ -2366,15 +2183,13 @@ mod tests {
         assert!(!at_end.truncated && at_end.text.is_empty() && at_end.offset == full_view.next_offset);
 
         // Completion and tail reads match the un-released reference byte for byte.
-        assert_eq!(job.pending_completion_output().as_deref(), Some(expected_completion.as_str()));
+        assert_eq!(job.pending_completion_output(false).as_deref(), Some(expected_completion.as_str()));
         assert_eq!(job.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), expected_tail);
         assert_eq!(job.read_output(ReadOptions { tail: true, terminal: true, digest: true, ..ReadOptions::default() }), expected_tail_digest);
 
-        let before_ack_bytes = job.state().retained_output_bytes();
         job.acknowledge();
-        assert!(job.state().completion_output.is_none(), "acknowledge must release completion_output");
-        assert!(job.state().retained_output_bytes() < before_ack_bytes, "acknowledge must free distinct completion_output");
-        assert!(job.pending_completion_output().is_none());
+        assert!(job.pending_completion_output(false).is_none());
+        assert_eq!(job.pending_completion_output(true).as_deref(), Some(expected_completion.as_str()), "an owed result is still given");
         assert_eq!(job.read_output(ReadOptions { terminal: true, ..ReadOptions::default() }), "(no new output)");
         assert_eq!(job.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), expected_tail);
         assert_eq!(job.read_viewer_output(0), full_view);

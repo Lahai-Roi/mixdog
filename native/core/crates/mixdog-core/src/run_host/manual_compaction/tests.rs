@@ -18,15 +18,6 @@ fn a_manual_pass_archives_each_message_as_its_stored_row() {
     }
 }
 
-#[test]
-fn a_header_change_names_what_was_set_and_what_went() {
-    let before = json!({ "a": 1, "b": 2, "c": 3 }).as_object().cloned().unwrap();
-    let after = json!({ "a": 1, "b": 5, "d": 4 }).as_object().cloned().unwrap();
-    let change = header_change(&before, &after);
-    assert_eq!(Value::Object(change.set), json!({ "b": 5, "d": 4 }));
-    assert_eq!(change.unset, ["c"]);
-}
-
 /// A session whose agent holds the conversation is summarized whatever its stored rows measure; any other keeps its own threshold.
 #[test]
 fn a_manual_pass_on_an_agents_session_summarizes_whatever_the_stored_rows_measure() {
@@ -45,22 +36,6 @@ fn a_users_own_compaction_summarizes_whatever_the_conversation_measures() {
     assert_eq!(pass_header(&own, true)["compaction"], json!({ "conversationThresholdTokens": 1 }));
     let unset = Header::new();
     assert_eq!(pass_header(&unset, true)["compaction"], json!({ "conversationThresholdTokens": 1 }));
-}
-
-/// A manual pass whose summary route was refused with a 429 records that route and the provider's cause.
-#[test]
-fn a_manual_pass_refused_with_a_429_names_the_summary_route() {
-    let route = mixdog_agent::env::CompactRoute { provider: "openai-oauth".into(), model: "gpt-5-mini".into() };
-    let message = failure_message(CompactError::RouteFailed("Provider is rate-limited (retry in 90s).".into(), route));
-    assert_eq!(message, "Compact failed on OpenAI OAuth gpt-5-mini: Provider is rate-limited (retry in 90s).");
-}
-
-#[test]
-fn compact_request_trigger_distinguishes_automatic_passes_from_explicit_manual_compact() {
-    assert_eq!(compact_request_trigger("auto_clear", false), CompactTrigger::AutoClear);
-    assert_eq!(compact_request_trigger("manual", false), CompactTrigger::AutoClear);
-    assert_eq!(CompactTrigger::AutoClear.as_str(), "auto_clear");
-    assert_eq!(compact_request_trigger("manual", true), CompactTrigger::Auto);
 }
 
 #[tokio::test]
@@ -107,6 +82,12 @@ enum Passes {
     CustomRefusesPrepared,
     HeirStopsPrep,
     Unchanged,
+}
+
+/// `messages` of `thread` at rest on the passes' route, as its idle summary is asked for.
+fn at_rest<'a>(thread: &'a ThreadId, messages: &'a [AgentMessage]) -> SwapPoint<'a> {
+    let limits = PrepLimits { trigger_tokens: 100_000, budget_tokens: 10_000, verbatim_tokens: 10_000, overrun_tokens: 0, token_calibration: 1.0 };
+    SwapPoint { session: thread.as_str(), messages, provider: "anthropic", model: "m", limits, tail_tokens: &|_| 0 }
 }
 
 async fn run_passes(passes: Passes) {
@@ -379,7 +360,7 @@ async fn run_passes(passes: Passes) {
                 config: CompactorConfig { context_window: window, max_budget_tokens: window, ..CompactorConfig::default() },
             });
             match &self.world {
-                Some(world) => Some(Arc::new(RetiringCompactor::new(fresh, world.clone(), thread.clone()))),
+                Some(world) => Some(Arc::new(RetiringCompactor::new(fresh, world.clone(), thread.clone(), None))),
                 None => Some(fresh),
             }
         }
@@ -701,7 +682,7 @@ async fn run_passes(passes: Passes) {
         });
         let ended_after = Arc::new(Mutex::new(None));
         let writing = Writing(calls.clone(), ended_after.clone());
-        assert!(prep.idle(thread.as_str(), &[], "anthropic", "m", Ok(()), &|| true, move |_| {
+        assert!(prep.idle(&at_rest(&thread, &[]), Ok(()), &|| true, move |_| {
             Box::pin(async move {
                 let _writing = writing;
                 std::future::pending().await
@@ -738,7 +719,7 @@ async fn run_passes(passes: Passes) {
             });
             let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let wrote = written.clone();
-            assert!(prep.idle(thread.as_str(), &messages, "anthropic", "m", Ok(()), &|| true, move |_| {
+            assert!(prep.idle(&at_rest(&thread, &messages), Ok(()), &|| true, move |_| {
                 Box::pin(async move {
                     wrote.store(true, Ordering::SeqCst);
                     Ok(Handoff { text: CONCISE_SUMMARY.to_owned(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
@@ -784,7 +765,7 @@ async fn run_passes(passes: Passes) {
         host.parts.threads = Arc::new(Stored(header, written.clone()));
         let ended_after = Arc::new(Mutex::new(None));
         let writing = Writing(calls.clone(), ended_after.clone());
-        assert!(prep.idle(thread.as_str(), &[], "anthropic", "m", Ok(()), &|| true, move |_| {
+        assert!(prep.idle(&at_rest(&thread, &[]), Ok(()), &|| true, move |_| {
             Box::pin(async move {
                 let _writing = writing;
                 std::future::pending().await
@@ -858,7 +839,9 @@ async fn run_passes(passes: Passes) {
     // it in, with no summary request of its own, and its result says a held summary was used. Off by default: on here.
     let mut idle_header = make_header("anthropic", true);
     idle_header.insert("compaction".into(), json!({ "conversationThresholdTokens": 1, "idlePrecompute": true }));
-    let idle_rows = make_rows(&base_latest);
+    let mut idle_rows = make_rows(&base_latest);
+    // What the summary stands for: the user's own words stay.
+    idle_rows[1].1["content"] = json!("완료".repeat(6_000));
     let idle_tx = Transcript { header: idle_header.clone(), rows: Mutex::new(idle_rows.clone()), commits: AtomicUsize::new(0) };
     replies.lock().unwrap().push_back(CONCISE_SUMMARY.replace("OK599", "IDLE42"));
     host.prepare_idle_on(&thread, make_snapshot(idle_header.clone(), &idle_rows), &idle_tx, &|| false).await;

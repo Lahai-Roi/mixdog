@@ -11,7 +11,9 @@ use mixdog_core_api::domain::provider::ContentPart;
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::ProviderError;
+use mixdog_core_base::support::on_lane_wait;
 use mixdog_protocol::message_class::user_text::attachment_text;
+use tokio_util::sync::CancellationToken;
 
 use crate::domains::ai_admin::model_proxy::StoreAttachments;
 
@@ -19,6 +21,12 @@ use crate::domains::ai_admin::model_proxy::StoreAttachments;
 impl AttachmentText for StoreAttachments {
     async fn media_of(&self, part: &ContentPart, native_pdf: bool) -> Result<Option<ContentPart>, Box<ProviderError>> {
         self.media_part(part, native_pdf).await
+    }
+
+    async fn kept_path(&self, path: &str) -> Option<String> {
+        let (store, named) = (self.store.clone(), path.to_owned());
+        let kept = on_lane_wait(self.interactive, &CancellationToken::new(), move |lane| store.kept_copy(lane, &named)).await;
+        kept.unwrap_or_else(|_| Some(path.to_owned()))
     }
 
     async fn text_of(&self, part: &ContentPart) -> Result<Option<String>, Box<ProviderError>> {
@@ -30,13 +38,15 @@ impl AttachmentText for StoreAttachments {
             // A blob that is gone or corrupt will never be readable: it lowers to its stand-in
             // (`unavailableAttachmentText`, media-normalization.mjs:438). Anything else may pass.
             Err(ReadError::Permanent) => Ok(Some(unavailable(filename.as_deref(), mime_type))),
-            Err(ReadError::Other(message)) => {
-                let mut error = ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent);
-                error.message = message;
-                Err(Box::new(error))
-            }
+            Err(ReadError::Other(message)) => Err(unsent(message)),
         }
     }
+}
+
+fn unsent(message: String) -> Box<ProviderError> {
+    let mut error = ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent);
+    error.message = message;
+    Box::new(error)
 }
 
 fn unavailable(filename: Option<&str>, mime_type: &str) -> String {
@@ -50,10 +60,17 @@ fn unavailable_of(filename: Option<&str>, mime_type: &str, kind: &str) -> String
 }
 
 impl StoreAttachments {
+    /// `bytes` as base64, made on the lane: a file can be tens of megabytes.
+    async fn base64(&self, bytes: Vec<u8>) -> Result<String, Box<ProviderError>> {
+        use base64::Engine;
+        on_lane_wait(self.interactive, &CancellationToken::new(), move |_| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .await
+            .map_err(|error| unsent(error.to_string()))
+    }
+
     /// `readAttachmentBase64` and the lowering of a part whose blob it cannot read
     /// (media-normalization.mjs `imageInfo`, `fileInfo`, `unavailableAttachmentText`).
     async fn media_part(&self, part: &ContentPart, native_pdf: bool) -> Result<Option<ContentPart>, Box<ProviderError>> {
-        use base64::Engine;
         use mixdog_core_api::domain::provider::ImageSource;
         let ContentPart::File { source: BinarySource::AttachmentRef(reference), mime_type, filename, text: None } = part else {
             return Ok(None);
@@ -65,14 +82,10 @@ impl StoreAttachments {
             Err(ReadError::Permanent) => {
                 return Ok(Some(ContentPart::Text(unavailable_of(filename.as_deref(), mime_type, if image { "image" } else { "file" }), None)));
             }
-            Err(ReadError::Other(message)) => {
-                let mut error = ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent);
-                error.message = message;
-                return Err(Box::new(error));
-            }
+            Err(ReadError::Other(message)) => return Err(unsent(message)),
         };
         if image {
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let data = self.base64(bytes).await?;
             return Ok(Some(ContentPart::Image(ImageSource::Base64 { data, mime_type: label, width: None, height: None })));
         }
         // The bytes decide a PDF before the label does (`bytesDecideMime`); a file without a type is a PDF.
@@ -81,7 +94,7 @@ impl StoreAttachments {
         if mime == "application/pdf" && !native_pdf {
             return Ok(None);
         }
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data = self.base64(bytes).await?;
         Ok(Some(ContentPart::File { source: BinarySource::Base64(data), mime_type: mime, filename: filename.clone(), text: None }))
     }
 }
@@ -89,7 +102,6 @@ impl StoreAttachments {
 #[cfg(test)]
 mod tests {
     use mixdog_core_api::domain::provider::TextAttachment;
-    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -158,5 +170,50 @@ mod tests {
             ContentPart::File { source: BinarySource::AttachmentRef("0".repeat(64)), mime_type: "application/pdf".into(), filename: None, text: None };
         assert_eq!(store.text_of(&not_text).await.unwrap(), None);
         assert!(store.text_of(&part("not-a-digest".into(), None, None)).await.is_err());
+    }
+
+    /// A file sent by its path is read from the store's copy: one cleaned up since is made again, byte for byte, before the
+    /// request names it, one whose bytes are gone too is said to be unavailable, and a copy that is there is left alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_that_was_removed_is_there_again_before_the_model_is_told_its_path() {
+        use mixdog_core_api::domain::provider::{Content, Message, Role};
+        let (_dir, store, hex) = stored("a long log").await;
+        let copy = |reference: &str| store.store.copies_dir().join(reference).join("server.log");
+        let named = |path: &std::path::Path| {
+            let meta = serde_json::json!({ "type": "file", "attachmentRef": "x", "filename": "server.log" });
+            ContentPart::Text(format!("[kept\nPath: {}\nread it]", path.display()), meta.as_object().cloned())
+        };
+        let note = |path: &std::path::Path| {
+            let meta =
+                serde_json::json!({ "kind": "files", "files": [{ "name": "server.log", "path": path }, { "name": "mine.txt", "path": "/home/me/mine.txt" }] });
+            ContentPart::Text(format!("[Attached files on this PC:\n- {}\n- /home/me/mine.txt\n]", path.display()), meta.as_object().cloned())
+        };
+        let sent = async |parts: Vec<ContentPart>| {
+            let messages = vec![Message::new(Role::User, Content::Parts(parts))];
+            mixdog_agent::attachments::resolve_text_attachments(messages, &store).await.unwrap().remove(0).content
+        };
+        let (kept, gone) = (copy(&hex), copy(&"0".repeat(64)));
+        assert_eq!(sent(vec![named(&kept), note(&kept)]).await, Content::Parts(vec![named(&kept), note(&kept)]), "the same words");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"a long log");
+        std::fs::write(&kept, b"worked on").unwrap();
+        sent(vec![named(&kept)]).await;
+        assert_eq!(std::fs::read(&kept).unwrap(), b"worked on");
+        let elsewhere = std::path::Path::new("/old/prompt-attachments/files").join(&hex).join("server.log");
+        assert_eq!(sent(vec![named(&elsewhere)]).await, sent(vec![named(&kept)]).await, "a moved data folder");
+        let store_files = [kept.clone(), store.store.path(&mixdog_store::blobs::digest_of_reference(&hex).unwrap())];
+        let beside = kept.parent().unwrap().join("..").join("..").join("origins");
+        let (blobs, owned) = (store.store.clone(), [&store_files[..], &[beside, "/etc/passwd".into()]].concat());
+        let own = on_lane_wait(store.interactive, &CancellationToken::new(), move |lane| {
+            owned.iter().map(|path| blobs.own_file(lane, &path.to_string_lossy()).is_some()).collect::<Vec<_>>()
+        })
+        .await;
+        assert_eq!(own.unwrap(), [true, true, false, false], "only the store's own files are linked for an agent");
+        let Content::Parts(parts) = sent(vec![named(&gone), note(&gone)]).await else { panic!("parts") };
+        let text = |part: &ContentPart| match part {
+            ContentPart::Text(text, _) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text(&parts[0]), "[attachment unavailable: server.log]");
+        assert_eq!(text(&parts[1]), "[Attached files on this PC:\n- [attachment unavailable: server.log]\n- /home/me/mine.txt\n]");
     }
 }

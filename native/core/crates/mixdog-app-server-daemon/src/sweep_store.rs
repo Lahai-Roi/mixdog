@@ -18,7 +18,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use mixdog_ai::providers::antigravity_cli::ProbeLeftovers;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::domain::ownership::Ownership;
 use mixdog_core_api::ids::ThreadId;
@@ -34,6 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session_sweep::SweepRow;
 use crate::session_sweep::SweepStore;
+use crate::temp_sweep::HeldSessions;
+use crate::temp_sweep::known_ids;
 
 /// What the sweep reads of the session runtime.
 #[async_trait]
@@ -84,25 +85,24 @@ impl GuardedSessions for SessionDirectory {
 pub trait SweepRows: Send + Sync {
     /// `Err` when the store cannot be read: nothing is swept then.
     async fn rows(&self) -> Result<Vec<SweepRow>, String>;
-    /// The id of every session the store lists, whether or not its record can be stamped yet: a
-    /// session of the earlier version still converting is listed before its log exists. What owns
-    /// a session scratch folder is read from here, never from [`Self::rows`], which leaves out the
-    /// sessions it cannot judge.
+    /// [`crate::temp_sweep::known_ids`]: what owns a session scratch folder is read from here, never from
+    /// [`Self::rows`], which leaves out the sessions it cannot judge (one of the earlier version still
+    /// converting is listed before its log exists).
     async fn known_ids(&self) -> Result<Vec<String>, String>;
 }
 
 /// [`SweepRows`] from the catalog's session listing: `rows` reads [`SqliteStore::sweep_sessions`]
-/// (`stat`ing each newest log file); `known_ids` reads [`SqliteStore::sweep_session_ids`] without
-/// materializing rows or `stat`ing log files.
+/// (`stat`ing each newest log file); `known_ids` materializes no rows and `stat`s no log files.
 pub struct CatalogSweepRows {
     store: Arc<SqliteStore>,
+    held: HeldSessions,
     /// `<data>/sessions`.
     sessions: PathBuf,
 }
 
 impl CatalogSweepRows {
-    pub fn new(store: Arc<SqliteStore>, sessions: PathBuf) -> Self {
-        Self { store, sessions }
+    pub fn new(store: Arc<SqliteStore>, held: HeldSessions, sessions: PathBuf) -> Self {
+        Self { store, held, sessions }
     }
 }
 
@@ -140,7 +140,7 @@ impl SweepRows for CatalogSweepRows {
     }
 
     async fn known_ids(&self) -> Result<Vec<String>, String> {
-        self.store.sweep_session_ids().await.map_err(|error| error.to_string())
+        known_ids(&self.held, &self.store).await
     }
 }
 
@@ -161,24 +161,16 @@ pub struct DirectorySweepStore {
     scratch: Option<ScratchReaper>,
     blobs: OnceLock<BlobReaper>,
     agent_storage: Option<Arc<crate::acp_tools::AgentStorageReaper>>,
-    probe_leftovers: Option<ProbeLeftovers>,
 }
 
 impl DirectorySweepStore {
     pub fn new(rows: Arc<dyn SweepRows>, sessions: Arc<dyn GuardedSessions>, cancel: CancellationToken) -> Self {
-        Self { rows, sessions, cancel, scratch: None, blobs: OnceLock::new(), agent_storage: None, probe_leftovers: None }
+        Self { rows, sessions, cancel, scratch: None, blobs: OnceLock::new(), agent_storage: None }
     }
 
     /// The store also finishes the reconcile of the agents' session storage a busy start left.
     pub fn with_agent_storage(mut self, agent_storage: Option<Arc<crate::acp_tools::AgentStorageReaper>>) -> Self {
         self.agent_storage = agent_storage;
-        self
-    }
-
-    /// The store also removes the files the Antigravity CLI's model probes left. What such a file holds proves it is one, so
-    /// this waits on nothing the session catalog has to state.
-    pub fn with_probe_leftovers(mut self, probe_leftovers: ProbeLeftovers) -> Self {
-        self.probe_leftovers = Some(probe_leftovers);
         self
     }
 
@@ -220,10 +212,14 @@ impl SweepStore for DirectorySweepStore {
 
     async fn reap_scratch(&self) {
         let Some(scratch) = &self.scratch else { return };
+        let folders = scratch.folders(&self.cancel).await;
+        if folders.is_empty() {
+            return;
+        }
         // A folder is an orphan only when its session is known not to exist: a listing that
         // cannot be read answers nothing, so nothing is reaped.
         let Ok(known) = self.rows.known_ids().await else { return };
-        let removed = scratch.reap(&known, &self.cancel).await;
+        let removed = scratch.reap(folders, &known, &self.cancel).await;
         if !removed.is_empty() {
             tracing::debug!(removed = removed.len(), "idle sweep: session scratch folders without a session");
         }
@@ -235,55 +231,48 @@ impl SweepStore for DirectorySweepStore {
     }
 
     async fn reap_agent_storage(&self) {
-        if let Some(probes) = &self.probe_leftovers {
-            probes.reap(&self.cancel).await;
-        }
         let Some(agent_storage) = &self.agent_storage else { return };
         self.sessions.settle_unloaded().await;
         agent_storage.reap(&self.cancel).await;
     }
 }
 
-/// A session scratch folder younger than this is left alone: its session may not be stored yet.
-const ORPHAN_SCRATCH_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 impl ScratchReaper {
     pub fn new(data_dir: &std::path::Path, lane: mixdog_rt::MaintenanceIo) -> Self {
         Self { data_dir: data_dir.to_path_buf(), lane }
     }
 
-    fn is_session_folder(name: &str) -> bool {
+    pub(crate) fn is_session_folder(name: &str) -> bool {
         name.strip_prefix("s.").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     }
 
-    /// Removes the session folders of no id in `stored`; returns their names.
-    pub async fn reap(&self, stored: &[String], cancel: &CancellationToken) -> Vec<String> {
-        self.reap_at(stored, mixdog_rt::wall_clock!(), cancel).await
+    /// The names of the session folders there are: listed before it is asked which sessions there are.
+    pub async fn folders(&self, cancel: &CancellationToken) -> Vec<String> {
+        let data = self.data_dir.clone();
+        let job = move |lane: &mixdog_rt::InLane<mixdog_rt::MaintenanceIo>| {
+            let mut names = mixdog_statefile::list_dir(lane, &data.join("scratch")).unwrap_or_default();
+            names.retain(|name| Self::is_session_folder(name));
+            names
+        };
+        mixdog_core_base::support::on_lane(self.lane, cancel, job).await.unwrap_or_default()
     }
 
-    /// [`Self::reap`] judging a folder's age at `now`.
-    async fn reap_at(&self, stored: &[String], now: std::time::SystemTime, cancel: &CancellationToken) -> Vec<String> {
-        let kept: std::collections::HashSet<String> = stored
+    /// Removes those of `folders` that belong to no id in `known`, asked after they were listed; returns their names.
+    pub async fn reap(&self, folders: Vec<String>, known: &[String], cancel: &CancellationToken) -> Vec<String> {
+        let kept: std::collections::HashSet<String> = known
             .iter()
             .filter_map(|id| mixdog_tools::exec::session_scratch_dir(&self.data_dir, id))
             .filter_map(|dir| dir.file_name().map(|name| name.to_string_lossy().into_owned()))
             .collect();
-        let scratch = self.data_dir.join("scratch");
+        let (data, stop) = (self.data_dir.clone(), cancel.clone());
         let job = move |lane: &mixdog_rt::InLane<mixdog_rt::MaintenanceIo>| {
             let mut removed = Vec::new();
-            for name in mixdog_statefile::list_dir(lane, &scratch).unwrap_or_default() {
-                if !Self::is_session_folder(&name) || kept.contains(&name) {
-                    continue;
-                }
+            for name in folders.into_iter().filter(|name| !kept.contains(name)) {
                 mixdog_rt::job_progress();
-                let dir = scratch.join(&name);
-                let old = mixdog_statefile::metadata(lane, &dir)
-                    .ok()
-                    .filter(std::fs::Metadata::is_dir)
-                    .and_then(|meta| meta.modified().ok())
-                    .and_then(|at| now.duration_since(at).ok())
-                    .is_some_and(|age| age >= ORPHAN_SCRATCH_MIN_AGE);
+                let dir = data.join("scratch").join(&name);
+                let last = mixdog_statefile::Last { unused: true, unchanged: true, allowed: true };
                 // A file an agent's process still holds keeps its folder for the next pass.
-                if old && mixdog_statefile::remove_dir_all(lane, &dir).is_ok() {
+                if crate::temp_sweep::remove_folder(lane, &data, &dir, last, &stop, &std::sync::atomic::AtomicU64::new(0)) {
                     removed.push(name);
                 }
             }
@@ -413,6 +402,7 @@ mod tests {
 
     use super::*;
     use crate::session_sweep::sweep_once;
+    use crate::temp_sweep::tests::link_dir;
 
     const NOW: i64 = 10_000_000_000;
 
@@ -560,8 +550,8 @@ mod tests {
         assert_eq!(runtime.admissions.lock().unwrap().len(), 1, "the kept one never reaches the admission");
     }
 
-    /// A cold session folder whose session is not stored goes; a stored session's, a fresh one and every folder that
-    /// is not a session's stay.
+    /// A session folder that is no known session's goes, however fresh; a known session's and every folder that is not a
+    /// session's stay, and none goes through a link or once another core owns the data folder.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_scratch_folder_without_a_session_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -573,29 +563,81 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("note.txt"), b"x").unwrap();
         }
-        let reaper = ScratchReaper::new(data, mixdog_rt::testing::tokens().maintenance_io);
+        let ownership = Arc::new(mixdog_core_api::domain::mock::MockOwnership::default());
+        let owner = ownership.clone();
+        mixdog_statefile::own(data, Arc::new(move || owner.revalidate().is_ok()));
+        let reaper = |data: &std::path::Path| ScratchReaper::new(data, mixdog_rt::testing::tokens().maintenance_io);
         let (ids, live) = (["sess_stored".to_owned()], CancellationToken::new());
-        // Just made: its session may not be stored yet.
-        assert!(reaper.reap(&ids, &live).await.is_empty());
+        // The whole data folder may be one the person moved, and so may the folder in it.
+        let (moved, linked) = (tmp.path().join("moved"), tmp.path().join("linked"));
+        link_dir(data, &moved);
+        std::fs::create_dir(&linked).unwrap();
+        link_dir(&data.join("scratch"), &linked.join("scratch"));
+        assert_eq!(reaper(&linked).folders(&live).await, reaper(data).folders(&live).await);
+        let gone_name = gone.file_name().unwrap().to_string_lossy().into_owned();
+        let within = tmp.path().join("within");
+        std::fs::create_dir_all(within.join("scratch")).unwrap();
+        link_dir(&gone, &within.join("scratch").join(&gone_name));
+        reaper(&within).reap(vec![gone_name.clone()], &ids, &live).await;
         assert!(gone.join("note.txt").exists());
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3 * 60 * 60);
-        assert_eq!(reaper.reap_at(&ids, later, &live).await, [gone.file_name().unwrap().to_string_lossy().into_owned()]);
+        let folders = reaper(&moved).folders(&live).await;
+        assert_eq!(reaper(&moved).reap(folders.clone(), &ids, &live).await, std::slice::from_ref(&gone_name));
         assert!(!gone.exists());
         for kept in [&stored, &jobs, &named] {
             assert!(kept.join("note.txt").exists(), "{}", kept.display());
         }
+        std::fs::create_dir_all(&gone).unwrap();
+        ownership.lose(mixdog_core_api::domain::ownership::FenceReason::LockLost);
+        assert!(reaper(data).reap(folders, &ids, &live).await.is_empty() && gone.exists());
     }
 
-    /// The sweep goes through the Antigravity CLI's accounts, and is done with one that holds no probe's files.
+    /// A session this process has is not stored for as long as nothing was said in it: its folder stays however old it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_sweep_goes_through_the_antigravity_accounts() {
+    async fn a_session_not_stored_for_hours_keeps_its_scratch_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let account = tmp.path().join("acp-agents").join("runtime").join("acct");
-        std::fs::create_dir_all(&account).unwrap();
-        let probes = ProbeLeftovers::new(tmp.path(), mixdog_rt::testing::tokens().maintenance_io);
-        let store = store(&Arc::new(Runtime::default()), Vec::new()).with_probe_leftovers(probes);
+        let data = tmp.path().to_path_buf();
+        let index = open_test_index(&data, mixdog_store::sqlite::RepairStart::FirstWait).await;
+        let folder = |id: &str| mixdog_tools::exec::session_scratch_dir(&data, id).unwrap();
+        for id in ["sess_unsaved", "sess_gone"] {
+            std::fs::create_dir_all(folder(id)).unwrap();
+            std::fs::write(folder(id).join("note.txt"), b"x").unwrap();
+            age_dir(&folder(id), std::time::SystemTime::now() - Duration::from_secs(5 * 60 * 60));
+        }
+        let rows = Arc::new(CatalogSweepRows::new(index, Arc::new(|| vec!["sess_unsaved".to_owned()]), data.join("sessions")));
+        assert_eq!(rows.known_ids().await.unwrap(), ["sess_unsaved"]);
+        let scratch = ScratchReaper::new(&data, mixdog_rt::testing::tokens().maintenance_io);
+        DirectorySweepStore::new(rows, Arc::new(Runtime::default()), CancellationToken::new()).with_scratch(scratch).reap_scratch().await;
+        assert!(folder("sess_unsaved").join("note.txt").exists() && !folder("sess_gone").exists());
+    }
+
+    /// A conversation of the Antigravity CLI that no session owns any more stays however old it is: only the storage page removes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_sweep_leaves_the_antigravity_conversations_nothing_owns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().to_path_buf();
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let account = data.join("acp-agents/runtime/acct");
+        let server = data.join("acp-agents/homes/antigravity/antigravity-acp");
+        let kept = [
+            account.join("antigravity-cli/conversations").join(format!("{id}.db")),
+            account.join("antigravity-cli/brain").join(id).join("plan.md"),
+            account.join("antigravity-cli/annotations").join(format!("{id}.pbtxt")),
+            server.join("conversations").join(format!("{id}.db")),
+        ];
+        for file in &kept {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"turns").unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(90 * 24 * 60 * 60);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        let index = open_test_index(&data, mixdog_store::sqlite::RepairStart::FirstWait).await;
+        let rows = Arc::new(CatalogSweepRows::new(index, nobody(), data.join("sessions")));
+        let scratch = ScratchReaper::new(&data, mixdog_rt::testing::tokens().maintenance_io);
+        let store = DirectorySweepStore::new(rows, Arc::new(Runtime::default()), CancellationToken::new()).with_scratch(scratch);
         sweep_once(&store, NOW).await.unwrap();
-        assert!(account.join("mixdog-probes-swept").exists());
+        for file in &kept {
+            assert!(file.exists(), "{}", file.display());
+        }
     }
 
     /// A session listed before its log exists (one of the earlier version still converting) is not
@@ -621,7 +663,7 @@ mod tests {
         let head =
             CatalogHead { session: "sess_converting".into(), log_id: "L".into(), base_session: None, header: header.as_object().unwrap().clone().into() };
         index.upsert(head, mixdog_store::sqlite::DirtyMark::Clear).await.unwrap();
-        let rows = CatalogSweepRows::new(index, data.join("sessions"));
+        let rows = CatalogSweepRows::new(index, nobody(), data.join("sessions"));
         assert!(rows.rows().await.unwrap().is_empty(), "no log yet: not judged");
         assert_eq!(rows.known_ids().await.unwrap(), ["sess_converting"]);
     }
@@ -641,6 +683,10 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         )
+    }
+
+    fn nobody() -> HeldSessions {
+        Arc::new(Vec::new)
     }
 
     fn catalog_head(id: &str, log_id: &str, fields: serde_json::Value) -> mixdog_store::summary::CatalogHead {
@@ -732,7 +778,7 @@ mod tests {
             make_old_scratch(id);
         }
 
-        let rows = Arc::new(CatalogSweepRows::new(index.clone(), data.join("sessions")));
+        let rows = Arc::new(CatalogSweepRows::new(index.clone(), nobody(), data.join("sessions")));
         let sessions = Arc::new(MutatingSessions { index: index.clone(), fresh });
         let store = DirectorySweepStore::new(rows.clone(), sessions, CancellationToken::new()).with_scratch(ScratchReaper::new(&data, tokens().maintenance_io));
 
@@ -751,24 +797,6 @@ mod tests {
         assert!(rows.known_ids().await.is_err());
         store.reap_scratch().await;
         assert!(orphan.join("note.txt").exists(), "unreadable store must delete nothing");
-    }
-
-    #[test]
-    fn blob_reap_pacer_paces_by_work_cooldown_fallback_and_backoff() {
-        let mut pacer = BlobReapPacer::default();
-        let t0 = Instant::now();
-        assert!(pacer.should_run(t0, 0), "first eligible pass after boot runs");
-
-        pacer.record_completed(t0, 5);
-        assert!(!pacer.should_run(t0 + Duration::from_secs(30 * 60), 5), "idle within 24h fallback");
-        assert!(!pacer.should_run(t0 + Duration::from_secs(30 * 60), 6), "work occurred, still inside 1h cooldown");
-        assert!(pacer.should_run(t0 + BLOB_REAP_WORK_COOLDOWN, 6), "work occurred and 1h cooldown elapsed");
-        assert!(!pacer.should_run(t0 + BLOB_REAP_WORK_COOLDOWN, 5), "no new work: waits for 24h fallback");
-        assert!(pacer.should_run(t0 + BLOB_REAP_FALLBACK_INTERVAL, 5), "24h fallback elapsed");
-
-        pacer.record_backoff(t0 + BLOB_REAP_FALLBACK_INTERVAL);
-        assert!(!pacer.should_run(t0 + BLOB_REAP_FALLBACK_INTERVAL + Duration::from_secs(5 * 60), 7), "inside 15m backoff");
-        assert!(pacer.should_run(t0 + BLOB_REAP_FALLBACK_INTERVAL + BLOB_REAP_RETRY_BACKOFF, 7), "15m backoff elapsed");
     }
 
     /// `sweep_once` skips blob reclamation while `migration_ready` is false, runs once it flips true,
@@ -898,7 +926,7 @@ mod tests {
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms as u64)).unwrap();
         }
 
-        let fast_rows = Arc::new(CatalogSweepRows::new(index.clone(), data.join("sessions")));
+        let fast_rows = Arc::new(CatalogSweepRows::new(index.clone(), nobody(), data.join("sessions")));
         let full_rows = Arc::new(FullStatSweepRows { store: index.clone(), sessions: data.join("sessions") });
 
         // Test normal clock, backward clock jump (-2 days), and forward clock jump (+30 days).

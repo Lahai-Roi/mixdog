@@ -1,5 +1,6 @@
-import { X } from 'lucide-react';
-import { useEffect, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { FileWarning, Music, Video, X } from 'lucide-react';
+import { useEffect, useState, type HTMLAttributes, type MouseEvent, type ReactNode } from 'react';
+import { mediaFormat, mediaFormatOfName } from '../shared/media-formats';
 import { textLineCount, type ComposerAttachment } from './composer-support';
 import {
   ContentMinimap,
@@ -15,10 +16,10 @@ import { localizedAttachmentName } from './attachment-name';
 import { t } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
 import { MxIcon } from './MxIcon';
-import { sha256Hex } from './sha256';
+import { sha256Hex } from '../shared/sha256';
 import { byteSize } from './text-format';
 
-type AttachmentCardKind = 'image' | 'pasted' | 'text' | 'pdf' | 'office';
+type AttachmentCardKind = 'image' | 'pasted' | 'text' | 'pdf' | 'office' | 'media';
 
 /** Tone, type word and prose/code reading of a non-image card; `code` is that reading when `text` is only a part. */
 function attachmentCardType(
@@ -114,6 +115,15 @@ function PdfFirstPage({
   return shown ? <PdfPage src={shown} /> : <DocSheet tone={tone} />;
 }
 
+/** A sound or video file's icon in the thumbnail's place, by its type (a sound-only `.mp4` is audio), else by its name;
+ *  the drawn sheet when neither says which it is. */
+function MediaIcon({ name, mimeType, tone }: { name: string; mimeType: string; tone: FileTone }) {
+  const media = (mediaFormat(mimeType) ?? mediaFormatOfName(name))?.kind;
+  if (!media) return <DocSheet tone={tone} />;
+  const Icon = media === 'audio' ? Music : Video;
+  return <Icon size={28} strokeWidth={1.5} color="var(--mx-icon-muted)" aria-hidden="true" />;
+}
+
 /** Card kind of a composer or automation attachment. */
 export function composerCardKind(attachment: {
   kind: ComposerAttachment['kind'];
@@ -134,6 +144,7 @@ export function composerCardMeta(attachment: { kind: ComposerAttachment['kind'];
 export function AttachmentCard({
   kind,
   name: storedName,
+  mimeType = '',
   tooltip,
   imageUrl: givenImageUrl,
   imageDraggable,
@@ -144,6 +155,7 @@ export function AttachmentCard({
   contentId,
   contentDigest,
   meta,
+  problem,
   menu,
   onOpen,
   onEdit,
@@ -152,6 +164,8 @@ export function AttachmentCard({
 }: {
   kind: AttachmentCardKind;
   name: string;
+  /** The file's MIME type, where the caller holds it. */
+  mimeType?: string;
   /** Hover text; defaults to the name (and the meta, for a non-image card). */
   tooltip?: string;
   /** Thumbnail source; an image without one, or with one that does not decode, renders as an icon card. */
@@ -172,9 +186,11 @@ export function AttachmentCard({
   /** Pre-started SHA-256 hex digest of `content`, avoiding a second hash. */
   contentDigest?: Promise<string>;
   meta?: string;
+  /** Why the card has no content to show, in its place. */
+  problem?: string;
   /** Context-menu handlers from `useAttachmentContextMenu().menuProps`. */
   menu?: HTMLAttributes<HTMLElement>;
-  onOpen?: () => void;
+  onOpen?: (event: MouseEvent<HTMLElement>) => void;
   onEdit?: () => void;
   onRemove?: () => void;
   removeDisabled?: boolean;
@@ -188,7 +204,16 @@ export function AttachmentCard({
   const label = pasted ? `${t('Paste')} · ${meta}` : name;
   let body: ReactNode;
   let hover = tooltip || name;
-  if (imageUrl) {
+  if (problem) {
+    hover = `${name} · ${problem}`;
+    body = (
+      <span className="attachment-card-body">
+        <FileWarning size={16} aria-hidden="true" />
+        <span className="attachment-card-name">{name}</span>
+        <span className="attachment-card-meta">{problem}</span>
+      </span>
+    );
+  } else if (imageUrl) {
     const image = <img src={imageUrl} alt={name} draggable={imageDraggable} onError={() => setBrokenUrl(imageUrl)} />;
     body = onOpen ? (
       <button
@@ -204,12 +229,25 @@ export function AttachmentCard({
       image
     );
   } else if (imageFallback) {
-    body = (
-      <span className="attachment-card-body">
+    const parts = (
+      <>
         <MxIcon name="photo" size={16} />
         <span className="attachment-card-name">{name}</span>
         {meta ? <span className="attachment-card-meta">{meta}</span> : null}
-      </span>
+      </>
+    );
+    body = onOpen ? (
+      <button
+        type="button"
+        className="attachment-card-body"
+        aria-label={t('Open image')}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={onOpen}
+      >
+        {parts}
+      </button>
+    ) : (
+      <span className="attachment-card-body">{parts}</span>
     );
   } else {
     const text = kind === 'text' || kind === 'pasted' ? content || '' : '';
@@ -233,6 +271,7 @@ export function AttachmentCard({
         />
       );
     else if (kind === 'pdf' && pageUrl) thumbnail = <PdfPage src={pageUrl} />;
+    else if (kind === 'media') thumbnail = <MediaIcon name={name} mimeType={mimeType} tone={type.tone} />;
     if (!tooltip && meta) hover = pasted ? label : `${name} · ${meta}`;
     const parts = (
       <>
@@ -243,14 +282,25 @@ export function AttachmentCard({
         </span>
       </>
     );
-    body = onEdit ? (
-      // Pointer shortcut only; the pencil button is the keyboard path.
-      <button type="button" className="attachment-card-file" tabIndex={-1} onClick={onEdit}>
-        {parts}
-      </button>
-    ) : (
-      <span className="attachment-card-file">{parts}</span>
-    );
+    if (onEdit) {
+      body = (
+        // Pointer shortcut only; the pencil button is the keyboard path.
+        <button type="button" className="attachment-card-file" tabIndex={-1} onClick={onEdit}>
+          {parts}
+        </button>
+      );
+    } else if (onOpen) {
+      body = (
+        <button
+          type="button"
+          className="attachment-card-file"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={onOpen}
+        >
+          {parts}
+        </button>
+      );
+    } else body = <span className="attachment-card-file">{parts}</span>;
   }
   return (
     <div className={`attachment-card ${kind}${imageUrl ? ' thumb' : ''}`} data-tooltip={hover} {...menu}>

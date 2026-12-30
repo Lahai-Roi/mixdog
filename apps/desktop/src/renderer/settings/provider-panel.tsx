@@ -2,10 +2,10 @@ import { ExternalLink, Plus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 import { acpAgentGroups } from '../acp-agent-status';
+import { PROVIDER_PREFIX, providerOrder, UNCONNECTED_PROVIDER_PREFIX, useBotOrder } from '../bot-order-store';
 import { isSshConnectionWindow } from '../desktop-connection';
 import { t } from '../i18n';
 import { ErrorNotice, screenNoticeProps, verificationUrlOf } from '../ErrorNotice';
-import { OpenSelect } from '../OpenSelect';
 import { record } from '../record-utils';
 import { sectionStoreFor, useSection } from '../section-store';
 import { invalidateSidebarReferenceForMutation } from '../sidebar-reference-cache';
@@ -20,7 +20,13 @@ import {
   useProvidersWithoutAccounts,
 } from '../ProviderAccountsList';
 import { ProviderIcon } from '../provider-display';
-import { ActionButton, Group, ListEmpty, ResourceRow, SettingsPanelPlaceholder } from './capability-controls';
+import { useProviderReorder } from '../provider-reorder';
+import { subscriptionOrder } from '../subscription-providers';
+import { Group, Row } from '../ui/group';
+import { FieldError } from '../ui/field';
+import { PasswordField, PathField, TextField } from '../ui/fields';
+import { Button, IconButton } from '../ui/primitives';
+import { ListEmpty, ResourceRow, SettingsPanelPlaceholder } from './capability-controls';
 import { ClientManagedProviders } from './client-managed-providers';
 import { QuotaAutoResumeToggle } from './quota-auto-resume-toggle';
 import { CustomProvidersSection, providerPageGroups } from './custom-provider-section';
@@ -33,6 +39,7 @@ import {
   type RecordValue,
 } from './capability-data';
 import { desktopBridge, openExternalOn, openExternalUrl } from './desktop-bridge';
+import { Select } from '../ui/select';
 
 export function preloadProviderPanel(api: PanelContext['api']): Promise<unknown> {
   return preloadCapabilitySettings(api).then((next) =>
@@ -101,26 +108,22 @@ function ApiKeyForm({
           if (!busy) void save(String(new FormData(event.currentTarget).get('secret') ?? ''));
         }}
       >
-        <input
+        <PasswordField
           name="secret"
           data-provider-key={String(provider.id)}
-          type="password"
-          autoComplete="off"
           placeholder={t('API key')}
-          aria-label={`${providerLabel(provider)} ${t('API key')}`}
+          label={`${providerLabel(provider)} ${t('API key')}`}
           required
           disabled={busy}
         />
-        <button type="submit" disabled={busy}>
+        <Button type="submit" variant="primary" disabled={busy}>
           {t('Save')}
-        </button>
+        </Button>
+        <Button variant="quiet" onClick={onClose}>
+          {t('Cancel')}
+        </Button>
       </form>
-      {error && (
-        <p className="settings-error" role="alert">
-          {error}
-        </p>
-      )}
-      <ActionButton onClick={onClose}>{t('Cancel')}</ActionButton>
+      {error && <FieldError error={error} />}
     </>
   );
 }
@@ -188,117 +191,124 @@ function VertexKeyForm({
   onClose(): void;
 }) {
   const { formRef, error: keyError, setError: setKeyError, save } = useProviderKeySave(run, provider.id, onClose);
+  const keyFile = useRef<HTMLInputElement>(null);
+  const [fileName, setFileName] = useState('');
+  const noFile = mode === VERTEX_SERVICE_ACCOUNT && !fileName;
   return (
-    <>
-      <div className="settings-vertex-key">
-        <OpenSelect
-          className="settings-select"
-          ariaLabel={t('Vertex AI authentication')}
-          value={mode}
-          disabled={busy}
-          options={[
-            { value: VERTEX_SERVICE_ACCOUNT, label: t('Service account key') },
-            { value: VERTEX_ADC, label: t('gcloud login (ADC)') },
-            { value: VERTEX_API_KEY, label: t('API key (express mode)') },
-          ]}
-          onChange={(next) => {
+    <div className="settings-vertex-key">
+      <Select
+        width={220}
+        label={t('Vertex AI authentication')}
+        value={mode}
+        disabled={busy}
+        options={[
+          { value: VERTEX_SERVICE_ACCOUNT, label: t('Service account key') },
+          { value: VERTEX_ADC, label: t('gcloud login (ADC)') },
+          { value: VERTEX_API_KEY, label: t('API key (express mode)') },
+        ]}
+        onChange={(next) => {
+          setKeyError('');
+          setFileName('');
+          onMode(next);
+        }}
+      />
+      <form
+        ref={formRef}
+        className="settings-provider-secret"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          const fields = new FormData(event.currentTarget);
+          // Empty: unset, so the runtime follows the environment's region (then global).
+          const location = String(fields.get('location') || '').trim();
+          const projectId = String(fields.get('projectId') || '').trim();
+          // The gcloud login sends no secret.
+          if (mode === VERTEX_ADC) {
+            void save('', { authMode: VERTEX_ADC, location, projectId });
+            return;
+          }
+          // Express mode: the key alone (it serves the global location only).
+          if (mode === VERTEX_API_KEY) {
+            const secret = String(fields.get('secret') || '').trim();
+            if (!secret) {
+              setKeyError(t('API key required'));
+              return;
+            }
             setKeyError('');
-            onMode(next);
-          }}
-        />
-        <form
-          ref={formRef}
-          className="settings-provider-secret"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (busy) return;
-            const fields = new FormData(event.currentTarget);
-            // Empty: unset, so the runtime follows the environment's region (then global).
-            const location = String(fields.get('location') || '').trim();
-            const projectId = String(fields.get('projectId') || '').trim();
-            // The gcloud login sends no secret.
-            if (mode === VERTEX_ADC) {
-              void save('', { authMode: VERTEX_ADC, location, projectId });
-              return;
+            void save(secret, { authMode: VERTEX_API_KEY });
+            return;
+          }
+          const currentFile = () => keyFile.current?.files?.[0];
+          const file = currentFile();
+          if (!file) return;
+          void file.text().then(
+            (secret) => {
+              if (currentFile() === file) return save(secret, { location, projectId });
+            },
+            () => {
+              if (currentFile() === file) setKeyError(t('Could not read the service-account key file.'));
             }
-            // Express mode: the key alone (it serves the global location only).
-            if (mode === VERTEX_API_KEY) {
-              const secret = String(fields.get('secret') || '').trim();
-              if (!secret) {
-                setKeyError(t('API key required'));
-                return;
-              }
-              setKeyError('');
-              void save(secret, { authMode: VERTEX_API_KEY });
-              return;
-            }
-            const currentFile = () =>
-              formRef.current?.querySelector<HTMLInputElement>('input[name="secretFile"]')?.files?.[0];
-            const file = currentFile();
-            if (!file) return;
-            void file.text().then(
-              (secret) => {
-                if (currentFile() === file) return save(secret, { location, projectId });
-              },
-              () => {
-                if (currentFile() === file) setKeyError(t('Could not read the service-account key file.'));
-              }
-            );
-          }}
-        >
-          {mode === VERTEX_SERVICE_ACCOUNT && (
+          );
+        }}
+      >
+        {mode === VERTEX_SERVICE_ACCOUNT && (
+          <>
             <input
+              ref={keyFile}
               name="secretFile"
-              data-provider-key={String(provider.id)}
               type="file"
+              hidden
               accept="application/json,.json"
-              aria-label={t('Vertex AI service-account JSON key')}
-              required
+              onChange={(event) => setFileName(event.currentTarget.files?.[0]?.name ?? '')}
             />
-          )}
-          {mode === VERTEX_API_KEY ? (
-            <input
-              name="secret"
+            <PathField
+              kind="file"
+              picked
               data-provider-key={String(provider.id)}
-              type="password"
-              autoComplete="off"
-              placeholder={t('API key')}
-              aria-label={t('Vertex AI express mode API key')}
-              aria-invalid={keyError ? true : undefined}
+              label={t('Vertex AI service-account JSON key')}
+              placeholder={t('Service account key')}
+              value={fileName}
+              disabled={busy}
+              onBrowse={() => keyFile.current?.click()}
             />
-          ) : (
-            <>
-              {/* A saved location fills the field; the environment's region
-                (or global) is only a hint, saved when the user enters it. */}
-              <input
-                name="location"
-                data-provider-key={mode === VERTEX_ADC ? String(provider.id) : undefined}
-                type="text"
-                defaultValue={vertexSavedLocation(provider)}
-                placeholder={String(provider.location || VERTEX_DEFAULT_LOCATION)}
-                aria-label={t('Vertex AI location')}
-              />
-              <input
-                name="projectId"
-                type="text"
-                defaultValue={String(provider.projectId || '')}
-                placeholder={t('Project ID override (optional)')}
-                aria-label={t('Vertex AI project ID override')}
-              />
-            </>
-          )}
-          <button type="submit" disabled={busy}>
-            {t('Save')}
-          </button>
-        </form>
-      </div>
-      {keyError && (
-        <p className="settings-error" role="alert">
-          {keyError}
-        </p>
-      )}
-      <ActionButton onClick={onClose}>{t('Cancel')}</ActionButton>
-    </>
+          </>
+        )}
+        {mode === VERTEX_API_KEY ? (
+          <PasswordField
+            name="secret"
+            data-provider-key={String(provider.id)}
+            placeholder={t('API key')}
+            label={t('Vertex AI express mode API key')}
+            invalid={Boolean(keyError)}
+          />
+        ) : (
+          <>
+            {/* A saved location fills the field; the environment's region
+              (or global) is only a hint, saved when the user enters it. */}
+            <TextField
+              name="location"
+              data-provider-key={mode === VERTEX_ADC ? String(provider.id) : undefined}
+              defaultValue={vertexSavedLocation(provider)}
+              placeholder={String(provider.location || VERTEX_DEFAULT_LOCATION)}
+              label={t('Vertex AI location')}
+            />
+            <TextField
+              name="projectId"
+              defaultValue={String(provider.projectId || '')}
+              placeholder={t('Project ID override (optional)')}
+              label={t('Vertex AI project ID override')}
+            />
+          </>
+        )}
+        <Button type="submit" variant="primary" disabled={busy || noFile}>
+          {t('Save')}
+        </Button>
+        <Button variant="quiet" onClick={onClose}>
+          {t('Cancel')}
+        </Button>
+      </form>
+      {keyError && <FieldError error={keyError} />}
+    </div>
   );
 }
 
@@ -353,15 +363,19 @@ function KeychainAlert({ issue, busy, run }: { issue: RecordValue; busy: boolean
         </>
       )}
       {(state === 'locked' || state === 'error' || state === 'unreachable') && (
-        <ActionButton
-          disabled={busy}
-          onClick={() => void run('getProviderSetup', [{ force: true, unlockKeychain: true }])}
-        >
+        <Button disabled={busy} onClick={() => void run('getProviderSetup', [{ force: true, unlockKeychain: true }])}>
           {t('Unlock keyring')}
-        </ActionButton>
+        </Button>
       )}
     </p>
   );
+}
+
+/** `providers` as `order` arranges their ids. */
+function arranged(providers: RecordValue[], order: (ids: string[]) => string[]): RecordValue[] {
+  const ids = order(providers.map((provider) => String(provider.id)));
+  const place = (provider: RecordValue) => ids.indexOf(String(provider.id));
+  return [...providers].sort((left, right) => place(left) - place(right));
 }
 
 /** One card PER connected provider: sharing a single card ran "OpenAI's
@@ -379,64 +393,80 @@ function OAuthProvidersCard({
   withoutAccounts: ReadonlySet<string>;
   busy: boolean;
 }) {
+  const stored = useBotOrder();
+  const unlisted = (provider: RecordValue) => withoutAccounts.has(String(provider.id));
+  const connected = arranged(
+    providers.filter((provider) => !unlisted(provider)),
+    (ids) => subscriptionOrder(ids, stored)
+  );
+  const unconnected = arranged(providers.filter(unlisted), (ids) =>
+    providerOrder(UNCONNECTED_PROVIDER_PREFIX, ids, stored)
+  );
+  const cards = useProviderReorder<HTMLElement>(connected.map((provider) => String(provider.id)));
+  const emptyRows = useProviderReorder<HTMLDivElement>(
+    unconnected.map((provider) => String(provider.id)),
+    UNCONNECTED_PROVIDER_PREFIX
+  );
   return (
-    <section className="settings-group settings-provider-cards">
+    <section className="settings-group settings-provider-cards" ref={cards.listRef}>
       <header>
         <h3>{t('OAuth providers')}</h3>
       </header>
-      {providers
-        .filter((provider) => !withoutAccounts.has(String(provider.id)))
-        .map((provider) => (
-          <div className="settings-group-body" key={String(provider.id)}>
-            <ProviderAccountsList
-              api={api}
-              provider={String(provider.id)}
-              title={providerLabel(provider)}
-              onChange={() => void run('getProviderSetup', [{ force: true }])}
-              renderActions={(account) => (
-                <>
-                  {(!account.authenticated || account.reauthRequired) && (
-                    <OAuthControl api={api} provider={provider} disabled={busy} run={run} accountId={account.id} />
-                  )}
-                  <ActionButton
-                    danger
-                    disabled={busy}
-                    onClick={() => {
-                      confirm({
-                        title: t('Disconnect account?'),
-                        description: t('Remove the saved authentication for {{name}}.', { name: account.label }),
-                        confirmLabel: t('Disconnect'),
-                        danger: true,
-                        onConfirm: async () => {
-                          await run('forgetProviderAuth', [provider.id, account.id]);
-                          window.dispatchEvent(new window.Event(PROVIDER_ACCOUNTS_CHANGED));
-                        },
-                      });
-                    }}
-                  >
-                    {t('Disconnect')}
-                  </ActionButton>
-                </>
-              )}
-              headerAction={<OAuthControl api={api} provider={provider} disabled={busy} run={run} addAccount />}
-            />
-          </div>
-        ))}
-      {withoutAccounts.size > 0 && (
+      {connected.map((provider) => (
+        <div className="settings-group-body" key={String(provider.id)} {...cards.blockProps(String(provider.id))}>
+          <ProviderAccountsList
+            api={api}
+            provider={String(provider.id)}
+            title={providerLabel(provider)}
+            headingProps={cards.lineProps(String(provider.id))}
+            onChange={() => void run('getProviderSetup', [{ force: true }])}
+            renderActions={(account) => (
+              <>
+                {(!account.authenticated || account.reauthRequired) && (
+                  <OAuthControl api={api} provider={provider} disabled={busy} run={run} accountId={account.id} />
+                )}
+                <Button
+                  variant="quiet-danger"
+                  disabled={busy}
+                  onClick={() => {
+                    confirm({
+                      title: t('Disconnect account?'),
+                      description: t('Remove the saved authentication for {{name}}.', { name: account.label }),
+                      confirmLabel: t('Disconnect'),
+                      danger: true,
+                      onConfirm: async () => {
+                        await run('forgetProviderAuth', [provider.id, account.id]);
+                        window.dispatchEvent(new window.Event(PROVIDER_ACCOUNTS_CHANGED));
+                      },
+                    });
+                  }}
+                >
+                  {t('Disconnect')}
+                </Button>
+              </>
+            )}
+            headerAction={<OAuthControl api={api} provider={provider} disabled={busy} run={run} addAccount />}
+          />
+        </div>
+      ))}
+      {unconnected.length > 0 && (
         <>
           <p className="provider-accounts-sublabel">{t('Providers without a connected account')}</p>
-          <div className="settings-group-body provider-accounts-empty-card">
-            {providers
-              .filter((provider) => withoutAccounts.has(String(provider.id)))
-              .map((provider) => (
-                <div className="provider-accounts-empty-row" key={String(provider.id)}>
-                  <span className="provider-accounts-icon">
-                    <ProviderIcon provider={String(provider.id)} />
-                  </span>
-                  <b>{providerLabel(provider)}</b>
-                  <OAuthControl api={api} provider={provider} disabled={busy} run={run} addAccount />
-                </div>
-              ))}
+          <div className="settings-group-body provider-accounts-empty-card" ref={emptyRows.listRef}>
+            {unconnected.map((provider) => (
+              <div
+                className="provider-accounts-empty-row"
+                key={String(provider.id)}
+                {...emptyRows.blockProps(String(provider.id))}
+                {...emptyRows.lineProps(String(provider.id))}
+              >
+                <span className="provider-accounts-icon">
+                  <ProviderIcon provider={String(provider.id)} />
+                </span>
+                <b>{providerLabel(provider)}</b>
+                <OAuthControl api={api} provider={provider} disabled={busy} run={run} addAccount />
+              </div>
+            ))}
           </div>
         </>
       )}
@@ -490,7 +520,9 @@ function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
       </Group>
     );
   }
-  const checkTimes = [binary.latestCheckedAt, binary.checkedAt].filter((time): time is number => typeof time === 'number');
+  const checkTimes = [binary.latestCheckedAt, binary.checkedAt].filter(
+    (time): time is number => typeof time === 'number'
+  );
   const checkedAt = checkTimes.length > 0 ? new Date(Math.max(...checkTimes)).toLocaleString() : '';
   // `updateAvailable` is only ever newer than the installed build; one already queued as pending needs no install.
   const installable = Boolean(available) && available !== pendingVersion && policy !== 'hold';
@@ -532,21 +564,21 @@ function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
         {controls && (
           <div className="settings-resource-control">
             <div className="settings-resource-actions">
-              <ActionButton
-                primary
+              <Button
+                variant="primary"
                 disabled={working || !installable}
                 onClick={() => void send({ antigravityBinaryAction: 'update' })}
               >
                 {t('Install update')}
-              </ActionButton>
+              </Button>
               {rollback && (
-                <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'rollback' })}>
+                <Button disabled={working} onClick={() => void send({ antigravityBinaryAction: 'rollback' })}>
                   {t('Roll back to {{version}}', { version: rollback })}
-                </ActionButton>
+                </Button>
               )}
-              <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'check' })}>
+              <Button disabled={working} onClick={() => void send({ antigravityBinaryAction: 'check' })}>
                 {t('Check now')}
-              </ActionButton>
+              </Button>
               <select
                 aria-label={t('Update policy')}
                 value={policy}
@@ -581,8 +613,13 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
   const host = desktopBridge();
   const openKeyConsole = (url: string) => openExternalOn(host, url);
   const setup = record(data.providerSetup);
-  const { custom: customProviders, otherApi: otherApiProviders, oauth: oauthProviders } = providerPageGroups(setup);
+  const { custom, otherApi, oauth: oauthProviders } = providerPageGroups(setup);
   const agyBinary = record(oauthProviders.find((provider) => provider.id === 'acp-antigravity')?.binary);
+  const stored = useBotOrder();
+  const inUserOrder = (ids: string[]) => providerOrder(PROVIDER_PREFIX, ids, stored);
+  const customProviders = arranged(custom, inUserOrder);
+  const otherApiProviders = arranged(otherApi, inUserOrder);
+  const apiRows = useProviderReorder<HTMLDivElement>(otherApiProviders.map((provider) => String(provider.id)));
   const busy = Boolean(pending);
   // The one API-key row whose key form is open.
   const [openKeyId, setOpenKeyId] = useState<string | null>(null);
@@ -628,7 +665,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
     if (secretsPending && !provider.authenticated) return 'Checking…';
     const status = String(provider.status || '');
     if (provider.reauthRequired === true) return status || 'Reauth required';
-    if (provider.authenticated && /^(valid|set|access only)$/i.test(status)) return 'Connected';
+    if (provider.authenticated && provider.credentialSource !== 'environment') return 'Connected';
     return status || (provider.authenticated ? 'Connected' : 'Not connected');
   };
   const renderApiProvider = (provider: RecordValue) => {
@@ -637,6 +674,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
     return (
       <ResourceRow
         key={id}
+        rowProps={{ ...apiRows.blockProps(id), ...apiRows.lineProps(id) }}
         title={providerLabel(provider)}
         // Where the effective key comes from (a private file when there is no OS
         // keychain, or an environment variable) is shown as the row's secondary text.
@@ -645,22 +683,16 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
         actions={
           <>
             {!provider.authenticated && openKeyId !== id && (
-              <button
-                type="button"
-                className="settings-action"
-                data-provider-connect={id}
-                disabled={busy}
-                onClick={() => openKeyForm(id)}
-              >
+              <Button data-provider-connect={id} disabled={busy} onClick={() => openKeyForm(id)}>
                 {t('Connect')}
-              </button>
+              </Button>
             )}
             {typeof provider.url === 'string' &&
               /^https:\/\//.test(provider.url) &&
               (provider.authenticated || openKeyId === id) && (
-                <ActionButton disabled={busy} onClick={() => openKeyConsole(String(provider.url))}>
+                <Button disabled={busy} onClick={() => openKeyConsole(String(provider.url))}>
                   {provider.authenticated ? `${t('API keys')} ↗` : t('Get API key ↗')}
-                </ActionButton>
+                </Button>
               )}
             {keyFormOpen && provider.id === 'vertex-ai' && (
               <VertexKeyForm
@@ -681,8 +713,8 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
                 (!provider.env && provider.authenticated) ||
                 (provider.authMode === VERTEX_ADC && provider.enabled === true)
             ) && (
-              <ActionButton
-                danger
+              <Button
+                variant="quiet-danger"
                 disabled={busy}
                 onClick={() => {
                   confirm({
@@ -695,7 +727,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
                 }}
               >
                 {t('Forget')}
-              </ActionButton>
+              </Button>
             )}
           </>
         }
@@ -741,7 +773,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
       />
       {Object.keys(agyBinary).length > 0 && <AntigravityBinaryGroup binary={agyBinary} />}
       {hasAcpAgents && <AcpProviders api={api} data={data} pending={pending} run={run} confirm={confirm} />}
-      <Group className="settings-api-key-providers" title={t('API-key providers')}>
+      <Group className="settings-api-key-providers" title={t('API-key providers')} bodyRef={apiRows.listRef}>
         {otherApiProviders.map(renderApiProvider)}
         {otherApiProviders.length === 0 && <ListEmpty text={t('No API-key providers available.')} />}
       </Group>
@@ -843,26 +875,21 @@ export function OAuthControl({
   return (
     <>
       {addAccount && (
-        <button
-          type="button"
-          className="provider-account-add-button"
+        <IconButton
+          icon={<Plus size={16} aria-hidden="true" />}
+          label={t('Add account')}
           disabled={disabled}
-          aria-label={t('Add account')}
-          title={t('Add account')}
           onClick={() => void start()}
-        >
-          <Plus size={16} aria-hidden="true" />
-        </button>
+        />
       )}
       {!addAccount && (
-        <ActionButton disabled={disabled} onClick={() => void start()}>
+        <Button disabled={disabled} onClick={() => void start()}>
           {accountId ? t('Reconnect') : t('Connect')}
-        </ActionButton>
+        </Button>
       )}
       {!flow && error && <ErrorNotice {...screenNoticeProps(error)} />}
       {flow && (
         <OAuthLoginDialog
-          id={providerId}
           closeLabel={t(providerId === 'cursor-oauth' ? 'Close Cursor OAuth' : 'Close OAuth login')}
           flow={flow}
           error={error}
@@ -879,7 +906,6 @@ export function OAuthControl({
               ? {
                   title: pasteLabels.title,
                   placeholder: pasteLabels.placeholder,
-                  ariaLabel: pasteLabels.title,
                   error: pasteError,
                   onSubmit: (code, form) => {
                     form.reset();
@@ -909,23 +935,27 @@ export function OAuthControl({
           onClose={close}
         >
           {verificationUrl && (
-            <section className="settings-oauth-verify" role="alert">
-              <b>{t('Additional verification required')}</b>
-              <p>
-                {t(
-                  'Google asks for an extra check on this account before Antigravity can be used. Open the verification page, finish the steps there, then sign in again.'
-                )}
-              </p>
-              <div className="settings-oauth-verify-actions">
-                <button type="button" className="primary" onClick={() => openExternalUrl(verificationUrl)}>
-                  <ExternalLink size={14} aria-hidden="true" />
-                  {t('Open verification page')}
-                </button>
-                <button type="button" disabled={disabled} onClick={() => void start()}>
-                  {t('Sign in again')}
-                </button>
-              </div>
-            </section>
+            <div role="alert">
+              <Group>
+                <Row
+                  title={t('Additional verification required')}
+                  description={t(
+                    'Google asks for an extra check on this account before Antigravity can be used. Open the verification page, finish the steps there, then sign in again.'
+                  )}
+                  layout="wide"
+                >
+                  <Button
+                    icon={<ExternalLink size={14} aria-hidden="true" />}
+                    onClick={() => openExternalUrl(verificationUrl)}
+                  >
+                    {t('Open verification page')}
+                  </Button>
+                  <Button variant="quiet" disabled={disabled} onClick={() => void start()}>
+                    {t('Sign in again')}
+                  </Button>
+                </Row>
+              </Group>
+            </div>
           )}
         </OAuthLoginDialog>
       )}

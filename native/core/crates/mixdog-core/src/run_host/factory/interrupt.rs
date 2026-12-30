@@ -1,5 +1,7 @@
 //! How a turn that did not complete ends: a stop before the loop, a cancelled run, a crashed run's recovery.
 
+use mixdog_agent::native_search::NativeDefinitions;
+
 use super::*;
 
 /// What a run that ended before its model loop reads as ([`setup_end`]).
@@ -38,7 +40,7 @@ pub(super) fn stopped_prompt(input: &AgentMessage, reason: mixdog_agent::interru
         current_user_text: input.text(),
         response_started: false,
         partial_assistant: String::new(),
-        partial_reasoning: String::new(),
+        thought: false,
         observed_tool_calls: Vec::new(),
         observed_tool_results: Vec::new(),
         phase: Phase::Streaming,
@@ -77,7 +79,7 @@ pub(super) async fn close_cancelled(
         current_user_text: input_text.to_owned(),
         response_started: seen.started,
         partial_assistant: seen.text,
-        partial_reasoning: seen.reasoning,
+        thought: seen.thought,
         observed_tool_calls: seen.calls,
         observed_tool_results: seen.results,
         phase: if seen.tools { Phase::Tools } else { Phase::Streaming },
@@ -101,29 +103,7 @@ pub(super) async fn close_cancelled(
                 None => rows.row(message),
             };
         } else {
-            // The shown reply is the item of the partial text it ends as, with the segments it was shown as.
-            let shown = if message.role() == Role::Assistant { lock(&sink.streaming).take() } else { None };
-            body = row_of(message);
-            iid = match shown {
-                Some((iid, named)) => {
-                    with_shown(&mut body, named);
-                    iid
-                }
-                None => new_item_id(),
-            };
-            rows.record(message, body.clone());
-            let role = finalized_role(message);
-            let item = ItemCommit {
-                iid: iid.clone(),
-                role: Some(role.to_owned()),
-                model: true,
-                visible: message.role() != Role::User,
-                body: body.clone(),
-                prompt: None,
-            };
-            if let Err(error) = port.commit_item(item).await {
-                tracing::warn!("[session] interrupted turn row save failed: {error:?}");
-            }
+            (iid, body) = commit_closing(port, sink, rows, message).await;
         }
         if finalized.sent_request_tail == Some(index) {
             mixdog_agent::interrupt::mark_sent_request_tail(&mut body);
@@ -133,6 +113,31 @@ pub(super) async fn close_cancelled(
     if let Err(error) = port.context_rewound(replacement).await {
         tracing::warn!("[session] interrupted turn context save failed: {error:?}");
     }
+}
+
+/// Commits a row the end of a turn that did not complete adds: its item and its body.
+async fn commit_closing(port: &RunPort, sink: &PortSink, rows: &StoredRows, message: &AgentMessage) -> (ItemId, Value) {
+    // The shown reply is the item of the partial text it ends as, with the segments it was shown as.
+    let (shown, named) = if message.role() == Role::Assistant { lock(&sink.streaming).take() } else { Default::default() };
+    let mut body = row_of(message);
+    with_shown(&mut body, named);
+    if message.role() == Role::Assistant {
+        body["meta"]["transcript"]["at"] = json!(sink.clock.now_ms());
+    }
+    let iid = shown.unwrap_or_else(new_item_id);
+    rows.record(message, body.clone());
+    let item = ItemCommit {
+        iid: iid.clone(),
+        role: Some(finalized_role(message).to_owned()),
+        model: true,
+        visible: message.role() != Role::User,
+        body: body.clone(),
+        prompt: None,
+    };
+    if let Err(error) = port.commit_item(item).await {
+        tracing::warn!("[session] closed turn row save failed: {error:?}");
+    }
+    (iid, body)
 }
 
 /// The role a row the finalized transcript adds is committed under: a partial reply, a closed call's result, or a line of the turn's end.
@@ -145,8 +150,9 @@ fn finalized_role(message: &AgentMessage) -> &'static str {
 }
 
 /// The result of each call of `turn` (the turn's committed messages) that none of them answers, in call order: the
-/// result `early` holds for it (settled, not yet committed in call order), else one that says the turn stalled.
-pub(super) fn stalled_results(turn: &[Arc<AgentMessage>], early: &[AgentMessage]) -> Vec<AgentMessage> {
+/// result `early` holds for it (settled, not yet committed in call order), else the error `unanswered`. Of the tool
+/// definitions a loading call brought, a result keeps those the context does not hold already (`held`).
+pub(super) fn closing_results(turn: &[Arc<AgentMessage>], early: &[AgentMessage], mut held: NativeDefinitions, unanswered: &str) -> Vec<AgentMessage> {
     use mixdog_agent::message::ToolKind;
     let answered: Vec<&str> = turn.iter().filter(|message| message.role() == Role::Tool).filter_map(|message| message.tool_call_id()).collect();
     let mut results: Vec<AgentMessage> = Vec::new();
@@ -155,26 +161,36 @@ pub(super) fn stalled_results(turn: &[Arc<AgentMessage>], early: &[AgentMessage]
             continue;
         }
         results.push(match early.iter().find(|result| result.tool_call_id() == Some(call.as_str())) {
-            Some(result) => mixdog_agent::interrupt::kept_result(&call, result),
-            None => AgentMessage::tool_text(call, mixdog_agent::agent_tool::watchdog::WATCHDOG_STOP_ERROR, ToolKind::Error),
+            Some(result) => {
+                let mut kept = mixdog_agent::interrupt::kept_result(&call, result);
+                kept.message.native_tool_search = kept.message.native_tool_search.take().and_then(|native| held.take_new(native));
+                kept
+            }
+            None => AgentMessage::tool_text(call, unanswered, ToolKind::Error),
         });
     }
     results
 }
 
-/// A turn the progress watchdog stopped: every call it left running is closed with a stored result
-/// ([`stalled_results`]), as [`close_cancelled`] closes a stopped turn's, so no call of an ended turn is without one.
+/// A turn that failed, or that the progress watchdog stopped: the calls that started before the message naming them was
+/// committed are stored with what the reply had said, and every call the turn left running is closed with a stored result
+/// ([`closing_results`]), as [`close_cancelled`] closes a stopped turn's, so no call of an ended turn is without one.
 /// Nothing else is added: the turn failed, and its failure is its end.
-pub(super) async fn close_stalled(port: &RunPort, sink: &PortSink, rows: &StoredRows, observed: &Mutex<Observed>) {
-    let early = std::mem::take(&mut lock(observed).results);
-    let results = stalled_results(&lock(&sink.turn), &early);
-    for message in results {
-        let body = row_of(&message);
-        rows.record(&message, body.clone());
-        let item = ItemCommit { iid: new_item_id(), role: Some("tool".to_owned()), model: true, visible: true, body, prompt: None };
-        if let Err(error) = port.commit_item(item).await {
-            tracing::warn!("[session] stalled turn result save failed: {error:?}");
+pub(super) async fn close_failed(port: &RunPort, sink: &PortSink, rows: &StoredRows, observed: &Mutex<Observed>, unanswered: &str) {
+    let Observed { calls, text, results: early, .. } = std::mem::take(&mut *lock(observed));
+    let streamed = (!calls.is_empty()).then(|| Arc::new(AgentMessage::assistant(text, calls)));
+    let results = {
+        let base = lock(&sink.base);
+        let turn: Vec<Arc<AgentMessage>> = lock(&sink.turn).iter().chain(&streamed).cloned().collect();
+        let mut held = NativeDefinitions::default();
+        if early.iter().any(|result| result.message.native_tool_search.is_some()) {
+            let context: Vec<AgentMessage> = base.rows.iter().map(|(_, row)| row.message()).collect();
+            held = NativeDefinitions::held(context.iter().chain(turn.iter().skip(base.held).map(|message| &**message)));
         }
+        closing_results(&turn, &early, held, unanswered)
+    };
+    for message in streamed.iter().map(|message| &**message).chain(&results) {
+        commit_closing(port, sink, rows, message).await;
     }
 }
 
@@ -182,7 +198,8 @@ pub(super) async fn close_stalled(port: &RunPort, sink: &PortSink, rows: &Stored
 /// completion) stays as it is. Otherwise its draft is finalized as `finalizeTurnInterruptionSnapshot(.., 'process-crash')`
 /// finalizes the checkpoint: the partial reply, every unanswered call closed with an unconfirmed result and the restart line are
 /// committed, and the model context restarts on the finalized transcript, with `sentRequestTail` on the message the
-/// request ended with (as [`close_cancelled`] leaves a stopped turn).
+/// request ended with (as [`close_cancelled`] leaves a stopped turn). The partial reply's row names the thoughts the draft
+/// holds where they stood: the transcript shows them, and the model, whose signature of them was never received, is sent none.
 pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mixdog_core_session::session::CrashedRows {
     use mixdog_agent::interrupt::{AbortReason, Interrupted, Phase, finalize_interrupted_turn};
     use mixdog_core_session::session::CrashedRows;
@@ -235,12 +252,14 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
     let calls =
         message_of(&json!({ "role": "assistant", "content": "", "toolCalls": draft.calls })).map(|message| message.tool_calls().to_vec()).unwrap_or_default();
     let results = draft.results.iter().filter_map(|row| message_of(row).ok()).collect();
+    let thought = draft.thoughts.iter().any(|held| held.thought.shows());
+    let mut shown = drafted_segments(&draft.text, draft.thoughts);
     let finalized = finalize_interrupted_turn(Interrupted {
         transcript,
         current_user_text: input.map(|at| known[at].1.text()).unwrap_or_default(),
         response_started: draft.started || answered,
         partial_assistant: draft.text,
-        partial_reasoning: draft.reasoning,
+        thought,
         observed_tool_calls: calls,
         observed_tool_results: results,
         phase: if draft.tools { Phase::Tools } else { Phase::Streaming },
@@ -255,7 +274,9 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
         let (iid, mut body) = match known.get(index).filter(|(_, was)| was == message || (restart(was) && restart(message))) {
             Some((iid, _)) => (iid.clone(), run.context[index].1.clone()),
             None => {
-                let (iid, mut body) = (new_item_id(), row_of(message));
+                let (reply, named) = if message.role() == Role::Assistant { shown.take() } else { Default::default() };
+                let (iid, mut body) = (reply.unwrap_or_else(new_item_id), row_of(message));
+                with_shown(&mut body, named);
                 let role = finalized_role(message);
                 // The restart line is classified as a live commit's is (a cancel line shows as the turn's end); it names
                 // no attachment, so no attachment is read.

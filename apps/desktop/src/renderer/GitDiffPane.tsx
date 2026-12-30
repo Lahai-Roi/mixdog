@@ -29,6 +29,7 @@ import { navigationKey } from './text-format';
 import { fetchSessionDiffFilePatch } from './session-diff-cache';
 import { sessionDiffPatchStats, sessionDiffPatchTooLarge, sessionDiffRowOverLineLimit } from './session-diff-model';
 import { emptyStateHost } from './empty-state-host';
+import { Button, IconButton } from './ui/primitives';
 
 type GitDiffSelection = Extract<WorkspaceSelection, { kind: 'diff' }>;
 
@@ -212,7 +213,7 @@ export function GitDiffPane({
       </p>
     );
   } else if (error) {
-    body = <ErrorNotice {...screenNoticeProps(error)} />;
+    body = <ErrorNotice {...screenNoticeProps(error)} alone />;
   } else if (!patch) {
     body = (
       <p className="workspace-git-diff-state mx-empty-state" ref={emptyStateHost}>
@@ -263,19 +264,17 @@ export function GitDiffPane({
           <section className="workspace-git-diff-hunk" key={`${hunk.header}:${index}`}>
             <header>
               <code>{hunk.header}</code>
-              <button
-                type="button"
+              <Button
+                variant="quiet"
+                size="sm"
+                icon={<HunkGlyph size={14} aria-hidden="true" />}
+                busy={busyHunk === index}
                 disabled={busyHunk >= 0}
                 aria-label={t('{{action}} hunk {{number}}', { action: hunkLabel, number: index + 1 })}
                 onClick={() => void applyHunk(hunk, index)}
               >
-                {busyHunk === index ? (
-                  <ProgressSpinner size={14} aria-hidden="true" />
-                ) : (
-                  <HunkGlyph size={14} aria-hidden="true" />
-                )}
                 {t('{{action}} hunk', { action: hunkLabel })}
-              </button>
+              </Button>
             </header>
             {/* The section header above is the ONE place this hunk's
                 `@@ … @@` line is printed; the body renders rows only. */}
@@ -349,9 +348,7 @@ export function GitDiffPane({
           <b title={selection.rel}>{sourceLabel}</b>
           {controls}
           {onClose && (
-            <button type="button" aria-label={t('Close diff')} data-tooltip={t('Close diff')} onClick={onClose}>
-              <X size={14} aria-hidden="true" />
-            </button>
+            <IconButton size="sm" icon={<X size={14} aria-hidden="true" />} label={t('Close diff')} onClick={onClose} />
           )}
         </header>
       )}

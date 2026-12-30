@@ -1,32 +1,35 @@
-import type React from 'react';
 import { useCallback, useEffect, useRef } from 'react';
 import { desktopFeatureEnabled } from '../desktop-feature-config';
 import { extensionSectionForSettings, type ExtensionsSection } from '../extension-sections';
 import type { SettingsSection as SlashSettingsSection } from '../slash-commands';
 import { loadSettingsViewModule, loadSidebarPanelModule } from '../app-shell-components';
+import type { SettingsCategory } from '../settings/settings-items';
 import { requestOpenModelPicker } from '../model-picker-event';
 import { useAppUiOpenRequest, type SetupLaneSource } from '../app-shell-ui-open-request';
-import { defaultSessionLaneStore } from '../session-lane-store';
 import { useSettingsChangeSync, useSetupChangeAnnouncer } from '../setup-change-refresh';
 import { useProviderModelsSync } from '../sidebar-reference-cache';
 import type { Snapshot } from '../desktop-types';
+import {
+  followSettingsWindow,
+  openSettingsWindow,
+  settingsHaveWindow,
+  type SettingsTour,
+} from '../separate/settings-window';
+import { followStudioSettings } from '../separate/studio-settings';
+import { subscribeSetupLanes } from '../separate/setup-lanes';
 import type { useAppShellPanels } from '../use-app-shell-panels';
 import type { useAppSideDocks } from '../use-app-side-docks';
 
 export interface UseAppSettingsRouterOptions {
-  workbenchSideLayout: ReturnType<typeof useAppSideDocks>['workbenchSideLayout'];
+  sideViewPlaces: Pick<ReturnType<typeof useAppSideDocks>['sideViewPlaces'], 'showSideView'>;
   setExtensionsSection: (section: ExtensionsSection) => void;
   setSettingsOpen: (open: boolean) => void;
   setCommandSurface: ReturnType<typeof useAppShellPanels>['setCommandSurface'];
   mountSidebarPanel: ReturnType<typeof useAppShellPanels>['mountSidebarPanel'];
   trackSidebarPanelModule: (name: string, promise: Promise<unknown>) => void;
-  paneSideDocks: ReturnType<typeof useAppSideDocks>['paneSideDocks'];
-  focusedLeafIdRef: React.MutableRefObject<string>;
-  setActiveSideViews: React.Dispatch<React.SetStateAction<ReturnType<typeof useAppSideDocks>['activeSideViews']>>;
-  applySidebarOpen: (open: boolean, motion?: 'animated' | 'instant') => void;
   setSettingsSection: ReturnType<typeof useAppShellPanels>['setSettingsSection'];
 
-  uiOpenRequest: Snapshot['uiOpenRequest'];
+  focusSession?: (sessionId: string) => void;
   sessionId: Snapshot['sessionId'];
   openConversationCommandSurface: ReturnType<typeof useAppShellPanels>['openConversationCommandSurface'];
   setupUiRequest: Snapshot['setupUiRequest'];
@@ -34,53 +37,38 @@ export interface UseAppSettingsRouterOptions {
 }
 
 export function useAppSettingsRouter({
-  workbenchSideLayout,
+  sideViewPlaces: { showSideView },
   setExtensionsSection,
   setSettingsOpen,
   setCommandSurface,
   mountSidebarPanel,
   trackSidebarPanelModule,
-  paneSideDocks,
-  focusedLeafIdRef,
-  setActiveSideViews,
-  applySidebarOpen,
   setSettingsSection,
-  uiOpenRequest,
+  focusSession,
   sessionId,
   openConversationCommandSurface,
   setupUiRequest,
   setupChanged,
 }: UseAppSettingsRouterOptions) {
   const openSettings = useCallback(
-    (section: SlashSettingsSection | null = null) => {
+    (section: SlashSettingsSection | SettingsCategory | null = null, tour?: SettingsTour) => {
       if (section === 'skills') {
         setSettingsOpen(false);
         setCommandSurface(null);
         mountSidebarPanel('skills');
         trackSidebarPanelModule('skills', loadSidebarPanelModule.skills());
-        if (workbenchSideLayout.sideOf('skills') === 'right') {
-          paneSideDocks.open(focusedLeafIdRef.current, 'skills');
-          return;
-        }
-        setActiveSideViews((current) => (current.left === 'skills' ? current : { ...current, left: 'skills' }));
-        applySidebarOpen(true);
+        showSideView('skills');
         return;
       }
       const extensionSection = extensionSectionForSettings(section);
       if (extensionSection) {
         if (!desktopFeatureEnabled('extensions')) return;
-        const side = workbenchSideLayout.sideOf('extensions');
         setExtensionsSection(extensionSection);
         setSettingsOpen(false);
         setCommandSurface(null);
         mountSidebarPanel('extensions');
         trackSidebarPanelModule('extensions', loadSidebarPanelModule.extensions());
-        if (side === 'right') {
-          paneSideDocks.open(focusedLeafIdRef.current, 'extensions');
-          return;
-        }
-        setActiveSideViews((current) => (current.left === 'extensions' ? current : { ...current, left: 'extensions' }));
-        applySidebarOpen(true);
+        showSideView('extensions');
         return;
       }
       if (section === 'model' && requestOpenModelPicker()) {
@@ -94,54 +82,41 @@ export function useAppSettingsRouter({
         setCommandSurface(null);
         mountSidebarPanel('workflows');
         trackSidebarPanelModule('workflows', loadSidebarPanelModule.workflows());
-        setActiveSideViews((current) => (current.left === 'workflows' ? current : { ...current, left: 'workflows' }));
-        applySidebarOpen(true);
+        showSideView('workflows');
         return;
       }
       if (!desktopFeatureEnabled('settings')) return;
+      const page = section === 'memory' ? 'memory-enabled' : section;
+      if (settingsHaveWindow()) {
+        setCommandSurface(null);
+        openSettingsWindow({ section: page, tour });
+        return;
+      }
       (window as unknown as Record<string, unknown>).__mixdogSettingsOpenAt = performance.now();
       void loadSettingsViewModule().catch(() => undefined);
       setCommandSurface(null);
-      setSettingsSection(section === 'memory' ? 'memory-enabled' : section);
+      setSettingsSection(page);
       setSettingsOpen(true);
     },
     [
-      applySidebarOpen,
       mountSidebarPanel,
-      paneSideDocks.open,
       trackSidebarPanelModule,
-      workbenchSideLayout.sideOf,
+      showSideView,
       setCommandSurface,
       setSettingsOpen,
       setSettingsSection,
       setExtensionsSection,
-      setActiveSideViews,
-      focusedLeafIdRef,
     ]
   );
 
-  // Setup requests from split-pane sessions arrive on their session lanes.
-  // Only a session this window shows may navigate it or claim a request.
-  const subscribeSessionLanes = useCallback<SetupLaneSource>(
-    (listener) =>
-      window.mixdogDesktop.subscribeSessionState?.((update) => {
-        if (defaultSessionLaneStore.subscribedSessionIds().includes(update.sessionId)) listener(update);
-      }) ?? (() => {}),
-    []
-  );
+  useAppUiOpenRequest({ focusSession, openConversationCommandSurface, openSettings });
 
-  useAppUiOpenRequest({
-    uiOpenRequest,
-    sessionId,
-    openConversationCommandSurface,
-    openSettings,
-    subscribeSessionLanes,
-  });
-
-  useLazySetupDesktopRequest(setupUiRequest, sessionId, window.mixdogDesktop, subscribeSessionLanes);
-  useSetupChangeAnnouncer(setupChanged, sessionId, subscribeSessionLanes);
+  useLazySetupDesktopRequest(setupUiRequest, sessionId, window.mixdogDesktop, subscribeSetupLanes);
+  useSetupChangeAnnouncer(setupChanged, sessionId, subscribeSetupLanes);
   useProviderModelsSync(window.mixdogDesktop);
   useSettingsChangeSync(window.mixdogDesktop);
+  useEffect(followSettingsWindow, []);
+  useEffect(followStudioSettings, []);
 
   return {
     openSettings,

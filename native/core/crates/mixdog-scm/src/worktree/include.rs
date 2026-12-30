@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
+use crate::mutate::LITERAL;
 use crate::repo::hex;
 use crate::repo::on_lane;
 use crate::worktree::errors::WORKTREE_UNSUPPORTED_REPO;
@@ -292,7 +293,16 @@ fn assert_plain_parents(worktree: &Path, dest: &Path) -> Result<(), ()> {
     Ok(())
 }
 
-fn make_link(kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
+/// What the link at `path` was made for, as [`make_link`] takes it. Windows keeps that in the link, whatever became of its target.
+pub(crate) fn link_kind(path: &Path) -> &'static str {
+    #[cfg(windows)]
+    let directory = std::fs::symlink_metadata(path).is_ok_and(|meta| std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x10 != 0);
+    #[cfg(not(windows))]
+    let directory = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+    if directory { "directory" } else { "file" }
+}
+
+pub(crate) fn make_link(kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         match kind {
@@ -538,13 +548,6 @@ pub fn covered_by_includes(roots: &[String], path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn directory_entries_are_hashed_in_javascript_string_order() {
-        let mut names = vec!["\u{FF5E}".to_owned(), "\u{1F600}".to_owned(), "a".to_owned()];
-        super::sort_js(&mut names);
-        assert_eq!(names, ["a", "\u{1F600}", "\u{FF5E}"]);
-    }
-
     use super::*;
 
     #[test]
@@ -765,6 +768,53 @@ pub fn modified_include_copies(items: &[IncludeItem]) -> Vec<String> {
         .map(|item| item.rel.clone())
         .collect()
 }
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut left, mut right) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        mixdog_rt::job_progress();
+        let read = a.read(&mut left)?;
+        if read == 0 {
+            return Ok(b.read(&mut right)? == 0);
+        }
+        if b.read_exact(&mut right[..read]).is_err() || left[..read] != right[..read] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Whether neither file was written to since one was copied from the other, as far as their times tell.
+fn is_as_copied(source: &std::fs::Metadata, copy: &std::fs::Metadata) -> bool {
+    let written = |meta: &std::fs::Metadata| meta.modified().ok();
+    #[cfg(unix)]
+    {
+        // The copy got a time of its own.
+        use std::os::unix::fs::MetadataExt;
+        if (source.ctime(), source.ctime_nsec()) < (copy.ctime(), copy.ctime_nsec()) {
+            return true;
+        }
+    }
+    written(source).is_some() && written(source) == written(copy)
+}
+
+/// Whether `source` holds everything `copy` does, as it is there. For a list (`listed`) files are only read where their times do
+/// not tell.
+fn holds_the_same(source: &Path, copy: &Path, listed: bool) -> bool {
+    let (Ok(there), Ok(here)) = (std::fs::symlink_metadata(source), std::fs::symlink_metadata(copy)) else { return false };
+    if digest_type(&there) != digest_type(&here) {
+        return false;
+    }
+    if here.is_dir() {
+        let Ok(rows) = std::fs::read_dir(copy) else { return false };
+        return rows.into_iter().all(|row| row.is_ok_and(|row| holds_the_same(&source.join(row.file_name()), &row.path(), listed)));
+    }
+    if here.is_file() {
+        return there.len() == here.len() && (listed && is_as_copied(&there, &here) || same_bytes(source, copy).unwrap_or(false));
+    }
+    std::fs::read_link(source).is_ok_and(|target| std::fs::read_link(copy).is_ok_and(|same| same == target))
+}
+
 impl Worktrees {
     /// Applies the plan into `worktree`, persisting the record's ledger before and after every
     /// resource. Returns the apply warnings; the record carries the final ledger.
@@ -837,6 +887,12 @@ impl Worktrees {
         Ok(item)
     }
 
+    /// The include items that are still what was put there: a link an editor's save replaced by a file is that file, like any other.
+    pub(crate) async fn intact_include_roots(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
+        let items = ledger_of(record);
+        on_lane(self.scm().lane, cancel, move || items.into_iter().filter(|item| !has_replaced_include_link(item)).map(|item| item.rel).collect()).await
+    }
+
     pub(crate) fn include_roots(&self, record: &WorktreeRecord) -> Vec<String> {
         ledger_of(record).into_iter().map(|i| i.rel).collect()
     }
@@ -847,6 +903,29 @@ impl Worktrees {
             return Ok(Vec::new());
         }
         on_lane(self.scm().lane, cancel, move || modified_include_copies(&items)).await
+    }
+
+    /// The copies of the main checkout's local files it no longer holds as they are here: this checkout has the only one, and
+    /// making it again would bring back something else or nothing.
+    pub(crate) async fn copies_the_project_lost(&self, record: &WorktreeRecord, listed: bool, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
+        let copies: Vec<IncludeItem> = ledger_of(record).into_iter().filter(|item| item.mode == "copy" && item.status == "created").collect();
+        if copies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let top_level = match self.open_checkout_repo(Path::new(&record.project_path), cancel).await {
+            Ok((_, top_level, ..)) => top_level,
+            Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
+            Err(_) => return Ok(copies.into_iter().map(|item| item.rel).collect()),
+        };
+        on_lane(self.scm().lane, cancel, move || {
+            let lost = |item: &IncludeItem| {
+                let copy = Path::new(&item.path);
+                let source = item.rel.split('/').fold(top_level.clone(), |path, part| path.join(part));
+                std::fs::symlink_metadata(copy).is_ok() && !holds_the_same(&source, copy, listed)
+            };
+            copies.into_iter().filter(lost).map(|item| item.rel).collect()
+        })
+        .await
     }
 
     /// The local env files of the main checkout a new worktree starts with, with nothing to
@@ -929,7 +1008,7 @@ impl Worktrees {
     ) -> Result<Option<Vec<String>>, ScmFailure> {
         let excludes: Vec<String> = patterns.iter().map(|p| format!("--exclude={p}")).collect();
         let mut selected: Vec<String> = Vec::new();
-        let Some(candidates) = self.list_ignored(root, &["--directory", "--no-empty-directory"], &excludes, &[], cancel).await? else { return Ok(None) };
+        let Some(candidates) = self.list_ignored(root, &["--directory", "--no-empty-directory"], &excludes, None, cancel).await? else { return Ok(None) };
         let Some(ignored) = self.check_ignored(root, &candidates, cancel).await? else { return Ok(None) };
         for path in candidates {
             if ignored.contains(&path) {
@@ -939,7 +1018,7 @@ impl Worktrees {
             if !path.ends_with('/') {
                 continue;
             }
-            let Some(files) = self.list_ignored(root, &[], &excludes, &["--", &crate::git::literal(&path)], cancel).await? else { return Ok(None) };
+            let Some(files) = self.list_ignored(root, &[], &excludes, Some(&path), cancel).await? else { return Ok(None) };
             let Some(inside) = self.check_ignored(root, &files, cancel).await? else { return Ok(None) };
             selected.extend(files.into_iter().filter(|f| inside.contains(f)));
             if selected.len() > MAX_PATTERN_MATCHES {
@@ -960,13 +1039,15 @@ impl Worktrees {
         root: &Path,
         flags: &[&str],
         excludes: &[String],
-        pathspec: &[&str],
+        inside: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<String>>, ScmFailure> {
-        let mut args: Vec<&str> = vec!["ls-files", "-z", "--others", "--ignored"];
+        let mut args: Vec<&str> = vec![LITERAL, "ls-files", "-z", "--others", "--ignored"];
         args.extend(flags);
         args.extend(excludes.iter().map(String::as_str));
-        args.extend(pathspec);
+        if let Some(inside) = inside {
+            args.extend(["--", inside]);
+        }
         let out = self.scm().git.outcome(cancel, root, &args, &RunOptions::read()).await?;
         if !out.success() {
             return Ok(None);

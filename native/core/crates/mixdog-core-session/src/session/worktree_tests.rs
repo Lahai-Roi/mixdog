@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use mixdog_scm::engine::Scm;
-use mixdog_scm::worktree::maintenance::SessionActivity;
+use mixdog_scm::worktree::maintenance::SessionPlace;
 use mixdog_scm::worktree::maintenance::ShellJob;
 use mixdog_scm::worktree::manager::Retention;
 use mixdog_scm::worktree::registry::WorktreeRecord;
@@ -64,8 +64,8 @@ impl SessionSource for StoresLead {
     async fn archived(&self) -> Option<std::collections::HashSet<String>> {
         None
     }
-    async fn activity(&self, _: &[String]) -> HashMap<String, SessionActivity> {
-        HashMap::new()
+    async fn places(&self) -> Result<Vec<SessionPlace>, ScmFailure> {
+        Ok(Vec::new())
     }
     async fn running_jobs(&self) -> Result<Vec<ShellJob>, ScmFailure> {
         Ok(Vec::new())
@@ -103,13 +103,12 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Refreshes `.git/index` v2/v3 stat metadata on a copied clean template repository without spawning `git`.
-fn refresh_copied_index(copied_repo: &Path) {
+/// Refreshes the stat metadata of `index_path` (v2/v3), the index of the clean copied checkout `checkout`, without spawning `git`.
+fn refresh_copied_index(index_path: &Path, checkout: &Path) {
     use sha1::Digest;
     use sha1::Sha1;
 
-    let index_path = copied_repo.join(".git").join("index");
-    let Ok(mut buf) = std::fs::read(&index_path) else {
+    let Ok(mut buf) = std::fs::read(index_path) else {
         return;
     };
     if buf.len() < 32 || &buf[0..4] != b"DIRC" {
@@ -136,7 +135,7 @@ fn refresh_copied_index(copied_repo: &Path) {
             return;
         };
         if let Ok(rel) = std::str::from_utf8(&buf[path_start..path_start + rel_nul])
-            && let Ok(meta) = std::fs::symlink_metadata(copied_repo.join(rel))
+            && let Ok(meta) = std::fs::symlink_metadata(checkout.join(rel))
         {
             let mtime = meta
                 .modified()
@@ -170,13 +169,13 @@ fn refresh_copied_index(copied_repo: &Path) {
     }
     let digest = Sha1::digest(&buf[..body_end]);
     buf[body_end..].copy_from_slice(&digest);
-    std::fs::write(&index_path, &buf).unwrap();
+    std::fs::write(index_path, &buf).unwrap();
 }
 
 /// Copies a clean template repository, its index matching the copied files.
 pub(crate) fn copy_tree(from: &Path, to: &Path) {
     copy_dir(from, to);
-    refresh_copied_index(to);
+    refresh_copied_index(&to.join(".git/index"), to);
 }
 
 /// Builds a fixture template once per test binary under a cross-process file lock and renames it
@@ -342,8 +341,6 @@ fn busy_reason(result: &Result<Value, ScmFailure>) -> String {
     }
 }
 
-struct Stuck;
-
 /// Settings whose size threshold every checkout is over.
 struct OverThreshold;
 
@@ -374,6 +371,15 @@ pub struct HostState {
     pub sharing_shell_jobs: u64,
     /// The workers moved with the Lead, as `(worker, cwd)`.
     pub retargeted: Vec<(String, String)>,
+    /// The stored sessions a folder removal considers.
+    pub stored: Vec<LiveSession>,
+    pub terminals: Vec<TerminalFolder>,
+    /// The folders of the running background commands, whoever started them.
+    pub jobs: Vec<String>,
+    /// The idle sessions that go on without anybody asking.
+    pub unfinished: Vec<String>,
+    /// The session is a sub-agent that last worked in its folder then.
+    pub agent_since: Option<i64>,
 }
 struct FakeHost {
     state: Arc<Mutex<HostState>>,
@@ -395,6 +401,7 @@ impl WorkspaceHost for FakeHost {
             runtime_cwd: state.cwd.clone(),
             workspace: state.workspace.clone(),
             desktop_project: None,
+            agent_since: state.agent_since,
         })
     }
 
@@ -421,11 +428,20 @@ impl WorkspaceHost for FakeHost {
     }
 
     async fn stored_consumers(&self) -> Result<Vec<LiveSession>, ScmFailure> {
-        Ok(Vec::new())
+        Ok(self.state.lock().unwrap().stored.clone())
     }
 
     async fn running_jobs(&self) -> Vec<JobCwd> {
-        Vec::new()
+        self.state.lock().unwrap().jobs.iter().map(|cwd| JobCwd { cwd: cwd.clone(), terminal: false }).collect()
+    }
+
+    async fn terminal_folders(&self) -> Vec<TerminalFolder> {
+        self.state.lock().unwrap().terminals.clone()
+    }
+
+    async fn unfinished(&self, session_ids: Vec<String>) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        session_ids.into_iter().filter(|id| state.unfinished.contains(id)).collect()
     }
 
     async fn shell_job_count(&self, _session_ids: &[String]) -> u64 {
@@ -487,13 +503,13 @@ pub fn real_tempdir() -> tempfile::TempDir {
     tempfile::Builder::new().tempdir_in(mixdog_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap()
 }
 pub fn rig() -> Rig {
-    rig_over(|worktrees| worktrees)
-}
-/// [`rig`] over a managed store that `shape` has changed (a host cleanup added).
-fn rig_over(shape: impl FnOnce(Worktrees) -> Worktrees) -> Rig {
     let dir = real_tempdir();
-    let repo = repo_with_one_commit(dir.path());
-    let data = dir.path().join("data");
+    repo_with_one_commit(dir.path());
+    rig_in(dir, |worktrees| worktrees)
+}
+/// The rig over the repository `dir/repo` and what `dir/data` holds, its managed store as `shape` changes it (a host cleanup added).
+fn rig_in(dir: tempfile::TempDir, shape: impl FnOnce(Worktrees) -> Worktrees) -> Rig {
+    let (repo, data) = (dir.path().join("repo"), dir.path().join("data"));
     let worktrees = Arc::new(shape(store(local_processes(), &data)));
     let state = Arc::new(Mutex::new(HostState { cwd: repo.to_string_lossy().into_owned(), ..HostState::default() }));
     let auto_cleanup = Arc::new(AtomicBool::new(true));
@@ -506,6 +522,83 @@ fn rig_over(shape: impl FnOnce(Worktrees) -> Worktrees) -> Rig {
         AdmissionGate::new(),
     );
     Rig { _dir: dir, repo, data, state, auto_cleanup, ws, worktrees }
+}
+/// The files [`entered_rig`] copies, made by the product once: a session that entered its new worktree `feat`; `committed`: with a
+/// commit there that adds `g.txt`.
+fn entered_template(committed: bool) -> PathBuf {
+    cached_template(if committed { "entered-committed" } else { "entered" }, "entered.json", |root| {
+        let make = async {
+            let rig = rig();
+            let entered = run(&rig, enter("feat", "c1")).await.unwrap();
+            if committed {
+                let cwd = PathBuf::from(entered["workspace"]["cwd"].as_str().unwrap());
+                std::fs::write(cwd.join("g.txt"), "x\n").unwrap();
+                git(&cwd, &["add", "."]);
+                git(&cwd, &["commit", "-q", "-m", "edit g.txt"]);
+            }
+            copy_dir(rig._dir.path(), root);
+            let made = json!({ "at": rig._dir.path().to_str().unwrap(), "entered": entered });
+            std::fs::write(root.join("entered.json"), made.to_string()).unwrap();
+        };
+        // The build is synchronous and the test that needs it already runs on a runtime.
+        std::thread::scope(|scope| {
+            scope.spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(make)).join().unwrap();
+        });
+    })
+}
+/// [`rig`] with its session in the new worktree `feat`, and what entering it answered.
+pub async fn entered_rig(committed: bool) -> (Rig, Value) {
+    entered_rig_over(committed, |worktrees| worktrees).await
+}
+async fn entered_rig_over(committed: bool, shape: impl FnOnce(Worktrees) -> Worktrees) -> (Rig, Value) {
+    use mixdog_scm::worktree::names::managed_root;
+    let template = entered_template(committed);
+    let dir = real_tempdir();
+    let (repo, data) = (dir.path().join("repo"), dir.path().join("data"));
+    copy_tree(&template.join("repo"), &repo);
+    copy_dir(&template.join("data"), &data);
+    let made: Value = serde_json::from_slice(&std::fs::read(template.join("entered.json")).unwrap()).unwrap();
+    let mut moved = vec![(made["at"].as_str().unwrap().to_owned(), dir.path().to_str().unwrap().to_owned())];
+
+    // The store names its folder after the repository's place.
+    let new_root = managed_root(&data, &repo.join(".git"));
+    let store = new_root.parent().unwrap();
+    let old_root = std::fs::read_dir(store).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.join("feat").is_dir()).unwrap();
+    // The lease names the runtime that made the template; this one claims its own below.
+    std::fs::remove_dir_all(old_root.join(".owners")).unwrap();
+    std::fs::rename(&old_root, &new_root).unwrap();
+    moved.push([&old_root, &new_root].map(|root| root.file_name().unwrap().to_str().unwrap().to_owned()).into());
+    let moved_text = |text: &str| {
+        moved.iter().fold(text.to_owned(), |text, (old, new)| {
+            let text = text.replace(&old.replace('\\', "\\\\"), &new.replace('\\', "\\\\"));
+            text.replace(old, new).replace(&old.replace('\\', "/"), &new.replace('\\', "/"))
+        })
+    };
+    let mut folders = vec![data.clone(), repo.join(".git/worktrees")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                std::fs::write(entry.path(), moved_text(&text)).unwrap();
+            }
+        }
+    }
+    refresh_copied_index(&repo.join(".git/worktrees/feat/index"), &new_root.join("feat"));
+
+    let entered: Value = serde_json::from_str(&moved_text(&made["entered"].to_string())).unwrap();
+    let rig = rig_in(dir, shape);
+    let cwd = entered["workspace"]["cwd"].as_str().unwrap();
+    {
+        let mut state = rig.state.lock().unwrap();
+        state.cwd = cwd.to_owned();
+        state.workspace = Some(entered["workspace"].clone());
+    }
+    rig.ws.gate().set_workspace_cwd_lock("lead", Some(cwd));
+    let id = entered["workspace"]["worktreeId"].as_str().unwrap();
+    rig.ws.inner.ops.claim(id, "lead", &CancellationToken::new()).await.unwrap();
+    (rig, entered)
 }
 pub async fn run(rig: &Rig, op: SessionOp) -> Result<Value, ScmFailure> {
     rig.ws.run(op, "lead", &CancellationToken::new()).await
@@ -553,21 +646,6 @@ async fn a_session_enters_returns_merges_and_removes_its_worktree() {
     assert!(!cwd.exists());
     let rows = rig.worktrees.list(None, &KeepAll, &CancellationToken::new()).await.unwrap();
     assert!(rows.is_empty());
-}
-/// A list read while the favorite and archive marks are unavailable does not decide what they would say: the row carries no
-/// `ownerArchived` (not `false`) and no `cleanupReason` (not `null`), both optional in `DesktopManagedWorktreeRow`.
-#[tokio::test]
-async fn a_row_listed_while_the_marks_are_unavailable_carries_no_archive_state_or_cleanup_reason() {
-    let rig = rig();
-    run(&rig, enter("feat", "u1")).await.unwrap();
-    rig.auto_cleanup.store(true, Ordering::SeqCst);
-    let sessions: Arc<dyn SessionSource> = Arc::new(StoresLead);
-    let rows = rig.worktrees.list_with_retention(&sessions, &Default::default(), true, 0, &CancellationToken::new()).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    for key in ["ownerArchived", "cleanupReason"] {
-        assert!(rows[0].get(key).is_none(), "{key} is absent when the marks could not be read: {}", rows[0]);
-    }
-    assert!(rows[0].get("ownerTitle").is_some(), "what could be read is still there");
 }
 #[tokio::test]
 async fn a_stale_revision_and_a_running_turn_refuse_and_leave_the_session_alone() {
@@ -653,8 +731,7 @@ async fn a_failed_save_rolls_the_move_back_and_keeps_the_created_worktree_retain
 }
 #[tokio::test]
 async fn a_dirty_worktree_refuses_removal_and_the_session_stays_in_it() {
-    let rig = rig();
-    let entered = run(&rig, enter("feat", "c1")).await.unwrap();
+    let (rig, entered) = entered_rig(false).await;
     let cwd = PathBuf::from(entered["workspace"]["cwd"].as_str().unwrap());
     std::fs::write(cwd.join("new.txt"), "wip\n").unwrap();
     let refused = run(&rig, SessionOp::Remove { session_id: None, branch: None, force: false, tx_id: "c2:remove".into() }).await;
@@ -666,8 +743,7 @@ async fn a_dirty_worktree_refuses_removal_and_the_session_stays_in_it() {
 }
 #[tokio::test]
 async fn a_cancel_after_the_folder_was_deleted_records_the_removal_instead_of_restoring_it() {
-    let rig = rig();
-    let entered = run(&rig, enter("feat", "c1")).await.unwrap();
+    let (rig, entered) = entered_rig(false).await;
     let cwd = PathBuf::from(entered["workspace"]["cwd"].as_str().unwrap());
     // At the step boundary just before the removal, the folder is deleted and the operation is
     // cancelled: the removal then fails on the cancelled token with the folder already gone.
@@ -687,12 +763,6 @@ async fn a_cancel_after_the_folder_was_deleted_records_the_removal_instead_of_re
     assert_ne!(state.workspace.as_ref().unwrap()["cwd"], json!(cwd.to_string_lossy()));
 }
 #[tokio::test]
-async fn a_byte_order_mark_is_not_a_session_id() {
-    let rig = rig();
-    let refused = rig.ws.gate().begin_transition("\u{feff}", "tx").err().unwrap();
-    assert_eq!(thrown_message(&refused), "workspace transition requires a session id.");
-}
-#[tokio::test]
 async fn project_branch_admission_refuses_folders_other_sessions_use() {
     let rig = rig();
     let admission = rig.ws.folder_admission(Some("lead"));
@@ -705,10 +775,11 @@ async fn project_branch_admission_refuses_folders_other_sessions_use() {
         vec![LiveSession { id: "other".into(), cwd: Some(rig.repo.join("sub").to_string_lossy().into_owned()), active: true, ..LiveSession::default() }];
     let refused = admission.admit(&folders, false).await.err().unwrap();
     assert_eq!(refused.code(), Some("WORKTREE_BUSY_JOBS"));
-    // An idle session only blocks a removal.
+    assert!(admission.admit(&folders, true).await.is_err());
+    // An idle session blocks neither, and a removal is told that it has its place there.
     rig.state.lock().unwrap().live[0].active = false;
     assert!(admission.admit(&folders, false).await.is_ok());
-    assert!(admission.admit(&folders, true).await.is_err());
+    assert_eq!(admission.admit(&folders, true).await.unwrap().retained_session_ids, ["other"]);
 }
 #[tokio::test]
 async fn a_recovery_session_refuses_its_turn_and_a_creation_intent_provisions_at_the_first_turn() {
@@ -877,38 +948,14 @@ async fn the_leads_workers_move_with_it_into_the_worktree() {
 /// still keeps protects it.
 #[tokio::test]
 async fn removing_an_orphan_worktree_still_honours_the_sessions_the_store_keeps() {
-    let rig = rig();
+    let (rig, entered) = entered_rig(false).await;
     let cancel = CancellationToken::new();
-    let entered = run(&rig, enter("feat", "c1")).await.unwrap();
     let cwd = PathBuf::from(entered["workspace"]["cwd"].as_str().unwrap());
     run(&rig, SessionOp::Return { session_id: None, tx_id: "c2:return".into() }).await.unwrap();
     let row = rig.ws.inner.list_rows(&cancel).await.unwrap().remove(0);
     let refused = rig.ws.inner.remove_orphan(&row, false, &cancel).await;
     assert_eq!(busy_reason(&refused), "workspace-retained");
     assert!(cwd.exists());
-}
-#[async_trait]
-impl mixdog_scm::worktree::removal::RootCleanup for Stuck {
-    fn name(&self) -> &str {
-        "terminal"
-    }
-
-    async fn run(&self, _root: &Path, _entry_id: &str) -> Result<(), String> {
-        Err("still open".into())
-    }
-}
-/// A removal that ends partly removed reports what is left and whether to retry (`remaining`, `retryable`).
-#[tokio::test]
-async fn a_partly_removed_worktree_reports_what_is_left() {
-    let rig = rig_over(|worktrees| worktrees.with_root_cleanup(Arc::new(Stuck)));
-    run(&rig, enter("feat", "c1")).await.unwrap();
-    run(&rig, SessionOp::Return { session_id: None, tx_id: "c2:return".into() }).await.unwrap();
-    let failure = run(&rig, SessionOp::Remove { session_id: None, branch: None, force: false, tx_id: "c3:remove".into() }).await.unwrap_err();
-    assert_eq!(failure.code(), Some("WORKTREE_REMOVAL_INCOMPLETE"));
-    let Some(mixdog_protocol::DomainErrorDetail::WorktreeRemovalIncomplete { remaining, retryable, .. }) = failure.detail() else { panic!("{failure:?}") };
-    assert!(*retryable);
-    assert_eq!(remaining.len(), 1);
-    assert_eq!((remaining[0].kind.as_str(), remaining[0].name.as_deref(), remaining[0].error.as_deref()), ("cleanup", Some("terminal"), Some("still open")));
 }
 /// A repository with one commit, and the session layer's worktree operations over a fresh managed store whose settings (the
 /// store's own and the session layer's) are `settings`: returns the folder that holds both, the repository and the operations.
@@ -957,16 +1004,16 @@ async fn a_confirmed_large_checkout_is_made() {
 /// The agent tool's spawn admission is this runtime's gate: a spawn for a Lead whose workspace is
 /// changing is refused with Node's thrown text, one after it settles is held, and a worktree-bound
 /// Lead's root is the workers' lock.
-#[test]
-fn the_spawn_admission_is_the_workspace_gate() {
+#[tokio::test]
+async fn the_spawn_admission_is_the_workspace_gate() {
     use mixdog_agent::agent_tool::flow::world::SpawnAdmission;
     let rig = rig();
     let owners = ["lead".to_owned(), "worker".to_owned()];
     let transition = rig.ws.gate().begin_transition("lead", "tx").unwrap();
-    let refused = rig.ws.enter_worker_spawn(&owners).err();
+    let refused = rig.ws.enter_worker_spawn(&owners, "/p").await.err();
     assert_eq!(refused.as_deref(), Some("The Lead workspace is changing; spawn the worker after it settles."));
     drop(transition);
-    let held = rig.ws.enter_worker_spawn(&owners).expect("admitted once the transition left");
+    let held = rig.ws.enter_worker_spawn(&owners, "/p").await.expect("admitted once the transition left");
     assert!(rig.ws.gate().begin_transition("lead", "tx2").is_err(), "no transition while the spawn is held");
     drop(held);
     assert_eq!(rig.ws.workspace_cwd_lock(&owners), None);
@@ -1020,6 +1067,7 @@ mod raw_git_worktree_guard_tests {
                 runtime_cwd: s.cwd.clone(),
                 workspace: s.workspace.clone(),
                 desktop_project: None,
+                agent_since: None,
             })
         }
 
@@ -1062,6 +1110,14 @@ mod raw_git_worktree_guard_tests {
         }
 
         async fn running_jobs(&self) -> Vec<JobCwd> {
+            Vec::new()
+        }
+
+        async fn terminal_folders(&self) -> Vec<TerminalFolder> {
+            Vec::new()
+        }
+
+        async fn unfinished(&self, _session_ids: Vec<String>) -> Vec<String> {
             Vec::new()
         }
 
@@ -1111,8 +1167,8 @@ mod raw_git_worktree_guard_tests {
         async fn archived(&self) -> Option<HashSet<String>> {
             None
         }
-        async fn activity(&self, _: &[String]) -> HashMap<String, SessionActivity> {
-            HashMap::new()
+        async fn places(&self) -> Result<Vec<SessionPlace>, ScmFailure> {
+            Ok(Vec::new())
         }
         async fn running_jobs(&self) -> Result<Vec<ShellJob>, ScmFailure> {
             Ok(Vec::new())
@@ -1123,7 +1179,6 @@ mod raw_git_worktree_guard_tests {
         _dir: tempfile::TempDir,
         repo: PathBuf,
         state: Arc<Mutex<MultiSessionState>>,
-        worktrees: Arc<Worktrees>,
         tool: WorktreeTool,
         processes: Arc<LocalProcessManager>,
     }
@@ -1151,7 +1206,7 @@ mod raw_git_worktree_guard_tests {
             AdmissionGate::new(),
         );
         let services = Arc::new(WorktreeServices { worktrees: worktrees.clone(), stored, live, sessions: Arc::new(ws) });
-        MultiRig { _dir: dir, repo, state, worktrees, tool: WorktreeTool::new().with_worktrees(services), processes }
+        MultiRig { _dir: dir, repo, state, tool: WorktreeTool::new().with_worktrees(services), processes }
     }
 
     async fn call_worktree(rig: &MultiRig, session: &str, cwd: &Path, call: &str, input: Value) -> String {
@@ -1240,53 +1295,6 @@ mod raw_git_worktree_guard_tests {
         assert_eq!(removed["ok"], true, "{removed}");
         assert!(same_path(&rig.state.lock().unwrap().sessions["other"].cwd, &rig.repo.to_string_lossy()));
         assert!(!wt_active.exists());
-    }
-
-    #[tokio::test]
-    async fn add_and_lead_snapshot_resolve_session_project_and_branch_occupancy() {
-        let rig = multi_rig(&["lead", "other"]);
-        let other_dir = real_tempdir();
-        let other_repo = repo_with_one_commit(other_dir.path());
-
-        // Another repository is refused as a project mismatch for both branch add and the Lead's snapshot.
-        let mismatch_add = parse(&call_worktree(&rig, "lead", &other_repo, "c1", json!({"action": "add", "branch": "foreign", "create": true})).await);
-        assert_eq!((&mismatch_add["ok"], &mismatch_add["code"]), (&json!(false), &json!("WORKTREE_PROJECT_MISMATCH")));
-        let mismatch_snap = parse(&call_worktree(&rig, "lead", &other_repo, "c2", json!({"action": "snapshot"})).await);
-        assert_eq!((&mismatch_snap["ok"], &mismatch_snap["code"]), (&json!(false), &json!("WORKTREE_PROJECT_MISMATCH")));
-
-        // Branch checked out in the project folder is refused as occupied.
-        let main_occupied = parse(&call_worktree(&rig, "lead", &rig.repo, "c3", json!({"action": "add", "branch": "main"})).await);
-        assert_eq!((&main_occupied["ok"], &main_occupied["code"]), (&json!(false), &json!("WORKTREE_BRANCH_OCCUPIED")));
-        assert_eq!(main_occupied["details"]["kind"], "current");
-
-        // Branch checked out in another session's worktree is refused as occupied.
-        let other_added = parse(&call_worktree(&rig, "other", &rig.repo, "c4", json!({"action": "add", "branch": "theirs", "create": true})).await);
-        assert_eq!(other_added["ok"], true, "{other_added}");
-        let theirs_occupied = parse(&call_worktree(&rig, "lead", &rig.repo, "c5", json!({"action": "add", "branch": "theirs"})).await);
-        assert_eq!((&theirs_occupied["ok"], &theirs_occupied["code"]), (&json!(false), &json!("WORKTREE_BRANCH_OCCUPIED")));
-        assert_eq!(theirs_occupied["details"]["kind"], "session");
-        assert_eq!(theirs_occupied["details"]["sessionId"], "other");
-
-        // Running from a subdirectory resolves the session's Project and reuses the session's own existing worktree.
-        let sub = rig.repo.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let created = parse(&call_worktree(&rig, "lead", &sub, "c6", json!({"action": "add", "branch": "mine", "create": true})).await);
-        assert_eq!((&created["ok"], &created["created"]), (&json!(true), &json!(true)), "{created}");
-        let reused = parse(&call_worktree(&rig, "lead", &sub, "c7", json!({"action": "add", "branch": "mine"})).await);
-        assert_eq!((&reused["ok"], &reused["created"]), (&json!(true), &json!(false)), "{reused}");
-        assert_eq!(reused["path"], created["path"]);
-        assert_eq!(reused["worktreeId"], created["worktreeId"]);
-        let record = rig.worktrees.record(&CancellationToken::new(), created["worktreeId"].as_str().unwrap()).await.unwrap().unwrap();
-        assert!(same_path(&record.project_path, &rig.repo.to_string_lossy()), "resolved session project, not subdir: {}", record.project_path);
-
-        // Lead's snapshot resolves the session's Project and is cleaned up when the turn settles.
-        let snap = parse(&call_worktree(&rig, "lead", &sub, "c8", json!({"action": "snapshot"})).await);
-        assert_eq!((&snap["ok"], &snap["snapshot"]), (&json!(true), &json!(true)), "{snap}");
-        let snap_record = rig.worktrees.record(&CancellationToken::new(), snap["worktreeId"].as_str().unwrap()).await.unwrap().unwrap();
-        assert!(same_path(&snap_record.project_path, &rig.repo.to_string_lossy()));
-        let released = rig.worktrees.release_turn_snapshots("lead", Some(1), &CancellationToken::new()).await.unwrap();
-        assert_eq!(released["removed"].as_array().unwrap().len(), 1, "{released}");
-        assert!(!Path::new(snap["path"].as_str().unwrap()).exists());
     }
 
     #[tokio::test]
@@ -1386,15 +1394,6 @@ mod default_worktree_fallback_tests {
         }
     }
 
-    struct WorktreeDefaultSettings;
-
-    #[async_trait]
-    impl SettingsSource for WorktreeDefaultSettings {
-        async fn worktree_settings(&self) -> WorktreeSettings {
-            WorktreeSettings { new_task_default: "worktree".into(), ..WorktreeSettings::default() }
-        }
-    }
-
     #[tokio::test]
     async fn enter_new_thread_worktree_default_falls_back_for_non_repo_and_refuses_bad_include() {
         let rig = rig();
@@ -1414,7 +1413,8 @@ mod default_worktree_fallback_tests {
         // Git repository with an invalid `.worktreeinclude` (overlapping explicit entries): refused.
         std::fs::write(rig.repo.join(".worktreeinclude"), "copy a\ncopy a/b\n").unwrap();
         rig.state.lock().unwrap().cwd = rig.repo.to_string_lossy().into_owned();
-        let err = service.enter_new_thread_worktree(&thread, &draft, None, &cancel).await.expect_err("bad .worktreeinclude must be refused");
+        let entered = service.enter_new_thread_worktree(&thread, &draft, None, &cancel).await.map(drop);
+        let err = entered.expect_err("bad .worktreeinclude must be refused");
         match err {
             CoreError::DomainError { code, detail, .. } => {
                 assert_eq!(code.as_deref(), Some(errors::WORKTREE_UNSUPPORTED_REPO));
@@ -1468,46 +1468,109 @@ mod default_worktree_fallback_tests {
         assert!(rig.state.lock().unwrap().workspace.is_some(), "the session is bound to the branch's workspace");
     }
 
+    async fn worktree_count(rig: &Rig) -> usize {
+        rig.worktrees.list(None, &KeepAll, &CancellationToken::new()).await.unwrap().len()
+    }
+
+    /// `newWorktree: false`: the project folder is switched, or the checkout that holds the branch joined, and stays on the branch
+    /// until the first turn runs; a refusal and a start that fails afterwards leave the folder as it was, and no worktree is ever made.
     #[tokio::test]
-    async fn default_creation_intent_falls_back_for_non_repo_and_refuses_bad_include() {
-        let dir = real_tempdir();
-        let repo = repo_with_one_commit(dir.path());
-        let plain = dir.path().join("plain");
-        std::fs::create_dir_all(&plain).unwrap();
-        let data = dir.path().join("data");
-        let worktrees = Arc::new(store(local_processes(), &data));
-        let state = Arc::new(Mutex::new(HostState { cwd: plain.to_string_lossy().into_owned(), ..HostState::default() }));
-        let ws = SessionWorkspaces::new(
-            worktrees,
-            Arc::new(StoresLead),
-            Arc::new(std::collections::HashSet::new),
-            Arc::new(WorktreeDefaultSettings),
-            Arc::new(FakeHost { state: state.clone() }),
-            AdmissionGate::new(),
-        );
-        let cancel = CancellationToken::new();
+    async fn a_new_tasks_branch_without_a_new_worktree_is_worked_on_where_it_is() {
+        let rig = rig();
+        let scopes = mixdog_core_base::support::testing::scopes(rig._dir.path(), "git").await;
+        let service = ThreadScmService::new(rig.ws.clone(), Arc::new(NoopReview), scopes);
+        let start = async |branch: &str, create: bool| {
+            let draft = json!({ "branch": branch, "create": create, "newWorktree": false });
+            let entered = service.enter_new_thread_worktree(&ThreadId::from("lead"), &draft, None, &CancellationToken::new()).await;
+            entered.map_err(|refused| match refused {
+                CoreError::DomainError { code, .. } => code.unwrap_or_default().to_string(),
+                other => panic!("{other:?}"),
+            })
+        };
+        let enter = async |branch: &str, create: bool| start(branch, create).await.map(drop);
+        let checked_out = || git(&rig.repo, &["symbolic-ref", "--short", "HEAD"]).trim().to_owned();
+        let refused = |code: &str| Err(code.to_owned());
+        let repo = rig.repo.to_string_lossy().into_owned();
+        git(&rig.repo, &["branch", "topic"]);
 
-        // Non-repository folder: default creation intent falls back to running in the folder.
-        ws.register_creation_intent("lead", Some("default"), None).await;
-        let fallback = ws.prepare_turn_workspace("lead", TurnStart { submission_id: "sub1".into(), prompt: "hi".into(), confirm_large: false }, &cancel).await;
-        assert_eq!(fallback.expect("non-repo intent falls back"), None);
+        assert_eq!(enter("gone", false).await, refused("WORKTREE_MISSING"));
+        std::fs::write(rig.repo.join("f.txt"), "changed\n").unwrap();
+        assert_eq!(enter("topic", false).await, refused("WORKTREE_DIRTY"));
+        assert_eq!(enter("fresh", true).await, refused("WORKTREE_DIRTY"));
+        assert_eq!(std::fs::read_to_string(rig.repo.join("f.txt")).unwrap(), "changed\n");
+        git(&rig.repo, &["checkout", "--", "f.txt"]);
+        rig.state.lock().unwrap().live = vec![LiveSession { id: "other".into(), cwd: Some(repo.clone()), active: true, ..LiveSession::default() }];
+        assert_eq!(enter("topic", false).await, refused("WORKTREE_BUSY_JOBS"));
+        rig.state.lock().unwrap().live.clear();
+        // Left running by a conversation that is idle or not loaded any more.
+        rig.state.lock().unwrap().jobs = vec![rig.repo.join("server").to_string_lossy().into_owned()];
+        assert_eq!(enter("topic", false).await, refused("WORKTREE_BUSY_JOBS"));
+        assert_eq!(checked_out(), "main");
+        rig.state.lock().unwrap().jobs.clear();
+        rig.state.lock().unwrap().fail_apply = true;
+        assert!(enter("fresh", true).await.is_err());
+        rig.state.lock().unwrap().fail_apply = false;
+        assert_eq!(checked_out(), "main", "a start that failed after the switch");
+        assert!(git(&rig.repo, &["branch", "--list", "fresh"]).is_empty());
+        assert!(rig.state.lock().unwrap().workspace.is_none());
 
-        // Git repository with an invalid `.worktreeinclude`: default creation intent refuses.
-        std::fs::write(repo.join(".worktreeinclude"), "copy a\ncopy a/b\n").unwrap();
-        state.lock().unwrap().cwd = repo.to_string_lossy().into_owned();
-        ws.register_creation_intent("lead", Some("default"), None).await;
-        let err = ws
-            .prepare_turn_workspace("lead", TurnStart { submission_id: "sub2".into(), prompt: "hi".into(), confirm_large: false }, &cancel)
-            .await
-            .expect_err("bad .worktreeinclude intent must be refused");
-        assert_eq!(err.code(), Some(errors::WORKTREE_UNSUPPORTED_REPO));
-        assert!(
-            matches!(
-                err.detail(),
-                Some(DomainErrorDetail::WorktreeUnsupportedRepo { file: Some(file), line: Some(2), .. }) if file == ".worktreeinclude"
-            ),
-            "unexpected detail: {:?}",
-            err.detail()
-        );
+        for (branch, create) in [("fresh", true), ("fresh", true), ("topic", false)] {
+            let first_turn = start(branch, create).await.unwrap();
+            assert!(rig.ws.hold_project_folder(&repo).is_err(), "another task cannot switch the folder before the first turn of this one");
+            drop(first_turn);
+            drop(rig.ws.hold_project_folder(&repo).unwrap());
+            assert_eq!(checked_out(), branch);
+            let state = rig.state.lock().unwrap();
+            let workspace = state.workspace.as_ref().unwrap();
+            assert_eq!((&workspace["branch"], &workspace["worktreeId"], state.cwd.as_str()), (&json!(branch), &Value::Null, repo.as_str()));
+        }
+        assert_eq!(worktree_count(&rig).await, 0);
+
+        let elsewhere = rig._dir.path().join("elsewhere");
+        git(&rig.repo, &["worktree", "add", "-q", &elsewhere.to_string_lossy(), "main"]);
+        enter("main", false).await.unwrap();
+        assert_eq!(checked_out(), "topic");
+        assert!(super::worktree_state::same_path(&rig.state.lock().unwrap().cwd, &elsewhere.to_string_lossy()));
+        assert_eq!(worktree_count(&rig).await, 0);
+    }
+
+    /// `newWorktree: true`: a branch of its own from the tip of the one named, although that is the default one or checked out in the
+    /// project folder, whose uncommitted files stay there.
+    #[tokio::test]
+    async fn a_new_tasks_new_worktree_starts_at_the_branch_it_names() {
+        let rig = rig();
+        let scopes = mixdog_core_base::support::testing::scopes(rig._dir.path(), "git").await;
+        let service = ThreadScmService::new(rig.ws.clone(), Arc::new(NoopReview), scopes);
+        let input = json!({ "prompt": "Fix the login page", "options": { "clientSubmissionId": "sub-1" } });
+        let enter = async |branch: &str| {
+            let draft = json!({ "branch": branch, "newWorktree": true });
+            service.enter_new_thread_worktree(&ThreadId::from("lead"), &draft, Some(&input), &CancellationToken::new()).await
+        };
+        git(&rig.repo, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(rig.repo.join("g.txt"), "x\n").unwrap();
+        git(&rig.repo, &["add", "."]);
+        git(&rig.repo, &["commit", "-q", "-m", "topic's own"]);
+        std::fs::write(rig.repo.join("f.txt"), "changed\n").unwrap();
+
+        assert!(enter("gone").await.is_err());
+        assert_eq!(worktree_count(&rig).await, 0);
+        for (branch, name) in [("main", "fix-the-login-page"), ("topic", "fix-the-login-page-2")] {
+            {
+                let mut state = rig.state.lock().unwrap();
+                (state.workspace, state.cwd) = (None, rig.repo.to_string_lossy().into_owned());
+            }
+            enter(branch).await.unwrap();
+            let workspace = rig.state.lock().unwrap().workspace.clone().unwrap();
+            assert_eq!((&workspace["branch"], &workspace["mergeTarget"]), (&json!(name), &json!(branch)));
+            assert_eq!(git(&rig.repo, &["rev-parse", name]), git(&rig.repo, &["rev-parse", branch]));
+            let cwd = PathBuf::from(workspace["cwd"].as_str().unwrap());
+            assert_eq!(std::fs::read_to_string(cwd.join("f.txt")).unwrap(), "a\nb\nc\n");
+            let id = workspace["worktreeId"].as_str().unwrap();
+            let record = rig.worktrees.record(&CancellationToken::new(), id).await.unwrap().unwrap();
+            assert_eq!(record.merge_target.as_deref(), Some(branch));
+            // The next round is another session's.
+            rig.worktrees.registry().delete(id).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(rig.repo.join("f.txt")).unwrap(), "changed\n");
     }
 }

@@ -120,27 +120,13 @@ test('isMobileBudgetSurface detects phones, wide tablets, and native mobile apps
   );
 });
 
-test('dynamic cache limits on SessionLaneStore and SessionSnapshotCache respond to surface changes after construction', async (t) => {
-  // Construct caches BEFORE setting mobile DOM so module/instance load doesn't freeze desktop limits.
-  const [{ createSessionSnapshotCache }, { createSessionLaneStore }] = await Promise.all([
-    import('./app-session-snapshots.ts'),
-    import('./session-lane-store.ts'),
-  ]);
-  const snapshots = createSessionSnapshotCache({ registerBudget: false });
+test('dynamic cache limits on SessionLaneStore respond to surface changes after construction', async (t) => {
+  // Construct the store BEFORE setting mobile DOM so module/instance load doesn't freeze desktop limits.
+  const { createSessionLaneStore } = await import('./session-lane-store.ts');
   const lanes = createSessionLaneStore({ decorator: { decorate: (s) => s, clear() {} } });
-  t.after(() => {
-    snapshots.dispose();
-    lanes.clear();
-  });
+  t.after(() => lanes.clear());
 
   setupMobileSurface(t);
-  snapshots.remember({ sessionId: 'a', items: [] });
-  snapshots.remember({ sessionId: 'b', items: [] });
-  snapshots.remember({ sessionId: 'c', items: [] });
-  assert.equal(snapshots.get('a'), null, 'snapshot cache enforces mobile cap 2 dynamically');
-  assert.ok(snapshots.get('b'));
-  assert.ok(snapshots.get('c'));
-
   for (let i = 0; i < 6; i += 1) {
     lanes.apply({ sessionId: `dyn-${i}`, snapshot: { sessionId: `dyn-${i}`, items: [] }, frameSource: 'live' });
   }
@@ -188,10 +174,9 @@ test('renderer cache budget and terminal scrollback scale down on mobile while k
   assert.equal(getTerminalScrollback(), 50_000);
 });
 
-test('mobile scales down session lane cache, hidden row budget, snapshots, image previews, markdown ASTs, file blobs, and chat history', async (t) => {
+test('mobile scales down session lane cache, hidden row budget, image previews, markdown ASTs, file blobs, and chat history', async (t) => {
   setupMobileSurface(t);
   const [
-    { createSessionSnapshotCache },
     { createImagePreviewStore, memoryPreviewBackend, MOBILE_HOT_LIMIT },
     { createSessionLaneStore, hiddenSessionRowBudget, MOBILE_HIDDEN_SESSION_ROW_BUDGET },
     { parseStreamingMarkdownAst, readCachedStreamingMarkdownAst, MOBILE_HIDDEN_WORKER_RECLAIM_MS },
@@ -202,7 +187,6 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
     { routeService },
     { createRemotePreviewApi },
   ] = await Promise.all([
-    import('./app-session-snapshots.ts'),
     import('./image-preview-store.ts'),
     import('./session-lane-store.ts'),
     import('./markdown-worker-client.ts'),
@@ -215,17 +199,7 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
   ]);
   const { mergeToolRows, rowOf } = await import('../../../../packages/protocol-client/src/rows.ts');
 
-  // 1. Session snapshots: max 2 entries on mobile.
-  const snapshots = createSessionSnapshotCache({ registerBudget: false });
-  t.after(() => snapshots.dispose());
-  snapshots.remember({ sessionId: 's1', items: [] });
-  snapshots.remember({ sessionId: 's2', items: [] });
-  snapshots.remember({ sessionId: 's3', items: [] });
-  assert.equal(snapshots.get('s1'), null);
-  assert.ok(snapshots.get('s2'));
-  assert.ok(snapshots.get('s3'));
-
-  // 2. Image preview store: max 24 hot entries on mobile.
+  // 1. Image preview store: max 24 hot entries on mobile.
   const previews = createImagePreviewStore(memoryPreviewBackend());
   for (let i = 0; i < MOBILE_HOT_LIMIT + 3; i += 1) {
     await previews.put(`s|k-${i}`, 's', `data:image/webp;base64,${i}`);
@@ -234,7 +208,7 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
   assert.equal(previews.peek('s|k-2'), undefined);
   assert.ok(previews.peek(`s|k-${MOBILE_HOT_LIMIT + 2}`));
 
-  // 3. Session lane store: max 16 entries, 4 inactive lanes, 128 hidden row budget.
+  // 2. Session lane store: max 16 entries, 4 inactive lanes, 128 hidden row budget.
   assert.equal(hiddenSessionRowBudget(), MOBILE_HIDDEN_SESSION_ROW_BUDGET);
   assert.equal(MOBILE_HIDDEN_SESSION_ROW_BUDGET, 128);
   const lanes = createSessionLaneStore({ decorator: { decorate: (s) => s, clear() {} } });
@@ -246,7 +220,7 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
   assert.equal(lanes.get('inactive-0'), null);
   assert.ok(lanes.get('inactive-5'));
 
-  // 4. Markdown AST cache: max 128 entries and 2s hidden worker reclaim.
+  // 3. Markdown AST cache: max 128 entries and 2s hidden worker reclaim.
   assert.equal(MOBILE_HIDDEN_WORKER_RECLAIM_MS, 2_000);
   const mdTexts = Array.from({ length: 130 }, (_, i) => `**mobile md ${i}**`);
   for (const text of mdTexts) await parseStreamingMarkdownAst(text);
@@ -254,7 +228,7 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
   assert.equal(readCachedStreamingMarkdownAst(mdTexts[1]), null);
   assert.ok(readCachedStreamingMarkdownAst(mdTexts[129]));
 
-  // 5. Remote file preview blob cache: max 16 entries on mobile.
+  // 4. Remote file preview blob cache: max 16 entries on mobile.
   const origCreate = globalThis.URL.createObjectURL;
   const origRevoke = globalThis.URL.revokeObjectURL;
   let seq = 0;
@@ -276,7 +250,7 @@ test('mobile scales down session lane cache, hidden row budget, snapshots, image
   const refetched = await previewApi.previewProjectFile('p', 'file-0.mp4');
   assert.equal(refetched.url, 'blob:mobile/19');
 
-  // 6. Remote chat host heldHistory: max 3 sessions / 150 rows on mobile.
+  // 5. Remote chat host heldHistory: max 3 sessions / 150 rows on mobile.
   const raw = {
     call: async (method, params) => {
       if (method === 'thread/items/list') {

@@ -158,19 +158,28 @@ function currentLineMayChangeBoundaries(line: string): boolean {
   return false;
 }
 
+/** Where the white space in front of `at` on its line starts. */
+function lineTextStart(text: string, at: number): number {
+  let from = at;
+  while (from > 0 && isSpaceOrTab(text[from - 1])) from -= 1;
+  return from;
+}
+
 // Projection model: every complete top-level block except the final block
 // becomes immutable. The remaining block is the sole mutable tail.
 function stableMarkdownBoundaries(text: string, cache: StreamingMarkdownCache): number[] {
   const prevSource = cache.sourceText;
   scanStreamingMarkdownLines(text, cache);
   const base = cache.stableText.length;
+  // A block is cut off with the white space its first line starts with: without it a list's first item stands at another
+  // indentation than the next ones, which its parse then nests in it.
   const starts = () => {
     cache.scannedOffset = cache.scanOffset;
     cache.scannedStableLength = base;
     cache.boundaryScans += 1;
     return markdownBlockStarts(text.slice(base))
       .slice(1)
-      .map((offset) => base + offset);
+      .map((offset) => lineTextStart(text, base + offset));
   };
   if (cache.fenceMarker) {
     // Until it closes, what follows the fence's opening line is its own: the

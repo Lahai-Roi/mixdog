@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import React, { act } from 'react';
+import { fire } from './test-support/session-drag.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const A = { path: 'C:\\Work\\Alpha', name: 'Alpha', alias: null };
@@ -54,20 +55,6 @@ test('sessions group by containing folder, worktree project, normalized path and
   });
 });
 
-test('a legacy stored sidebar assignment is ignored: membership follows the working folder', async (t) => {
-  installTestDom(t);
-  const { groupProjectSessions } = await import('./session-sidebar-sections.tsx');
-  const groups = groupProjectSessions(
-    [A, B],
-    [
-      row('moved', { cwd: 'C:\\Work\\Alpha\\x', projectAssignment: 'c:/work/beta' }),
-      row('removed', { cwd: 'C:\\Work\\Alpha\\x', projectAssignment: '' }),
-      row('adopted', { projectAssignment: 'C:\\Work\\Alpha' }),
-    ]
-  );
-  assert.deepEqual(membership(groups), { Alpha: ['moved', 'removed'], Beta: [] });
-});
-
 async function mount(t, sessions, handlers = {}, prepare = () => {}) {
   const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
   prepare(window);
@@ -97,14 +84,6 @@ async function mount(t, sessions, handlers = {}, prepare = () => {}) {
   );
   return { document, window, moves };
 }
-
-const dataTransfer = () => ({ setData() {}, getData: () => '', setDragImage() {}, effectAllowed: '', dropEffect: '' });
-const fire = (window, target, type, init = {}) => {
-  const event = new window.Event(type, { bubbles: true, cancelable: true });
-  Object.assign(event, { dataTransfer: dataTransfer(), clientX: 5, clientY: 5, relatedTarget: null, ...init });
-  target.dispatchEvent(event);
-  return event;
-};
 const group = (document, name) =>
   [...document.querySelectorAll('.project-group')].find((el) => el.textContent.includes(name));
 const noProject = (document) => document.querySelector('section[data-project-key=":no-project"]');
@@ -140,22 +119,6 @@ test('dragging a session outlines only valid project folders and drops move it',
   assert.equal(alpha.dataset.sessionDrop, undefined);
   await act(async () => void fire(window, alpha, 'drop'));
   assert.equal(moves.length, 1);
-});
-
-test('reordering folders shows the insertion state, never the session outline', async (t) => {
-  const { document, window } = await mount(t, [
-    row('inA', { cwd: 'C:\\Work\\Alpha' }),
-    row('inB', { cwd: 'C:\\Work\\Beta' }),
-  ]);
-  const alpha = group(document, 'Alpha');
-  const beta = group(document, 'Beta');
-  await act(async () => void fire(window, beta.querySelector('.project-folder'), 'dragstart'));
-  assert.equal(beta.dataset.reordering, 'true');
-  const header = alpha.querySelector('.project-folder');
-  header.getBoundingClientRect = () => ({ top: 0, height: 20, bottom: 20, left: 0, right: 10, width: 10 });
-  await act(async () => void fire(window, alpha, 'dragover', { clientY: 2 }));
-  assert.equal(alpha.dataset.dropPosition, 'before');
-  assert.equal(alpha.dataset.sessionDrop, undefined);
 });
 
 // The host's stored list, as the desktop bridge serves it (getBotOrder / setBotOrder).

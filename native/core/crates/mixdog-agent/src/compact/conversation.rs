@@ -18,17 +18,17 @@ use sha2::Sha256;
 
 use super::compactor::HandoffSource;
 use super::estimate::MessageMeter;
-use super::execution_tail::Bound;
 use super::fresh::FreshContext;
+use super::fresh::Source_;
 use super::fresh::split_fresh_source;
 use super::ingest::IngestView;
 use super::ingest::should_exclude_ingest_message;
-use super::live::{LiveView, SourceIndex, sanitized_cow};
 use super::messages::is_compact_conversation_row;
 use super::messages::latest_actual_user_instruction_index;
 use super::messages::pending_task_notification_indexes;
 use super::redact::redact_arguments;
 use super::redact::redact_raw_secret_string;
+use super::sizes::QUOTE_MAX_CHARS;
 use super::summary::build_compaction_prompt_with_budget;
 use super::summary::compaction_prompt_tokens;
 use super::text_utils::content_text;
@@ -39,28 +39,40 @@ use crate::message::ToolKind;
 use crate::project::strip_runtime_user_context;
 
 mod batch_read;
+mod old_result;
 
 use batch_read::parse_batch_read_header;
 use batch_read::trim_batch_read_body;
+use batch_read::trim_search_body;
+use old_result::REPORT_HEAD_CHARS;
+use old_result::REPORT_MAX_CHARS;
+use old_result::REPORT_TAIL_CHARS;
+pub use old_result::SUMMARY_OLD_RESULT_MAX_CHARS;
+use old_result::cut_old_result;
+use old_result::quote_result;
+use old_result::reads_files;
 
-/// What the summary reads of runtime conversation rows.
+/// What the summary reads of runtime conversation rows, but for an agent's report.
 const SUMMARY_RUNTIME_ROW_CHARS: usize = 4_000;
 /// Isolated summary projection limits for the active request, which every first batch carries whole (UTF-16 units).
 const SUMMARY_TEXT_MAX_CHARS: usize = 6_000;
 const SUMMARY_TEXT_HEAD_CHARS: usize = 4_000;
 const SUMMARY_TEXT_TAIL_CHARS: usize = 1_500;
 /// Isolated summary projection limits for tool arguments and tool results (UTF-16 units).
-/// The limit is the size above which a result is offloaded from the conversation, so the summarizer reads every
-/// result as the agent read it; only arguments and results that bypassed the offload are cut.
+/// The limit is the size above which a result is offloaded from the conversation; under it the summarizer reads a result
+/// as the agent read it, unless it is an old one ([`trim_summary_history`]).
 pub const SUMMARY_TOOL_MAX_CHARS: usize = crate::offload::DEFAULT_THRESHOLD;
 pub const SUMMARY_TOOL_HEAD_CHARS: usize = 34_000;
 pub const SUMMARY_TOOL_TAIL_CHARS: usize = 14_000;
-/// Per-result UTF-16 budget for older successful `read`/`grep` bodies, trimmed only for a history no route's window
-/// holds whole, down to that route's call budget.
+/// Per-result UTF-16 budget for the more recent successful `read`/`grep` bodies of a history that does not fit its route
+/// ([`trim_summary_history`]).
 pub const SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS: usize = 8_000;
 const SUMMARY_TRIMMED_READ_SEARCH_HEAD_CHARS: usize = 5_000;
 const SUMMARY_TRIMMED_READ_SEARCH_TAIL_CHARS: usize = 2_500;
-/// Number of most recent assistant tool-call groups kept verbatim during progressive summary trimming.
+/// Assistant tool-call groups at the end of the history that every isolated summary reads whole while its window has room:
+/// the steps the work stands in, which the rebuild may have no room to keep verbatim. Older results have been answered.
+const SUMMARY_WHOLE_RECENT_TOOL_GROUPS: usize = 5;
+/// Of those, the newest stay whole even in a history no route's window holds.
 const SUMMARY_PROTECTED_RECENT_TOOL_GROUPS: usize = 2;
 
 /// The first text of a content (a string, or the first text part).
@@ -85,6 +97,7 @@ fn should_exclude(m: &AgentMessage) -> bool {
         Some(Source::ActiveTurnContinuation) => "compact-active-turn-continuation",
         Some(Source::CompactExecutionRecovery) => "compact-execution-recovery",
         Some(Source::CompactFileRestore) => "compact-file-restore",
+        // `Source::Hook` is not named: the work may still stand under what a hook asked for.
         _ => "",
     };
     should_exclude_ingest_message(&IngestView {
@@ -94,6 +107,14 @@ fn should_exclude(m: &AgentMessage) -> bool {
         skill_body: m.source == Some(Source::Skill),
         has_tool_calls: !m.tool_calls().is_empty(),
     })
+}
+
+/// What the summary reads of a message ([`crate::project::model_content`]), borrowed where that is its text as it stands.
+fn model_text(m: &AgentMessage) -> Cow<'_, str> {
+    match crate::project::model_content(m) {
+        Cow::Borrowed(Content::Text(text)) => Cow::Borrowed(text.as_str()),
+        content => Cow::Owned(content_text(&content)),
+    }
 }
 
 fn ingest_role(role: Role) -> Option<Role> {
@@ -133,40 +154,49 @@ pub(super) fn head_tail_bounded(text: &str, max_units: usize, head_units: usize,
     if text.len() <= max_units {
         return text.to_owned();
     }
-    const NEWLINE: u16 = b'\n' as u16;
-    const TAB: u16 = b'\t' as u16;
-    let digit = |unit: &u16| (u16::from(b'0')..=u16::from(b'9')).contains(unit);
     let units: Vec<u16> = text.encode_utf16().collect();
     if units.len() <= max_units {
         return text.to_owned();
     }
+    let (head_end, tail_start) = split_points(&units, head_units, tail_units);
+    let dropped = String::from_utf16_lossy(&units[head_end..tail_start]);
+    let omitted = tail_start.saturating_sub(head_end) + omitted_before(&dropped);
+    format!("{}\n… [{omitted} chars omitted]\n{}", String::from_utf16_lossy(&units[..head_end]), String::from_utf16_lossy(&units[tail_start..]))
+}
+
+/// Where the head kept of `units` ends and the tail starts, by the rules of [`head_tail_bounded`].
+fn split_points(units: &[u16], head_units: usize, tail_units: usize) -> (usize, usize) {
+    const NEWLINE: u16 = b'\n' as u16;
+    const TAB: u16 = b'\t' as u16;
+    let digit = |unit: &u16| (u16::from(b'0')..=u16::from(b'9')).contains(unit);
     // The start of the row whose `<n>\t` prefix a cut at `at` falls inside, and the end of that prefix.
     let inside_prefix = |at: usize| {
         let row = units[..at].iter().rposition(|unit| *unit == NEWLINE).map_or(0, |line_break| line_break + 1);
         let digits = units[row..].iter().take_while(|unit| digit(unit)).count();
         (row < at && at <= row + digits && units.get(row + digits) == Some(&TAB)).then_some((row, row + digits + 1))
     };
-    let head_end = code_point_end(&units, head_units.min(units.len()));
+    let head_end = code_point_end(units, head_units.min(units.len()));
     let head_end = inside_prefix(head_end).map_or(head_end, |(row, _)| row.saturating_sub(1));
-    let tail_start = code_point_start(&units, units.len().saturating_sub(tail_units).max(head_end));
+    let tail_start = code_point_start(units, units.len().saturating_sub(tail_units).max(head_end));
     let tail_start = inside_prefix(tail_start).map_or(tail_start, |(_, after_tab)| after_tab);
-    let dropped = String::from_utf16_lossy(&units[head_end..tail_start]);
-    let omitted = tail_start.saturating_sub(head_end) + omitted_before(&dropped);
-    format!("{}\n… [{omitted} chars omitted]\n{}", String::from_utf16_lossy(&units[..head_end]), String::from_utf16_lossy(&units[tail_start..]))
+    (head_end, tail_start)
 }
 
 /// What the omission markers whole inside `dropped` stood for, less their own length.
 fn omitted_before(dropped: &str) -> usize {
     const OPEN: &str = "\n… [";
-    const CLOSE: &str = " chars omitted]\n";
+    const OMITTED: &str = " chars omitted";
+    const CLOSE: &str = "]\n";
     let mut extra = 0usize;
     let mut rest = dropped;
     while let Some(start) = rest.find(OPEN) {
         let after = &rest[start + OPEN.len()..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        match after[..digits].parse::<usize>() {
-            Ok(count) if after[digits..].starts_with(CLOSE) => {
-                let marker = OPEN.len() + digits + CLOSE.len();
+        // The mark may name where the whole is.
+        let close = after[digits..].starts_with(OMITTED).then(|| after[digits..].find(CLOSE)).flatten();
+        match (after[..digits].parse::<usize>(), close) {
+            (Ok(count), Some(close)) => {
+                let marker = OPEN.len() + digits + close + CLOSE.len();
                 extra += count.saturating_sub(utf16_len(&rest[start..start + marker]));
                 rest = &rest[start + marker - 1..];
             }
@@ -197,11 +227,26 @@ fn sha256_bytes(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
+/// What a result's text is, which decides how it is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyKind {
+    /// The files of a successful batch `read`.
+    BatchRead,
+    /// Any other successful read or search.
+    Search,
+    /// What a command, an edit or any other tool answered, and every failed call.
+    Output {
+        /// It is of a command that prints what files hold, whose code speaks of errors without failing.
+        reads_files: bool,
+    },
+    /// What an agent or an explorer answered.
+    Report,
+}
+
 struct ProjectedToolRecord {
     text: String,
-    /// When this record is an eligible successful `read`/`grep` call, holds
-    /// `(body_offset, prefix_sha256, is_batch_read)`.
-    trimmable: Option<(usize, [u8; 32], bool)>,
+    /// `(body_offset, prefix_sha256, kind)` of a result that may be cut.
+    trimmable: Option<(usize, [u8; 32], BodyKind)>,
 }
 
 fn is_error_or_absent_result_body(body: &str) -> bool {
@@ -215,55 +260,119 @@ fn is_error_or_absent_result_body(body: &str) -> bool {
 fn project_tool_call_record(call: &ToolCall, result: Option<&AgentMessage>) -> ProjectedToolRecord {
     let label = tool_call_label(call);
     let args = head_tail_bounded(&serialized_tool_args(&call.arguments), SUMMARY_TOOL_MAX_CHARS, SUMMARY_TOOL_HEAD_CHARS, SUMMARY_TOOL_TAIL_CHARS);
-    let (status, body, eligible_success, is_batch_read) = project_tool_result(call, result);
+    let (status, body, kind) = project_tool_result(call, result);
     let prefix = format!("[tool call: {label}]\narguments:\n{args}\n[tool result{status}: {label}]\n");
     let body_offset = prefix.len();
-    let trimmable = eligible_success.then(|| (body_offset, sha256_bytes(&prefix), is_batch_read));
+    let trimmable = kind.map(|kind| (body_offset, sha256_bytes(&prefix), kind));
     let text = format!("{prefix}{body}");
     ProjectedToolRecord { text, trimmable }
 }
 
-/// A call's result as the summary reads it: `(status, body, eligible for trimming, batch read)`.
-fn project_tool_result(call: &ToolCall, result: Option<&AgentMessage>) -> (&'static str, String, bool, bool) {
+/// A call's result as the summary reads it: `(status, body, what it may be cut as)`. What the user answered is never cut.
+fn project_tool_result(call: &ToolCall, result: Option<&AgentMessage>) -> (&'static str, String, Option<BodyKind>) {
     let Some(r) = result else {
-        return (" (missing)", "(no result)".to_owned(), false, false);
+        return (" (missing)", "(no result)".to_owned(), None);
     };
-    let raw = projected_text(r);
+    let raw = model_text(r);
     if js_trim(&raw) == MISSING_TOOL_RESULT {
-        return (" (missing)", "(no result)".to_owned(), false, false);
+        return (" (missing)", "(no result)".to_owned(), None);
     }
     let failed = r.tool_kind == Some(ToolKind::Error) || r.message.is_error;
+    let status = if failed { " (failed)" } else { "" };
     let redacted = redact_raw_secret_string(&raw);
     if js_trim(&redacted).is_empty() {
-        return (if failed { " (failed)" } else { " (empty)" }, "(empty result)".to_owned(), false, false);
+        return (if failed { " (failed)" } else { " (empty)" }, "(empty result)".to_owned(), None);
     }
-    let shown = if matches!(call.name.as_str(), "ask_user" | "handoff_user") {
-        redacted
-    } else {
-        head_tail_bounded(&redacted, SUMMARY_TOOL_MAX_CHARS, SUMMARY_TOOL_HEAD_CHARS, SUMMARY_TOOL_TAIL_CHARS)
-    };
-    let eligible =
-        !failed && matches!(call.name.as_str(), "read" | "grep" | "code_graph" | "glob" | "find" | "list") && !is_error_or_absent_result_body(&shown);
+    let (name, arguments) = crate::limits::unwrap_tool_call(&call.name, &call.arguments);
+    if asks_user(call) {
+        return (status, redacted, None);
+    }
+    let shown = head_tail_bounded(&redacted, SUMMARY_TOOL_MAX_CHARS, SUMMARY_TOOL_HEAD_CHARS, SUMMARY_TOOL_TAIL_CHARS);
+    let searched = !failed && matches!(name, "read" | "grep" | "code_graph" | "glob" | "find" | "list") && !is_error_or_absent_result_body(&shown);
     let first_line = shown.split('\n').next().unwrap_or_default();
-    let batch = call.name == "read"
-        && (call.arguments.get("file_path").is_some_and(serde_json::Value::is_array)
+    let batch = name == "read"
+        && (arguments.get("file_path").is_some_and(serde_json::Value::is_array)
             || matches!(r.message.content, Content::Parts(_))
             || parse_batch_read_header(first_line).is_some());
-    (if failed { " (failed)" } else { "" }, shown, eligible, batch)
+    let kind = if searched {
+        if batch { BodyKind::BatchRead } else { BodyKind::Search }
+    } else if matches!(name, "agent" | "explore") {
+        BodyKind::Report
+    } else {
+        let command = arguments.get("command").and_then(serde_json::Value::as_str);
+        BodyKind::Output { reads_files: name == "shell" && command.is_some_and(reads_files) }
+    };
+    (status, shown, Some(kind))
 }
 
-/// One older successful `read`/`grep` record projected from a real tool call, carrying its exact
-/// result-body offset, prefix digest, and batch identity so progressive trimming never relies on
-/// parsing assistant prose or slices a misaligned record.
+/// Whether `call` asks the user, whose answer is their own words.
+pub(super) fn asks_user(call: &ToolCall) -> bool {
+    matches!(crate::limits::unwrap_tool_call(&call.name, &call.arguments).0, "ask_user" | "handoff_user")
+}
+
+/// How a step a compaction quotes shows one of its results.
+pub(super) enum Quoted {
+    Whole,
+    Cut(String),
+    /// Nothing but the content of files, which are there to read as they now are.
+    FileContent,
+}
+
+pub(super) fn quoted_result(call: &ToolCall, result: &AgentMessage) -> Quoted {
+    let text_only = match &result.message.content {
+        Content::Text(_) => true,
+        Content::Parts(parts) => parts.iter().all(|part| matches!(part, ContentPart::Text(..))),
+    };
+    let (_, body, kind) = project_tool_result(call, Some(result));
+    let Some(kind) = kind.filter(|_| text_only) else { return Quoted::Whole };
+    let reads = crate::limits::unwrap_tool_call(&call.name, &call.arguments).0 == "read";
+    if reads && matches!(kind, BodyKind::BatchRead | BodyKind::Search) {
+        return Quoted::FileContent;
+    }
+    quote_result(&body, kind).map_or(Quoted::Whole, Quoted::Cut)
+}
+
+/// A call's arguments in at most about `QUOTE_MAX_CHARS`, in the shape they had, each long text in them cut to its start and
+/// end; `None` where they are no longer than that.
+pub(super) fn quoted_arguments(arguments: &serde_json::Value) -> Option<serde_json::Value> {
+    fn cut(value: &serde_json::Value, max: usize) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(text) => serde_json::Value::String(head_tail_bounded(text, max, max * 3 / 5, max * 7 / 20)),
+            serde_json::Value::Array(items) => serde_json::Value::Array(items.iter().map(|item| cut(item, max)).collect()),
+            serde_json::Value::Object(fields) => serde_json::Value::Object(fields.iter().map(|(name, value)| (name.clone(), cut(value, max))).collect()),
+            other => other.clone(),
+        }
+    }
+    if utf16_len(&arguments_text(arguments)) <= QUOTE_MAX_CHARS {
+        return None;
+    }
+    let object = match arguments {
+        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text).ok().filter(serde_json::Value::is_object)?,
+        other => other.clone(),
+    };
+    // Many texts share the room one would have.
+    let mut max = QUOTE_MAX_CHARS;
+    let mut shorter = cut(&object, max);
+    while max > 200 && utf16_len(&arguments_text(&shorter)) > QUOTE_MAX_CHARS {
+        max /= 2;
+        shorter = cut(&object, max);
+    }
+    (arguments_text(&shorter).len() < arguments_text(arguments).len()).then_some(shorter)
+}
+
+/// One older tool record projected from a real tool call, carrying its exact result-body offset, prefix digest, and kind so
+/// trimming never relies on parsing assistant prose or slices a misaligned record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrimmableRecord {
     pub(crate) head_index: usize,
     pub(crate) body_offset: usize,
     pub(crate) prefix_sha256: [u8; 32],
-    pub(crate) is_batch_read: bool,
+    pub(crate) kind: BodyKind,
+    /// Before the newest [`SUMMARY_WHOLE_RECENT_TOOL_GROUPS`] groups.
+    pub(crate) old: bool,
 }
 
-/// Provenance-backed list of older successful `read`/`grep` records eligible for progressive trimming
+/// Provenance-backed list of older tool records eligible for trimming
 /// (already excluding the newest protected assistant tool-call groups).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SummaryTrimPlan {
@@ -311,12 +420,17 @@ fn conversation_rows_with_trim_plan(messages: &[AgentMessage]) -> (Vec<AgentMess
     let mut tool_group_count = 0usize;
     for m in messages {
         let Some(role) = ingest_role(m.role()) else { continue };
-        let raw = projected_text(m);
+        let raw = model_text(m);
         let content = js_trim(&raw);
         if is_compact_conversation_row(m) {
             // A notification can carry a background command's output: the
             // summary reads it redacted like a tool outcome.
-            let text = bounded(&redact_raw_secret_string(content), SUMMARY_RUNTIME_ROW_CHARS);
+            let text = redact_raw_secret_string(content);
+            let text = if text.starts_with("<agent ") {
+                head_tail_bounded(&text, REPORT_MAX_CHARS, REPORT_HEAD_CHARS, REPORT_TAIL_CHARS)
+            } else {
+                bounded(&text, SUMMARY_RUNTIME_ROW_CHARS)
+            };
             if !text.is_empty() {
                 let mut record = single_record(Role::User, text);
                 record.source = m.source;
@@ -336,15 +450,20 @@ fn conversation_rows_with_trim_plan(messages: &[AgentMessage]) -> (Vec<AgentMess
             for call in m.tool_calls() {
                 let head_index = out.len();
                 let projected = project_tool_call_record(call, results.get(call.id.as_str()).copied());
-                if let Some((body_offset, prefix_sha256, is_batch_read)) = projected.trimmable {
-                    staged.push((group_idx, TrimmableRecord { head_index, body_offset, prefix_sha256, is_batch_read }));
+                if let Some((body_offset, prefix_sha256, kind)) = projected.trimmable {
+                    staged.push((group_idx, TrimmableRecord { head_index, body_offset, prefix_sha256, kind, old: false }));
                 }
                 out.push(single_record(Role::Assistant, projected.text));
             }
         }
     }
     let protected_from_group = tool_group_count.saturating_sub(SUMMARY_PROTECTED_RECENT_TOOL_GROUPS);
-    let candidates = staged.into_iter().filter(|(group_idx, _)| *group_idx < protected_from_group).map(|(_, record)| record).collect();
+    let whole_from_group = tool_group_count.saturating_sub(SUMMARY_WHOLE_RECENT_TOOL_GROUPS);
+    let candidates = staged
+        .into_iter()
+        .filter(|(group_idx, _)| *group_idx < protected_from_group)
+        .map(|(group_idx, record)| TrimmableRecord { old: group_idx < whole_from_group, ..record })
+        .collect();
     let expected_len = out.len();
     (out, SummaryTrimPlan { expected_len, rows_offset: 0, candidates })
 }
@@ -355,7 +474,7 @@ fn conversation_rows_with_trim_plan(messages: &[AgentMessage]) -> (Vec<AgentMess
 pub struct SummaryInput {
     pub messages: Vec<AgentMessage>,
     pub active_request: Option<String>,
-    /// Provenance metadata for progressive trimming of older successful `read`/`grep` records.
+    /// Provenance metadata for trimming older tool records.
     pub(crate) trim_plan: Option<SummaryTrimPlan>,
 }
 
@@ -391,199 +510,106 @@ pub(super) struct Replaceable {
     pub summary: u64,
     /// Tokens of the messages since, tool results and reasoning at their full size, stored text attachments as their text.
     pub conversation: u64,
-    /// Whether [`conversation_summary_input`] finds anything in it to write a summary from.
-    pub readable: bool,
 }
 
 /// A transient store error is the error.
 pub(super) async fn replaceable(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Result<Replaceable, crate::env::CompactError> {
-    let base = sanitized_cow(messages);
-    let index = SourceIndex::build(&base);
-    let live = LiveView::new(&base, &index);
-    replaceable_live(ctx, &live).await
+    let source = split_fresh_source(ctx, messages).await;
+    let mut walk = ReplaceableWalk::new(ctx.tail.meter, &source);
+    while walk.next(ctx).await? {}
+    Ok(Replaceable { summary: walk.summary, conversation: walk.conversation })
 }
 
-fn is_text_ref_part(part: &ContentPart) -> bool {
-    matches!(part, ContentPart::File { source: BinarySource::AttachmentRef(_), text: Some(_), .. })
-}
-
-async fn resolve_message_text_refs<'a>(ctx: &FreshContext<'_>, msg: Cow<'a, AgentMessage>) -> Result<Cow<'a, AgentMessage>, crate::env::CompactError> {
-    let has_ref = matches!(&msg.message.content, Content::Parts(parts) if parts.iter().any(is_text_ref_part));
-    if !has_ref {
-        return Ok(msg);
-    }
-    let resolved = super::text_utils::with_referenced_text(ctx.attachments, vec![msg.into_owned()]).await?;
-    Ok(Cow::Owned(resolved.into_iter().next().expect("single message")))
-}
-
-fn is_readable_message(m: &AgentMessage) -> bool {
-    m.role() != Role::Tool && (!m.tool_calls().is_empty() || !js_trim(&projected_text(m)).is_empty())
-}
-
-pub(super) async fn replaceable_live(ctx: &FreshContext<'_>, live: &LiveView<'_>) -> Result<Replaceable, crate::env::CompactError> {
-    let latest_user = live.index.latest_user_live_idx;
-    let pending: HashSet<usize> = live.pending_task_notification_indices().into_iter().collect();
-    let meter = ctx.tail.meter;
-    let summary = live.previous_summary().map_or(0, |m| meter.compact_message(m));
-    let mut readable = live.previous_summary().is_some();
-    let mut conversation = 0u64;
-    for idx in 0..live.len() {
-        if Some(idx) == latest_user || pending.contains(&idx) {
-            continue;
-        }
-        let msg = live.materialize_one(ctx, idx).await;
-        let msg = resolve_message_text_refs(ctx, msg).await?;
-        if is_compact_conversation_row(&msg) || !should_exclude(&msg) {
-            if !readable && is_readable_message(&msg) {
-                readable = true;
-            }
-            conversation = conversation.saturating_add(meter.compact_message(&msg));
-        }
-    }
-    Ok(Replaceable { summary, conversation, readable })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BeforeReadability {
-    Readable,
-    Unreadable,
-    StoreErr,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DropsDecision {
-    Yes,
-    No,
-    TightMargin,
-}
-
-/// Demand-driven backward tracker for `replaceable(ctx, request.messages)`: walks from the end
-/// of `live` backwards and stops as soon as readability and `source.triggered(...)` are settled.
-pub(super) struct BeforeReplaceable {
-    summary_tokens: u64,
+/// [`Replaceable`] of a conversation read back from its end, for a question its newest messages may settle.
+pub(super) struct ReplaceableWalk<'a> {
+    live: &'a [AgentMessage],
     latest_user: Option<usize>,
     pending: HashSet<usize>,
-    cursor: usize,
+    /// The messages from here on have been read.
+    at: usize,
+    summary: u64,
+    conversation: u64,
+    /// Whether [`conversation_summary_input`] finds anything in what was read to write a summary from.
     readable: bool,
-    measured_conversation: u64,
-    store_err: bool,
 }
 
-impl BeforeReplaceable {
-    pub(super) fn new(meter: &MessageMeter<'_>, live: &LiveView<'_>) -> Self {
-        let summary_tokens = live.previous_summary().map_or(0, |m| meter.compact_message(m));
-        let pending: HashSet<usize> = live.pending_task_notification_indices().into_iter().collect();
+impl<'a> ReplaceableWalk<'a> {
+    pub(super) fn new(meter: &MessageMeter<'_>, source: &'a Source_) -> Self {
         Self {
-            summary_tokens,
-            latest_user: live.index.latest_user_live_idx,
-            pending,
-            cursor: live.len(),
-            readable: live.previous_summary().is_some(),
-            measured_conversation: 0,
-            store_err: false,
+            live: &source.live,
+            latest_user: latest_actual_user_instruction_index(&source.live),
+            pending: pending_task_notification_indexes(&source.live).into_iter().collect(),
+            at: source.live.len(),
+            summary: source.previous_summary.as_ref().map_or(0, |summary| meter.compact_message(summary)),
+            conversation: 0,
+            readable: source.previous_summary.is_some(),
         }
     }
 
-    async fn advance_one(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) {
-        if self.cursor == 0 || self.store_err {
-            return;
+    /// Reads one message more; `false` where none is left.
+    async fn next(&mut self, ctx: &FreshContext<'_>) -> Result<bool, crate::env::CompactError> {
+        if self.at == 0 {
+            return Ok(false);
         }
-        self.cursor -= 1;
-        let idx = self.cursor;
-        if Some(idx) == self.latest_user || self.pending.contains(&idx) {
-            return;
-        }
-        let msg = live.materialize_one(ctx, idx).await;
-        let msg = match resolve_message_text_refs(ctx, msg).await {
-            Ok(m) => m,
-            Err(_) => {
-                self.store_err = true;
-                return;
+        let index = self.at - 1;
+        if Some(index) != self.latest_user && !self.pending.contains(&index) {
+            let resolved = with_stored_text(ctx, &self.live[index]).await?;
+            if is_compact_conversation_row(&resolved) || !should_exclude(&resolved) {
+                self.readable = self.readable || is_readable(&resolved);
+                self.conversation += ctx.tail.meter.compact_message(&resolved);
             }
-        };
-        if is_compact_conversation_row(&msg) || !should_exclude(&msg) {
-            if !self.readable && is_readable_message(&msg) {
-                self.readable = true;
-            }
-            self.measured_conversation = self.measured_conversation.saturating_add(ctx.tail.meter.compact_message(&msg));
         }
+        self.at = index;
+        Ok(true)
     }
 
-    /// Scans backwards only until a store error or a readable message is found.
-    pub(super) async fn check_readable(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) -> BeforeReadability {
-        while !self.store_err && !self.readable && self.cursor > 0 {
-            self.advance_one(ctx, live).await;
-        }
-        if self.store_err {
-            BeforeReadability::StoreErr
-        } else if self.readable {
-            BeforeReadability::Readable
-        } else {
-            BeforeReadability::Unreadable
-        }
+    /// Whether a summary could be written from the conversation at all.
+    pub(super) async fn readable(&mut self, ctx: &FreshContext<'_>) -> Result<bool, crate::env::CompactError> {
+        while !self.readable && self.next(ctx).await? {}
+        Ok(self.readable)
     }
 
-    /// When a preview failed (`Err`), `drops_enough` is `true` iff `before` itself failed with a
-    /// store error. Only checks remaining messages carrying stored-text references.
-    pub(super) async fn check_store_err_for_failed_preview(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) -> bool {
-        if self.store_err {
-            return true;
-        }
-        for idx in (0..self.cursor).rev() {
-            if Some(idx) == self.latest_user || self.pending.contains(&idx) {
-                continue;
-            }
-            let raw = live.raw(idx);
-            if matches!(&raw.message.content, Content::Parts(parts) if parts.iter().any(is_text_ref_part)) {
-                let msg = live.materialize_one(ctx, idx).await;
-                if resolve_message_text_refs(ctx, msg).await.is_err() {
-                    self.store_err = true;
-                    return true;
-                }
-            }
-        }
-        false
+    fn triggers(&self, source: &dyn HandoffSource, kept: u64) -> bool {
+        source.triggered((self.summary + self.conversation).saturating_sub(kept))
     }
 
-    /// Evaluates whether dropping from `before` down to `after_kept` triggers `source`.
-    /// Early-exits on a suffix only when `source.is_monotone()` guarantees monotonicity;
-    /// non-monotone sources scan the full conversation and require an exact dropped count.
-    pub(super) async fn drops_enough(
-        &mut self,
-        ctx: &FreshContext<'_>,
-        live: &LiveView<'_>,
-        source: &dyn HandoffSource,
-        after_kept: Bound<u64>,
-    ) -> DropsDecision {
-        if self.store_err {
-            return DropsDecision::Yes;
-        }
-        let monotone = source.is_monotone();
+    /// Whether a rebuild that keeps `kept` tokens of the conversation drops enough of it for `source` to summarize. The
+    /// newest messages alone settle it for a source that asks no less of a larger drop.
+    pub(super) async fn drops_enough(&mut self, ctx: &FreshContext<'_>, source: &dyn HandoffSource, kept: u64) -> Result<bool, crate::env::CompactError> {
         loop {
-            let before_lower = self.summary_tokens.saturating_add(self.measured_conversation);
-            let dropped_min = before_lower.saturating_sub(after_kept.max);
-            if monotone && source.triggered(dropped_min) {
-                return DropsDecision::Yes;
+            if source.is_monotone() && self.triggers(source, kept) {
+                return Ok(true);
             }
-            if self.cursor == 0 {
-                let dropped_max = before_lower.saturating_sub(after_kept.min);
-                if monotone {
-                    if source.triggered(dropped_max) {
-                        return DropsDecision::TightMargin;
-                    }
-                    return DropsDecision::No;
-                }
-                if dropped_min != dropped_max {
-                    return DropsDecision::TightMargin;
-                }
-                return if source.triggered(dropped_min) { DropsDecision::Yes } else { DropsDecision::No };
-            }
-            self.advance_one(ctx, live).await;
-            if self.store_err {
-                return DropsDecision::Yes;
+            if !self.next(ctx).await? {
+                return Ok(self.triggers(source, kept));
             }
         }
     }
+
+    /// Reads the stored text of the messages not read yet, which a store that cannot be read now refuses.
+    pub(super) async fn check_stored_text(&self, ctx: &FreshContext<'_>) -> Result<(), crate::env::CompactError> {
+        for (index, message) in self.live[..self.at].iter().enumerate() {
+            if Some(index) != self.latest_user && !self.pending.contains(&index) {
+                with_stored_text(ctx, message).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `message` with the text of its stored attachments.
+async fn with_stored_text<'a>(ctx: &FreshContext<'_>, message: &'a AgentMessage) -> Result<Cow<'a, AgentMessage>, crate::env::CompactError> {
+    let refers = |part: &ContentPart| matches!(part, ContentPart::File { source: BinarySource::AttachmentRef(_), text: Some(_), .. });
+    if !matches!(&message.message.content, Content::Parts(parts) if parts.iter().any(refers)) {
+        return Ok(Cow::Borrowed(message));
+    }
+    let resolved = super::text_utils::with_referenced_text(ctx.attachments, vec![message.clone()]).await?;
+    Ok(resolved.into_iter().next().map_or(Cow::Borrowed(message), Cow::Owned))
+}
+
+/// Whether [`conversation_rows_with_trim_plan`] writes a record of `m`.
+fn is_readable(m: &AgentMessage) -> bool {
+    m.role() != Role::Tool && (!m.tool_calls().is_empty() || !js_trim(&projected_text(m)).is_empty())
 }
 
 /// `live` less the turn input (the request at `latest_user` and unanswered notifications), its stored text read.
@@ -631,61 +657,75 @@ fn trim_candidate_record(text: &str, candidate: TrimmableRecord) -> Option<Strin
     if sha256_bytes(prefix) != candidate.prefix_sha256 {
         return None;
     }
-    let original_units = utf16_len(body);
-    if original_units <= SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS {
+    let trimmed_body = if candidate.old {
+        cut_old_result(body, candidate.kind)?
+    } else if utf16_len(body) <= SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS {
         return None;
-    }
-    let trimmed_body = if candidate.is_batch_read {
+    } else if candidate.kind == BodyKind::BatchRead {
         // Known batch read (plain text or rich): use verified batch trimming or keep verbatim—never fall through to single-read slicing.
         trim_batch_read_body(body, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS)?
     } else {
-        let shrunk =
-            head_tail_bounded(body, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS, SUMMARY_TRIMMED_READ_SEARCH_HEAD_CHARS, SUMMARY_TRIMMED_READ_SEARCH_TAIL_CHARS);
-        if utf16_len(&shrunk) >= original_units {
-            return None;
-        }
-        shrunk
+        trim_search_body(body, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS, SUMMARY_TRIMMED_READ_SEARCH_HEAD_CHARS, SUMMARY_TRIMMED_READ_SEARCH_TAIL_CHARS)?
     };
     Some(format!("{prefix}{trimmed_body}"))
 }
 
-/// Progressively trims older successful `read`/`grep` result bodies in `head` only when the
-/// complete isolated summary prompt exceeds `target_tokens` and provenance (`trim_plan`) is available.
-/// Stops as soon as the prompt fits `target_tokens`, never touching the newest protected tool groups,
-/// tool arguments, `edit`, `shell`, failed/missing/empty results, user/assistant prose, or the previous summary.
-pub(crate) fn trim_summary_history_to_target<'a>(
+/// Trims what an isolated summary, which reads no cache, can do without: every [`TrimmableRecord::old`] result to its start,
+/// its end and the lines between them that report a failure, then, where the complete prompt still exceeds `target_tokens`,
+/// the more recent successful `read`/`grep` bodies oldest first until it fits. Never touches the newest protected tool
+/// groups, tool arguments, the user's answers, missing/empty results, user/assistant prose, or the previous summary.
+pub(crate) fn trim_summary_history<'a>(
     meter: &MessageMeter<'_>,
     head: &'a [AgentMessage],
     previous: Option<&str>,
     active_request: Option<&str>,
-    target_tokens: u64,
+    target_tokens: Option<u64>,
     output_budget_tokens: Option<u64>,
     trim_plan: Option<&SummaryTrimPlan>,
 ) -> TrimmedSummaryHistory<'a> {
-    let Some(plan) = trim_plan.filter(|plan| !plan.candidates.is_empty() && plan.rows_offset == 0 && head.len() == plan.expected_len) else {
-        return TrimmedSummaryHistory { messages: Cow::Borrowed(head), measured_prompt: None, trimmed_records: 0, before_tokens: 0, after_tokens: 0 };
+    let untrimmed = |measured_prompt, tokens| TrimmedSummaryHistory {
+        messages: Cow::Borrowed(head),
+        measured_prompt,
+        trimmed_records: 0,
+        before_tokens: tokens,
+        after_tokens: tokens,
     };
+    let Some(plan) = trim_plan.filter(|plan| plan.rows_offset == 0 && head.len() == plan.expected_len) else {
+        return untrimmed(None, 0);
+    };
+    let candidates = || {
+        plan.candidates
+            .iter()
+            .filter(|candidate| candidate.old || (target_tokens.is_some() && matches!(candidate.kind, BodyKind::BatchRead | BodyKind::Search)))
+    };
+    if candidates().next().is_none() {
+        return untrimmed(None, 0);
+    }
 
     let measure = |rows: &[AgentMessage]| measure_compaction_prompt(meter, rows, previous, active_request, output_budget_tokens);
     let (prompt, before_tokens) = measure(head);
-    if before_tokens <= target_tokens {
-        return TrimmedSummaryHistory {
-            messages: Cow::Borrowed(head),
-            measured_prompt: Some(prompt),
-            trimmed_records: 0,
-            before_tokens,
-            after_tokens: before_tokens,
-        };
-    }
-
-    let mut measured = Some((prompt, before_tokens));
+    // The prompt `estimated_tokens` was measured of; `None` once a record was cut since.
+    let mut measured_prompt = Some(prompt);
     let mut working: Option<Vec<AgentMessage>> = None;
     let mut trimmed_records = 0usize;
     let mut estimated_tokens = before_tokens;
 
-    for &candidate in &plan.candidates {
-        let idx = candidate.head_index;
+    for &candidate in candidates() {
         let current = working.as_deref().unwrap_or(head);
+        if !candidate.old
+            && let Some(target) = target_tokens
+            && estimated_tokens <= target
+        {
+            if measured_prompt.is_none() {
+                let (prompt, tokens) = measure(current);
+                measured_prompt = Some(prompt);
+                estimated_tokens = tokens;
+            }
+            if estimated_tokens <= target {
+                break;
+            }
+        }
+        let idx = candidate.head_index;
         if idx >= current.len() || current[idx].role() != Role::Assistant {
             continue;
         }
@@ -695,24 +735,17 @@ pub(crate) fn trim_summary_history_to_target<'a>(
         let mut replacement = current[idx].clone();
         replacement.message.content = Content::Text(trimmed_text.into());
         let saved = meter.message(&current[idx]).saturating_sub(meter.message(&replacement));
-        measured = None;
-        let buf = working.get_or_insert_with(|| head.to_vec());
-        buf[idx] = replacement;
+        working.get_or_insert_with(|| head.to_vec())[idx] = replacement;
         trimmed_records += 1;
         estimated_tokens = estimated_tokens.saturating_sub(saved);
-
-        if estimated_tokens <= target_tokens {
-            let (prompt, actual) = measure(buf);
-            measured = Some((prompt, actual));
-            estimated_tokens = actual;
-            if actual <= target_tokens {
-                break;
-            }
-        }
+        measured_prompt = None;
     }
 
     let messages = working.map_or(Cow::Borrowed(head), Cow::Owned);
-    let (prompt, after_tokens) = measured.unwrap_or_else(|| measure(&messages));
+    let (prompt, after_tokens) = match measured_prompt {
+        Some(prompt) => (prompt, estimated_tokens),
+        None => measure(&messages),
+    };
     TrimmedSummaryHistory { messages, measured_prompt: Some(prompt), trimmed_records, before_tokens, after_tokens }
 }
 
@@ -745,54 +778,6 @@ mod tests {
         content_text(&m.message.content)
     }
 
-    /// Defect caught: a summary input under its target must never trim large verbatim tool results.
-    #[test]
-    fn small_summary_input_below_target_is_never_trimmed() {
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let body = "alpha beta gamma delta\n".repeat(1_500);
-        let mut raw = Vec::new();
-        push_tool(&mut raw, "read", "r1", serde_json::json!({ "file_path": "a.rs" }), &body, false);
-        push_tool(&mut raw, "read", "r2", serde_json::json!({ "file_path": "b.rs" }), "small", false);
-        push_tool(&mut raw, "read", "r3", serde_json::json!({ "file_path": "c.rs" }), "small", false);
-        let (head, plan) = conversation_rows_with_trim_plan(&raw);
-        let out = trim_summary_history_to_target(&meter, &head, None, None, 64_000, None, Some(&plan));
-        assert_eq!(out.trimmed_records, 0);
-        assert!(matches!(out.messages, Cow::Borrowed(_)));
-        assert_eq!(text_of(&out.messages[0]), text_of(&head[0]));
-    }
-
-    /// Defect caught: a body cut twice reported only the second cut, so 200,000 characters read as some hundreds omitted.
-    #[test]
-    fn a_text_cut_twice_reports_everything_left_out_of_the_original() {
-        let original = "a".repeat(200_000);
-        let once = head_tail_bounded(&original, 1_000, 300, 200);
-        let twice = head_tail_bounded(&once, 100, 30, 20);
-        assert_eq!(twice, format!("{}\n… [199950 chars omitted]\n{}", "a".repeat(30), "a".repeat(20)));
-    }
-
-    /// Defect caught: a cut inside a kept `<n>\t` row showed a false line number (`123\ttext` kept as `23\ttext`).
-    #[test]
-    fn a_cut_numbered_text_shows_no_partial_row_number() {
-        let text = (100..200).map(|n| format!("{n}\trow text")).collect::<Vec<_>>().join("\n");
-        let tail = "row text\n199\trow text";
-        let cut = head_tail_bounded(&text, 100, 14, 24);
-        assert_eq!(cut, format!("100\trow text\n… [{} chars omitted]\n{tail}", text.len() - "100\trow text".len() - tail.len()));
-        let first_row_cut = head_tail_bounded(&text, 100, 2, 24);
-        assert_eq!(first_row_cut, format!("\n… [{} chars omitted]\n{tail}", text.len() - tail.len()));
-    }
-
-    /// Defect caught: a tail cut inside the prefix of a row with no line break in the tail's budget kept a partial
-    /// number (`23\t`).
-    #[test]
-    fn a_tail_cut_inside_a_long_final_row_prefix_starts_after_its_tab() {
-        let row_text = "b".repeat(1315);
-        let text = format!("{}\n123\t{row_text}", "a".repeat(2000));
-        let cut = head_tail_bounded(&text, 2000, 100, 1318);
-        assert_eq!(cut, format!("{}\n… [{} chars omitted]\n{row_text}", "a".repeat(100), text.len() - 100 - row_text.len()));
-        assert!(!cut.contains("23\t"), "{cut}");
-    }
-
     /// Defect caught: trimming must run oldest-first on successful `read`/`grep` only, stop once the target is met,
     /// and leave `shell`, `edit`, failed reads, tool arguments, prose, and protected recent tool calls untouched.
     #[test]
@@ -806,11 +791,23 @@ mod tests {
         let edit_body = format!("EDIT_HEAD\n{}\nEDIT_TAIL", "updated diff line row\n".repeat(1_200));
         let failed_read = format!("FAIL_HEAD\n{}\nFAIL_TAIL", "permission denied trace\n".repeat(1_200));
 
-        let mut raw = vec![AgentMessage::user("USER_CONSTRAINT_VERBATIM")];
-        push_tool(&mut raw, "read", "r1", serde_json::json!({ "file_path": "old1.rs", "note": "KEEP_ARG_1" }), &big("OLD1"), false);
-        push_tool(&mut raw, "shell", "s1", serde_json::json!({ "command": "cargo test" }), &shell_body, false);
-        push_tool(&mut raw, "edit", "e1", serde_json::json!({ "file_path": "lib.rs" }), &edit_body, false);
-        push_tool(&mut raw, "read", "rf", serde_json::json!({ "file_path": "bad.rs" }), &failed_read, true);
+        // Five groups, so none is old: the first makes four calls at once.
+        let mut raw = vec![
+            AgentMessage::user("USER_CONSTRAINT_VERBATIM"),
+            AgentMessage::assistant(
+                String::new(),
+                vec![
+                    call("r1", "read", serde_json::json!({ "file_path": "old1.rs", "note": "KEEP_ARG_1" })),
+                    call("s1", "shell", serde_json::json!({ "command": "cargo test" })),
+                    call("e1", "edit", serde_json::json!({ "file_path": "lib.rs" })),
+                    call("rf", "read", serde_json::json!({ "file_path": "bad.rs" })),
+                ],
+            ),
+            AgentMessage::tool_text("r1", big("OLD1"), ToolKind::Normal),
+            AgentMessage::tool_text("s1", &shell_body, ToolKind::Normal),
+            AgentMessage::tool_text("e1", &edit_body, ToolKind::Normal),
+            AgentMessage::tool_text("rf", &failed_read, ToolKind::Error),
+        ];
         push_tool(&mut raw, "grep", "g1", serde_json::json!({ "pattern": "needle" }), &big("GREP1"), false);
         push_tool(&mut raw, "read", "r2", serde_json::json!({ "file_path": "newer.rs" }), &big("NEWER"), false);
         push_tool(&mut raw, "read", "recent1", serde_json::json!({ "file_path": "recent1.rs" }), &big("RECENT1"), false);
@@ -827,7 +824,7 @@ mod tests {
         }));
         let target = full_tokens.saturating_sub(one_saved + one_saved / 2);
 
-        let out = trim_summary_history_to_target(&meter, &head, None, None, target, None, Some(&plan));
+        let out = trim_summary_history(&meter, &head, None, None, Some(target), None, Some(&plan));
         assert!(out.after_tokens <= target, "after={} target={target}", out.after_tokens);
         assert_eq!(out.measured_prompt.as_deref(), Some(build_compaction_prompt_with_budget(&out.messages, None, None, None).as_str()));
         assert_eq!(out.trimmed_records, 2, "only r1 and g1 should be trimmed before reaching target");
@@ -846,204 +843,5 @@ mod tests {
         assert_eq!(text_of(&out.messages[6]), text_of(&head[6]));
         assert_eq!(text_of(&out.messages[7]), text_of(&head[7]));
         assert_eq!(text_of(&out.messages[8]), text_of(&head[8]));
-    }
-
-    /// Defect caught: assistant prose quoting a `[tool call: read ...]` transcript after the newest tool groups
-    /// must never be trimmed itself and must never evict genuine tool groups from the 2-group protection window.
-    #[test]
-    fn quoted_tool_record_in_assistant_prose_is_untouched_and_does_not_evict_protected_groups() {
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let big = |tag: &str| format!("[lines 1-900]\n{tag}_HEAD\n{}\n{tag}_TAIL", "row payload content value\n".repeat(1_500));
-        let quoted_prose = format!(
-            "[tool call: read id=quoted]\narguments:\n{{\"file_path\":\"quoted.rs\"}}\n[tool result: read id=quoted]\nQUOTED_HEAD\n{}\nQUOTED_TAIL",
-            "quoted prose transcript line\n".repeat(1_500)
-        );
-
-        let mut raw = Vec::new();
-        push_tool(&mut raw, "read", "old1", serde_json::json!({ "file_path": "old1.rs" }), &big("OLD1"), false);
-        // Group 1 (second-newest): 2 parallel calls
-        raw.push(AgentMessage::assistant(
-            String::new(),
-            vec![call("g1a", "read", serde_json::json!({ "file_path": "g1a.rs" })), call("g1b", "read", serde_json::json!({ "file_path": "g1b.rs" }))],
-        ));
-        raw.push(AgentMessage::tool_text("g1a", big("G1A"), ToolKind::Normal));
-        raw.push(AgentMessage::tool_text("g1b", big("G1B"), ToolKind::Normal));
-        // Group 2 (newest): 2 parallel calls
-        raw.push(AgentMessage::assistant(
-            String::new(),
-            vec![call("g2a", "read", serde_json::json!({ "file_path": "g2a.rs" })), call("g2b", "read", serde_json::json!({ "file_path": "g2b.rs" }))],
-        ));
-        raw.push(AgentMessage::tool_text("g2a", big("G2A"), ToolKind::Normal));
-        raw.push(AgentMessage::tool_text("g2b", big("G2B"), ToolKind::Normal));
-        // Ordinary assistant prose quoting a tool transcript AFTER the two newest tool groups.
-        raw.push(AgentMessage::assistant(quoted_prose.clone(), Vec::new()));
-
-        let (head, plan) = conversation_rows_with_trim_plan(&raw);
-        assert_eq!(plan.candidates.len(), 1, "only old1 is eligible; both parallel groups and quoted prose are excluded");
-        let out = trim_summary_history_to_target(&meter, &head, None, None, 1_000, None, Some(&plan));
-        assert_eq!(out.trimmed_records, 1);
-        // old1 trimmed, while both genuine parallel groups (indices 1..=4) and quoted prose (index 5) stay verbatim.
-        assert!(text_of(&out.messages[0]).contains("chars omitted]"));
-        for idx in 1..=5 {
-            assert_eq!(text_of(&out.messages[idx]), text_of(&head[idx]), "record {idx} must stay verbatim");
-        }
-    }
-
-    /// Defect caught: a rich batch read (image/file parts joined by single `\n`, no blank lines) must be recognized
-    /// as a batch and fail closed verbatim instead of falling through to single-read head+tail cutting that drops
-    /// middle file headers.
-    #[test]
-    fn rich_batch_read_without_blank_lines_fails_closed_verbatim() {
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let big_json = format!("{{{}}}", "\"k\":\"0123456789abcdef\",".repeat(600));
-        let rich_parts = vec![
-            ContentPart::Text("read 3".into(), None),
-            ContentPart::Text("shots/a.png [ok]".into(), None),
-            ContentPart::Text("[image]".into(), None),
-            ContentPart::Text("data/big.json [ok]".into(), None),
-            ContentPart::Text(big_json, None),
-            ContentPart::Text("src/mid.rs [ok]".into(), None),
-            ContentPart::Text("MIDDLE_RICH_EVIDENCE_KEEP".into(), None),
-            ContentPart::Text("data/tail.json [ok]".into(), None),
-            ContentPart::Text(format!("{{{}}}", "\"t\":\"fedcba9876543210\",".repeat(300)), None),
-        ];
-        let mut rich_tool = AgentMessage::tool_text("rb1", "", ToolKind::Normal);
-        rich_tool.message.content = Content::Parts(rich_parts);
-        let mut raw = vec![
-            AgentMessage::assistant(
-                String::new(),
-                vec![call("rb1", "read", serde_json::json!({ "file_path": ["shots/a.png", "data/big.json", "src/mid.rs"] }))],
-            ),
-            rich_tool,
-        ];
-        push_tool(&mut raw, "read", "r2", serde_json::json!({ "file_path": "b.rs" }), "small", false);
-        push_tool(&mut raw, "read", "r3", serde_json::json!({ "file_path": "c.rs" }), "small", false);
-
-        let (head, plan) = conversation_rows_with_trim_plan(&raw);
-        assert!(plan.candidates[0].is_batch_read, "rich batch must be marked is_batch_read");
-        let out = trim_summary_history_to_target(&meter, &head, None, None, 1_000, None, Some(&plan));
-        assert_eq!(out.trimmed_records, 0, "unparsed rich batch must fail closed verbatim");
-        assert_eq!(text_of(&out.messages[0]), text_of(&head[0]));
-        assert!(text_of(&out.messages[0]).contains("src/mid.rs [ok]"));
-        assert!(text_of(&out.messages[0]).contains("MIDDLE_RICH_EVIDENCE_KEEP"));
-    }
-
-    /// Defect caught: plain head+tail on a multi-file batch read deletes middle files completely;
-    /// batch-aware trimming must keep every file header, status, range marker, and failed entry verbatim,
-    /// while failing closed on ambiguous boundaries, starved ok excerpts, and multi-range entries.
-    #[test]
-    fn batch_read_trimming_preserves_all_middle_file_headers_ranges_and_errors() {
-        let entry1 = format!(
-            "src/first.rs [ok]\n[lines 1-400]\nFIRST_START\n{}\nFIRST_END\n[lines 1-400 of 800; offset:401 for more]",
-            "first_row_payload_value\n".repeat(600)
-        );
-        let middle_rows: Vec<String> = std::iter::once("MIDDLE_START")
-            .chain(std::iter::repeat_n("middle_row_payload_value", 289))
-            .chain(std::iter::once("MIDDLE_END"))
-            .enumerate()
-            .map(|(i, row)| format!("{}\t{row}", i + 10))
-            .collect();
-        let entry2 = format!("[src/middle.rs#ABCDEF12]\n{}\n[lines 10-300 of 600; offset:301 for more]", middle_rows.join("\n"));
-        let entry3 = "src/missing.rs [error]\nError: cannot read src/missing.rs (ENOENT: no such file)";
-        let entry4 = format!("src/last.rs [ok]\n[lines 1-250]\nLAST_START\n{}\nLAST_END", "last_row_payload_value\n".repeat(600));
-        let batch = format!("read 4 (1 failed)\n\n{entry1}\n\n{entry2}\n\n{entry3}\n\n{entry4}");
-        let trimmed = trim_batch_read_body(&batch, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS).expect("batch should trim");
-        assert!(utf16_len(&trimmed) <= SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS + 64, "len={}", utf16_len(&trimmed));
-        assert!(trimmed.starts_with("read 4 (1 failed)\n\n"));
-        for needle in [
-            "src/first.rs [ok]",
-            "[lines 1-400]",
-            "FIRST_START",
-            "FIRST_END",
-            "[lines 1-400 of 800; offset:401 for more]",
-            "[src/middle.rs#ABCDEF12]",
-            "10\tMIDDLE_START",
-            "300\tMIDDLE_END",
-            "[lines 10-300 of 600; offset:301 for more]",
-            entry3,
-            "src/last.rs [ok]",
-            "[lines 1-250]",
-            "LAST_START",
-            "LAST_END",
-        ] {
-            assert!(trimmed.contains(needle), "missing {needle:?} in:\n{trimmed}");
-        }
-
-        // Ambiguous boundaries (header claims 2 entries, body contains an extra blank-line-separated "[ok]" line)
-        // must fail closed and return None so the caller keeps the batch verbatim.
-        let ambiguous = format!(
-            "read 2\n\nsrc/a.rs [ok]\n[lines 1-50]\n{}\n\nfake_entry.rs [ok]\nnot a real boundary\n\nsrc/b.rs [ok]\n[lines 1-50]\n{}",
-            "body line content\n".repeat(400),
-            "body line content\n".repeat(400),
-        );
-        assert!(trim_batch_read_body(&ambiguous, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS).is_none());
-
-        // Starved budget: a huge [error] entry consuming nearly all 8,000 units must keep the batch verbatim
-        // rather than reducing [ok] entries to headers with empty omission placeholders.
-        let huge_error = format!("src/err.rs [error]\nError: {}", "trace_frame ".repeat(680));
-        let starved_ok = format!("src/ok.rs [ok]\n[lines 1-200]\nOK_EVIDENCE\n{}", "ok line content\n".repeat(300));
-        let starved_batch = format!("read 2 (1 failed)\n\n{huge_error}\n\n{starved_ok}");
-        assert!(trim_batch_read_body(&starved_batch, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS).is_none());
-
-        // Multi-range entry: disjoint `[lines ...]` markers inside one entry must keep that entry verbatim
-        // while trimming other single-range entries when room remains.
-        let multi_range = "src/disjoint.rs [ok]\n[lines 1-2]\nLINE_1\nLINE_2\n[lines 200-202]\nLINE_200\nLINE_201";
-        let big_single = format!("src/big.rs [ok]\n[lines 1-600]\nBIG_HEAD\n{}\nBIG_TAIL", "big_row_content\n".repeat(800));
-        let mixed_batch = format!("read 2\n\n{multi_range}\n\n{big_single}");
-        let mixed_trimmed = trim_batch_read_body(&mixed_batch, SUMMARY_TRIMMED_READ_SEARCH_MAX_CHARS).expect("single-range entry should trim");
-        assert!(mixed_trimmed.contains(multi_range), "multi-range entry must stay verbatim:\n{mixed_trimmed}");
-        assert!(mixed_trimmed.contains("BIG_HEAD") && mixed_trimmed.contains("BIG_TAIL") && mixed_trimmed.contains("chars omitted]"));
-    }
-
-    /// Defect caught: when one pass over older read/grep records still exceeds the target, trimming must stop
-    /// without dropping records or cutting protected entries harder.
-    #[test]
-    fn trimming_after_one_pass_does_not_force_harder_cuts_or_drop_turns() {
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let big = "alpha beta gamma delta\n".repeat(1_500);
-        let mut raw = Vec::new();
-        push_tool(&mut raw, "read", "r1", serde_json::json!({ "file_path": "a.rs" }), &big, false);
-        push_tool(&mut raw, "read", "r2", serde_json::json!({ "file_path": "b.rs" }), &big, false);
-        push_tool(&mut raw, "read", "r3", serde_json::json!({ "file_path": "c.rs" }), &big, false);
-        let (head, plan) = conversation_rows_with_trim_plan(&raw);
-        // Tiny target that cannot be met even after trimming r1; r2 and r3 stay protected and no record is dropped.
-        let out = trim_summary_history_to_target(&meter, &head, None, None, 1_000, None, Some(&plan));
-        assert_eq!(out.messages.len(), head.len());
-        assert_eq!(out.trimmed_records, 1);
-        assert!(out.after_tokens > 1_000);
-        assert_eq!(text_of(&out.messages[1]), text_of(&head[1]));
-        assert_eq!(text_of(&out.messages[2]), text_of(&head[2]));
-    }
-
-    /// Defect caught: read-only IO inspection tools beyond `read`/`grep` (`code_graph`, `glob`, `find`, `list`)
-    /// must also be eligible for summary-history trimming, and `Source::CompactFileRestore` must never be re-ingested.
-    #[test]
-    fn summary_trimming_covers_all_readonly_io_tools_and_excludes_compact_file_restore() {
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let big = "symbol_ref_line 0123456789abcdef\n".repeat(1_200);
-        let mut raw = vec![
-            AgentMessage::user("investigate"),
-            AgentMessage::sourced(
-                Source::CompactFileRestore,
-                "<system-reminder>\n<compacted-exploration-index>\n- `a.rs`\n</compacted-exploration-index>\n</system-reminder>",
-            ),
-        ];
-        push_tool(&mut raw, "code_graph", "cg1", serde_json::json!({ "mode": "outline", "files": "a.rs" }), &big, false);
-        push_tool(&mut raw, "glob", "gl1", serde_json::json!({ "pattern": "**/*.rs" }), &big, false);
-        push_tool(&mut raw, "find", "fn1", serde_json::json!({ "query": "compact" }), &big, false);
-        push_tool(&mut raw, "list", "ls1", serde_json::json!({ "path": "src" }), &big, false);
-
-        let (head, plan) = conversation_rows_with_trim_plan(&raw);
-        assert!(
-            !head.iter().any(|m| text_of(m).contains("compacted-exploration-index")),
-            "CompactFileRestore must be excluded from summary conversation input"
-        );
-        let out = trim_summary_history_to_target(&meter, &head, None, None, 1_000, None, Some(&plan));
-        // 4 IO records total; the 2 newest are protected, so the 2 older ones (`code_graph`, `glob`) are trimmed.
-        assert_eq!(out.trimmed_records, 2);
     }
 }

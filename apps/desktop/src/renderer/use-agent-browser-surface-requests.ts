@@ -13,6 +13,7 @@ import {
   type SessionBrowserPaneOwner,
   type SurfaceOwnerSources,
 } from './session-browser-policy';
+import { focusPanelWindow, notePutAway, panelWindow } from './separate/out-parts';
 import type { PendingBrowserPage, useSessionPaneSurfaces } from './use-session-pane-surfaces';
 
 type BrowserSurfaceRequests = {
@@ -80,6 +81,7 @@ export function useAgentBrowserSurfaceRequests(options: BrowserSurfaceRequests) 
     const sessionId = String(request?.sessionId || '').trim();
     if (!sessionId) return;
     if (request.hide === true) {
+      notePutAway('browser', sessionId);
       hideBrowserSurface(sessionId);
       return;
     }
@@ -110,6 +112,10 @@ export function useAgentBrowserSurfaceRequests(options: BrowserSurfaceRequests) 
       });
     }
     if (failed) return;
+    if (panelWindow('browser', sessionId)) {
+      if (request.handoff === true || userAsked) focusPanelWindow('browser', sessionId);
+      return;
+    }
     // A takeover needs the user on the page, even one whose panel they
     // closed; so does the user's own press.
     if (request.handoff === true || userAsked) {
@@ -151,4 +157,5 @@ export function useAgentBrowserSurfaceRequests(options: BrowserSurfaceRequests) 
       revealRef.current(sessionId, surfaceOwnerChain(sessionId, sourcesRef.current()), page, false);
     }
   }, [owners, focusedLeafId, pendingBrowserAutoReveal, select]);
+  return requestRef;
 }

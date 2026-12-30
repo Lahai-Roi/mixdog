@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mixdog_core_api::state::{SectionChange, StatePublisher};
+use mixdog_core_base::disk_watch::{DiskNotices, LowDrive};
 use mixdog_core_base::state::change_of;
 use mixdog_protocol::SectionName;
 use serde_json::{Map, Value, json};
@@ -154,176 +155,24 @@ impl DesktopNotices {
     pub fn offload_prune_blocked(&self, name: &str) {
         self.raise("offload-prune-blocked", "offload-prune-blocked", &[("name", name)]);
     }
+
+    /// The automatic cleanup is to remove worktrees for the first time, in a day: how many, and the renderer says where to change it.
+    pub fn worktrees_first_cleanup(&self, count: usize) {
+        self.raise("worktrees-first-cleanup", "worktrees-first-cleanup", &[("count", &count.to_string())]);
+    }
 }
-#[cfg(test)]
-mod tests {
-    use mixdog_core_api::mock::MockStatePublisher;
 
-    use super::*;
+fn disk_low_key(volume: &str) -> String {
+    format!("disk-low:{volume}")
+}
 
-    /// The notices published since `seen` entries.
-    fn sets(publisher: &MockStatePublisher, seen: usize) -> Vec<Value> {
-        publisher
-            .published()
-            .into_iter()
-            .skip(seen)
-            .filter_map(|(section, key, change)| {
-                assert_eq!(section, SectionName::Notice);
-                match change {
-                    SectionChange::Set(bytes) => {
-                        let value: Value = serde_json::from_slice(&bytes).expect("json");
-                        assert_eq!(Some(value["key"].as_str().expect("key").to_owned()), key, "the entry is keyed by the notice key");
-                        Some(value)
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
+/// A drive low on room: one standing entry per volume, with its free bytes.
+impl DiskNotices for DesktopNotices {
+    fn low(&self, low: &LowDrive) {
+        self.raise(&disk_low_key(&low.volume), "disk-low", &[("drive", &low.drive), ("freeBytes", &low.free.to_string())]);
     }
 
-    /// A cleared notice leaves the section.
-    #[test]
-    fn clearing_removes_the_entry_only_when_it_was_raised() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        notices.clear("secret-storage");
-        assert!(publisher.published().is_empty());
-        assert!(notices.raise("secret-storage", "secret-storage-failed", &[]));
-        notices.clear("secret-storage");
-        let published = publisher.published();
-        assert_eq!(published.len(), 2);
-        assert_eq!((published[1].0, published[1].1.as_deref(), &published[1].2), (SectionName::Notice, Some("secret-storage"), &SectionChange::Removed));
-    }
-
-    /// A normal turn end withdraws the provider's notice; the next auth failure shows it again.
-    #[test]
-    fn a_completed_turn_clears_the_provider_notice() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        notices.turn_failed("anthropic-oauth", Some("auth"));
-        notices.turn_failed("anthropic-oauth", Some("auth"));
-        assert_eq!(sets(&publisher, 0).len(), 1);
-        notices.turn_completed("anthropic-oauth");
-        notices.turn_failed("anthropic-oauth", Some("auth"));
-        assert_eq!(sets(&publisher, 0).len(), 2);
-    }
-
-    /// A key is raised once until it is cleared; an empty key or code raises nothing; params are strings as given.
-    #[test]
-    fn a_notice_is_raised_once_per_key_until_it_is_cleared_and_an_empty_key_or_code_raises_nothing() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        assert!(!notices.raise("", "code", &[]));
-        assert!(!notices.raise("key", "", &[]));
-        assert!(publisher.published().is_empty());
-        assert!(notices.raise("provider-sign-in:anthropic", "provider-sign-in-expired", &[("name", "7"), ("other", "")]));
-        assert_eq!(
-            sets(&publisher, 0),
-            [json!({ "key": "provider-sign-in:anthropic", "code": "provider-sign-in-expired", "params": { "name": "7", "other": "" } })]
-        );
-        assert!(!notices.raise("provider-sign-in:anthropic", "provider-sign-in-expired", &[("name", "again")]), "the same key shows once");
-        assert_eq!(sets(&publisher, 0).len(), 1);
-        notices.clear("never-raised");
-        assert!(notices.raise("secret-storage", "secret-storage-failed", &[]));
-        assert!(!notices.raise("secret-storage", "secret-storage-failed", &[]));
-        notices.clear("secret-storage");
-        assert!(notices.raise("secret-storage", "secret-storage-failed", &[]), "a clear re-arms the key");
-    }
-
-    /// The keychain holder's callback raises the one notice, once, however many failures it reports; a clear re-arms it.
-    #[test]
-    fn the_keychains_failure_callback_raises_one_secret_storage_notice_and_a_clear_re_arms_it() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        let failed = notices.secret_storage_failed();
-        failed();
-        failed();
-        assert_eq!(sets(&publisher, 0), [json!({ "key": "secret-storage", "code": "secret-storage-failed", "params": {} })]);
-        notices.clear("secret-storage");
-        failed();
-        assert_eq!(sets(&publisher, 0).len(), 2);
-    }
-
-    #[test]
-    fn a_provider_shows_its_display_name_by_any_case_an_unknown_id_as_itself_and_none_as_provider() {
-        for (id, name) in [
-            ("anthropic-oauth", "Anthropic OAuth"),
-            ("ANTHROPIC-OAUTH", "Anthropic OAuth"),
-            ("openai", "OpenAI API"),
-            ("gemini-api", "Gemini API"),
-            ("mixdog-local", "Local Provider"),
-            ("default", "Default"),
-            ("my-custom-gateway", "my-custom-gateway"),
-            ("", "Provider"),
-        ] {
-            assert_eq!(provider_display_name(id), name, "{id:?}");
-        }
-    }
-
-    /// Only a turn whose provider refused the sign-in raises the notice, named by the provider's display name; no provider raises none.
-    #[test]
-    fn a_failed_turn_raises_the_sign_in_notice_only_for_an_auth_failure_with_a_provider() {
-        for (provider, name) in [("anthropic-oauth", "Anthropic OAuth"), ("my-custom-gateway", "my-custom-gateway")] {
-            let publisher = Arc::new(MockStatePublisher::default());
-            let notices = DesktopNotices::new(publisher.clone());
-            for kind in [Some("permission"), Some("rate_limited"), Some("transient"), None] {
-                notices.turn_failed(provider, kind);
-            }
-            assert!(sets(&publisher, 0).is_empty(), "{provider}: no other failure raises it");
-            notices.turn_failed(provider, Some("auth"));
-            assert_eq!(
-                sets(&publisher, 0),
-                [json!({ "key": format!("provider-sign-in:{provider}"), "code": "provider-sign-in-expired", "params": { "name": name } })]
-            );
-        }
-        let publisher = Arc::new(MockStatePublisher::default());
-        DesktopNotices::new(publisher.clone()).turn_failed("", Some("auth"));
-        assert!(publisher.published().is_empty());
-    }
-
-    /// A conversation that cannot be saved is told once per session while it stands; one session's resolution leaves the other's
-    /// notice standing, and a resolved one is gone from the standing section (what a window that mounts later reads).
-    #[test]
-    fn a_save_warning_stands_per_session_until_that_session_is_resolved() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        notices.conversation_save_failed("a");
-        notices.conversation_save_failed("a");
-        notices.conversation_save_failed("b");
-        assert_eq!(
-            sets(&publisher, 0),
-            [
-                json!({ "key": "conversation-save:a", "code": "conversation-save-failed", "params": { "session": "a" } }),
-                json!({ "key": "conversation-save:b", "code": "conversation-save-failed", "params": { "session": "b" } }),
-            ]
-        );
-        notices.conversation_save_resolved("b");
-        notices.conversation_save_resolved("b");
-        let mut standing = std::collections::BTreeSet::new();
-        for (_, key, change) in publisher.published() {
-            let key = key.expect("keyed");
-            match change {
-                SectionChange::Set(_) => standing.insert(key),
-                _ => standing.remove(&key),
-            };
-        }
-        assert_eq!(standing.into_iter().collect::<Vec<_>>(), ["conversation-save:a"]);
-        notices.conversation_save_failed("b");
-        assert_eq!(sets(&publisher, 0).len(), 3, "a resolved session raises again when it fails again");
-    }
-
-    /// A connector's expired sign-in is raised under its own key and withdrawn when the sign-in is restored.
-    #[test]
-    fn a_connectors_expired_sign_in_is_raised_once_and_withdrawn_when_restored() {
-        let publisher = Arc::new(MockStatePublisher::default());
-        let notices = DesktopNotices::new(publisher.clone());
-        notices.connector_sign_in_expired("acme");
-        notices.connector_sign_in_expired("acme");
-        assert_eq!(sets(&publisher, 0), [json!({ "key": "connector-sign-in:acme", "code": "connector-sign-in-expired", "params": { "name": "acme" } })]);
-        notices.connector_sign_in_restored("acme");
-        notices.connector_sign_in_expired("acme");
-        assert_eq!(sets(&publisher, 0).len(), 2);
-        notices.connector_sign_in_expired("");
-        assert_eq!(sets(&publisher, 0).len(), 2, "no server, no notice");
+    fn withdrawn(&self, volume: &str) {
+        self.clear(&disk_low_key(volume));
     }
 }

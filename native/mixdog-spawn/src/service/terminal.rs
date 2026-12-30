@@ -130,7 +130,8 @@ pub fn terminal_json(terminal: &TerminalId) -> Value {
 /// ([`terminal_json`]). A replay window that starts inside a non-BMP character carries the lone low surrogate Node's string starts with
 /// as `replayLeadUnit`, which the adapter puts back in front of `replay` (JSON text from the core cannot hold a lone surrogate); the
 /// field is absent otherwise. `replayGrids` (`[{at, cols, rows}]`, `at` in UTF-16 units of the replay with its lead unit) are the grids
-/// the replay was written at, the last the PTY's size now; `spawned` is true when this ensure started the shell.
+/// the replay was written at, the last the PTY's size now; `spawned` is true when this ensure started the shell. `conptyBuild`, on Windows,
+/// is the build whose pseudo-console runs the shell: a view moves its lines on a resize as that one does.
 pub fn attached_reply(attached: &Attached, client: &str) -> Value {
     let mut reply = json!({
         "id": attached.id,
@@ -146,6 +147,10 @@ pub fn attached_reply(attached: &Attached, client: &str) -> Value {
     if !attached.replay_grids.is_empty() {
         reply["replayGrids"] =
             attached.replay_grids.iter().map(|grid| json!({ "at": grid.at, "cols": grid.cols, "rows": grid.rows })).collect::<Vec<_>>().into();
+    }
+    #[cfg(windows)]
+    if let Some(build) = crate::pty::build_number() {
+        reply["conptyBuild"] = json!(build);
     }
     reply
 }
@@ -221,7 +226,8 @@ async fn publish_sections(mut changes: mpsc::UnboundedReceiver<Change>, tabs: Ar
             let object: serde_json::Map<String, Value> = activity.iter().map(|(_, id, state)| (id.clone(), json!(state))).collect();
             publisher.publish(SectionName::TerminalActivity, None, section_bytes(&Value::Object(object)));
         }
-        if tabs_changed {
+        // A stopping core ends its terminals; no device closed them.
+        if tabs_changed && !tabs.is_disposed() {
             publisher.publish(SectionName::TerminalTabs, None, section_bytes(&tab_rows(&tabs, &owners)));
             owners.retain(|_, owner| owner.is_some());
         }

@@ -1,7 +1,9 @@
 import { parseDocument } from 'yaml';
 
-// The model's skill listing cuts each trigger at MAX characters.
-export const SKILL_TRIGGER_LISTING_MAX = 100;
+// The model's skill listing cuts each trigger at LISTING_MAX characters;
+// authors are asked to stay within RECOMMENDED_MAX.
+export const SKILL_TRIGGER_LISTING_MAX = 250;
+export const SKILL_TRIGGER_RECOMMENDED_MAX = 100;
 
 const SKILL_FRONTMATTER_RE = /^(?:\uFEFF)?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
@@ -83,32 +85,4 @@ export function parseSkillDocument(markdown) {
     body: parsed.source.slice(parsed.match[0].length).replace(/^\r?\n/, ''),
     frontmatter: parsed.frontmatter,
   };
-}
-
-function setSkillFields(document, { name, description, whenToUse }) {
-  document.set('name', validateSkillName(name));
-  document.set('description', validateSkillDescription(description));
-  const trigger = validateSkillWhenToUse(whenToUse);
-  if (trigger) document.set('when_to_use', trigger);
-  else if (document.has('when_to_use')) document.delete('when_to_use');
-}
-
-function renderSkillDocument(document, body) {
-  const instructions = String(body || '')
-    .replace(/\r\n/g, '\n')
-    .trim();
-  if (!instructions) throw new Error('Skill instructions are required.');
-  return `---\n${String(document).trimEnd()}\n---\n\n${instructions}\n`;
-}
-
-export function createSkillDocument({ name, description, whenToUse, body }) {
-  const document = parseDocument('');
-  setSkillFields(document, { name, description, whenToUse });
-  return renderSkillDocument(document, body);
-}
-
-export function updateSkillDocument(markdown, { name, description, whenToUse, body }) {
-  const parsed = parseFrontmatterDocument(markdown);
-  setSkillFields(parsed.document, { name, description, whenToUse });
-  return renderSkillDocument(parsed.document, body);
 }

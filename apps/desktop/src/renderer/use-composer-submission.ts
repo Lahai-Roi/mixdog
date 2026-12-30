@@ -24,12 +24,14 @@ import { asRecord } from './text-format';
 import { hasSendablePromptContent, shouldBlockPromptSubmit } from './renderer-logic.mjs';
 import { registerSentAttachments, sentAttachmentData } from './attachment-menu';
 import { t } from './i18n';
-import { composerSubmitErrorText } from './composer-submit-error';
+import { composerSubmitErrorText, refusedWithoutModel } from './composer-submit-error';
+import type { useComposerMediaRefusal } from './composer-media-model';
+import { mediaErrorCode } from '../shared/media-error-codes';
 import { type SendWay, sendWayOptions, submitsAsSlashCommand } from './composer-send-way';
 import { requestOpenModelPicker } from './model-picker-event';
 import { consumeReplyQuotes, draftWithReplyQuotes, replyQuotesFor, restoreReplyQuotes } from './reply-quotes';
 import { registerSentImages } from './transcript-metrics';
-import { MAX_SUBMIT_TEXT_LENGTH, attachmentUnread, type ComposerAttachment } from './composer-support';
+import { MAX_SUBMIT_TEXT_LENGTH, attachmentUnread, isFileKind, type ComposerAttachment } from './composer-support';
 import {
   consumeVisualizeFeedback,
   visualizeFeedbackFor,
@@ -41,6 +43,7 @@ import {
   promptRestoreOwner,
   rejectComposerSubmissionRecovery,
   resolveComposerSubmissionRecovery,
+  composerScopeLent,
   retainComposerSubmissionRecovery,
   type SubmissionRetry,
   submissionRetryKey,
@@ -119,6 +122,8 @@ function base64Bytes(data: string): number {
   return Math.floor((data.length * 3) / 4) - padding;
 }
 
+const sourceOf = ({ sourcePath }: ComposerAttachment): { sourcePath?: string } => (sourcePath ? { sourcePath } : {});
+
 /** Expands chip-only tokens, keeps the attachments the text references and
  *  builds the wire content plus the pasted-item side tables. */
 export function buildSubmissionContent(submittedDraft: string, submittedAttachments: ComposerAttachment[]) {
@@ -141,6 +146,7 @@ export function buildSubmissionContent(submittedDraft: string, submittedAttachme
         filename: attachment.name,
         mimeType: attachment.mimeType,
         source: attachment.source || 'file',
+        ...sourceOf(attachment),
       };
     } else if (attachment.kind === 'image') {
       pastedImages[String(attachment.id)] = {
@@ -152,27 +158,35 @@ export function buildSubmissionContent(submittedDraft: string, submittedAttachme
         ...(attachment.originalRef
           ? { originalRef: attachment.originalRef, originalMediaType: attachment.originalMimeType }
           : {}),
+        ...sourceOf(attachment),
         ...(attachment.metadataText ? { metadataText: attachment.metadataText } : {}),
       };
     }
   }
   const imageAttachments = used.filter((attachment) => attachment.kind === 'image');
-  const pdfAttachments = used.filter((attachment) => attachment.kind === 'pdf' || attachment.kind === 'office');
+  const fileAttachments = used.filter((attachment) => isFileKind(attachment.kind));
   const contentParts: Exclude<DesktopPromptContent, string> = [];
   if (expandedText) contentParts.push({ type: 'text', text: expandedText });
   for (const attachment of imageAttachments) {
     if (attachment.metadataText) contentParts.push({ type: 'text', text: attachment.metadataText });
-    contentParts.push({ type: 'image', data: attachment.data, mimeType: attachment.mimeType, pasteId: attachment.id });
+    contentParts.push({
+      type: 'image',
+      data: attachment.data,
+      mimeType: attachment.mimeType,
+      pasteId: attachment.id,
+      ...sourceOf(attachment),
+    });
   }
-  for (const attachment of pdfAttachments) {
+  for (const attachment of fileAttachments) {
     contentParts.push({
       type: 'file',
       data: attachment.data,
       mimeType: attachment.mimeType,
       filename: attachment.name,
+      ...sourceOf(attachment),
     });
   }
-  const content: DesktopPromptContent = imageAttachments.length || pdfAttachments.length ? contentParts : expandedText;
+  const content: DesktopPromptContent = imageAttachments.length || fileAttachments.length ? contentParts : expandedText;
   return { expandedText, used, pastedImages, pastedTexts, imageAttachments, content };
 }
 
@@ -198,11 +212,7 @@ function returnedSubmission(
 }
 
 /** The visualize feedback block goes right after the user's own text. */
-export function withFeedbackText(
-  content: DesktopPromptContent,
-  expandedText: string,
-  text: string
-): DesktopPromptContent {
+function withFeedbackText(content: DesktopPromptContent, expandedText: string, text: string): DesktopPromptContent {
   if (!text) return content;
   if (typeof content === 'string') return [content, text].filter(Boolean).join('\n\n');
   const parts = [...content];
@@ -331,7 +341,7 @@ interface ComposerSubmissionOptions {
   setSubmissionRecoveryVersion: Dispatch<SetStateAction<number>>;
   clearNotice(): void;
   /** The composer's inline notice (a Stop that stopped nothing says so here). */
-  showNotice(message: string, tone?: 'info' | 'error'): void;
+  showNotice(message: string, tone?: 'info' | 'error', options?: { headline?: boolean; details?: string }): void;
   setAttachmentError(message: string): void;
   removeAttachments(ids: Set<number>): void;
   executeSlash(raw: string): Promise<boolean>;
@@ -354,6 +364,8 @@ interface ComposerSubmissionOptions {
   plainText?: boolean;
   /** The composer's route has no model: a message send opens the model picker. */
   modelMissing?: boolean;
+  /** The attached audio or video held back: a message send says why and keeps the draft. */
+  mediaBlock?: Pick<ReturnType<typeof useComposerMediaRefusal>, 'refusal' | 'tell' | 'refuse'>;
 }
 
 export function useComposerSubmission({
@@ -393,10 +405,12 @@ export function useComposerSubmission({
   identityScope = '',
   plainText = false,
   modelMissing = false,
+  mediaBlock,
   chipEdits,
   landedDraft,
   tagged,
 }: ComposerSubmissionOptions) {
+  const { refusal: mediaRefusal, tell: tellMediaRefusal, refuse: refuseMedia } = mediaBlock ?? {};
   // A send is working out its retry key (it awaits chip digests).
   const ownKeyingRef = useRef(false);
   const keyingRef = preparingSendRef ?? ownKeyingRef;
@@ -561,6 +575,10 @@ export function useComposerSubmission({
       // draft. An unanswered request (no picker on this surface) falls through
       // so the runtime's model-required error surfaces.
       if (!slashCommand && modelMissing && requestOpenModelPicker()) return;
+      if (!slashCommand && mediaRefusal) {
+        tellMediaRefusal?.();
+        return;
+      }
       reportComposerAction({
         kind: 'composer-action',
         action: 'submit',
@@ -669,6 +687,8 @@ export function useComposerSubmission({
           chipEdits: chipEdits?.current ?? 0,
         };
         if ((textarea.current?.value ?? draftRef.current) !== editorDraft || !stillHoldsRef.current(kept)) return;
+        // The conversation left for another window with this draft: it is sent from there.
+        if (sessionId && composerScopeLent(sessionId)) return;
         const submittedDisplayText = [
           [selectedSkill ? `[${skillTitle(selectedSkill)}]` : '', expandedText.trim()].filter(Boolean).join(' '),
           visualizePrompt?.display ?? '',
@@ -676,7 +696,8 @@ export function useComposerSubmission({
           .filter(Boolean)
           .join('\n');
         const submissionId = takeSubmissionId(recoveryScope, identityScope, retryKey) ?? nextComposerSubmissionId();
-        // Keyed by this submission, unique across chats: attachment ids restart at 1.
+        // Keyed by this submission, unique across chats: attachment ids restart at 1. Before the submit, whose bubble and
+        // row can be drawn (and are not drawn again) before the host's answer is back.
         registerSentImages(
           submissionId,
           imageAttachments.map((attachment) => ({
@@ -685,6 +706,7 @@ export function useComposerSubmission({
             dataUrl: attachmentDataUrl(attachment),
           }))
         );
+        registerSentAttachments(submissionId, sentAttachmentData(committedAttachments));
         retainComposerSubmissionRecovery(
           {
             id: submissionId,
@@ -698,6 +720,7 @@ export function useComposerSubmission({
               skill: selectedSkill,
               feedback: feedbackText,
             }),
+            beside: { quotes, feedback, skill: selectedSkill },
           },
           sessionId
         );
@@ -755,7 +778,6 @@ export function useComposerSubmission({
               onTrayCleared?.('store');
             }
           }
-          registerSentAttachments(submissionId, sentAttachmentData(committedAttachments));
           if (selectedSkill) onSkillSubmitted?.(selectedSkill);
           resolveComposerSubmissionRecovery(submissionId);
           rememberPrompt(expandedText, committedAttachments);
@@ -769,7 +791,10 @@ export function useComposerSubmission({
         }
       } catch (error) {
         // A send that failed after the composer moved on is not reported here: it waits with the conversation it left.
-        if (routeRef.current === origin) setAttachmentError(composerSubmitErrorText(error));
+        if (routeRef.current !== origin) return;
+        if (refusedWithoutModel(error) && requestOpenModelPicker()) return;
+        if (refuseMedia && mediaErrorCode(error)) refuseMedia(error, submittedAttachments);
+        else setAttachmentError(composerSubmitErrorText(error));
       } finally {
         if (showsSubmitProgress) {
           submittingRef.current = false;
@@ -813,6 +838,9 @@ export function useComposerSubmission({
       sessionId,
       plainText,
       modelMissing,
+      mediaRefusal,
+      tellMediaRefusal,
+      refuseMedia,
     ]
   );
 
@@ -853,7 +881,10 @@ export function useComposerSubmission({
       const restoredSubmissions =
         Array.isArray(result?.restoredSubmissionIds) && result.restoredSubmissionIds.length > 0;
       const reason = typeof result?.reason === 'string' ? result.reason : '';
-      const restored = Boolean(result?.restoreText) || restoredSubmissions;
+      // A prompt of pictures alone comes back with no text.
+      const handedBack =
+        Boolean(result?.restoreText) || (restoredSubmissions && Boolean(asRecord(result?.pastedImages)));
+      const restored = handedBack || restoredSubmissions;
       const stopOutcome = result?.aborted === true ? 'stopped' : restored ? 'restored' : 'nothing';
       report({
         stopOutcome,
@@ -865,16 +896,17 @@ export function useComposerSubmission({
       if (stopOutcome === 'nothing' && routeRef.current === origin) {
         showNotice(reason ? t('The turn could not be stopped.') : t('Nothing was running to stop.'));
       }
-      if (submissionId && (result?.aborted === true || result?.restoreText)) {
-        const restoredIds = Array.isArray(result.restoredSubmissionIds)
+      if (submissionId && (result?.aborted === true || handedBack)) {
+        const restoredIds = Array.isArray(result?.restoredSubmissionIds)
           ? result.restoredSubmissionIds.map(String).filter(Boolean)
           : [submissionId];
         onQueuedRestored?.(restoredIds.length ? restoredIds : [submissionId]);
       }
       // A hand-back that already reached this composer as the session state's `promptRestore` (one id on both paths) is
       // not inserted twice.
-      if (result?.restoreText && !restoreAlreadyApplied(result, promptRestoreOwner(sessionId || '', identityScope))) {
-        const returned = restoreAttachmentsFromRecord(result, String(result.restoreText), {
+      const owner = promptRestoreOwner(sessionId || '', identityScope);
+      if (result && handedBack && !restoreAlreadyApplied(result, owner)) {
+        const returned = restoreAttachmentsFromRecord(result, String(result.restoreText || ''), {
           reservedIds: new Set(),
           sequence: { current: 1 },
         });

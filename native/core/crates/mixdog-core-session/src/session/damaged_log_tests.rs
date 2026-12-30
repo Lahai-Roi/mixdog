@@ -821,6 +821,7 @@ async fn child_of(base: &Left, handle: &SessionHandle, child: ThreadId, end: u64
             session: base.id.as_str().to_owned().try_into().expect("an id"),
             log_id: handle.log_id.as_ref().to_owned().try_into().expect("a log id"),
             end_ordinal_exclusive: end,
+            cut: None,
         }),
         op: None,
         op_audience: None,
@@ -937,7 +938,7 @@ async fn a_recovery_that_keeps_ending_the_core_is_left_out_and_its_draft_is_kept
             mixdog_home: data(),
             maintenance: mixdog_rt::testing::tokens().maintenance_io,
             read_state: Arc::new(mixdog_tools::fs::ReadState::new(None)),
-            ingest_offsets: None,
+            memory: None,
             transcripts: None,
         });
         hooks.compaction_archive.purge(dead.id.as_str(), &[]).await;

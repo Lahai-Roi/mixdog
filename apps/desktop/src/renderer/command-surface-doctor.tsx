@@ -63,7 +63,7 @@ function doctorEvidence(value: unknown): DoctorEvidence | null {
 
 /** The runtime's runDoctor result: { busy } or { summary, checks }. Anything
  * else (an older runtime's text report, a failed read) is not a report. */
-export function doctorReport(value: unknown): DoctorReport | null {
+function doctorReport(value: unknown): DoctorReport | null {
   const source = record(value);
   const summary = Object.fromEntries(LEVELS.map((level) => [level, 0])) as Record<DoctorLevel, number>;
   if (source.busy === true) return { busy: true, checks: [], summary };
@@ -223,7 +223,7 @@ export function DoctorBody({
         </p>
       )}
       {report?.busy && (
-        <p className="doctor-surface-note" role="status">
+        <p className="doctor-surface-note mx-empty-state" ref={emptyStateHost} role="status">
           {t('Another command is running. Try again when it finishes.')}
         </p>
       )}

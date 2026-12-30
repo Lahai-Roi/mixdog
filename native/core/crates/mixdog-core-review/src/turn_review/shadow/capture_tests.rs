@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mixdog_core_api::turn_review::ReviewContent;
 
 use super::super::disk::LaneDisk;
 use super::super::ports::BlockingJob;
@@ -16,11 +17,16 @@ use super::super::ports::CurrentFile;
 use super::super::ports::CurrentSymlink;
 use super::super::ports::CurrentText;
 use super::super::ports::FileStamp;
+use super::super::ports::GitOptions;
+use super::super::ports::GitRun;
 use super::super::ports::LinkStat;
 use super::super::ports::ReadJob;
 use super::super::ports::ReviewDisk;
 use super::super::ports::ReviewGit;
+use super::super::ports::SnapshotReview;
+use super::super::ports::WorktreeBase;
 use super::super::scm_ports::ScmGit;
+use super::super::snapshot::ShadowSnapshot;
 use super::super::tests::commit_all;
 use super::super::tests::copy_tree;
 use super::super::tests::empty_git_repo_template;
@@ -199,4 +205,153 @@ async fn an_index_another_process_publishes_right_after_a_capture_is_captured_af
     assert!(rig.disk.swap.lock().unwrap().is_none(), "the other index was published");
 
     assert_eq!(root.capture_tree(&none, None).await.unwrap(), other_tree);
+}
+
+struct SeenGit {
+    inner: ScmGit,
+    calls: Mutex<Vec<String>>,
+    /// The output a tree listing may give before it fails, in place of the real limit.
+    listing_limit: Option<u64>,
+}
+
+#[async_trait]
+impl ReviewGit for SeenGit {
+    async fn run_with(&self, cwd: &str, args: &[String], input: Vec<u8>, options: &GitOptions) -> Result<GitRun, String> {
+        self.calls.lock().unwrap().push(args.join(" "));
+        let mut options = options.clone();
+        if args.iter().any(|arg| arg == "ls-tree") {
+            options.max_bytes = self.listing_limit.or(options.max_bytes);
+        }
+        self.inner.run_with(cwd, args, input, &options).await
+    }
+}
+
+fn seen_repos(dir: &Path, listing_limit: Option<u64>) -> (Arc<SeenGit>, ShadowRepos, Arc<mixdog_spawn::LocalProcessManager>) {
+    let tokens = mixdog_rt::testing::tokens();
+    let processes = Arc::new(mixdog_spawn::LocalProcessManager::new(tokens.spawn_io, mixdog_spawn::ProcessConfig::default()));
+    let scm = mixdog_scm::engine::Scm::new(processes.clone(), tokens.maintenance_io, dir.join("scm-scratch"));
+    let git = Arc::new(SeenGit { inner: ScmGit::new(scm), calls: Mutex::default(), listing_limit });
+    let repos = ShadowRepos::new(dir.join("data"), git.clone(), Arc::new(LaneDisk::new(tokens)));
+    (git, repos, processes)
+}
+
+/// Files that are not there, more than one command line can name.
+fn absent_files() -> Vec<String> {
+    (0..900).map(|n| format!("native/core/crates/some-crate/src/removed/file-{n:04}.rs")).collect()
+}
+
+/// A session's scope past any command line (Windows starts none over 32,767 characters): its review lists what it changed, no
+/// other session's file, with no Git process per path; read again over the same trees it is not diffed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_owns_thousands_of_paths_is_reviewed_at_the_cost_of_what_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    copy_tree(&empty_git_repo_template().join("repo"), &ws);
+    std::fs::write(ws.join("a.txt"), b"a\n").unwrap();
+    std::fs::write(ws.join("other.txt"), b"other\n").unwrap();
+    commit_all(&ws);
+    let (git, repos, _processes) = seen_repos(dir.path(), None);
+    let worktree = ws.to_string_lossy().into_owned();
+    let turn = ShadowSnapshot::create(&repos, &worktree).await.unwrap();
+    let start = turn.baseline_tree();
+
+    std::fs::write(ws.join("a.txt"), b"b\n").unwrap();
+    std::fs::write(ws.join("other.txt"), b"another session\n").unwrap();
+    std::fs::create_dir(ws.join("vendor")).unwrap();
+    std::fs::write(ws.join("vendor/new.txt"), b"new\n").unwrap();
+    let gone = absent_files();
+    let mut owned = gone.clone();
+    owned.extend(["a.txt", "vendor/new.txt"].map(str::to_owned));
+    let first_states: Vec<serde_json::Value> = gone[..40].iter().map(|path| serde_json::json!({"path": path, "oid": null})).collect();
+
+    git.calls.lock().unwrap().clear();
+    let review = ShadowSnapshot::resume(&repos, &worktree, &start, &owned, &first_states).await.expect("the review of a wide scope").review();
+    let paths = |review: &SnapshotReview| {
+        let mut paths: Vec<String> = review.files.iter().map(|file| file["path"].as_str().unwrap().to_owned()).collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths(&review), ["a.txt", "vendor/new.txt"]);
+    assert!(review.patch.contains("+b") && review.patch.contains("+new") && !review.patch.contains("another session"));
+    let calls = std::mem::take(&mut *git.calls.lock().unwrap());
+    assert!(calls.iter().all(|call| call.len() < 32_767), "a command line Windows refuses");
+    let count = |calls: &[String], words: &str| calls.iter().filter(|call| call.contains(words)).count();
+    assert_eq!(count(&calls, " update-index "), 2, "the first states, and the scope: {calls:#?}");
+
+    let again = ShadowSnapshot::resume(&repos, &worktree, &start, &owned, &first_states).await.unwrap().review();
+    assert_eq!(paths(&again), paths(&review));
+    assert_eq!(again.patch, review.patch);
+    let calls = std::mem::take(&mut *git.calls.lock().unwrap());
+    assert_eq!((count(&calls, " diff "), count(&calls, " diff-tree ")), (0, 0), "{calls:#?}");
+
+    // A turn that first touched as many paths folds their first states in.
+    for path in &gone {
+        turn.record_file_change(&ws.join(path).to_string_lossy(), &ReviewContent::Absent);
+    }
+    git.calls.lock().unwrap().clear();
+    turn.refresh(false).await;
+    assert_eq!(turn.last_capture_error(), None);
+    assert_eq!(paths(&turn.review()), ["a.txt", "other.txt", "vendor/new.txt"]);
+    assert!(git.calls.lock().unwrap().iter().all(|call| call.len() < 32_767));
+}
+
+/// The scratch index of a review that ended midway, and its lock, are gone once the next start uses the repository; the
+/// process they belong to keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scratch_index_left_midway_does_not_outlive_the_next_start() {
+    let rig = rig().await;
+    let root = &rig.root;
+    let left = ["index.scope-4242-7", "index.scope-4242-7.lock"].map(|name| root.git_dir.join(name));
+    for path in &left {
+        std::fs::write(path, b"left").unwrap();
+    }
+    {
+        let _lock = root.lock().await;
+        root.ensure_state().await.unwrap();
+        root.capture_tree(&HashSet::new(), None).await.unwrap();
+    }
+    assert!(left.iter().all(|path| path.exists()), "no later use of the same process takes them away");
+
+    let restarted = ShadowRepos::new(root.repos.store.clone(), root.repos.git.clone(), root.repos.disk.clone());
+    let next = restarted.state_for_root(&root.root);
+    let _lock = next.lock().await;
+    next.ensure_state().await.unwrap();
+    assert_eq!(left.map(|path| path.exists()), [false, false]);
+}
+
+/// A committed worktree of `[id]/page.tsx` and `i/page.tsx`, a name the first matches as a pattern, and a turn that begins there
+/// and in which both change.
+async fn turn_beside_a_look_alike(dir: &Path) -> (ShadowRepos, Arc<ShadowSnapshot>, Arc<mixdog_spawn::LocalProcessManager>) {
+    let ws = dir.join("ws");
+    copy_tree(&empty_git_repo_template().join("repo"), &ws);
+    let files = ["[id]/page.tsx", "i/page.tsx"].map(|path| ws.join(path));
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"a\n").unwrap();
+    }
+    commit_all(&ws);
+    let (_git, repos, processes) = seen_repos(dir, None);
+    let turn = ShadowSnapshot::create(&repos, &ws.to_string_lossy()).await.unwrap();
+    for file in &files {
+        std::fs::write(file, b"b\n").unwrap();
+    }
+    turn.refresh(true).await;
+    (repos, turn, processes)
+}
+
+/// A leading `:` is part of the name, in a session's scope and in the first states a turn records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_with_a_leading_colon_fails_no_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repos, turn, _processes) = turn_beside_a_look_alike(dir.path()).await;
+    let root = repos.state_for_root(&turn.root());
+    let owned = ["i/page.tsx", ":(odd)/page.tsx"].map(str::to_owned);
+    let scoped = root.diff_trees(&turn.baseline_tree(), &turn.current_tree(), Some(&owned)).await.map(|review| review.files.len());
+
+    let file = |path: &str| Path::new(&turn.root()).join(path).to_string_lossy().into_owned();
+    turn.record_file_change(&file(&owned[1]), &ReviewContent::Absent);
+    turn.record_file_change(&file(":(odd)/found.tsx"), &ReviewContent::bytes(b"a\n".to_vec()));
+    turn.refresh(false).await;
+    let recorded: Vec<String> = turn.baseline_files().iter().map(|file| file["path"].as_str().unwrap().to_owned()).collect();
+    assert_eq!((scoped, recorded), (Ok(1), vec![owned[1].clone()]));
 }

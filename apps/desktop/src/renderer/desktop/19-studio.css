@@ -59,11 +59,6 @@
   align-items: center;
   padding: 16px var(--pane-inset) 0;
 }
-/* The workspace tab already labels Studio on desktop. Phones restore this
-   row only for the drawer reopen control because their tab strip is hidden. */
-.studio-header {
-  display: none;
-}
 .studio-topbar > .studio-kind {
   grid-column: 1;
   justify-self: start;
@@ -167,7 +162,7 @@
   gap: 4px;
   min-width: 0;
 }
-.studio-cleanup .studio-cleanup-danger {
+:is(.studio-cleanup, .studio-selection-card) .studio-cleanup-danger {
   color: var(--mx-danger);
 }
 .studio-cleanup-menu {
@@ -353,13 +348,8 @@ html[data-mixdog-mobile-tabs] .studio-panel .studio-board-count {
   height: 100%;
 }
 .studio-blank {
-  height: 100%;
-  display: grid;
-  place-content: center;
-  justify-items: center;
   gap: 10px;
   color: var(--mx-text-faint);
-  text-align: center;
 }
 .studio-blank p {
   max-width: 380px;
@@ -370,7 +360,6 @@ html[data-mixdog-mobile-tabs] .studio-panel .studio-board-count {
 /* An open board with nothing in it says how results get there. */
 .studio-blank--board {
   gap: 6px;
-  padding: 0 24px;
 }
 .studio-blank--board strong {
   color: var(--mx-text-soft, var(--mx-text));
@@ -436,6 +425,11 @@ html[data-mixdog-mobile-tabs] .studio-panel .studio-board-count {
 }
 .studio-thumbnail-image[data-ready="true"] {
   opacity: 1;
+}
+/* A phone's wide tile lays the larger picture over its thumbnail (studio-thumbnail.tsx). */
+.studio-thumbnail-sharp {
+  position: absolute;
+  inset: 0;
 }
 .studio-thumbnail-loading {
   position: absolute;
@@ -897,12 +891,14 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
     transform: translate3d(300%, 0, 0);
   }
 }
-/* A run goes on out of sight; its loops hold as the spinners there do (14-live-activity.css). */
-:is(:root[data-mixdog-motion="paused"], .studio-root[data-surface-active="false"])
-  .studio-tile--pending
-  .studio-tile-open::after,
-:is(:root[data-mixdog-motion="paused"], .studio-root[data-surface-active="false"]) .studio-pending-bar--idle > span {
+/* A run goes on out of sight; its loops hold or stop as the spinners there do (14-live-activity.css). */
+:root[data-mixdog-motion="paused"] .studio-tile--pending .studio-tile-open::after,
+:root[data-mixdog-motion="paused"] .studio-pending-bar--idle > span {
   animation-play-state: paused;
+}
+.studio-root[data-surface-active="false"] .studio-tile--pending .studio-tile-open::after,
+.studio-root[data-surface-active="false"] .studio-pending-bar--idle > span {
+  animation: none;
 }
 /* Failed run keeps its slot: the reason and the retry live on the tile. */
 .studio-tile--failed .studio-tile-open {
@@ -982,7 +978,7 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
   border-radius: var(--mx-radius-pill);
   cursor: pointer;
 }
-.studio-attach:disabled {
+:is(.studio-attach, .studio-selection-card .composer-tool):disabled {
   opacity: var(--mx-op-disabled);
   cursor: default;
 }
@@ -1071,8 +1067,13 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
   line-height: 1;
   pointer-events: none;
 }
-/* A video or audio clip among the references: its kind's mark on a plain plate. */
-.studio-ref-clip .studio-ref-open {
+/* Its clear parts show as two greys that dark and light drawings both stand out from. */
+:is(.studio-ref, .studio-slot-box, .studio-recent-pick, .studio-kept-stack, .studio-kept-thumb, .studio-drag-ghost)
+  img {
+  background: repeating-conic-gradient(var(--mx-grey-600) 0 25%, var(--mx-grey-700) 0 50%) 0 0 / 12px 12px;
+}
+/* A video or audio clip among the references, or a picture that cannot be shown: its kind's mark on a plain plate. */
+.studio-ref-open:has(> svg) {
   display: grid;
   place-items: center;
   border-radius: var(--mx-radius-md);
@@ -1580,14 +1581,12 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
 /* Placement and scroll-edge fade are shared with the session dock (15-composer.css). */
 .studio-dock {
   box-sizing: border-box;
-  gap: 6px;
 }
-/* Keep the controls line's existing spacing below the card. */
 html:not([data-mixdog-mobile-tabs]) .studio-dock {
   gap: 4px;
 }
-/* Why Generate cannot run, or what went wrong: one line attached to the composer card's top edge (the dock's
-   gap taken back), inset from the card's rounded corners. */
+/* Why Generate cannot run, or what went wrong: one line attached to the composer card's top edge (a PC's dock
+   has a gap to take back), inset from the card's rounded corners. */
 .studio-notice {
   display: flex;
   align-items: center;
@@ -1603,7 +1602,7 @@ html:not([data-mixdog-mobile-tabs]) .studio-dock {
   line-height: 18px;
 }
 html[data-mixdog-mobile-tabs] .studio-notice {
-  margin-bottom: -6px;
+  margin-bottom: 0;
 }
 .studio-notice[data-tone="info"] {
   color: var(--mx-text-muted);
@@ -1785,7 +1784,7 @@ html[data-mixdog-mobile-tabs] .studio-popover[data-phone-sheet] .studio-slider-e
     background: color-mix(in srgb, var(--mx-text) 28%, transparent);
   }
 }
-.studio-composer[data-dropping="true"] {
+:is(.studio-composer, .composer)[data-dropping="true"] {
   box-shadow: var(--mx-composer-edge);
   outline: 1.5px solid var(--mx-accent);
   outline-offset: -1.5px;
@@ -1842,9 +1841,6 @@ html[data-mixdog-mobile-tabs] .studio-popover[data-phone-sheet] .studio-slider-e
   align-items: center;
   border-radius: var(--mx-radius-pill);
 }
-.studio-rail .studio-price-slot {
-  margin-left: auto;
-}
 /* More than one run may spend: Generate waits, and the notice above the card says why. */
 .studio-price[data-tone="warning"],
 .studio-rail-value[data-tone="warning"] {
@@ -1871,64 +1867,10 @@ html[data-mixdog-mobile-tabs] .studio-popover[data-phone-sheet] .studio-slider-e
   color: var(--mx-text-soft, var(--mx-text));
   font-variant-numeric: tabular-nums;
 }
-/* Phone: the prompt over a foot of + · model · price · send, as the chat card is there. */
-.studio-composer[data-layout="stacked"] {
-  flex-direction: column;
-  flex-wrap: nowrap;
-  align-items: stretch;
-}
-html[data-mixdog-mobile-tabs] .studio-composer[data-layout="stacked"] textarea {
-  flex: none;
-  width: 100%;
-  min-height: 0;
-  padding: 12px 14px 4px;
-}
-.studio-composer-foot {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  padding: 0 var(--mx-chat-bar-inset) var(--mx-chat-bar-inset) 2px;
-}
-.studio-composer-foot > .studio-attach {
-  margin: 0;
-}
-.studio-composer-foot > .send-button {
-  flex: none;
-}
-.studio-composer-foot > .studio-composer-controls-gap {
-  flex: 1 1 0;
-}
-/* The model takes the foot's room between + and the price; a long name ends in an ellipsis. */
-.studio-composer-foot > .studio-model-menu {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-.studio-composer-foot .studio-model-trigger {
-  min-width: 0;
-  max-width: 100%;
-  font-weight: var(--mx-weight-semibold);
-}
-.studio-composer-foot .studio-model-trigger > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* Phone: the board and each option as chips over the card, the session composer's context line there. */
-.studio-composer-chips {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  min-height: 40px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.studio-composer-chips::-webkit-scrollbar {
-  display: none;
-}
-.studio-composer-chips > * {
-  flex: 0 0 auto;
+/* On a phone the credits left follow the price. */
+.studio-price-left {
+  margin-left: 2px;
+  color: var(--mx-text-muted);
 }
 .studio-option-chip .mx-select-trigger {
   gap: 6px;
@@ -1944,29 +1886,17 @@ html[data-mixdog-mobile-tabs] .studio-composer[data-layout="stacked"] textarea {
 .studio-option-chip .mx-select-trigger[aria-expanded="true"] svg {
   transform: none;
 }
-/* The Studio's settings in the session panel: a row's value at its end, before the pick mark,
-   centred on the row whether it is text or the price's spinner. */
+/* The Studio's settings in the session panel: what the next run spends at its row's end, centred on the row whether it
+   is text or the price's spinner. */
 .studio-rail .studio-rail-value {
   display: inline-flex;
   align-items: center;
   flex: none;
-  margin-left: auto;
   color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
+  font-size: var(--mx-font-ui);
   font-weight: var(--mx-weight-regular);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-/* A long value (a voice's name and tags) gives way before the row's name. */
-.studio-rail .studio-rail-option .studio-rail-value {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--mx-text);
-}
-.studio-rail .studio-rail-option .mx-select-value {
-  flex: none;
 }
 .studio-rail .studio-rail-value[data-strong] {
   color: var(--mx-text);
@@ -1980,26 +1910,11 @@ html[data-mixdog-mobile-tabs] .studio-composer[data-layout="stacked"] textarea {
   flex: none;
   color: var(--mx-text-muted);
 }
-/* A row's value is its pick mark: every value ends on the panel's right line. */
-.studio-rail .session-rail-select > .mx-select-trigger > .studio-rail-value + svg {
-  display: none;
-}
 .studio-rail-note {
   margin: 0 0 2px 22px;
   color: var(--mx-text-muted);
   font-size: var(--mx-font-minor);
   font-variant-numeric: tabular-nums;
-}
-.studio-rail-duration > input[type="range"] {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 4px;
-  margin: 0 4px 0 8px;
-  accent-color: var(--mx-text);
-  cursor: pointer;
-}
-.studio-rail-duration > .studio-rail-value {
-  margin-left: 0;
 }
 .studio-rail .studio-refs {
   padding: 4px 0 6px;
@@ -3617,6 +3532,7 @@ span.studio-detail-edit-engine {
      opened and found on this computer, the file's own actions and Delete show their glyphs alone (named
      by tooltip and label), so the run's actions keep room for whole words. */
   .studio-detail-credits,
+  html[data-mixdog-mobile-tabs] .studio-detail-actions > button > .studio-detail-credits,
   .studio-detail-actions:has(> .studio-detail-folder)
     > :is(.studio-detail-download, .studio-detail-open-app, .studio-detail-folder, .studio-detail-danger)
     > span {

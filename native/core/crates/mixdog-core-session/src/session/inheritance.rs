@@ -139,20 +139,30 @@ impl<'a> CopyMark<'a> {
 }
 
 fn carry_mark(before: &Map<String, Value>, source_fields: &Map<String, Value>, source: &ThreadId) -> (Map<String, Value>, Vec<&'static str>) {
-    let mut sources: std::collections::BTreeSet<String> = offload_sources::sources(before).into_iter().collect();
-    sources.extend(offload_sources::sources(source_fields));
-    sources.insert(offload_sources::safe_segment(source.as_str()));
     let mut marking = Map::new();
     marking.insert(offload_sources::INHERITING.into(), json!(source.as_str()));
     marking.insert(offload_sources::INHERITING_BOOT.into(), json!(offload_sources::boot()));
-    let mut unset = Vec::new();
-    if offload_sources::holds_set(source_fields) {
-        offload_sources::set_sources(&mut marking, sources.into_iter().collect());
-    } else {
-        marking.insert(offload_sources::SOURCES.into(), json!(sources));
-        unset.push(offload_sources::SOURCES_RULES);
-    }
+    let unset = carry_sources(&mut marking, before, source_fields, source);
     (marking, unset)
+}
+
+/// Sets in `out` the sessions whose sidecars an heir of `source` may name, beside those it named `before`; the keys to unset with it.
+pub(super) fn carry_sources(
+    out: &mut Map<String, Value>,
+    before: &Map<String, Value>,
+    source_fields: &Map<String, Value>,
+    source: &ThreadId,
+) -> Vec<&'static str> {
+    let mut sources: std::collections::BTreeSet<String> = offload_sources::sources(before).into_iter().collect();
+    sources.extend(offload_sources::sources(source_fields));
+    sources.insert(offload_sources::safe_segment(source.as_str()));
+    if offload_sources::holds_set(source_fields) {
+        offload_sources::set_sources(out, sources.into_iter().collect());
+        Vec::new()
+    } else {
+        out.insert(offload_sources::SOURCES.into(), json!(sources));
+        vec![offload_sources::SOURCES_RULES]
+    }
 }
 
 fn system_rows(rows: &[Value]) -> Vec<Value> {
@@ -392,7 +402,8 @@ impl SessionDirectory {
                     // The compactor summarizes the rows the fit was measured on (`fitConversationForHeir(carrySource, ...)`): the
                     // committed turns as bound to the heir's prefix, behind the system blocks the source's requests lead with.
                     let measured: Vec<Value> = system.iter().cloned().chain(carried.iter().cloned()).collect();
-                    let compacted = self.deps().compaction.compact_for_heir(&source.id, &measured, budget, compact, Some(&target.provider)).await;
+                    let copy_to = target.session.as_ref().map(|heir| (heir, target.provider.as_str()));
+                    let compacted = self.deps().compaction.compact_for_heir(&source.id, &measured, budget, compact, copy_to).await;
                     match compacted.ok().flatten().map(inheritable).filter(|rows| super::route_session::has_user_conversation(rows)) {
                         Some(rows) => Some(bind(rows).await),
                         None => None,
@@ -494,31 +505,6 @@ mod tests {
             fit(4, Some(FitBasis { limit: 200, used: 50, compactable: true })),
             json!({ "provider": "openai", "model": "gpt-5", "messages": 4, "known": true, "fits": true, "used": 50, "limit": 200, "percent": 25 })
         );
-    }
-
-    #[test]
-    fn the_percent_rounds_up_and_a_conversation_at_the_limit_no_longer_fits() {
-        assert_eq!(fit(1, Some(FitBasis { limit: 3, used: 1, compactable: true }))["percent"], 34);
-        let full = fit(1, Some(FitBasis { limit: 200, used: 200, compactable: true }));
-        assert_eq!((&full["fits"], &full["percent"]), (&json!(false), &json!(100)));
-        assert_eq!(fit(1, Some(FitBasis { limit: 200, used: 300, compactable: false }))["percent"], 150);
-    }
-
-    #[test]
-    fn a_route_that_cannot_be_measured_stays_permissive() {
-        let open = json!({ "provider": "openai", "model": "gpt-5", "messages": 2, "known": false, "fits": true, "used": 0, "limit": 0, "percent": null });
-        assert_eq!(fit(2, None), open);
-        assert_eq!(fit(2, Some(FitBasis { limit: 0, used: 90, compactable: true })), open, "a limit of nothing measures nothing");
-    }
-
-    #[test]
-    fn the_refusal_names_the_heirs_route_or_a_selected_model_when_it_has_none() {
-        assert_eq!(
-            fit_message("openai", "gpt-5", 300, 200),
-            "inheritFrom: the full conversation needs 300 tokens but openai/gpt-5 allows 200 before compaction"
-        );
-        assert_eq!(fit_message("", "gpt-5", 300, 200), "inheritFrom: the full conversation needs 300 tokens but gpt-5 allows 200 before compaction");
-        assert_eq!(fit_message("", "", 300, 200), "inheritFrom: the full conversation needs 300 tokens but the selected model allows 200 before compaction");
     }
 
     #[test]

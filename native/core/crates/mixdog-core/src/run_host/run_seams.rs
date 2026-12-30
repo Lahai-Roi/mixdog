@@ -6,13 +6,13 @@ use mixdog_agent::compact::settings::{Doc, adopt_session_compaction, normalize_c
 use mixdog_app_protocol::v2::thread::ThreadRoute;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_js::{string_to_number, to_number, to_number_of};
-use mixdog_store::agent_mode::session_mode_of;
+use mixdog_store::agent_mode::{agent_id_of_home_session, session_mode_of};
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
 
 use crate::run_host::assemble::RunSettings;
 use crate::run_host::host_seams::ConfigSeams;
-use crate::run_host::rules_lead::{LeadPaths, build_lead_language};
+use crate::run_host::rules_lead::{LeadPaths, build_lead_language, response_locale};
 use mixdog_core_agents::agents::AgentDefinitions;
 use mixdog_core_config::config::Config;
 
@@ -21,6 +21,21 @@ pub type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 const MAX_BUFFER_INPUT_RATIO: f64 = 0.999_999;
 const LEGACY_DEFAULT_BUFFER_RATIO: f64 = 0.1;
+
+/// When the session's warm chain last read the cache of its route.
+pub(super) fn warmed_at(warmer: &mixdog_ai::warmer::Warmer, header: &Header) -> Option<u64> {
+    let field = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
+    // Every warm read went to the account the session's sends planned to at that moment, as `lastProviderSendAt`'s send did.
+    super::warm_ports::warm_read(warmer, field("id"), field("provider"), field("model")).map(|read| read.at)
+}
+
+/// Whether a session, by its header, comes back to a provider that let the cache of its last request run out.
+pub type CacheLapse = Arc<dyn Fn(&Header) -> bool + Send + Sync>;
+
+/// [`CacheLapse`] by the clock and the process's cache warmer.
+pub fn cache_lapse(clock: Arc<dyn mixdog_agent::env::Clock>, warmer: Arc<mixdog_ai::warmer::Warmer>) -> CacheLapse {
+    Arc::new(move |header| super::session_cache_opts::written_cache_lapsed(header, clock.now_ms().max(0) as u64, warmed_at(&warmer, header)))
+}
 
 pub struct ConfigRunSeams {
     config: Config,
@@ -264,11 +279,7 @@ impl ConfigSeams for ConfigRunSeams {
     }
 
     fn synced_cache_opts(&self, header: &Header) -> Option<Value> {
-        let field = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
-        // Every warm read went to the account the session's sends planned to at that moment, as `lastProviderSendAt`'s send did.
-        let warmed_at =
-            self.warmer.as_ref().and_then(|warmer| super::warm_ports::warm_read(warmer, field("id"), field("provider"), field("model"))).map(|read| read.at);
-        super::session_cache_opts::refreshed_cache_opts(header, warmed_at)
+        super::session_cache_opts::refreshed_cache_opts(header, self.warmer.as_ref().and_then(|warmer| warmed_at(warmer, header)))
     }
 
     fn settings_changes(&self, thread: &mixdog_core_api::ids::ThreadId) -> Option<mixdog_core_session::session::turn_ops::SettingsFeed> {
@@ -340,10 +351,11 @@ impl ConfigSeams for ConfigRunSeams {
         self.agents.first_response_timeout_ms(agent).await.ok().flatten()
     }
 
-    fn run_settings(&self, _thread: &ThreadId, header: &Header) -> RunSettings {
+    fn run_settings(&self, thread: &ThreadId, header: &Header) -> RunSettings {
         let agent_mode = session_mode_of(header) == "agent";
         let provider = header.get("provider").and_then(Value::as_str);
-        let compact = self.compact_settings(header, agent_mode);
+        let mut compact = self.compact_settings(header, agent_mode);
+        compact.idle_precompute = idle_precompute(&self.config.full(), thread, compact.idle_precompute);
         let cold_rebuild = compact.agent_owner && compact.auto;
         RunSettings {
             hidden_agent: self.agents.hidden_agent(header.get("agent").and_then(Value::as_str)),
@@ -375,8 +387,14 @@ impl ConfigSeams for ConfigRunSeams {
             config: Some(&whole),
             files: &mixdog_core_prompt::prompt::source_files::LiveFiles,
         };
-        build_lead_language(&paths, &mixdog_js::default_locale_tag())
+        build_lead_language(&paths, response_locale())
     }
+}
+
+/// Whether `thread` has its summary written ahead while it rests: a bot's own chat (its home thread) follows the bots' switch
+/// ([`mixdog_core_config::config::bot_idle_precompute`]), every other thread `saved`, what the `compaction` section says.
+pub(crate) fn idle_precompute(config: &serde_json::Map<String, Value>, thread: &ThreadId, saved: bool) -> bool {
+    if agent_id_of_home_session(thread.as_str()).is_empty() { saved } else { mixdog_core_config::config::bot_idle_precompute(config) }
 }
 
 /// `positiveInt(value)`: `Math.floor(Number(value))` when finite and at least 1.

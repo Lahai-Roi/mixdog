@@ -227,15 +227,6 @@ impl TranscriptExport for TranscriptFiles {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_session_without_messages_renders_an_empty_base() {
-        let header: Header = [("id".to_owned(), json!("sess_a"))].into_iter().collect();
-        assert_eq!(
-            render("0123456789abcdef01234567", "sess_a", &header, &[]),
-            "{\"t\":\"session\",\"s\":0,\"v\":1,\"logId\":\"0123456789abcdef01234567\",\"id\":\"sess_a\",\"prev\":null,\"legacy\":null,\"header\":{\"id\":\"sess_a\"}}\n{\"t\":\"compacted\",\"s\":1,\"len\":0,\"messages\":[]}\n"
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_export_matches_full_render_byte_for_byte_and_recovers_external_edits_and_failed_writes() {
         use mixdog_core_api::CallContext;

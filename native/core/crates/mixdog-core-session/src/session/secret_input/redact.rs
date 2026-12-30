@@ -215,19 +215,22 @@ impl SessionSecrets {
         self.held().secrets.get(session).cloned().unwrap_or_default()
     }
 
-    /// Whether `value` is, whole, a secret `session` filled, of any length: a field showing it is
-    /// where that secret is known to be.
+    /// Whether `value` is, whole, a secret `session` filled, of any length: a field showing it is where that secret is known to be.
     pub fn holds(&self, session: &str, value: &str) -> bool {
         self.held().secrets.get(session).is_some_and(|secrets| secrets.iter().any(|secret| secret == value))
     }
 
-    /// `redact`: `text` with every [`searchable`] secret of `session` replaced by
-    /// [`REDACTED_MARKER`], longest first (UTF-16 length, ties in fill order); markers already in
-    /// `text` are left as they are.
-    pub fn redact(&self, session: &str, text: &str) -> String {
+    /// The [`searchable`] secrets of `session`, longest first (UTF-16 length, ties in fill order).
+    pub(super) fn searched(&self, session: &str) -> Vec<String> {
         let mut secrets: Vec<String> = self.secrets_of(session).into_iter().filter(|secret| searchable(secret)).collect();
         secrets.sort_by_key(|secret| std::cmp::Reverse(utf16_len(secret)));
-        redact_secrets(text, &secrets, REDACTED_MARKER)
+        secrets
+    }
+
+    /// `redact`: `text` with every secret [`Self::searched`] for replaced by [`REDACTED_MARKER`]; markers already in `text` are
+    /// left as they are.
+    pub fn redact(&self, session: &str, text: &str) -> String {
+        redact_secrets(text, &self.searched(session), REDACTED_MARKER)
     }
 
     /// `forget`: the session ended; its secrets and focus leave memory.
@@ -367,5 +370,22 @@ mod tests {
         assert_eq!(secrets.redact("s1", &format!("code {code} accepted")), "code [redacted] accepted");
         assert!(code.chars().all(|character| secrets.holds("s1", &character.to_string())));
         assert!(secrets.holds("s1", code) && !secrets.holds("s1", "DC1") && !secrets.holds("s2", "5"));
+    }
+
+    /// A Computer Use reply is JSON text, which spells `\` and `"` with a `\` before them; a text that only begins like a secret
+    /// is none.
+    #[test]
+    fn a_secret_is_hidden_as_it_is_and_inside_json_and_its_beginning_is_not() {
+        let secrets = SessionSecrets::new();
+        let phrase = "first \"half\" and C:\\end";
+        let key: String = (0..100).map(|n| format!("k{n:03}")).collect();
+        secrets.remember("s1", phrase);
+        secrets.remember("s1", &key);
+        assert_eq!(secrets.redact("s1", &format!("reads {phrase}.")), "reads [redacted].");
+        assert_eq!(secrets.redact("s1", &serde_json::json!({ "value": phrase, "name": &key }).to_string()), r#"{"value":"[redacted]","name":"[redacted]"}"#);
+        // As long as the shortest cut of an observation, a beginning is hidden as what a cut left.
+        let alike = format!("{}-other", &key[..CUTS[0] - 1]);
+        assert_eq!(secrets.redact("s1", &alike), alike);
+        assert!(secrets.holds("s1", phrase) && !secrets.holds("s1", &key[..120]));
     }
 }

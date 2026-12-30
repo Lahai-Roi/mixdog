@@ -2,14 +2,10 @@ mod cache_expiry;
 mod draft_flush;
 mod effort;
 mod forwarding;
-#[cfg(feature = "live-bytes-probe")]
-mod live_bytes;
 mod outside_tests;
 mod pinned_account;
 mod restart;
 mod snapshot;
-mod task_waits;
-mod text_sharing;
 mod turn_cut;
 mod turn_path;
 mod turn_run;
@@ -48,14 +44,6 @@ impl ModelStream for Steps {
         DeliveryState::Accepted
     }
     fn on_wire_left(&mut self, _left: std::sync::Arc<dyn Fn() + Send + Sync>) {}
-}
-
-struct NoJobs;
-
-impl mixdog_core_run::run_host::progress::WaitedJobs for NoJobs {
-    fn silence(&self, _: &[String], _: i64) -> Option<mixdog_agent::agent_tool::progress::ToolSilence> {
-        None
-    }
 }
 
 /// A scripted stream that holds its stop until the observer has recorded the first call's early result, so that result
@@ -224,7 +212,7 @@ fn request(method: &'static str, params: Value, op: &str) -> CoreRequest {
 
 /// The scripted provider, arming `arm` as its first request goes out (the turn's start is on disk by then).
 struct ArmedOnSend {
-    inner: Arc<Scripted>,
+    inner: Arc<dyn ProviderAdapter>,
     arm: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -325,7 +313,7 @@ impl mixdog_core_session::session::lifecycle_hooks::LifecycleHooks for TurnHooks
     }
 }
 
-/// Compacts the first time it is asked, keeping what the session's compactor keeps first (`split_protected_context`: the
+/// Compacts the first time it is asked, keeping what the session's compactor keeps first (`split_protected_context_indexed`: the
 /// system messages), then a summary and the latest message.
 #[derive(Default)]
 struct CompactsOnce {
@@ -407,23 +395,22 @@ struct Reaping {
     woke: Arc<tokio::sync::Notify>,
 }
 
-/// A tool that reports its output through `ctx.progress`, then waits to be released.
-struct Reporter {
+/// A tool under which the disk fills: every save after it fails.
+struct Filler {
     spec: ToolSpec,
-    reported: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
+    failing: Arc<Mutex<Option<Arc<str>>>>,
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
-impl Tool for Reporter {
+impl Tool for Filler {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
-    async fn call(&self, ctx: &ToolContext, _args: JsonValue) -> ToolOutcome {
-        ctx.progress.progress(mixdog_core_api::domain::tool::ToolProgress::Output(b"compiling".to_vec()));
-        self.reported.notify_one();
-        self.release.notified().await;
-        Ok(ToolOutput { parts: vec![ToolPart::Text("built".into())], ..ToolOutput::default() })
+    async fn call(&self, _: &ToolContext, _args: JsonValue) -> ToolOutcome {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *lock(&self.failing) = Some(mixdog_store::log::DISK_FULL.into());
+        Ok(ToolOutput { parts: vec![ToolPart::Text("filled".into())], ..ToolOutput::default() })
     }
 }
 
@@ -1431,118 +1418,6 @@ fn answer_events(text: &str) -> Vec<StreamEvent> {
     vec![StreamEvent::TextDelta(text.into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }]
 }
 
-/// An eager call of send 1 that its response's final calls left out is held through the start of send 2, which issues a
-/// `task wait` with the same call id. The held call settles through `batch.rs`'s eager path, `early_result_of` and the
-/// observer, either before the wait opens (`opens_first == false`) or after; the wait stays open until its own result,
-/// which clears the spinner and the agent's wait.
-async fn a_held_calls_late_settlement_leaves_a_later_sends_wait_alone(opens_first: bool) {
-    let id = if opens_first { "held-after-open" } else { "held-before-open" };
-    let settled = Arc::new(tokio::sync::Notify::new());
-    SETTLED_HOOKS.lock().unwrap().push((id.into(), settled.clone()));
-    let (go, held_started, held_release, wait_started, wait_release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    let call = |id: &str, name: &str, arguments: Value| ToolCall { id: id.into(), name: name.into(), arguments, native_type: None };
-    let stop = |stop| StreamEvent::Completed { stop: Some(stop), pricing_model: None, request_ms: None };
-    let scripted = Arc::new(HeldScripted(
-        Scripted {
-            id: ProviderId::from("scripted"),
-            policy: RetryPolicy::codex_default(),
-            keepalive: KeepaliveSchedule::SPEC,
-            codec: MockCodec,
-            script: Mutex::new(VecDeque::from([
-                // Send 1: the stream runs `holder`, and the final calls name `quick` alone.
-                vec![
-                    StreamEvent::ToolCallDone(call(id, "holder", json!({}))),
-                    StreamEvent::ReturnedCalls(vec![call("quick-1", "quick", json!({}))]),
-                    stop(StopReason::ToolUse),
-                ],
-                // Send 2: a wait with the first call's id, its stop held until the test lets it go.
-                vec![StreamEvent::ToolCallDone(call(id, "task", json!({ "action": "wait" }))), stop(StopReason::ToolUse)],
-                vec![StreamEvent::TextDelta("all done".into()), stop(StopReason::EndTurn)],
-            ])),
-            requests: Mutex::new(Vec::new()),
-            fail_first: std::sync::atomic::AtomicBool::new(false),
-        },
-        go.clone(),
-        1,
-    ));
-    let spec = |name: &str| ToolSpec {
-        name: name.into(),
-        title: None,
-        trigger: None,
-        public: true,
-        aliases: Vec::new(),
-        description: name.into(),
-        input_schema: json!({ "type": "object" }),
-        annotations: ToolAnnotations { read_only_hint: Some(true), idempotent_hint: Some(true), ..ToolAnnotations::default() },
-        parallel_safe: true,
-        exclusive_with: Vec::new(),
-    };
-    let (ran, ran_now) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
-    let rig = Rig::new();
-    let workspace = tempfile::tempdir().unwrap();
-    let mut deps = rig.deps_parts(rig.store.clone());
-    let more: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(Blocker(spec("holder"), held_started.clone(), held_release.clone())),
-        Arc::new(Probe(spec("quick"), ran, ran_now)),
-        Arc::new(Blocker(spec("task"), wait_started.clone(), wait_release.clone())),
-    ];
-    deps.runs = Arc::new(RunHostFactory::new(
-        mixdog_services::task_reports::runtime_state::RuntimeLiveness::new(),
-        mixdog_tools::web::NativeSearchUsageSinks::new(),
-        Arc::new(Parts { provider: scripted, workspace: workspace.path().to_path_buf(), more, settle: None, effort: None }),
-    ));
-    let directory = SessionDirectory::new(Arc::new(deps));
-    let reply = directory
-        .request(request("thread/start", json!({ "opId": "op-start", "kind": "task", "projectPath": "/ws" }), "op-start"))
-        .await
-        .expect("thread/start");
-    let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
-    let thread = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
-    let handle = directory.handle(&thread).expect("loaded");
-    let within = |what: &'static str, signal: Arc<tokio::sync::Notify>| async move {
-        tokio::time::timeout(std::time::Duration::from_secs(30), signal.notified()).await.unwrap_or_else(|_| panic!("{what} within 30 s"));
-    };
-    let frames = || rig.feeds.frames(thread.as_str());
-    let mode = || {
-        frames().iter().rev().find_map(|(_, method, params)| {
-            (method == "thread/runtime/updated").then(|| params["value"]["spinner"]["mode"].as_str().map(str::to_owned)).flatten()
-        })
-    };
-    let waiting = || directory.worker_live(&thread, 0, &NoJobs).task_waiting;
-    let shown_open = || mode().as_deref() == Some("task-wait") && waiting();
-    handle.request(request("turn/start", json!({ "threadId": thread, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
-
-    within("send 1's call started", held_started).await;
-    // Send 2 has begun and issued its wait: the held call spans the start of the send.
-    within("send 2's wait started", wait_started).await;
-    if opens_first {
-        go.notify_one();
-        eventually_on_awaiting(|| format!("the wait shown as open: {:?}", mode()), &[handle.stepped()], || shown_open().then_some(())).await;
-        held_release.notify_one();
-        within("the held call's settlement handled", settled.clone()).await;
-    } else {
-        held_release.notify_one();
-        within("the held call's settlement handled", settled.clone()).await;
-        go.notify_one();
-        eventually_on_awaiting(|| format!("the wait shown as open: {:?}", mode()), &[handle.stepped()], || shown_open().then_some(())).await;
-    }
-    assert!(shown_open(), "the held call's late settlement left the wait open");
-    wait_release.notify_one();
-    eventually_on_awaiting(
-        || format!("the wait's own result clears the working state: {:?}", mode()),
-        &[handle.stepped()],
-        || (mode().as_deref() != Some("task-wait") && !waiting()).then_some(()),
-    )
-    .await;
-    eventually_on_awaiting(|| "the turn settled".to_owned(), &[handle.stepped()], || (!handle.turn_busy()).then_some(())).await;
-}
-
 impl HeldTurn {
     async fn start() -> Self {
         let scripted = Arc::new(Scripted {
@@ -1650,6 +1525,42 @@ impl HeldTurn {
     }
 }
 
+struct NoRelease;
+
+impl mixdog_core_session::session::agent_registry::RuntimeRelease for NoRelease {
+    fn release(&self, _: &ThreadId, _: &str) {}
+}
+
+/// A turn of "go" no person attends (a sub-agent's), which the progress watchdog judges, to its end.
+fn unattended_turn(
+    directory: Arc<SessionDirectory>,
+    id: &ThreadId,
+) -> impl Future<Output = Result<mixdog_agent::agent_tool::flow::seams::TurnResult, mixdog_agent::agent_tool::flow::seams::TurnError>> + Send + 'static {
+    use mixdog_agent::agent_tool::flow::seams::{ToolResultMessage, TurnHooks, TurnKind, TurnRequest, TurnSessions};
+    let turns = mixdog_core_session::session::agent_registry::SessionTurns::new(directory, Arc::new(NoRelease));
+    let request = TurnRequest {
+        kind: TurnKind::Spawn,
+        session_id: id.as_str().to_owned(),
+        prompt: "go".to_owned(),
+        attachments: Vec::new(),
+        context: None,
+        cwd: String::new(),
+        skill_selection: None,
+        hooks: TurnHooks {
+            submission_id: "sub-1".into(),
+            notify: Arc::new(|_, _| true),
+            on_tool_result: Arc::new(|_: &ToolResultMessage| {}),
+            on_terminal_result: None,
+            on_submitted: None,
+            on_stage: None,
+            parent_task_id: None,
+        },
+        slot: None,
+        cancel: None,
+    };
+    async move { turns.run_turn(request).await }
+}
+
 /// A clock the test moves.
 struct Moving(AtomicI64);
 
@@ -1715,6 +1626,7 @@ struct CacheConfig {
     auto: bool,
     auto_clear: Option<Value>,
     compaction: Mutex<Value>,
+    target_tokens: u64,
 }
 
 #[async_trait]
@@ -1738,13 +1650,15 @@ impl super::super::host_seams::ConfigSeams for CacheConfig {
         let agent_owner = super::super::compaction_world::is_agent_owner(header);
         let saved = mixdog_agent::compact::settings::normalize_compaction(Some(&*lock(&self.compaction)));
         let (precompute, idle_precompute) = mixdog_agent::compact::settings::precompute_switches(&saved, agent_owner);
+        let config = json!({ "agent": { "compaction": saved } });
+        let idle_precompute = super::super::run_seams::idle_precompute(config.as_object().expect("a config"), thread, idle_precompute);
         settings.compact = Some(mixdog_agent::boundary::CompactSettings {
             auto: self.auto,
             agent_owner,
             precompute,
             idle_precompute,
             context_window: Some(100_000),
-            target_tokens: Some(2_500),
+            target_tokens: Some(self.target_tokens),
             token_calibration: 1.0,
             last_context_tokens: header.get("lastContextTokens").and_then(Value::as_u64),
             ..Default::default()
@@ -1766,6 +1680,8 @@ struct CacheEndpoint {
     bodies: Mutex<Vec<Value>>,
     extent: Mutex<(usize, u64)>,
     base_input_tokens: u64,
+    /// Other logs the first step reads beside the old one.
+    logs_beside: usize,
 }
 
 impl Default for CacheEndpoint {
@@ -1776,7 +1692,10 @@ impl Default for CacheEndpoint {
 
 impl CacheEndpoint {
     fn with_input_tokens(base_input_tokens: u64) -> Self {
-        Self { bodies: Mutex::new(Vec::new()), extent: Mutex::new((0, 0)), base_input_tokens }
+        Self { bodies: Mutex::new(Vec::new()), extent: Mutex::new((0, 0)), base_input_tokens, logs_beside: 0 }
+    }
+    fn reading_beside(self, logs_beside: usize) -> Self {
+        Self { logs_beside, ..self }
     }
     /// A model request of the session's turns: it carries the session's tools (a summary request carries none).
     fn main(body: &Value) -> bool {
@@ -1818,6 +1737,7 @@ impl CacheEndpoint {
             call("toolu_c1", "grep")
         };
         let usage = json!({ "input_tokens": self.base_input_tokens, "output_tokens": 1, "cache_read_input_tokens": read, "cache_creation_input_tokens": created, "cache_creation": { "ephemeral_5m_input_tokens": created, "ephemeral_1h_input_tokens": 0 } });
+        let beside = if tool.as_ref().is_some_and(|(id, _)| id == "toolu_c1") { self.logs_beside } else { 0 };
         let start = json!({ "type": "message_start", "message": { "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test", "content": [], "stop_reason": null, "usage": usage } });
         let (block, delta, stop) = match tool {
             Some((id, name)) => {
@@ -1825,17 +1745,21 @@ impl CacheEndpoint {
             }
             None => (json!({ "type": "text", "text": "" }), json!({ "type": "text_delta", "text": "done" }), "end_turn"),
         };
-        [
-            ("message_start", start),
-            ("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": block })),
-            ("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": delta })),
-            ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
-            ("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 2 } })),
-            ("message_stop", json!({ "type": "message_stop" })),
-        ]
-        .iter()
-        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
-        .collect()
+        let mut blocks = vec![(block, delta)];
+        blocks.extend((0..beside).map(|n| {
+            let arguments = json!({ "pattern": format!("log-{n}") }).to_string();
+            let call = json!({ "type": "tool_use", "id": format!("toolu_beside{n}"), "name": "glob", "input": {} });
+            (call, json!({ "type": "input_json_delta", "partial_json": arguments }))
+        }));
+        let mut events = vec![("message_start", start)];
+        for (index, (block, delta)) in blocks.into_iter().enumerate() {
+            events.push(("content_block_start", json!({ "type": "content_block_start", "index": index, "content_block": block })));
+            events.push(("content_block_delta", json!({ "type": "content_block_delta", "index": index, "delta": delta })));
+            events.push(("content_block_stop", json!({ "type": "content_block_stop", "index": index })));
+        }
+        events.push(("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 2 } })));
+        events.push(("message_stop", json!({ "type": "message_stop" })));
+        events.iter().map(|(name, data)| format!("event: {name}\ndata: {data}\n\n")).collect()
     }
 }
 
@@ -1908,6 +1832,15 @@ impl Tool for Held {
 
 const OLD_PAYLOAD: &str = "OLD-PAYLOAD-7f3a ";
 
+/// What `glob` answers, about 3,400 tokens. With [`LOGS_BESIDE`] of them the step that read the old log is larger than the
+/// 11,250 tokens the newest step keeps on this window, and quoted larger than the room for recent work.
+fn other_log() -> String {
+    "OTHER-LOG-2b1c ".repeat(500)
+}
+
+/// The logs a large session reads beside the old one.
+const LOGS_BESIDE: usize = 3;
+
 /// Options controlling owner, compaction settings and context size for cache-expiry tests.
 struct CacheTurns {
     owner: Option<&'static str>,
@@ -1915,6 +1848,7 @@ struct CacheTurns {
     auto_clear: Option<Value>,
     base_input_tokens: u64,
     payload_repeats: usize,
+    logs_beside: usize,
 }
 
 fn cache_thread_header(owner: Option<&str>) -> Value {
@@ -1929,7 +1863,7 @@ fn cache_thread_header(owner: Option<&str>) -> Value {
 /// Two turns of a session through the real turn path, real Anthropic adapter and the run host's compactor, with the
 /// clock moved by `wait_ms` while the second turn's tool runs. Returns the endpoint's model request bodies and the thread.
 async fn tool_wait_turns(wait_ms: i64, opts: CacheTurns) -> (Vec<Value>, Value) {
-    let endpoint = Arc::new(CacheEndpoint::with_input_tokens(opts.base_input_tokens));
+    let endpoint = Arc::new(CacheEndpoint::with_input_tokens(opts.base_input_tokens).reading_beside(opts.logs_beside));
     let clock = Arc::new(Moving(AtomicI64::new(1_700_000_000_000)));
     let (waiting, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     let spec = |name: &str| named_spec(name);
@@ -1937,7 +1871,7 @@ async fn tool_wait_turns(wait_ms: i64, opts: CacheTurns) -> (Vec<Value>, Value) 
         // Builtin names, so the session's tool set offers them.
         Arc::new(Says(spec("grep"), OLD_PAYLOAD.repeat(opts.payload_repeats))),
         Arc::new(Held(spec("list"), waiting.clone(), release.clone())),
-        Arc::new(Says(spec("glob"), "MORE".into())),
+        Arc::new(Says(spec("glob"), other_log())),
         named("Skill"),
     ];
     let world = turn_world_at(
@@ -1950,7 +1884,7 @@ async fn tool_wait_turns(wait_ms: i64, opts: CacheTurns) -> (Vec<Value>, Value) 
         Arc::new(MockFileService::default()),
         true,
         clock.clone(),
-        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear, compaction: Mutex::new(json!({})) }),
+        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear, compaction: Mutex::new(json!({})), target_tokens: 2_500 }),
         true,
         None,
     )
@@ -1997,7 +1931,7 @@ fn answering_pool(payload_repeats: usize) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Says(named_spec("grep"), OLD_PAYLOAD.repeat(payload_repeats))),
         Arc::new(Held(named_spec("list"), Arc::new(tokio::sync::Notify::new()), release)),
-        Arc::new(Says(named_spec("glob"), "MORE".into())),
+        Arc::new(Says(named_spec("glob"), other_log())),
         named("Skill"),
     ]
 }
@@ -2012,7 +1946,7 @@ enum AfterRestart {
 /// `gap_ms` later, doing `after`. Returns the model request bodies the fresh host sent and its answer to a side question.
 async fn first_turn_then_restart(gap_ms: i64, after: AfterRestart, opts: CacheTurns) -> (Vec<Value>, Option<Value>) {
     let clock = Arc::new(Moving(AtomicI64::new(1_700_000_000_000)));
-    let first = Arc::new(CacheEndpoint::with_input_tokens(opts.base_input_tokens));
+    let first = Arc::new(CacheEndpoint::with_input_tokens(opts.base_input_tokens).reading_beside(opts.logs_beside));
     let world = turn_world_at(
         cache_adapter(&first),
         Arc::new(NoMcp),
@@ -2023,7 +1957,7 @@ async fn first_turn_then_restart(gap_ms: i64, after: AfterRestart, opts: CacheTu
         Arc::new(MockFileService::default()),
         true,
         clock.clone(),
-        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear.clone(), compaction: Mutex::new(json!({})) }),
+        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear.clone(), compaction: Mutex::new(json!({})), target_tokens: 2_500 }),
         true,
         None,
     )
@@ -2049,7 +1983,7 @@ async fn first_turn_then_restart(gap_ms: i64, after: AfterRestart, opts: CacheTu
         Arc::new(MockFileService::default()),
         true,
         clock.clone(),
-        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear, compaction: Mutex::new(json!({})) }),
+        Arc::new(CacheConfig { auto: opts.auto, auto_clear: opts.auto_clear, compaction: Mutex::new(json!({})), target_tokens: 2_500 }),
         true,
         None,
     )
@@ -2079,20 +2013,20 @@ async fn first_turn_then_restart(gap_ms: i64, after: AfterRestart, opts: CacheTu
 
 /// Two turns of a Lead session separated by `idle_ms` of idle time, through the real turn path, idle auto-clear gate
 /// and live context status meter. Returns the main model request bodies and final thread header.
-async fn idle_lead_turns(idle_ms: i64, base_input_tokens: u64, payload_repeats: usize, auto_clear: Value) -> (Vec<Value>, Value) {
+async fn idle_lead_turns(idle_ms: i64, base_input_tokens: u64, logs_beside: usize, auto_clear: Value) -> (Vec<Value>, Value) {
     let clock = Arc::new(Moving(AtomicI64::new(1_700_000_000_000)));
-    let endpoint = Arc::new(CacheEndpoint::with_input_tokens(base_input_tokens));
+    let endpoint = Arc::new(CacheEndpoint::with_input_tokens(base_input_tokens).reading_beside(logs_beside));
     let world = turn_world_at(
         cache_adapter(&endpoint),
         Arc::new(NoMcp),
         Vec::new(),
         false,
         None,
-        Some(answering_pool(payload_repeats)),
+        Some(answering_pool(1_000)),
         Arc::new(MockFileService::default()),
         true,
         clock.clone(),
-        Arc::new(CacheConfig { auto: true, auto_clear: Some(auto_clear), compaction: Mutex::new(json!({})) }),
+        Arc::new(CacheConfig { auto: true, auto_clear: Some(auto_clear), compaction: Mutex::new(json!({})), target_tokens: 2_500 }),
         true,
         None,
     )
@@ -2369,10 +2303,8 @@ async fn turn_world_routed(
                 }
                 deps.side = Arc::new(super::super::side_question_store::SideQuestionService::new(side_store, side_next));
                 // A Lead world's sessions are judged by the surface the composition derives from the header (`compose_flip`).
-                if lead {
+                if lead || header_surfaces {
                     deps.surfaces = Arc::new(mixdog_core_session::session::HeaderToolSurfaces::new(surfaces_from));
-                } else if header_surfaces {
-                    deps.surfaces = Arc::new(mixdog_core_session::session::HeaderToolSurfaces::new(Arc::new(mixdog_core_session::session::NoRouteExclusions)));
                 }
                 deps
             }

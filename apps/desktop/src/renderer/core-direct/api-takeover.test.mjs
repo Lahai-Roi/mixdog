@@ -16,18 +16,12 @@ const setup = (answer = async () => ({})) => {
   return { calls, api: createTakeoverApi(ctx) };
 };
 
-test('provideSecretInput sends approval/provideSecret and answers true', async () => {
+test('provideSecretInput sends approval/provideSecret with the trimmed request id and answers true', async () => {
   const { calls, api } = setup();
-  assert.equal(await api.provideSecretInput('secret_abcdefgh1234', 'hunter2'), true);
+  assert.equal(await api.provideSecretInput(' secret_abcdefgh1234 ', 'hunter2'), true);
   assert.deepEqual(calls, [
     { method: 'approval/provideSecret', params: { requestId: 'secret_abcdefgh1234', secret: 'hunter2' } },
   ]);
-});
-
-test('provideSecretInput trims the request id as the main handler did', async () => {
-  const { calls, api } = setup();
-  assert.equal(await api.provideSecretInput(' secret_abcdefgh1234 ', 'v'), true);
-  assert.equal(calls[0].params.requestId, 'secret_abcdefgh1234');
 });
 
 test('provideSecretInput takes the sign-in card suffix slots', async () => {
@@ -52,6 +46,14 @@ test('provideSecretInput passes the core refusal on', async () => {
     throw new Error('refused');
   });
   await assert.rejects(() => api.provideSecretInput('secret_abcdefgh1234', 'v'), /refused/);
+});
+
+test('provideShellPromptSecret sends the private answer as typed and passes on what the core says of it', async () => {
+  const { calls, api } = setup(async () => ({ outcome: 'accepted' }));
+  assert.deepEqual(await api.provideShellPromptSecret('task_1:2', ' hunter2 '), { outcome: 'accepted' });
+  assert.deepEqual(calls, [
+    { method: 'shell/prompt/provideSecret', params: { promptId: 'task_1:2', secret: ' hunter2 ' } },
+  ]);
 });
 
 test('takeoverReady sends takeover/ready and answers the core ready flag', async () => {

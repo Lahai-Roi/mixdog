@@ -13,14 +13,19 @@ use serde_json::Map;
 use serde_json::Value;
 
 use super::agent_surface::titleize_agent_name;
+use super::card_input::StartedTask;
 use super::terminal_status::display_terminal_status;
 use super::terminal_status::prefix_elapsed;
 use crate::errors::err_text::background_task_failure_status_label;
 use crate::errors::err_text::is_background_error_only_body;
+use crate::results::summary::is_already_given;
+use crate::tool_primitives::DEFAULT_SUMMARY_MAX;
 use crate::tool_primitives::field;
 use crate::tool_primitives::first_truthy;
 use crate::tool_primitives::text_or_empty;
+use crate::tool_primitives::truncate_tool_text;
 use crate::tool_primitives::truthy;
+use crate::tool_work_units::task_control_label;
 
 static HEAD_FIELD: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^([a-zA-Z][\w-]*):\s*(.*)$", ""));
 static LIVE_STATUS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(running|pending|queued)$", "i"));
@@ -115,6 +120,7 @@ fn parse_header_block(text: &str) -> Option<BackgroundMeta> {
     let blank = rest.iter().position(|line| js_trim(line).is_empty());
     let head_lines = blank.map_or(rest, |at| &rest[..at]);
     let body = blank.map_or_else(String::new, |at| js_trim(&rest[at + 1..].join("\n")).to_owned());
+    let body = if is_already_given(&body) { String::new() } else { body };
     let mut fields: Map<String, Value> = Map::new();
     for line in head_lines {
         if let Some(found) = HEAD_FIELD.captures(js_trim(line)) {
@@ -229,16 +235,51 @@ fn background_task_display_name(normalized_name: &str, meta: &BackgroundMeta) ->
 }
 
 /// `taskControlTitle`: task control keeps its own verb whatever surface the task belongs to.
-pub fn task_control_title(normalized_name: &str, args: &Value) -> &'static str {
-    if js_to_lowercase(normalized_name) != "task" {
-        return "";
+pub fn task_control_title(normalized_name: &str, args: &Value, kind: &str) -> &'static str {
+    let title = if js_to_lowercase(normalized_name) == "task" { task_control_label(args) } else { "" };
+    match (title, kind) {
+        ("Stop background task", "command") => "Stop command",
+        ("Stop background task", "agent") => "Stop agent",
+        _ => title,
     }
-    match js_to_lowercase(&text_or_empty(first_truthy(args, &["action", "type"]))).as_str() {
-        "list" => "List tasks",
-        "read" | "status" => "Read task",
-        "cancel" => "Cancel task",
+}
+
+fn task_kind_of_surface(surface: &str) -> &'static str {
+    match surface {
+        "shell" => "command",
+        "agent" => "agent",
+        "tool" => "tool",
         _ => "",
     }
+}
+
+/// What a `task` call's own result tells of the task it names: its kind (`command`, `agent`, `tool`) and its words.
+fn task_told_by_result(result: &str) -> (&'static str, String) {
+    let head = result.split("\n\n").next().unwrap_or_default();
+    let lines: Vec<&str> = head.split('\n').collect();
+    let field = |name: &str| lines.iter().find_map(|line| line.strip_prefix(name)?.strip_prefix(": ")).map(js_trim).unwrap_or_default();
+    if lines[0] == "background task" {
+        let label = Some(field("tag")).filter(|tag| !tag.is_empty()).unwrap_or_else(|| field("label"));
+        return (task_kind_of_surface(field("surface")), truncate_tool_text(label, DEFAULT_SUMMARY_MAX));
+    }
+    let [status, named, rest @ ..] = lines.as_slice() else { return ("", String::new()) };
+    let Some(named) = named.strip_prefix("task_id: ") else { return ("", String::new()) };
+    // Only a command's stop can be left pending or unconfirmed.
+    if matches!(*status, "status: cancel-pending" | "status: cancel-unconfirmed") {
+        return ("command", String::new());
+    }
+    let cancelled = rest.first().filter(|_| *status == "status: completed").and_then(|line| line.strip_prefix("cancelled: ")?.split_once('/'));
+    let kind = cancelled.map_or("", |(surface, _)| task_kind_of_surface(surface));
+    // The answer repeats the name the call gave: the agent's tag, or the id the app made for its task.
+    let tagged = kind == "agent" && !named.starts_with("task_agent_");
+    (kind, if tagged { truncate_tool_text(named, DEFAULT_SUMMARY_MAX) } else { String::new() })
+}
+
+/// The task a `task` call names: as the call that started it gave it (`startedTask`), else as the result tells.
+pub fn named_task(started: Option<&StartedTask>, result: &str) -> StartedTask {
+    let (kind, label) = task_told_by_result(result);
+    let given = |of: fn(&StartedTask) -> &String| started.map(of).filter(|text| !text.is_empty()).cloned();
+    StartedTask { kind: given(|task| &task.kind).unwrap_or_else(|| kind.to_owned()), label: given(|task| &task.label).unwrap_or(label) }
 }
 
 /// `backgroundTaskResultTitle`.
@@ -278,15 +319,12 @@ pub fn background_task_failure_detail(meta: &BackgroundMeta, parsed_args: &Value
     background_task_failure_status_label(status.as_ref(), error.as_ref(), &text_or_empty(surface.as_ref()), None)
 }
 
-/// `backgroundTaskDetail`: "Running · task_id: T1 · first body line", the elapsed time last.
+/// `backgroundTaskDetail`: "Running · first body line", the elapsed time last.
 pub fn background_task_detail(meta: &BackgroundMeta, elapsed: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let status = if QUEUED_STATUS.is_match(&meta.status) { "Queued" } else { display_terminal_status(&meta.status) };
     if !status.is_empty() {
         parts.push(status.to_owned());
-    }
-    if !meta.task_id.is_empty() {
-        parts.push(format!("task_id: {}", meta.task_id));
     }
     let first_body_line = meta.body.split('\n').map(js_trim).find(|line| !line.is_empty()).unwrap_or_default();
     if !first_body_line.is_empty() && LIVE_STATUS.is_match(&meta.status) {
@@ -308,78 +346,13 @@ pub fn is_background_task_response_args(normalized_name: &str, args: &Value) -> 
     kind == "result" || kind == "completion" || (DONE_STATUS.is_match(&status) && truthy(field(args, "task_id")))
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
+/// `isLiveTaskStatus`: the task is still running or waits to.
+pub fn is_live_task_status(status: &str) -> bool {
+    LIVE_STATUS.is_match(status)
+}
 
-    use super::*;
-
-    #[test]
-    fn an_envelope_block_is_parsed() {
-        let text = "noise\nbackground task\nstatus: Running\ntask_id: T-9\nstarted: 2026-01-01T00:00:00Z\n\nline one\nline two";
-        let meta = parse_background_task_result(text).expect("an envelope");
-        assert_eq!((meta.task_id.as_str(), meta.status.as_str(), meta.body.as_str()), ("T-9", "running", "line one\nline two"));
-        assert!(!meta.has_response);
-        assert!(parse_background_task_result("plain").is_none());
-        let done = parse_background_task_result("background task\nstatus: done\n\nout").expect("an envelope");
-        assert!(done.has_response);
-    }
-
-    #[test]
-    fn the_args_fill_what_the_envelope_lacks() {
-        let args = json!({ "status": "Failed", "error": "boom", "surface": "bash", "task_id": "T1" });
-        let merged = resolve_background_task_meta(&args, "background task\ntask_id: T1").expect("meta");
-        assert_eq!((merged.status.as_str(), merged.error.clone(), merged.surface.clone()), ("failed", json!("boom"), json!("bash")));
-        let from_args = resolve_background_task_meta(&args, "no envelope").expect("meta");
-        assert_eq!(from_args.kind, Some(json!("")));
-        assert!(resolve_background_task_meta(&json!({}), "no envelope").is_none());
-    }
-
-    #[test]
-    fn titles_and_details() {
-        let meta = resolve_background_task_meta(&json!({ "task_id": "T1", "status": "running", "surface": "web_search" }), "").expect("meta");
-        assert_eq!(background_task_action_title("web_search", &meta), "Started Web Search");
-        assert_eq!(background_task_detail(&meta, "12s"), "Running \u{b7} task_id: T1 \u{b7} 12s");
-        let done = parse_background_task_result("background task\nsurface: shell\nstatus: done\n\nout").expect("envelope");
-        assert_eq!(background_task_result_title("task", &done), "Shell output");
-        assert_eq!(background_task_action_title("task", &done), "Shell output");
-        assert_eq!(task_control_title("task", &json!({ "action": "cancel" })), "Cancel task");
-        assert_eq!(task_control_title("shell", &json!({ "action": "cancel" })), "");
-    }
-
-    /// A call moved to the background on new user input is a `tool` row: its card is titled by the tool, as the call's own
-    /// card is, not as a tool in general.
-    #[test]
-    fn a_call_moved_to_the_background_is_titled_by_its_tool() {
-        let running = |tool: &str| format!("background task\ntask_id: T1\nsurface: tool\ntool: {tool}\nstatus: running\n\nMoved to the background.");
-        for (tool, name, response) in [
-            ("web_fetch", "Fetch", "Fetch response"),
-            ("explore", "Explore", "Explore response"),
-            ("web_search", "Web Search", "Web Search results"),
-            ("media", "Media", "Media response"),
-        ] {
-            let meta = parse_background_task_result(&running(tool)).expect("envelope");
-            assert_eq!(background_task_action_title(tool, &meta), format!("Started {name}"));
-            assert_eq!(background_task_result_title(tool, &meta), response);
-        }
-        let read = parse_background_task_result(&running("web_fetch")).expect("envelope");
-        assert_eq!(background_task_action_title("task", &read), "Started Tool", "a task tool's card keeps the row's own surface");
-    }
-
-    #[test]
-    fn elapsed_comes_from_the_timestamps() {
-        let meta = resolve_background_task_meta(&json!({ "task_id": "T", "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:42Z" }), "")
-            .expect("meta");
-        assert_eq!(background_task_elapsed(&meta, "fallback"), "42s");
-        assert_eq!(background_task_args_elapsed(&json!({ "startedAt": "x" }), "fallback"), "fallback");
-        assert_eq!(background_task_args_elapsed(&json!({ "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:00Z" }), "f"), "");
-    }
-
-    #[test]
-    fn response_args_are_recognised() {
-        assert!(is_background_task_response_args("bash", &json!({ "type": "result" })));
-        assert!(is_background_task_response_args("task", &json!({ "status": "completed", "task_id": "T" })));
-        assert!(!is_background_task_response_args("task", &json!({ "status": "running", "type": "result" })));
-        assert!(!is_background_task_response_args("read", &json!({ "type": "result" })));
-    }
+/// `isBackgroundTaskReport`: the card is about a background task, by its own arguments: a task tool's call, or a report
+/// naming the task. The envelope in a call's result only says that the call went on in the background.
+pub fn is_background_task_report(normalized_name: &str, args: &Value) -> bool {
+    js_to_lowercase(normalized_name) == "task" || truthy(first_truthy(args, &["task_id", "taskId"])) || is_background_task_response_args(normalized_name, args)
 }

@@ -4,6 +4,111 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+## v1.5.10 - 2026-12-28
+
+<!-- release banner
+title: Tùy chỉnh ô nhập
+text: Chỉ hiện những nút và thông tin bạn hay dùng nhất.
+picture: drawn:composer
+alt: Thẻ Mức dùng đang được kéo vào ô nhập
+open: settings:composer
+
+title: Bảng linh hoạt
+text: Xem cùng lúc các bảng như Tệp và Mức dùng trong nháy mắt.
+picture: drawn:panels
+alt: Bảng Terminal đang được kéo xuống dưới bảng Tệp
+open: panel:files
+
+title: Chế độ cửa sổ riêng
+text: Mở cuộc trò chuyện hoặc terminal ở cửa sổ riêng, kể cả trên màn hình khác.
+picture: drawn:windows
+alt: Thẻ cuộc trò chuyện đang được kéo ra khỏi cửa sổ chính thành cửa sổ riêng
+open: window:conversation
+-->
+
+Bản phát hành này cho phép bạn tùy chỉnh ô nhập và menu bên trái trên máy tính và điện thoại, mở cuộc trò chuyện cùng các công cụ ở chế độ cửa sổ riêng, và thu gọn lịch sử dùng công cụ thành một dòng phía trên câu trả lời.
+
+### Tính năng mới
+
+- **Kiểu trả lời** — Thêm lựa chọn “Đầy đủ” (mặc định) hoặc “Ngắn gọn” trong Cài đặt → Chung → Kiểu trả lời. “Đầy đủ” giữ một dòng thao tác phía trên mỗi đoạn văn bản; “Ngắn gọn” hiển thị một dòng phía trên đoạn văn bản mới nhất cho biết việc đang diễn ra. Nhấn vào dòng đó để mở các bước thực hiện bên dưới.
+- **Hiển thị suy luận** — Thêm khả năng đọc quá trình suy luận của mô hình khi nhà cung cấp chia sẻ thông tin này. Trong lúc mô hình đang suy nghĩ, dòng trạng thái sẽ báo rõ kèm thời gian đã dùng; nhấn vào để đọc phần suy luận.
+- **Bộ nhớ lưu trữ** — Thêm mục Cài đặt → Bộ nhớ lưu trữ để xem phần nào đang chiếm dung lượng, xem trước những gì sẽ bị xóa và dọn từng mục hoặc dùng “Dọn dẹp tất cả”. Các lượt tải xuống mới cũng như việc tạo ảnh, video sẽ tự tạm dừng khi dung lượng đĩa trống xuống thấp.
+- **Thống kê** — Thêm cửa sổ “Thống kê” để so sánh các mô hình, gói đăng ký và tiện ích mở rộng mà mọi người sử dụng, cùng hiệu năng của mô hình theo từng ngày hoặc theo thời gian. Cửa sổ mở cho những ai tham gia, được hỏi một lần qua cửa sổ bật lên; khi tham gia sẽ tính cả 30 ngày gần nhất của bạn. Ứng dụng chỉ thu thập số liệu sử dụng — không bao giờ thu thập thông tin cá nhân hay nội dung cuộc trò chuyện, mã nguồn hoặc tệp — và cộng gộp số liệu của mọi người để hiển thị trong ứng dụng và trên một trang web công khai. Bạn có thể tắt bất cứ lúc nào trong Cài đặt → Chung; số lượt kết nối và phiên bản ứng dụng vẫn được đếm bất kể bạn có tham gia hay không.
+- **Bố cục ô nhập** — Thêm bố cục ô nhập riêng cho máy tính và điện thoại, cũng như riêng cho “Tác vụ mới” và cuộc trò chuyện. Trong Cài đặt → Ô nhập, chọn từ Mức dùng, Ngữ cảnh, Thời gian, Dự án, Cuộc trò chuyện khác, PR, Kết quả, Lịch và Studio; mỗi mục mở ngay phía trên ô nhập.
+- **Chế độ cửa sổ riêng** — Thêm cửa sổ riêng cho cuộc trò chuyện, terminal, trình duyệt, Trực quan hóa, Studio và Cài đặt, kể cả trên màn hình khác. Kéo thẻ hoặc tiêu đề bảng ra ngoài để mở và kéo ngược vào trong để đưa về chỗ cũ; đóng cửa sổ của terminal đã tách sẽ kết thúc terminal đó (#420).
+- **Bảng linh hoạt** — Thêm khả năng xếp chồng, sắp xếp lại và tách rời các bảng như Tệp và Mức dùng giữa các bảng bên và khung chia bằng cách kéo biểu tượng hoặc tiêu đề của bảng.
+- **Bố cục menu bên trái** — Thêm khả năng kéo các mục trong menu chính bên trái và “Mức dùng” trên cả máy tính lẫn điện thoại để đổi vị trí, hoặc ẩn xuống dưới “Thêm” rồi kéo ra lại. Dùng “Đặt lại bố cục mặc định” trong menu “Thêm” để khôi phục bố cục ban đầu.
+- **Tài liệu Hangul** — Thêm khả năng đọc, điền trường và ô bảng, chỉnh sửa văn bản và lưu tệp `.hwp` và `.hwpx`. Bản phân phối chỉ hỗ trợ đọc; không hỗ trợ tệp có mật khẩu và DRM (#463, #391).
+- **Mở liên kết tệp** — Thêm tùy chọn mở liên kết tệp trong Mixdog hay bằng ứng dụng mặc định của bạn. Chỉ cần chọn một lần, các liên kết sau sẽ mở ngay ở đó; tệp có thể thực thi vẫn hỏi xác nhận trước.
+- **Tệp lớn và đa phương tiện** — Thêm khả năng đọc từng phần các tệp PDF trên 10 trang, tệp văn bản lớn và tệp ZIP theo nhu cầu của mô hình. Các mô hình tương thích cũng nhận âm thanh và video dưới 20 MB, và điện thoại nay gửi được mọi loại tệp như máy tính (#538, #354).
+- **Rẽ nhánh từ tin nhắn** — Thêm khả năng rẽ nhánh từ bất kỳ tin nhắn nào sang phiên mới bằng “Rẽ nhánh từ đây”, ngoại trừ cuộc trò chuyện với bot và phòng trò chuyện (#685, #698, thanks @aerosmissive-design).
+- **Trích dẫn và sao chép** — Thêm khả năng trích dẫn toàn bộ câu trả lời và sao chép văn bản thuần qua “Trích dẫn” và “Sao chép không kèm định dạng” trong menu tin nhắn.
+- **Suy luận tự động** — Thêm khả năng đánh giá độ khó yêu cầu bằng mô hình đã kết nối hoặc địa chỉ API riêng của bạn làm mô hình đánh giá (#489).
+- **Cuộc trò chuyện bot nhàn rỗi** — Thêm tùy chọn “Nén sẵn khi đang nghỉ” trong Cài đặt → Bot (bật mặc định) để tóm tắt trước các cuộc trò chuyện bot nhàn rỗi trước câu trả lời tiếp theo của bạn.
+- **Xóa máy tính đã lưu** — Thêm nút “Quên” để xóa máy tính đã lưu khỏi danh sách máy tính trên điện thoại. Android ẩn thông báo từ máy tính đã quên; iPhone giữ thông báo ở trạng thái im lặng và không hiện nội dung trong Trung tâm thông báo (#687).
+
+### Thay đổi
+
+- Các lệnh terminal đang chờ nhập liệu (như `sudo`, mật khẩu hoặc `y/n`) nay hiển thị thẻ phía trên ô nhập giải thích cần nhập gì và vì sao để bạn trả lời ngay. Khi chưa chắc chắn lệnh có đang chờ nhập hay không, một thông báo sẽ hiện phía trên ô nhập trước để bạn nhấn vào trả lời.
+- Các bản cập nhật có tính năng mới nay mở một cửa sổ bật lên nhỏ một lần để giới thiệu những điểm nổi bật.
+- Cửa sổ bật lên, ô nhập, hộp kiểm và nút bấm nay dùng chung một giao diện thống nhất giữa máy tính và điện thoại.
+- Các dòng, thẻ và danh sách lệnh nay mô tả việc lệnh đang làm bằng ngôn ngữ của bạn thay vì hiện lệnh gốc. Các yêu cầu phê duyệt vẫn hiển thị nguyên lệnh gốc như trước.
+- Thẻ phê duyệt nay đặt câu hỏi bằng lời lẽ dễ hiểu và hiện lệnh hoặc nội dung trước. Cạnh “Từ chối” và “Cho phép một lần” chỉ có tối đa một nút cho phép lâu dài tùy theo yêu cầu, như “Cho phép trong cuộc trò chuyện này”; các hành động không thể hoàn tác không bao giờ được làm nổi bật.
+- Các phiên trên máy tính mặc định mở ở chế độ “Một tab” để tiết kiệm bộ nhớ; có thể chuyển lại sang “Nhiều tab” trong Cài đặt → Hiển thị → Tab phiên.
+- Cuộc trò chuyện mở lại nay tải các tin nhắn đang hiển thị trước, và ứng dụng điện thoại hiển thị ngay cuộc trò chuyện gần nhất cùng danh sách trò chuyện đã lưu mã hóa cục bộ trong lúc đang kết nối với máy tính.
+- Với các lệnh chạy lâu, agent nay thỉnh thoảng kiểm tra tiến độ và giữ im lặng khi không có gì cần báo. Danh sách chạy nền chỉ hiển thị những lệnh đã chạy quá 5 giây. Khi một lệnh chạy nền hoặc agent hoàn tất, kết quả chỉ được báo ngắn gọn một lần trong cuộc trò chuyện để tiết kiệm hạn mức.
+- Điều chỉnh đầu ra lệnh dài, kết quả tìm kiếm lớn và ảnh cũ để tiêu tốn ít hạn mức hơn nhưng vẫn giữ lại thông tin lỗi và tổng kết cuối cùng.
+- Cải thiện quá trình nén cuộc trò chuyện để tự động nạp lại các tệp và kỹ năng đang làm việc sau khi nén, giúp tiếp tục công việc mà không phải đọc lại nội dung cũ. Thời gian chờ tóm tắt cuộc trò chuyện dài cũng được tăng lên tối đa 10 phút để giảm tình trạng gián đoạn giữa chừng.
+- Các cuộc trò chuyện dài nay vẫn tiếp tục hoạt động trong lúc bản tóm tắt đang được viết, thay vì dừng lại để chờ. Nếu cuộc trò chuyện đã gần tới giới hạn của chính mô hình, vẫn có thể phải chờ trong chốc lát.
+- Mục “Ngữ cảnh” nay giữ số token của từng phần sát với mức dùng thực tế hơn ở các mô hình hỗ trợ và không còn hiện dấu xấp xỉ trước con số, đồng thời tinh chỉnh gọn gàng khoảng cách và bố cục phần chân của cửa sổ Ngữ cảnh.
+- Thống nhất nhãn gọi các khoản tính theo giá niêm yết thành “Quy đổi API” trên toàn ứng dụng.
+- Danh sách “Mức dùng” và Cài đặt → Nhà cung cấp nay dùng chung một thứ tự nhà cung cấp tùy chỉnh; kéo tên nhà cung cấp để sắp xếp lại.
+- Cơ chế tự động chọn kỹ năng nay đọc tối đa 250 ký tự mô tả của mỗi kỹ năng thay vì 100 ký tự (#570).
+- Studio trên điện thoại nay được bố trí giống màn hình trò chuyện, gom các công cụ kích thước, chọn và dọn dẹp lên phía trên, đồng thời hiển thị ảnh lớn sắc nét thay vì bị mờ.
+- Menu nhánh của “Tác vụ mới” nay có hộp kiểm “Worktree mới” để chỉ tạo worktree mang tên hai từ dễ đọc — dùng chung cho cuộc trò chuyện và các agent của nó — khi được chọn hoặc yêu cầu, đồng thời gập gọn các worktree không dùng.
+- Việc dọn dẹp worktree nay dựa theo thời điểm thư mục được dùng gần nhất, cho phép xóa nhiều worktree cùng lúc trong Cài đặt → Worktree và bỏ qua những worktree đang được sử dụng.
+- Câu trả lời đang phát trực tuyến nay trượt lên mượt mà thay vì nhảy theo từng dòng, các từ mới hiện dần lên, chuyển động lặp như vòng xoay tải chạy êm ái và các dòng công cụ đóng mở liền mạch cùng lúc.
+- Tin nhắn nay hiển thị thời gian gửi cạnh các nút thao tác khi di chuột qua, và luôn hiển thị trên điện thoại.
+
+### Sửa lỗi
+
+- Sửa lỗi gõ chữ trong ô nhập bị chậm khi chia đôi màn hình và trong lúc câu trả lời đang chạy, bao gồm cả khi nhập tiếng Hàn và tiếng Nhật.
+- Sửa lỗi trong quá trình làm việc kéo dài, các bước đã hoàn thành không được đánh dấu xong trong danh sách việc cần làm khi kết thúc và các bước agent đã làm xong có thể bị báo là chưa xong; danh sách nay bám sát tiến độ thực tế.
+- Sửa lỗi chỉ báo hoàn tất của agent biến mất rồi hiện lại.
+- Sửa lỗi không mở được “Trực quan hóa” sau khi ứng dụng chạy trong thời gian dài.
+- Sửa lỗi ký ức từ cuộc trò chuyện đã xóa vẫn còn lưu lại, giá trị nhạy cảm xuất hiện trong đầu ra, và hành vi thiếu nhất quán khi chỉnh sửa tài liệu lặp lại hoặc dùng chung thẻ terminal (#702).
+- Sửa lỗi thoát hoặc cập nhật ứng dụng làm mất các tin nhắn đang chờ trong hàng đợi và tạm dừng mục tiêu đang chạy; cả hai nay tiếp tục sau khi khởi động lại (#705).
+- Sửa lỗi tin nhắn được đưa lại vào ô nhập bị mất tệp đính kèm trùng tên hoặc bị lẫn thông tin ảnh vào văn bản.
+- Sửa lỗi trong các cuộc trò chuyện dài, bảng “Thay đổi” vẫn hiện “Tệp này quá lớn để hiển thị ở đây.” ngay cả với các tệp nhỏ vừa được thay đổi.
+- Sửa lỗi một mục 0.0% thoáng hiện rồi biến mất trong danh sách Ngữ cảnh, để lại khoảng trống phía sau.
+- Sửa lỗi các mục tạo, sửa hoặc xóa trong Bot, Dự án, Lịch, Webhook hoặc Kỹ năng trên điện thoại không hiển thị trên máy tính (và ngược lại) cho đến khi mở lại màn hình; thay đổi nay hiện ngay lập tức.
+- Sửa lỗi danh sách thả xuống trong trình duyệt tích hợp không mở hoặc không chọn được mục, địa chỉ `localhost` và IP nhập vào thanh địa chỉ không tải được vì mở bằng `https`, và màn hình điện thoại bị giật trên kết nối chậm hoặc giữ nguyên trang cũ sau khi chuyển thẻ.
+- Sửa lỗi cuộc trò chuyện dừng lại kèm thông báo lỗi sau khi đổi nhà cung cấp, tài khoản hoặc mô hình giữa chừng.
+- Sửa lỗi khóa OpenAI API từ tổ chức chưa xác minh bị thất bại trên các mô hình suy luận, và nhà cung cấp tùy chỉnh dùng địa chỉ tương thích OpenAI của Google bị lỗi ngay khi mô hình Gemini gọi công cụ.
+- Sửa lỗi tính sai một số khoản Quy đổi API, gồm tìm kiếm web, đầu vào âm thanh, chế độ nhanh, yêu cầu Grok Fast dài và ảnh tạo bằng gói đăng ký ChatGPT. Các khoản trước đây có thể xác nhận sai từ lịch sử, như tìm kiếm web bị tính hai lần hoặc sai đơn giá, cũng được điều chỉnh lại một lần.
+- Sửa lỗi phím terminal không đọc được ở giao diện sáng trên điện thoại và giao diện tối không áp dụng cho ô nhập trên điện thoại.
+- Sửa lỗi vị trí cuộc trò chuyện bị nhảy khi đổi kích thước cửa sổ, khi gửi tin nhắn, khi công cụ bắt đầu hoặc kết thúc hay khi hết lượt, và màn hình vẫn tiếp tục trôi sau khi cuộn lên trên.
+- Sửa lỗi cạnh phải của danh sách phiên bị cắt khi cửa sổ hẹp.
+- Sửa lỗi Google Antigravity chặn các mô hình Gemini tới vài ngày sau khi hạn mức sử dụng đã được nạp lại (#700).
+- Sửa lỗi “Tác vụ mới” từ chối tin nhắn đầu tiên với lý do chưa chọn mô hình dù vẫn hiển thị một mô hình khi chưa lưu “Mô hình chính”.
+- Sửa lỗi Claude Opus 5.6 hiển thị chế độ nhanh không được hỗ trợ; các yêu cầu bị từ chối vì chế độ nhanh nay tự thử lại ở tốc độ tiêu chuẩn (#696).
+- Sửa lỗi xuất hiện khoảng trống ở vị trí nhánh hoặc tệp phía trên ô nhập điện thoại khi quay lại ứng dụng; các thao tác đọc bị gián đoạn do mất kết nối nay tự thử lại thay vì báo lỗi.
+- Sửa lỗi “Trực quan hóa” trên điện thoại không mở được trong lúc máy tính đang tính thay đổi, đè lên bảng bên đang mở khác khi câu trả lời kết thúc, hoặc không hiện ảnh hay phiên bản trên thẻ Trực quan hóa trong cuộc trò chuyện trên điện thoại.
+- Sửa lỗi không thể thay đổi “Chế độ xem Markdown mặc định” trong Cài đặt → Chung trên điện thoại.
+- Sửa lỗi terminal đang ở cuối bị trôi lên trên khi đổi kích thước hoặc mức thu phóng, và chữ đang gõ bị đè lên đường dẫn thư mục ở đầu dòng trên Windows sau khi di chuyển terminal sang vị trí hẹp hơn hoặc đổi chiều rộng.
+- Sửa lỗi Windows bị sập sau thời gian dài xử lý ảnh (#699) và tiến trình chạy nền tự thoát khi Windows từ chối cấp bộ nhớ cho luồng mới.
+- Sửa lỗi tiến trình chạy nền bị sập khi khởi động trên macOS 15 và câu trả lời bỏ qua ngôn ngữ ưu tiên của macOS, kể cả khi mở từ Dock (#695).
+- Sửa lỗi “Lịch” không hiển thị thời điểm chạy tiếp theo cho lịch vừa lưu, thời gian commit trong lịch sử của Quản lý mã nguồn luôn hiện bằng tiếng Anh, và trợ từ tiếng Hàn không khớp với cách phát âm của tên tiếng Anh đứng trước.
+- Sửa lỗi các lệnh `gh api` chỉ đọc được chuyển tiếp (pipe) sang chương trình khác lại hỏi phê duyệt xóa (#697).
+- Sửa lỗi tài liệu Word tạo từ HTML để lại tệp PDF kiểm tra trong cùng thư mục, và tài liệu đã chỉnh sửa khi lưu dưới tên khác để lại bản sao chỉnh sửa tại đó (#338).
+- Sửa lỗi agent làm việc trên bản sao riêng của dự án không khởi động được khi không thể cài đặt các gói phụ thuộc.
+- Sửa lỗi agent đã kết thúc vẫn chặn việc xóa worktree.
+- Sửa lỗi con trỏ chuột bị giật khi bật Computer Use và bộ xử lý đang tải hết công suất.
+- Sửa lỗi tỷ lệ trúng bộ nhớ đệm hiển thị 100% ngay cả khi một phần lời nhắc không đến từ bộ nhớ đệm.
+- Sửa lỗi câu trả lời đã hoàn tất bị yêu cầu lại hoặc kết thúc chỉ với một dấu chấm duy nhất sau khi có kết quả chạy nền gửi về.
+- Sửa lỗi các mô hình đã ẩn trong “Quản lý mô hình” vẫn xuất hiện trong bộ chọn mô hình của bảng “Quy trình” (#710, thanks @Clyde0909).
+- Sửa lỗi lượt phê duyệt tiếp theo bị hủy kèm lỗi bộ nhớ lưu trữ cũ sau khi bộ nhớ lưu trữ đã khôi phục (#707, thanks @22nsuk).
+
 ## v1.5.9 - 2026-12-24
 
 Bản phát hành này cho phép bạn đăng nhập vào các trang web ngay trong ứng dụng khi agent đang làm việc, giữ cho cuộc trò chuyện và các bảng ổn định khi nội dung xuất hiện, đồng thời mở các trang lớn trên điện thoại trong khoảng một giây.

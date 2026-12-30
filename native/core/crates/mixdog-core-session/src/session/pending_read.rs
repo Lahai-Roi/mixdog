@@ -1,11 +1,9 @@
-//! The three store reads the task-report host needs (`TaskReportHost` over `SessionStore` and
+//! The two store reads the task-report host needs (`TaskReportHost` over `SessionStore` and
 //! `AgentRegistry`), answered from the session actor's own queue instead of Node's spool, claim
 //! ledgers and lifecycle epochs (those exist because several Node processes shared files; here
 //! one owner holds the queue and the log is its durable copy):
 //!
-//! - [`PendingQueue::pending_messages`]: `_getPendingMessagesForSession`, each queued entry once,
-//!   in queue order, in the form Node's in-memory queue holds it.
-//! - [`PendingQueue::owed_results`]: `owedAgentResults`, the undelivered completions of it.
+//! - [`PendingQueue::owed_results`]: `owedAgentResults`, the undelivered completions of a session's queue.
 //! - [`PendingQueue::queued_submission_ids`]: `readTuiSteeringPersist`'s submission ids.
 //!
 //! Where Node's answer depends on its multi-process mechanism the difference is in `decisions.md`
@@ -149,23 +147,21 @@ impl PendingQueue {
         handle.cell.queue.load().as_ref().clone()
     }
 
-    /// `_getPendingMessagesForSession`: what is queued for the session, oldest first.
-    pub async fn pending_messages(&self, session_id: &str) -> Vec<Value> {
-        let now = self.now();
-        self.queue_of(session_id).await.iter().filter_map(|q| pending_entry(&q.qid, &q.entry, now)).collect()
-    }
-
     /// `completionIsDelivered`: the entry is a completion whose body already reached the model.
     pub fn completion_is_delivered(&self, entry: &Value) -> bool {
         is_completion(entry) && self.delivered.is_delivered(execution_id(entry).as_deref(), Some(&entry_text(entry)))
     }
 
     /// `owedAgentResults`: the completions queued for the session that no turn has taken and
-    /// that did not already reach the model, as the notification bus delivers them.
+    /// that did not already reach the model, as the notification bus delivers them. One no turn starts for
+    /// ([`completions::is_unwoken`]) is not waited on.
     pub async fn owed_results(&self, session_id: &str) -> Vec<Owed> {
-        self.pending_messages(session_id)
+        let now = self.now();
+        self.queue_of(session_id)
             .await
-            .into_iter()
+            .iter()
+            .filter(|q| !completions::is_unwoken(&q.entry))
+            .filter_map(|q| pending_entry(&q.qid, &q.entry, now))
             .filter(|entry| is_completion(entry) && !self.completion_is_delivered(entry))
             .map(|entry| {
                 let text = |value: Option<&Value>| value.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);

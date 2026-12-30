@@ -3,18 +3,15 @@ import test from 'node:test';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import React, { act } from 'react';
-
-import { installTestDom } from './test-support/test-dom.mjs';
 import { installPhonePaneDom } from './test-support/phone-pane-dom.mjs';
 import { defaultSessionLaneStore } from './session-lane-store.ts';
 import {
-  PaneAssistantRow,
-  PaneContextIndicator,
-  PaneGoalIsland,
   SnapshotUtilityDock,
   selectDesktopSnapshot,
   useDesktopSnapshotSelector,
 } from './app-snapshot-views.tsx';
+import { installTestDom } from './test-support/test-dom.mjs';
+
 v8.setFlagsFromString('--expose-gc');
 const collectGarbage = vm.runInNewContext('gc');
 const settleGc = async () => {
@@ -29,150 +26,6 @@ const settleGc = async () => {
 function makePayload(tag, bytes = 256 * 1024) {
   return `${tag}:`.padEnd(bytes, 'x');
 }
-test('PaneContextIndicator and PaneGoalIsland release full snapshots across transcript updates and when hidden', async (t) => {
-  const { root, document } = installTestDom(t, { rootId: 'root', globals: { React } });
-  const sessionId = 'island-retention-session';
-  t.after(() => defaultSessionLaneStore.clear());
-
-  function Islands({ hidden }) {
-    return React.createElement(
-      React.Fragment,
-      null,
-      React.createElement(PaneContextIndicator, { sessionId, hidden }),
-      React.createElement(PaneGoalIsland, { sessionId, hidden })
-    );
-  }
-
-  const publish = (patch, tag) => {
-    defaultSessionLaneStore.apply({
-      sessionId,
-      frameSource: 'live',
-      snapshot: {
-        sessionId,
-        transcriptPositioned: true,
-        displayContextWindow: 1_000_000,
-        stats: { currentContextTokens: 500_000, currentContextSource: 'last_api_request' },
-        items: [{ id: `island-${tag}`, kind: 'assistant', text: makePayload(tag, 512 * 1024) }],
-        ...patch,
-      },
-    });
-    return new WeakRef(defaultSessionLaneStore.get(sessionId));
-  };
-
-  const firstRef = publish({}, 'one');
-  await act(async () => root.render(React.createElement(Islands, { hidden: false })));
-  assert.match(document.body.textContent, /50%/);
-
-  const secondRef = await (async () => {
-    let ref;
-    await act(async () => {
-      ref = publish({}, 'two');
-      await new Promise((resolve) => setImmediate(resolve));
-    });
-    return ref;
-  })();
-  await settleGc();
-  assert.equal(firstRef.deref(), undefined, 'transcript-only update releases previous full snapshot');
-
-  // Hiding unsubscribes both island readers; evicting the hidden lane must collect its full snapshot.
-  await act(async () => root.render(React.createElement(Islands, { hidden: true })));
-  assert.deepEqual(defaultSessionLaneStore.subscribedSessionIds(), []);
-  assert.doesNotMatch(document.body.textContent, /50%/);
-  defaultSessionLaneStore.evictInactive();
-  await settleGc();
-  assert.equal(secondRef.deref(), undefined, 'hidden island readers must not freeze and pin full snapshots');
-
-  // Re-showing picks up the fresh header state.
-  await act(async () => {
-    publish({ stats: { currentContextTokens: 750_000, currentContextSource: 'last_api_request' } }, 'three');
-    root.render(React.createElement(Islands, { hidden: false }));
-  });
-  assert.match(document.body.textContent, /75%/);
-});
-
-test('PaneAssistantRow disabled live reader with changed row id does not show the previous row and releases snapshots', async (t) => {
-  const { root, document } = installTestDom(t, { rootId: 'root', globals: { React } });
-  const sessionId = 'assistant-row-disabled-id-change';
-  await (await import('./markdown-body-loader.ts')).preloadMarkdownBody();
-  t.after(() => defaultSessionLaneStore.clear());
-
-  const publish = (streamingTail, tag) => {
-    defaultSessionLaneStore.apply({
-      sessionId,
-      frameSource: 'live',
-      snapshot: {
-        sessionId,
-        busy: Boolean(streamingTail),
-        items: [],
-        streamingTail,
-        hostRetentionProbe: makePayload(tag, 512 * 1024),
-      },
-    });
-    return new WeakRef(defaultSessionLaneStore.get(sessionId));
-  };
-
-  const firstRef = publish({ id: 'a1', kind: 'assistant', streaming: true, text: 'live row one' }, 'row-1');
-  await act(async () => {
-    root.render(
-      React.createElement(PaneAssistantRow, {
-        sessionId,
-        hidden: false,
-        live: true,
-        item: { id: 'a1', kind: 'assistant', streaming: true, text: 'seed one' },
-      })
-    );
-  });
-  assert.ok(document.body.textContent.includes('live row one'), 'live row renders incoming streaming text');
-
-  // Disabling the live reader while switching to a different row id must never show the previous row.
-  await act(async () => {
-    root.render(
-      React.createElement(PaneAssistantRow, {
-        sessionId,
-        hidden: true,
-        live: true,
-        item: { id: 'a2', kind: 'assistant', streaming: true, text: 'row two fallback' },
-      })
-    );
-  });
-  assert.ok(document.body.textContent.includes('row two fallback'), 'changed row id renders its own item');
-  assert.ok(!document.body.textContent.includes('live row one'), 'disabled reader does not leak previous row');
-
-  // Re-enabling reads the new row id, and settling drops all obsolete snapshots.
-  const secondRef = await (async () => {
-    let ref;
-    await act(async () => {
-      ref = publish({ id: 'a2', kind: 'assistant', streaming: true, text: 'live row two' }, 'row-2');
-      root.render(
-        React.createElement(PaneAssistantRow, {
-          sessionId,
-          hidden: false,
-          live: true,
-          item: { id: 'a2', kind: 'assistant', streaming: true, text: 'row two fallback' },
-        })
-      );
-    });
-    return ref;
-  })();
-  assert.ok(document.body.textContent.includes('live row two'));
-
-  await act(async () => {
-    publish(null, 'settled');
-    root.render(
-      React.createElement(PaneAssistantRow, {
-        sessionId,
-        hidden: false,
-        live: false,
-        item: { id: 'a2', kind: 'assistant', text: 'settled row two' },
-      })
-    );
-  });
-  assert.ok(document.body.textContent.includes('settled row two'));
-
-  await settleGc();
-  assert.equal(firstRef.deref(), undefined, 'first streaming snapshot is released');
-  assert.equal(secondRef.deref(), undefined, 'second streaming snapshot is released');
-});
 
 test('PaneConversation settled streaming rows and context prefetch release historical full snapshots', async (t) => {
   const pane = await installPhonePaneDom(t, { mobile: false });

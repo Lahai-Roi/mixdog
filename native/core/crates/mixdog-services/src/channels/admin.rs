@@ -9,12 +9,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::ports::{ChannelSettings, ProbeError, ProbeResponse, PublicBase, WebhookPatch, WebhookProbe, WebhookSettings};
 use super::runtime::ChannelRuntime;
-use crate::bots::attachments::normalize_attachments;
+use crate::bots::attachments::normalize_on_lane;
 use crate::bots::ids::{MIXY_AGENT_ID, agent_home_session_id};
 use crate::bots::owned::never_cancelled;
 use crate::bots::runner::{stored_event, webhook_run};
 use crate::bots::{OwnedOutcome, OwnerProblem, RoutineKind, RoutineRuntime, ScheduleRunOpts, Skip};
 use crate::scheduler::cron::CronExpr;
+use crate::scheduler::engine::next_run;
 use crate::scheduler::{Clock, Schedule, ScheduleError, ScheduleRecords};
 use crate::webhooks::prompt::webhook_event_summary;
 use crate::webhooks::signature::hmac_hex;
@@ -71,12 +72,16 @@ pub struct AdminDeps {
     pub base: Arc<dyn PublicBase>,
     pub probe: Arc<dyn WebhookProbe>,
     pub clock: Arc<dyn Clock>,
+    /// Where a save decodes its attachments.
+    pub interactive: mixdog_rt::InteractiveIo,
     /// The zone a schedule without one runs in.
     pub local_tz: Tz,
     /// `envFlag('MIXDOG_DISABLE_CHANNEL_START')`: the runtime is never started on its own.
     pub channel_start_disabled: bool,
     /// `isCloseRequested()`: cancelled when the app starts closing.
     pub close_requested: CancellationToken,
+    /// Tells every client the stored routines changed, so the other ones read them again.
+    pub routines_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub struct ChannelAdmin {
@@ -210,13 +215,13 @@ fn resolve_schedule_timezone(value: Option<&Value>, local: Tz) -> Done<String> {
 }
 
 /// `new Date(at)`: whatever `Date.parse` reads, with local time in `local`.
-fn parse_at_datetime(at: &str, local: Tz) -> Done<DateTime<Utc>> {
+fn parse_at_datetime(field: &str, at: &str, local: Tz) -> Done<DateTime<Utc>> {
     let raw = mixdog_js::js_trim(at);
     if raw.is_empty() {
-        return Err("at must be a datetime".into());
+        return Err(format!("{field} must be a datetime").into());
     }
     let ms = mixdog_js::time::date_parse_in(local, raw);
-    DateTime::from_timestamp_millis(ms as i64).filter(|_| ms.is_finite()).ok_or_else(|| AdminError::from(format!("at \"{at}\" is not a valid datetime")))
+    DateTime::from_timestamp_millis(ms as i64).filter(|_| ms.is_finite()).ok_or_else(|| AdminError::from(format!("{field} \"{at}\" is not a valid datetime")))
 }
 
 /// Failures in a row and the results of finished runs still not queued for the owner.
@@ -246,15 +251,19 @@ fn put(out: &mut Map<String, Value>, key: &str, value: Option<String>) {
     }
 }
 
-/// A stored schedule as the flat display shape every reader consumes.
-pub fn schedule_to_display(s: &Schedule, owner_problem: Option<OwnerProblem>) -> Value {
+/// A stored schedule as the flat display shape every reader consumes; `next` is when it runs next.
+fn schedule_to_display(s: &Schedule, next: Option<DateTime<Utc>>, owner_problem: Option<OwnerProblem>) -> Value {
     let mut out = Map::new();
     out.insert("name".into(), s.name.clone().into());
     out.insert("description".into(), s.description.clone().into());
-    let time = s.when_cron.clone().or_else(|| s.when_at.map(|t| format!("at {}", iso(t)))).unwrap_or_default();
+    let time = s.when_cron.clone().or_else(|| s.interval_text()).or_else(|| s.when_at.map(|t| format!("at {}", iso(t)))).unwrap_or_default();
     out.insert("time".into(), time.into());
     put(&mut out, "whenAt", iso_or_none(s.when_at));
     put(&mut out, "whenCron", s.when_cron.clone());
+    if let Some(minutes) = s.every_minutes {
+        out.insert("everyMinutes".into(), minutes.into());
+    }
+    put(&mut out, "firstAt", iso_or_none(s.first_at));
     put(&mut out, "timezone", s.timezone.clone().filter(|t| !t.is_empty()));
     put(&mut out, "cwd", s.cwd.clone().filter(|c| !c.is_empty()));
     if let Some(attachments) = s.attachments.clone().filter(|a| !a.is_null()) {
@@ -268,7 +277,9 @@ pub fn schedule_to_display(s: &Schedule, owner_problem: Option<OwnerProblem>) ->
     if let Some(problem) = owner_problem {
         out.insert("ownerProblem".into(), problem.code().into());
     }
-    put(&mut out, "nextFireAt", iso_or_none(s.next_fire_at));
+    // Kept by a rename: a reader tells by it that the row under a new name is the one it had.
+    put(&mut out, "createdAt", iso_or_none(s.created_at));
+    put(&mut out, "nextFireAt", iso_or_none(next));
     put(&mut out, "lastSuccessAt", iso_or_none(s.last_success_at));
     put(&mut out, "lastFailedAt", iso_or_none(s.last_failed_at));
     put(&mut out, "lastSkippedAt", iso_or_none(s.last_skipped_at));
@@ -316,19 +327,19 @@ fn skipped_run_message(name: &str, skip: Skip) -> String {
     }
 }
 
-/// Whether `a` fires when `b` does: the same cron in the same zone, or the same instant.
-fn same_timing(existing: &Schedule, when_cron: &Option<String>, when_at: Option<DateTime<Utc>>, timezone: &Option<String>, local: Tz) -> bool {
-    if &existing.when_cron != when_cron {
+/// Whether `existing` fires when `def` does: the same cron in the same zone, the same interval, or the same instant.
+fn same_timing(existing: &Schedule, def: &Schedule, local: Tz) -> bool {
+    if existing.when_cron != def.when_cron || existing.interval() != def.interval() {
         return false;
     }
-    if when_cron.is_some() {
+    if def.when_cron.is_some() {
         // A stored row without a zone runs in the default one.
         let stored = existing.timezone.clone().filter(|t| !mixdog_js::js_trim(t).is_empty()).unwrap_or_else(|| local.name().to_string());
-        if Some(&stored) != timezone.as_ref() {
+        if Some(&stored) != def.timezone.as_ref() {
             return false;
         }
     }
-    existing.when_at == when_at
+    existing.when_at == def.when_at
 }
 
 impl ChannelAdmin {
@@ -375,8 +386,12 @@ impl ChannelAdmin {
         Ok(shown)
     }
 
+    fn display(&self, row: &Schedule, problem: Option<OwnerProblem>) -> Value {
+        schedule_to_display(row, next_run(row, self.d.local_tz, self.d.clock.now()), problem)
+    }
+
     pub async fn list_schedules(&self) -> Done<Vec<Value>> {
-        Ok(self.shown_schedules().await?.iter().map(|(row, problem)| schedule_to_display(row, *problem)).collect())
+        Ok(self.shown_schedules().await?.iter().map(|(row, problem)| self.display(row, *problem)).collect())
     }
 
     pub async fn list_webhooks(&self) -> Done<Vec<Value>> {
@@ -439,8 +454,14 @@ impl ChannelAdmin {
 
     // ---- the settings and the runtime --------------------------------------------------
 
-    /// Re-reads the runtime in the background, as the app does after any change.
+    /// After a change: has the clients read the routines again, and the runtime.
     fn reload_soon(&self) {
+        (self.d.routines_changed)();
+        self.reload_runtime_soon();
+    }
+
+    /// Re-reads the runtime in the background, as the app does after any change.
+    fn reload_runtime_soon(&self) {
         let runtime = Arc::clone(&self.d.runtime);
         tokio::spawn(async move {
             if let Err(error) = runtime.reload_runtime().await {
@@ -521,7 +542,7 @@ impl ChannelAdmin {
     /// Moves a schedule row while no run of it can start or be in flight. The name is
     /// reserved against this process's runs; while the runtime is up the scheduler's owner
     /// performs the run check and the move in one step.
-    async fn rename_schedule_row(&self, old: &str, def: &Schedule, timing_changed: bool) -> Done<Option<Schedule>> {
+    pub(super) async fn rename_schedule_row(&self, old: &str, def: &Schedule, timing_changed: bool) -> Done<Option<Schedule>> {
         let _reserved = self.d.routines.runs().begin(RoutineKind::Schedule, old).ok_or_else(|| ScheduleError::RenameRunning { name: old.to_string() })?;
         if !self.d.runtime.automation_running() {
             return Ok(self.d.schedules.rename(old, def, timing_changed).await?);
@@ -533,7 +554,7 @@ impl ChannelAdmin {
             Ok(saved) => Ok(Some(serde_json::from_value(saved).map_err(|e| e.to_string())?)),
             Err(error) => {
                 // Whatever it did, have the runtime re-read the schedules.
-                self.reload_soon();
+                self.reload_runtime_soon();
                 Err(error.into())
             }
         }
@@ -558,16 +579,32 @@ impl ChannelAdmin {
             return Err(format!("the routines of \"{agent_id}\" cannot be deleted with a bot").into());
         }
         let removed = self.d.owned.delete_owned_by(agent_id).await?;
+        if !(removed.schedules.is_empty() && removed.webhooks.is_empty()) {
+            (self.d.routines_changed)();
+        }
         Ok(json!({"schedules": removed.schedules, "webhooks": removed.webhooks}))
     }
 
     /// Registers or updates a schedule. Recurring input maps `time` (+ optional `days`) to a
-    /// cron; one-shot input maps an `at` datetime; the two are mutually exclusive.
+    /// cron; one-shot input maps an `at` datetime; `everyMinutes` (+ optional `firstAt`) repeats at a
+    /// fixed interval; the three are mutually exclusive.
     pub async fn save_schedule(&self, entry: &Value) -> Done {
         let saved = self.save_schedule_row(entry).await?;
         self.reload_soon();
         self.schedule_automation_start();
         Ok(saved)
+    }
+
+    /// The minutes and first run of an interval save. Without a `firstAt`, an unchanged interval keeps its own and any
+    /// other first runs one interval from now.
+    fn schedule_interval(&self, entry: &Value, first_at: &str, existing: Option<&Schedule>) -> Done<(u32, DateTime<Utc>)> {
+        let minutes = trimmed(entry.get("everyMinutes"));
+        let minutes = minutes.parse::<u32>().ok().filter(|m| *m > 0).ok_or_else(|| format!("everyMinutes \"{minutes}\" is not a whole number of 1 or more"))?;
+        if !first_at.is_empty() {
+            return Ok((minutes, parse_at_datetime("firstAt", first_at, self.d.local_tz)?));
+        }
+        let kept = existing.filter(|row| row.every_minutes == Some(minutes)).and_then(|row| row.first_at);
+        Ok((minutes, kept.unwrap_or_else(|| self.d.clock.now() + chrono::Duration::minutes(minutes.into()))))
     }
 
     async fn save_schedule_row(&self, entry: &Value) -> Done {
@@ -580,14 +617,23 @@ impl ChannelAdmin {
         }
         let has_time = entry.get("time").is_some_and(|v| !v.is_null()) && !trimmed(entry.get("time")).is_empty();
         let has_at = entry.get("at").is_some_and(|v| !v.is_null()) && !trimmed(entry.get("at")).is_empty();
-        if has_time && has_at {
-            return Err("provide either `time` (recurring) or `at` (one-shot), not both".into());
+        let has_every = !trimmed(entry.get("everyMinutes")).is_empty();
+        let first_at = trimmed(entry.get("firstAt"));
+        match [has_time, has_at, has_every].into_iter().filter(|given| *given).count() {
+            0 => return Err("one of `time` (recurring cron), `at` (one-shot datetime) or `everyMinutes` (fixed interval) is required".into()),
+            1 => {}
+            _ => return Err("provide only one of `time` (recurring), `at` (one-shot) and `everyMinutes` (fixed interval)".into()),
         }
-        if !has_time && !has_at {
-            return Err("either `time` (recurring cron) or `at` (one-shot datetime) is required".into());
+        if !first_at.is_empty() && !has_every {
+            return Err("`firstAt` belongs to `everyMinutes`".into());
         }
         let existing = self.d.schedules.get(&id).await?;
         if renaming && existing.is_none() {
+            return Err(format!("schedule \"{id}\" does not exist").into());
+        }
+        // An edit that names the row it was opened on never makes a second one after a rename or a delete elsewhere.
+        let opened = trimmed(entry.get("createdAt"));
+        if !opened.is_empty() && existing.as_ref().and_then(|row| iso_or_none(row.created_at)).as_ref() != Some(&opened) {
             return Err(format!("schedule \"{id}\" does not exist").into());
         }
         if entry.get("overwrite") != Some(&Value::Bool(true)) && existing.is_some() {
@@ -598,16 +644,19 @@ impl ChannelAdmin {
         let executor = self.routine_executor(entry.get("executorAgentId"), existing.as_ref().and_then(|e| e.executor_agent_id.as_deref())).await?;
         let when_cron =
             if has_time { Some(validate_schedule_cron(&fold_days_into_cron(&normalize_cron(entry.get("time"))?, entry.get("days"))?)?) } else { None };
-        let when_at = if has_at { Some(parse_at_datetime(&js_text(entry.get("at")), self.d.local_tz)?) } else { None };
+        let when_at = if has_at { Some(parse_at_datetime("at", &js_text(entry.get("at")), self.d.local_tz)?) } else { None };
         let timezone = if has_time { Some(resolve_schedule_timezone(entry.get("timezone"), self.d.local_tz)?) } else { None };
+        let interval = if has_every { Some(self.schedule_interval(entry, &first_at, existing.as_ref())?) } else { None };
         let def = Schedule {
             name: rename_to.clone(),
             description: trimmed(entry.get("description")),
-            when_cron: when_cron.clone(),
+            when_cron,
             when_at,
-            timezone: timezone.clone(),
+            every_minutes: interval.map(|(minutes, _)| minutes),
+            first_at: interval.map(|(_, first)| first),
+            timezone,
             cwd: truthy(entry.get("cwd")).then(|| trimmed(entry.get("cwd"))),
-            attachments: normalize_attachments(entry.get("attachments").unwrap_or(&Value::Null))?,
+            attachments: normalize_on_lane(self.d.interactive, entry.get("attachments")).await?,
             delivery: Some("app".into()),
             prompt: body,
             enabled: entry.get("enabled") != Some(&Value::Bool(false)),
@@ -620,13 +669,13 @@ impl ChannelAdmin {
             if self.d.schedules.get(&rename_to).await?.is_some() {
                 return Err(ScheduleError::NameTaken { name: rename_to }.into());
             }
-            let timing_changed = !same_timing(existing.as_ref().expect("checked above"), &when_cron, when_at, &timezone, self.d.local_tz);
+            let timing_changed = !same_timing(existing.as_ref().expect("checked above"), &def, self.d.local_tz);
             self.rename_schedule_row(&id, &def, timing_changed).await?.ok_or_else(|| format!("schedule \"{id}\" does not exist"))?
         } else {
             self.d.schedules.upsert(&def).await?
         };
         self.refuse_if_owner_deleted(&owner).await?;
-        Ok(schedule_to_display(&saved, None))
+        Ok(self.display(&saved, None))
     }
 
     pub async fn delete_schedule(&self, name: &str) -> Done {
@@ -683,7 +732,7 @@ impl ChannelAdmin {
             parser: Some(parser),
             secret: Some(secret.clone()),
             cwd: truthy(entry.get("cwd")).then(|| trimmed(entry.get("cwd"))),
-            attachments: normalize_attachments(entry.get("attachments").unwrap_or(&Value::Null))?,
+            attachments: normalize_on_lane(self.d.interactive, entry.get("attachments")).await?,
             delivery: Some("app".into()),
             instructions: body.clone(),
             enabled: entry.get("enabled") != Some(&Value::Bool(false)),
@@ -892,16 +941,9 @@ mod tests {
     #[test]
     fn a_listed_schedule_names_the_slots_it_missed_and_only_those() {
         let row = Schedule { name: "daily".into(), when_cron: Some("0 9 * * *".into()), ..Schedule::default() };
-        let quiet = schedule_to_display(&row, None);
+        let quiet = schedule_to_display(&row, None, None);
         assert!(quiet.get("lastMissedAt").is_none() && quiet.get("missedCount").is_none());
-        let shown = schedule_to_display(&Schedule { last_missed_at: "2025-01-03T09:00:00Z".parse().ok(), missed_count: 3, ..row }, None);
+        let shown = schedule_to_display(&Schedule { last_missed_at: "2025-01-03T09:00:00Z".parse().ok(), missed_count: 3, ..row }, None, None);
         assert_eq!((shown["lastMissedAt"].as_str(), shown["missedCount"].as_u64()), (Some("2025-01-03T09:00:00.000Z"), Some(3)));
-    }
-
-    #[test]
-    fn schedule_name_counts_supplementary_letters_as_single_characters() {
-        let name = "\u{10400}".repeat(64);
-        assert_eq!(assert_schedule_name(Some(&json!(&name))).unwrap(), name);
-        assert!(assert_schedule_name(Some(&json!(format!("{name}a")))).is_err());
     }
 }

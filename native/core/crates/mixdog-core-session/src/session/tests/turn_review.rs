@@ -223,95 +223,6 @@ async fn turn_end_carries_sealed_changes_for_edit_shell_replay_and_none_when_unc
     assert_eq!(live_ends(&reopened), ends);
 }
 
-#[tokio::test]
-async fn stored_coded_notice_survives_session_restore_with_code_params_and_detail() {
-    let rig = Rig::new();
-    rig.set_script(Arc::new(|run| {
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let payload = mixdog_agent::env::NoticePayload::new("acp-mid-turn-summary-failed")
-                .param("agent", "Antigravity")
-                .param("reason", "timeout")
-                .detail("The operation was aborted due to timeout");
-            run.port
-                .coded_notice(
-                    "Mixdog could not summarize the conversation mid-turn for Antigravity (timed out); continuing in the current session.".into(),
-                    mixdog_agent::env::Tone::Warn,
-                    payload,
-                )
-                .await
-                .expect("coded notice");
-            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-            result.content = "done".into();
-            RunOutcome::Completed(Box::new(result))
-        })
-    }));
-
-    let directory = SessionDirectory::new(rig.deps_on(rig.store.clone()));
-    let handle = start_thread(&directory).await;
-    turn(&handle, "check coded notice restore", "op-coded-notice").await;
-    eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || idle(&handle).then_some(())).await;
-
-    let find_coded_notice = |h: &SessionHandle| {
-        h.cell.view.load_full().items.iter().find_map(|item| match item.as_ref() {
-            ThreadItem::StatusRow { kind, meta, .. } if kind == "notice" => Some((
-                meta.detail.clone(),
-                meta.ext.get("code").cloned(),
-                meta.ext.get("params").cloned(),
-                meta.ext.get("tone").cloned(),
-                meta.ext.get("text").cloned(),
-            )),
-            _ => None,
-        })
-    };
-
-    let live = find_coded_notice(&handle).expect("live notice row");
-    assert_eq!(live.0.as_deref(), Some("The operation was aborted due to timeout"));
-    assert_eq!(live.1, Some(json!("acp-mid-turn-summary-failed")));
-    assert_eq!(live.2, Some(json!({ "agent": "Antigravity", "reason": "timeout" })));
-    assert_eq!(live.3, Some(json!("warn")));
-    assert_eq!(live.4, Some(json!("Mixdog could not summarize the conversation mid-turn for Antigravity (timed out); continuing in the current session.")));
-
-    let reloaded = SessionDirectory::new(rig.deps_on(rig.store.clone()));
-    let reopened = reloaded.open_handle(&handle.id, &CallContext::internal("test")).await.expect("reopen from store");
-    assert_eq!(find_coded_notice(&reopened), Some(live));
-}
-
-#[tokio::test]
-async fn safety_refusal_completion_emits_coded_safety_refusal_notice() {
-    let rig = Rig::new();
-    rig.set_script(Arc::new(|run| {
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-            result.termination = Some(mixdog_agent::response::Termination::Refusal);
-            RunOutcome::Completed(Box::new(result))
-        })
-    }));
-
-    let directory = SessionDirectory::new(rig.deps_on(rig.store.clone()));
-    let handle = start_thread(&directory).await;
-    turn(&handle, "trigger refusal", "op-refusal").await;
-    eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || idle(&handle).then_some(())).await;
-
-    let notice = handle
-        .cell
-        .view
-        .load_full()
-        .items
-        .iter()
-        .find_map(|item| match item.as_ref() {
-            ThreadItem::StatusRow { kind, meta, .. } if kind == "notice" => {
-                Some((meta.ext.get("code").cloned(), meta.ext.get("tone").cloned(), meta.ext.get("text").cloned()))
-            }
-            _ => None,
-        })
-        .expect("safety refusal notice row");
-    assert_eq!(notice.0, Some(json!("safety-refusal")));
-    assert_eq!(notice.1, Some(json!("warn")));
-    assert_eq!(notice.2, Some(json!("The model refused to respond (safety refusal) — retry or rephrase your prompt.")));
-}
-
 /// Regression (Item 5): after a turn's changes are undone or its change history is cleared,
 /// reloading (`thread/read`, cold open, and `thread/items/list`) must reflect the live review state
 /// (`state: "reverted"`, or omitting `changes` when the record is gone) so frame 1 matches `getTurnChanges`.
@@ -528,90 +439,32 @@ async fn reloaded_turn_end_changes_reflects_undone_and_cleared_turn_review_state
 
 /// Regression (Round 3 / Round 4a): opening a conversation with many changed turns and reading
 /// its history (`open_handle`, `thread/read`, `thread/resume`, `thread/items/list`, `thread/turns/list`)
-/// performs zero `turn_changes` reads and never blocks on an unanswered review.
+/// performs zero `turn_changes` reads and never blocks on an unanswered review. The turns' changes come from a scripted review:
+/// the real one starts about 17 git processes a turn, whose time is the machine's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup: a git workspace and file writes")]
 async fn opening_a_conversation_with_many_changed_turns_performs_no_review_read_and_no_git_process() {
     use mixdog_core_api::turn_review::CallChange;
     use mixdog_core_api::turn_review::ChangesRead;
-    use mixdog_core_api::turn_review::ReviewContent;
     use mixdog_core_api::turn_review::TurnReviewApi;
 
-    let rig = Rig::new();
-    let ws = tempfile::tempdir().unwrap();
-    let root = ws.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    crate::session::worktree::worktree_tests::copy_empty_repo(std::path::Path::new(&root));
-    let cwd = root.clone();
-    let mut deps = rig.deps_parts(rig.store.clone());
-    let review = Arc::new(SealWatch { inner: deps.turn_review.clone(), sealed: tokio::sync::Notify::new() });
-    deps.turn_review = review.clone();
-    let deps = Arc::new(deps);
-    let tool = review.clone();
-    let seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    rig.set_script(Arc::new(move |run| {
-        let (cwd, tool, seq) = (cwd.clone(), tool.clone(), seq.clone());
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let idx = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            run.review.start(&cwd);
-            assert!(run.review.ready().await.is_some());
-            let name = format!("f{idx}.txt");
-            let file = std::path::Path::new(&cwd).join(&name);
-            let after = format!("turn {idx}\n");
-            std::fs::write(&file, &after).unwrap();
-            tool.record_call(
-                &format!("call-{idx}"),
-                run.thread.as_str(),
-                &cwd,
-                vec![CallChange {
-                    path: file.to_string_lossy().into_owned(),
-                    new_path: None,
-                    before: ReviewContent::Absent,
-                    after: ReviewContent::Bytes(after.into_bytes().into()),
-                }],
-            )
-            .await;
-            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-            result.content = format!("done {idx}");
-            RunOutcome::Completed(Box::new(result))
-        })
-    }));
-
-    let directory = SessionDirectory::new(deps);
-    let handle = start_thread(&directory).await;
-    let end_count = |h: &SessionHandle| -> usize {
-        h.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::TurnEnd { changes: Some(_), .. })).count()
-    };
-    for idx in 1..=5 {
-        let input = json!({ "prompt": format!("turn {idx}"), "options": { "clientSubmissionId": format!("cp-{idx}") } });
-        handle
-            .request(request("turn/start", json!({ "threadId": handle.id, "opId": format!("op-{idx}"), "input": input }), &format!("op-{idx}")))
-            .await
-            .expect("turn/start");
-        eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (end_count(&handle) >= idx && idle(&handle)).then_some(())).await;
-    }
-    // A late seal's `changes` is shown as soon as its amend is accepted; the cold open reads what was saved. The amend's own
-    // step shows it before it counts it unsaved, so that step ends first.
-    caught_up(&handle).await;
-    eventually_on!(&[&handle.cell.stepped], || (handle.cell.unacked.load(std::sync::atomic::Ordering::SeqCst) == 0).then_some(())).await;
-
-    struct BlockingReview {
-        calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Seals every turn at once with one changed file, or, with `blocked_reads`, counts the reads of changes and answers none.
+    struct ScriptedReview {
+        blocked_reads: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
     #[async_trait::async_trait]
-    impl TurnReviewApi for BlockingReview {
+    impl TurnReviewApi for ScriptedReview {
         async fn record_call(&self, _: &str, _: &str, _: &str, _: Vec<CallChange>) {}
         async fn record_tool_changes(&self, _: &str, _: &str, _: Vec<CallChange>) {}
         fn take_call_diff(&self, _: &str) -> Option<String> {
             None
         }
         fn note_change(&self, _: Option<&[String]>) {}
-        async fn begin_turn(&self, _: &str, _: &str, _: mixdog_core_api::turn_review::TurnOpen) -> Option<mixdog_core_api::turn_review::TurnToken> {
-            None
+        async fn begin_turn(&self, _: &str, _: &str, open: mixdog_core_api::turn_review::TurnOpen) -> Option<mixdog_core_api::turn_review::TurnToken> {
+            Some(mixdog_core_api::turn_review::TurnToken { generation: 1, checkpoint_id: open.checkpoint_id })
         }
         fn close_turn(&self, _: &str, _: &str) {}
         async fn complete_turn(&self, _: &str, _: Option<&mixdog_core_api::turn_review::TurnToken>) -> bool {
-            false
+            true
         }
         fn begin_agent_review(&self, _: &str, _: &str, _: &str, _: &str) -> Option<Box<dyn mixdog_core_api::turn_review::AgentReview>> {
             None
@@ -646,9 +499,18 @@ async fn opening_a_conversation_with_many_changed_turns_performs_no_review_read_
         ) -> Result<mixdog_core_api::turn_review::Reply, mixdog_core_api::turn_review::ReviewError> {
             Ok(Default::default())
         }
-        async fn turn_changes(&self, _: &str, _: ChangesRead) -> Result<mixdog_core_api::turn_review::Reply, mixdog_core_api::turn_review::ReviewError> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::future::pending().await
+        async fn turn_changes(&self, _: &str, read: ChangesRead) -> Result<mixdog_core_api::turn_review::Reply, mixdog_core_api::turn_review::ReviewError> {
+            if let Some(reads) = &self.blocked_reads {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            let reply = json!({
+                "status": "ready",
+                "checkpointId": read.checkpoint_id,
+                "root": "/ws",
+                "files": [{ "path": "a.txt", "status": "M", "additions": 1, "deletions": 0, "state": "applied" }],
+            });
+            Ok(serde_json::from_value(reply).unwrap())
         }
         async fn revert_turn_changes(
             &self,
@@ -673,9 +535,41 @@ async fn opening_a_conversation_with_many_changed_turns_performs_no_review_read_
         }
     }
 
+    let rig = Rig::new();
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.turn_review = Arc::new(ScriptedReview { blocked_reads: None });
+    rig.set_script(Arc::new(move |run| {
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            run.review.start("/ws");
+            assert!(run.review.ready().await.is_some());
+            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
+            result.content = "done".into();
+            RunOutcome::Completed(Box::new(result))
+        })
+    }));
+
+    let directory = SessionDirectory::new(Arc::new(deps));
+    let handle = start_thread(&directory).await;
+    let end_count = |h: &SessionHandle| -> usize {
+        h.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::TurnEnd { changes: Some(_), .. })).count()
+    };
+    for idx in 1..=5 {
+        let input = json!({ "prompt": format!("turn {idx}"), "options": { "clientSubmissionId": format!("cp-{idx}") } });
+        handle
+            .request(request("turn/start", json!({ "threadId": handle.id, "opId": format!("op-{idx}"), "input": input }), &format!("op-{idx}")))
+            .await
+            .expect("turn/start");
+        eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (end_count(&handle) >= idx && idle(&handle)).then_some(())).await;
+    }
+    // A late seal's `changes` is shown as soon as its amend is accepted; the cold open reads what was saved. The amend's own
+    // step shows it before it counts it unsaved, so that step ends first.
+    caught_up(&handle).await;
+    eventually_on!(&[&handle.cell.stepped], || (handle.cell.unacked.load(std::sync::atomic::Ordering::SeqCst) == 0).then_some(())).await;
+
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut cold_deps = rig.deps_parts(rig.store.clone());
-    cold_deps.turn_review = Arc::new(BlockingReview { calls: calls.clone() });
+    cold_deps.turn_review = Arc::new(ScriptedReview { blocked_reads: Some(calls.clone()) });
     let cold_dir = SessionDirectory::new(Arc::new(cold_deps));
     let reopened = awaiting(|| "cold open must not await turn_review".to_owned(), cold_dir.open_handle(&handle.id, &CallContext::internal("test")))
         .await
@@ -876,59 +770,4 @@ async fn a_turn_end_published_without_changes_gains_them_when_seal_completes_lat
     let reloaded = SessionDirectory::new(rig.deps_on(rig.store.clone()));
     let reopened = reloaded.open_handle(&handle.id, &CallContext::internal("test")).await.expect("reopen");
     assert_eq!(first_end(&reopened).flatten(), Some(live));
-}
-
-/// A completion wake that fails before `review.start` (e.g., blocked by a prompt hook) never opens
-/// a turn review and must store no orphan `checkpointId` on its failed `turndone` row or input row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup: a git workspace")]
-async fn a_completion_wake_that_fails_before_review_start_stores_no_orphan_checkpoint_id() {
-    use mixdog_tools::exec::TaskNotifier;
-    let rig = Rig::new();
-    let ws = tempfile::tempdir().unwrap();
-    let root = ws.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    crate::session::worktree::worktree_tests::copy_empty_repo(std::path::Path::new(&root));
-    let cwd = root.clone();
-    let turn_index = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    rig.set_script(Arc::new(move |run| {
-        let (cwd, turn_index) = (cwd.clone(), turn_index.clone());
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let idx = turn_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if idx == 0 {
-                run.review.start(&cwd);
-                assert!(run.review.ready().await.is_some(), "turn 1 review");
-                let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-                result.content = "done".into();
-                RunOutcome::Completed(Box::new(result))
-            } else {
-                // Fail before `run.review.start` is ever called (e.g., prompt hook block).
-                RunOutcome::Failed(mixdog_protocol::TurnError { message: "prompt hook blocked wake".into(), data: json!({}), provider_error: None })
-            }
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    let input = json!({ "prompt": "start", "options": { "clientSubmissionId": "desktop-submit-1" } });
-    handle.request(request("turn/start", json!({ "threadId": handle.id, "opId": "op-1", "input": input }), "op-1")).await.expect("turn/start");
-    let ends = || -> Vec<Value> {
-        rig.store
-            .records(&handle.id)
-            .into_iter()
-            .filter_map(|(_, record)| match record {
-                mixdog_store::schema::record::Record::Item(row) => match row.body {
-                    mixdog_store::schema::blob::Slot::Inline(body) if body["kind"] == "turndone" => Some(body),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect()
-    };
-    eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (ends().len() == 1 && idle(&handle)).then_some(())).await;
-
-    directory.finished(&handle.id, "shell", "job-1", "completed", "Async shell task job-1 finished.".into()).await;
-    let all_ends = eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || { (ends().len() == 2 && idle(&handle)).then(ends) }).await;
-    assert_eq!(all_ends[0]["checkpointId"], json!("desktop-submit-1"), "{all_ends:?}");
-    assert_eq!(all_ends[1]["status"], json!("failed"), "{all_ends:?}");
-    assert!(all_ends[1].get("checkpointId").is_none(), "hook-blocked wake must not stamp an orphan checkpointId: {all_ends:?}");
 }

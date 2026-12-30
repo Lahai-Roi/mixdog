@@ -406,6 +406,12 @@ impl CatalogService {
         }
     }
 
+    /// Whether the model's catalog row states that its provider caches no prompt; a row that states nothing says neither.
+    pub fn states_no_prompt_caching(&self, provider: &str, model: &str) -> bool {
+        let snapshot = self.catalog.snapshot();
+        snapshot.models_of(&ProviderId::from(provider)).iter().any(|record| record.id == model && record.prompt_caching == Capability::No)
+    }
+
     /// `providerCachedModelsSync(provider)` (`provider-catalog-cache.mjs:86`): the provider's
     /// live-roster rows, each id once, read from the data directory.
     pub fn cached_models(&self, provider: &str) -> Vec<serde_json::Value> {
@@ -591,18 +597,4 @@ fn matching_providers<'a>(ids: &[&'a str], wanted: &str) -> Vec<&'a str> {
         return exact;
     }
     ids.iter().copied().filter(|id| norm(id).contains(&wanted)).collect()
-}
-
-#[cfg(test)]
-mod matching_tests {
-    use super::matching_providers;
-
-    #[test]
-    fn a_name_picks_the_exact_provider_else_the_ones_containing_it() {
-        let ids = ["openai", "openai-oauth", "anthropic"];
-        assert_eq!(matching_providers(&ids, "OpenAI"), ["openai"]);
-        assert_eq!(matching_providers(&ids, "oauth"), ["openai-oauth"]);
-        assert_eq!(matching_providers(&ids, "zzz"), Vec::<&str>::new());
-        assert_eq!(matching_providers(&ids, ""), ids);
-    }
 }

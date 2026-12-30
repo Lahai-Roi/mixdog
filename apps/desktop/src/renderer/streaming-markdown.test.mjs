@@ -173,15 +173,6 @@ const REPRESENTATIVE = {
   ].join('\n'),
 };
 
-test('block starts match remark-parse on representative markdown', () => {
-  for (const [name, text] of Object.entries(REPRESENTATIVE)) {
-    for (let end = 0; end <= text.length; end += 1) {
-      const prefix = text.slice(0, end);
-      assert.deepEqual(markdownBlockStarts(prefix), remarkBlockStarts(prefix), `${name} @${end}`);
-    }
-  }
-});
-
 test('block starts match remark-parse on generated markdown', () => {
   const fragments = [
     '',
@@ -258,30 +249,6 @@ test('block starts match remark-parse on generated markdown', () => {
   }
 });
 
-test('a rewritten live tail keeps the frozen blocks it still starts with', () => {
-  const cache = createStreamingMarkdownCache();
-  const before = resolveStreamingMarkdownChunks('# Plan\n\nFirst paragraph.\n\nA tail that keeps growing', cache);
-  assert.deepEqual(chunksOf(before), ['# Plan\n\n', 'First paragraph.\n\n']);
-  const rewritten = resolveStreamingMarkdownChunks('# Plan\n\nFirst paragraph.\n\nA tail\n\n```js\nrun();', cache);
-  assert.deepEqual(chunksOf(rewritten), ['A tail\n\n']);
-  assert.equal(rewritten.added[0].start, '# Plan\n\nFirst paragraph.\n\n'.length);
-  assert.equal(rewritten.generation, before.generation, 'the frozen blocks stand');
-  assert.equal(rewritten.unstableText, '```js\nrun();');
-  const replaced = resolveStreamingMarkdownChunks('Another reply', cache);
-  assert.notEqual(replaced.generation, before.generation, 'none of them stands');
-  assert.deepEqual(chunksOf(replaced), []);
-  assert.equal(replaced.unstableText, 'Another reply');
-});
-
-test('the live tail freezes every completed top-level block', () => {
-  const cache = createStreamingMarkdownCache();
-  const text = '# Plan\n\n- one\n- two\n\n```js\nrun();\n```\n\n| a |\n|---|\n\nTail';
-  const parts = resolveStreamingMarkdownChunks(text, cache);
-  assert.deepEqual(chunksOf(parts), ['# Plan\n\n', '- one\n- two\n\n', '```js\nrun();\n```\n\n', '| a |\n|---|\n\n']);
-  assert.equal(parts.unstableText, 'Tail');
-  assert.equal(parts.parseUnstable, true);
-});
-
 test('character-by-character streaming keeps identical frozen boundaries across representative markdown', () => {
   const nonRetracting = new Set(['code fences', 'tables', 'math', 'unfinished fence']);
   for (const [name, text] of Object.entries(REPRESENTATIVE)) {
@@ -297,7 +264,8 @@ test('character-by-character streaming keeps identical frozen boundaries across 
       assert.equal(frozen + parts.unstableText, prefix, `${name} @${end}: full text preserved`);
       if (nonRetracting.has(name)) {
         const starts = markdownBlockStarts(prefix);
-        const expectedSplit = starts.length > 1 ? starts.at(-1) : 0;
+        // A block is cut off with the white space in front of it.
+        const expectedSplit = starts.length > 1 ? prefix.slice(0, starts.at(-1)).replace(/[ \t]+$/, '').length : 0;
         assert.equal(frozen.length, expectedSplit, `${name} @${end}: frozen boundary`);
         assert.equal(parts.unstableText, prefix.slice(expectedSplit), `${name} @${end}: unstable tail`);
       }

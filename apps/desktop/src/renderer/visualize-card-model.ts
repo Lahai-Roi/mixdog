@@ -449,6 +449,13 @@ export function visualizeCardLiveThumbnail(tab: VisualizeTabView | null, version
   return visualizeThumbnail(tab.thumbnail) || undefined;
 }
 
+/** Whether the PC holds a picture of `version`, as a paired device is told of it. `id` names it; '' for one drawn without
+ *  its network, which the question for it replaces with another: asking for each name would never end. */
+export function visualizeCardHeldPicture(tab: VisualizeTabView | null, version: number): { held: boolean; id: string } {
+  const held = Boolean(tab?.thumbnailId) && (tab?.thumbnailVersion ?? 0) === version;
+  return { held, id: held && !tab?.thumbnailOffline ? (tab?.thumbnailId ?? '') : '' };
+}
+
 export type VisualizeCardKind =
   | 'html'
   | 'image'
@@ -630,6 +637,13 @@ export function resetVisualizeCardMemory(): void {
   newestCards.clear();
   tabTitles.clear();
   turnCards.clear();
+}
+
+/** Forgets the card records of every session `kept` does not name. */
+export function trimVisualizeCardMemory(kept: (sessionId: string) => boolean): void {
+  const sessions = new Set([...newestCards.keys(), ...tabTitles.keys()]);
+  for (const key of [...cardVersions.keys(), ...turnCards.keys()]) sessions.add(key.slice(0, key.indexOf('\0')));
+  for (const sessionId of sessions) if (!kept(sessionId)) releaseVisualizeSessionCards(sessionId);
 }
 
 export function visualizeCardMemoryStats(): { sessions: number; versions: number; titles: number; turns: number } {

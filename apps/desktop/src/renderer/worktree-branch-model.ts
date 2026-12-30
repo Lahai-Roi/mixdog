@@ -19,7 +19,10 @@ import { anchoredPanelGeometry, anchoredPanelStyle, paneBounds, rectFrom } from 
 import { confirmAction } from './app-confirm';
 import { composerScopeHasContent } from './composer-draft';
 import { t, uiFormatLocale } from './i18n';
+import { formatByteSize } from './text-format';
 import { holdsUnsentInput } from './unsent-input';
+
+export { formatByteSize };
 
 export interface WorktreeFailure {
   code: DesktopWorktreeErrorCode | null;
@@ -49,18 +52,6 @@ export function worktreeFailure(error: unknown): WorktreeFailure {
   const source = record.details && typeof record.details === 'object' ? record.details : trailed;
   const details = source && typeof source === 'object' ? (source as Record<string, unknown>) : {};
   return { code, message, details };
-}
-
-export function formatByteSize(bytes: number): string {
-  if (!(bytes > 0)) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
 export function largeRepoPrompt(failure: WorktreeFailure): string {
@@ -219,6 +210,9 @@ function worktreeRefusalText(reason: unknown): string | null {
   }
 }
 
+/** The runtime's texts for a WORKTREE_MISSING that means the branch: nothing but the text tells it from the folder. */
+const MISSING_BRANCH_TEXTS = new Set(['Branch does not exist.', 'The local branch no longer exists.']);
+
 /** User-facing text for a typed failure; untyped failures keep their message.
  *  `checkout`: the failure answers a branch switch in the project folder, so
  *  WORKTREE_DIRTY means the project folder (it carries no details over IPC).
@@ -231,7 +225,7 @@ export function worktreeFailureText(
   switch (failure.code) {
     case 'WORKTREE_DISK_INSUFFICIENT': {
       const required = formatByteSize(Number(failure.details.requiredBytes));
-      const free = formatByteSize(Number(failure.details.freeBytes));
+      const free = failure.details.freeBytes === 0 ? '0 B' : formatByteSize(Number(failure.details.freeBytes));
       return required && free
         ? t('Not enough free disk space to create the worktree ({{required}} needed, {{free}} free).', {
             required,
@@ -265,7 +259,9 @@ export function worktreeFailureText(
     case 'WORKTREE_PATH_UNSAFE':
       return t('The worktree folder is not a managed checkout of this project, so nothing was deleted.');
     case 'WORKTREE_MISSING':
-      return t('The worktree folder is missing. Pick a project branch to continue.');
+      return MISSING_BRANCH_TEXTS.has(runtimeText(failure))
+        ? t('This branch no longer exists.')
+        : t('The worktree folder is missing. Pick a project branch to continue.');
     case 'WORKTREE_REVISION_CONFLICT':
       return t('The workspace changed, so the menu was refreshed. Try again.');
     case 'WORKTREE_NOT_IMPLEMENTED':
@@ -344,7 +340,7 @@ function runtimeText(failure: WorktreeFailure): string {
 }
 
 /** `project`: the project folder's checked-out branch, marked while the
- *  session works in its worktree. */
+ *  session works in its worktree or a New Task picked another branch. */
 export type BranchMark = 'current' | 'inUse' | 'external' | 'project' | '';
 
 export interface BranchRow {
@@ -364,15 +360,16 @@ export interface BranchRow {
 }
 
 /** The list's groups, in order: the session's (and the project folder's)
- *  branch, branches held by managed worktrees, recently committed branches,
- *  the rest, and branches held by worktrees Mixdog does not manage. */
-export type BranchGroup = 'current' | 'worktree' | 'recent' | 'other' | 'external';
+ *  branch, branches held by managed worktrees in use, those held by worktrees
+ *  past work left, recently committed branches, the rest, and branches held by
+ *  worktrees Mixdog does not manage. */
+export type BranchGroup = 'current' | 'worktree' | 'past' | 'recent' | 'other' | 'external';
 
 /** A branch is recent when its tip was committed within this window; at most
  *  RECENT_BRANCH_LIMIT of them, newest first. */
 const RECENT_BRANCH_DAYS = 14;
 export const RECENT_BRANCH_LIMIT = 10;
-const GROUP_ORDER: BranchGroup[] = ['current', 'worktree', 'recent', 'other', 'external'];
+const GROUP_ORDER: BranchGroup[] = ['current', 'worktree', 'past', 'recent', 'other', 'external'];
 
 function branchRow(
   branch: DesktopGitBranch,
@@ -384,7 +381,7 @@ function branchRow(
   const row: BranchRow = { name: branch.name, mark: '', retained: false, disabled: false, group: 'other' };
   if (Number.isFinite(committedAt)) row.committedAt = committedAt;
   if (branch.name === menu.workspace.branch) row.mark = 'current';
-  else if (held?.kind === 'current' && menu.workspace.worktreeId) row.mark = 'project';
+  else if (held?.kind === 'current') row.mark = 'project';
   else if (held?.kind === 'session' && held.sessionId && held.sessionId !== ownSessionId) {
     row.mark = 'inUse';
     row.sessionId = held.sessionId;
@@ -398,7 +395,7 @@ function branchRow(
   }
   if (row.mark === 'current' || row.mark === 'project') row.group = 'current';
   else if (row.mark === 'external') row.group = 'external';
-  else if (held?.kind === 'session') row.group = 'worktree';
+  else if (held?.kind === 'session') row.group = held.inUse === false && !row.retained ? 'past' : 'worktree';
   return row;
 }
 
@@ -413,6 +410,7 @@ function promoteRecentBranches(rows: BranchRow[], now: number): void {
     });
 }
 
+/** A search lists every hit under its usual group: the worktrees of past work are told apart only to be folded away. */
 export function branchRows(
   menu: DesktopBranchMenu,
   ownSessionId: string,
@@ -426,7 +424,9 @@ export function branchRows(
   for (const branch of menu.branches as DesktopGitBranch[]) {
     if (branch.remote || seen.has(branch.name)) continue;
     seen.add(branch.name);
-    rows.push(branchRow(branch, occupancy.get(branch.name), menu, ownSessionId));
+    const row = branchRow(branch, occupancy.get(branch.name), menu, ownSessionId);
+    if (needle && row.group === 'past') row.group = 'worktree';
+    rows.push(row);
   }
   promoteRecentBranches(rows, now);
   const recentFirst = (a: BranchRow, b: BranchRow) =>
@@ -513,19 +513,26 @@ export function sharedCleanupPreview(repoCommonDir: string, read: () => Promise<
 }
 
 export type BranchChipState =
-  | { kind: 'branch'; label: string }
-  | { kind: 'intent'; label: string }
-  | { kind: 'worktree'; label: string };
+  { kind: 'branch'; label: string } | { kind: 'intent'; label: string } | { kind: 'worktree'; label: string };
 
-export function branchChipState(workspace: DesktopSessionWorkspace | null, intent: boolean): BranchChipState {
+/** `draft`: a New Task names its branch, which its icon alone tells to be worked on in a worktree. */
+export function branchChipState(
+  workspace: DesktopSessionWorkspace | null,
+  intent: boolean,
+  draft = false
+): BranchChipState {
   if (workspace?.worktreeId) return { kind: 'worktree', label: workspace.branch || t('Worktree') };
-  if (intent) return { kind: 'intent', label: t('Worktree') };
+  if (intent) return { kind: 'intent', label: (draft && workspace?.branch) || t('Worktree') };
   return { kind: 'branch', label: workspace?.branch || t('Branch') };
 }
 
-// ── "Worktree" intent ────────────────────────────────────────────────────
-// Lazy: the worktree is created at the first send, so a New Task only
-// remembers the choice. The send path reads it with takeWorktreeIntent.
+/** The branch the menu's workspace is on is held by a managed worktree, where a New Task on it goes. */
+export function branchInWorktree(menu: DesktopBranchMenu): boolean {
+  return menu.occupancy.some((row) => row.kind === 'session' && row.branch === menu.workspace.branch);
+}
+
+// ── A New Task's "New worktree" box and picked branch ────────────────────
+// Nothing moves until the first send, so a New Task only remembers the choice.
 const intents = new Map<string, boolean>();
 const branchIntents = new Map<string, { branch: string; create: boolean }>();
 /** Drafts whose "Worktree" choice is only the New Task default (never a click). */
@@ -536,6 +543,15 @@ const chosenIntents = new Set<string>();
 const listeners = new Set<() => void>();
 // A choice is in memory alone: after a reload its draft's text would start in the project's own checkout.
 holdsUnsentInput(() => [...chosenIntents].some((key) => composerScopeHasContent(`draft:${key}`)));
+/** The core reads `newWorktree` (DesktopBranchMenu.acceptsNewWorktree), so the box decides where a picked branch is
+ *  worked on. An older core opens every picked branch in a worktree: there a pick checks the box, and unchecking it
+ *  drops the pick. */
+let boxDecides = false;
+
+/** What the core said with its last Project menu. */
+export function noteNewWorktreeSupport(menu: Pick<DesktopBranchMenu, 'acceptsNewWorktree'>): void {
+  boxDecides = menu.acceptsNewWorktree === true;
+}
 
 function emitIntent() {
   for (const listener of listeners) listener();
@@ -544,14 +560,14 @@ function emitIntent() {
 export function setWorktreeIntent(key: string, intent: boolean, fromDefault = false) {
   if (intent && fromDefault) defaultIntents.add(key);
   else defaultIntents.delete(key);
-  if (!intent) branchIntents.delete(key);
+  if (!intent && !boxDecides) branchIntents.delete(key);
   if ((intents.get(key) ?? false) === intent) return;
   if (intent) intents.set(key, true);
   else intents.delete(key);
   emitIntent();
 }
 
-/** The user's own "New worktree" toggle on a draft. */
+/** The user's own press of the "New worktree" box. */
 export function chooseWorktreeIntent(key: string, intent: boolean) {
   chosenIntents.add(key);
   setWorktreeIntent(key, intent);
@@ -578,11 +594,38 @@ export function readNewTaskDefault(key: string, read: () => Promise<{ newTaskDef
   );
 }
 
+/** The draft's branch. The box stays as it is: with it off the task joins the checkout that holds the branch. */
 export function setBranchIntent(key: string, branch: string, create: boolean) {
   chosenIntents.add(key);
+  defaultIntents.delete(key);
   branchIntents.set(key, { branch, create });
-  setWorktreeIntent(key, true);
   emitIntent();
+}
+
+/** A branch picked or named in the draft's menu. */
+export function chooseBranchIntent(key: string, branch: string, create: boolean) {
+  setBranchIntent(key, branch, create);
+  if (!boxDecides) setWorktreeIntent(key, true);
+}
+
+/** The draft goes to another project: the branch was the old one's. */
+export function forgetBranchIntent(key: string) {
+  if (branchIntents.delete(key)) emitIntent();
+}
+
+/** What the user chose for the draft `key`, as it goes to another window with it; null for nothing. `boxDecides` goes
+ *  too: the choice may be sent there before that window has read a Project menu. */
+export function draftWorktreeChoice(key: string) {
+  return chosenIntents.has(key)
+    ? { worktree: getWorktreeIntent(key), branch: branchIntents.get(key), boxDecides }
+    : null;
+}
+
+export function adoptWorktreeChoice(key: string, choice: NonNullable<ReturnType<typeof draftWorktreeChoice>>) {
+  // Only what the other window heard from the core counts: not having heard yet says nothing.
+  if (choice.boxDecides) boxDecides = true;
+  chooseWorktreeIntent(key, choice.worktree);
+  if (choice.branch) setBranchIntent(key, choice.branch.branch, choice.branch.create);
 }
 
 export function getBranchIntent(key: string) {
@@ -593,24 +636,18 @@ export function getWorktreeIntent(key: string): boolean {
   return intents.get(key) ?? false;
 }
 
-/** Reads and clears the intent for `key` (the draft id of the sending New Task). */
-export function takeWorktreeIntent(key: string): boolean {
-  const intent = getWorktreeIntent(key);
-  setWorktreeIntent(key, false);
-  return intent;
-}
-
-/** A New Task's first send. `send` submits the draft; with a "Worktree"
- *  choice it carries `worktree` and the host creates and enters the worktree
- *  before the prompt goes out. A large repository asks once and resends with
- *  `confirmLarge`; any other typed refusal (disk, busy, …) rejects with its
- *  readable text. Resolves null when the user declines (nothing was sent). */
+/** A New Task's first send. `send` submits the draft; with a choice of its own
+ *  (`chosen`) it carries `worktree` and the host moves the session there before
+ *  the prompt goes out. A large repository asks once and resends with
+ *  `confirmLarge`; any other typed refusal (disk, busy, uncommitted changes in
+ *  the project folder, …) rejects with its readable text. Resolves null when
+ *  the user declines (nothing was sent). */
 export async function submitDraftWithWorktree<T>(
   send: (worktree: DesktopNewTaskWorktree | undefined) => Promise<T>,
-  worktree: boolean,
+  chosen: boolean,
   confirm: (message: string) => boolean | Promise<boolean> = (message) => confirmAction(message)
 ): Promise<T | null> {
-  if (!worktree) return send(undefined);
+  if (!chosen) return send(undefined);
   try {
     try {
       return await send({});
@@ -622,30 +659,41 @@ export async function submitDraftWithWorktree<T>(
     }
   } catch (reason) {
     const failure = worktreeFailure(reason);
-    throw failure.code ? new Error(worktreeFailureText(failure)) : reason;
+    throw failure.code ? new Error(worktreeFailureText(failure, { checkout: true })) : reason;
   }
 }
 
-/** A New Task's first send with the draft `key`'s "Worktree" choice: the
- *  choice is taken for the send and given back unless a session was started
- *  (when a worktree is chosen the host refuses to start one that is not bound
- *  to it; a default-origin submission outside git runs normally), so a
- *  failure at any step before the turn (model resolution, provisioning,
- *  refusal) never drops it. */
+/** What the draft `key` sends of its choice; undefined runs the task in the project folder as it is. */
+function draftWorktreeFields(key: string): DesktopNewTaskWorktree | undefined {
+  const newWorktree = getWorktreeIntent(key);
+  const picked = branchIntents.get(key);
+  if (picked) return boxDecides ? { ...picked, newWorktree } : picked;
+  if (!newWorktree) return undefined;
+  return defaultIntents.has(key) ? { fromDefault: true } : {};
+}
+
+/** A New Task's first send with the draft `key`'s choice: the choice is taken
+ *  for the send and given back unless a session was started (when one is made
+ *  the host refuses to start a session that is not where it says; a
+ *  default-origin submission outside git runs normally), so a failure at any
+ *  step before the turn (model resolution, provisioning, refusal) never drops
+ *  it. */
 export async function sendDraftWithWorktreeIntent<T extends { accepted?: unknown; sessionId?: unknown }>(
   key: string,
   send: (worktree: DesktopNewTaskWorktree | undefined) => Promise<T>,
   confirm?: (message: string) => boolean
 ): Promise<T | null> {
-  const selected = branchIntents.get(key);
+  const fields = draftWorktreeFields(key);
+  const picked = branchIntents.get(key);
+  const worktree = getWorktreeIntent(key);
   const fromDefault = defaultIntents.has(key);
-  const worktree = takeWorktreeIntent(key);
+  forgetBranchIntent(key);
+  setWorktreeIntent(key, false);
   let started = false;
-  const intentFields = selected ?? (fromDefault ? { fromDefault: true } : null);
   try {
     const result = await submitDraftWithWorktree(
-      (options) => send(intentFields ? { ...options, ...intentFields } : options),
-      worktree,
+      (options) => send(fields && { ...options, ...fields }),
+      Boolean(fields),
       confirm
     );
     started = result?.accepted === true && Boolean(result.sessionId);
@@ -655,9 +703,9 @@ export async function sendDraftWithWorktreeIntent<T extends { accepted?: unknown
       // The draft became its task: a later draft under the same key is a new one.
       defaultReads.delete(key);
       chosenIntents.delete(key);
-    } else if (worktree) {
-      if (selected) setBranchIntent(key, selected.branch, selected.create);
-      else setWorktreeIntent(key, true, fromDefault);
+    } else {
+      if (worktree) setWorktreeIntent(key, true, fromDefault);
+      if (picked) setBranchIntent(key, picked.branch, picked.create);
     }
   }
 }
@@ -672,14 +720,24 @@ export function releaseWorktreeDraft(key: string): void {
   emitIntent();
 }
 
+function subscribeIntents(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function useWorktreeIntent(key: string): boolean {
   return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribeIntents,
     () => getWorktreeIntent(key),
     () => false
+  );
+}
+
+export function useBranchIntent(key: string) {
+  return useSyncExternalStore(
+    subscribeIntents,
+    () => getBranchIntent(key),
+    () => undefined
   );
 }
 

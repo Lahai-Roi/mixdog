@@ -6,7 +6,7 @@
 //! `?.`), so a value of an unexpected type gives the figure Node gives. A figure that Node leaves `undefined` is left out of
 //! the detail, as `JSON.stringify` leaves it out.
 
-use mixdog_js::math::{ceil, max, min, round, to_fixed};
+use mixdog_js::math::{ROUNDS_TO_A_MILLION, ceil, max, min, round, to_fixed};
 use mixdog_js::{js_to_lowercase, json_number, number_to_string, to_number, to_number_of, value_to_string};
 use mixdog_view_model::display::context_measurement::{context_measurement_label, context_measurement_stats, measured_context_usage};
 use serde_json::{Map, Value, json};
@@ -94,7 +94,7 @@ fn fmt_number(number: f64) -> String {
     if !number.is_finite() || number <= 0.0 {
         return "0".to_owned();
     }
-    if number >= 1_000_000.0 {
+    if number >= ROUNDS_TO_A_MILLION {
         return format!("{}m", to_fixed(number / 1_000_000.0, 1));
     }
     if number >= 10_000.0 {
@@ -337,7 +337,9 @@ fn metrics<'a>(input: &ContextModelInput<'a>, defaults: &'a Defaults) -> Metrics
         mcp_tool_schema_tokens: schema_tokens_for(&["mcp"]),
         fresh_input,
         cache_write,
-        cache_hit_rate: cache_hit.map_or_else(|| "N/A".to_owned(), |rate| format!("{}%", to_fixed(rate * 100.0, 0))),
+        // 100% is for a prompt read whole from the cache.
+        cache_hit_rate: cache_hit
+            .map_or_else(|| "N/A".to_owned(), |rate| format!("{}%", to_fixed(if rate < 1.0 { (rate * 100.0).min(99.0) } else { rate * 100.0 }, 0))),
         cache_write_label: cache_write.map_or_else(String::new, |write| format!(" \u{b7} {} write", fmt_number(write))),
         context_source: context_measurement_label(&measured_source),
         last_api_label: if truthy_of(field(context, "lastApiRequestStale")) { "last API request (pre-compact)" } else { "last API request" },
@@ -435,7 +437,7 @@ fn context_rows(m: &Metrics) -> Vec<Value> {
                 m.last_api_label
             ),
         ),
-        row("reasoning", "Reasoning tokens", format!("\u{2248}{} tokens ({}) \u{b7} current context estimate", fmt(reasoning), pct(reasoning, window))),
+        row("reasoning", "Reasoning tokens", format!("{} tokens ({}) \u{b7} current context estimate", fmt(reasoning), pct(reasoning, window))),
         row(
             "cache",
             "Prompt cache",

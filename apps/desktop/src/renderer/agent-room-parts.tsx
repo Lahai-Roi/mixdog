@@ -2,7 +2,6 @@
 // face from the contacts), the tiled room face, and one member's face.
 import { useMemo } from 'react';
 import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
-import { contactAgentRows } from '../shared/agent-contacts';
 import type { AvatarMotionState } from './avatar-motion';
 import { type AgentContact, agentContacts } from './agent-contacts-model';
 import { useArchivedBotIdentities } from './archived-bot-identity';
@@ -23,7 +22,7 @@ export interface RoomMemberLabel {
   avatar: AgentContact['avatar'];
 }
 
-/** Every contact (Mixy first) by agent id: the names and faces rooms show. */
+/** The names and faces rooms show: `contacts` are the bots that are on (Mixy first), `label` tells one switched off too. */
 export function useRoomContacts(
   active = true,
   /** The room's own name map (host-resolved), for an agent the contacts cache has not caught up with. */
@@ -34,14 +33,11 @@ export function useRoomContacts(
   // A deleted bot (its read-only chat) keeps the name and face it left.
   const archived = useArchivedBotIdentities();
   return useMemo(() => {
-    const contacts = agentContacts(values.agents, NO_SESSIONS, NO_GROUPS);
-    const byId = new Map(contacts.map((contact) => [contact.agentId, contact]));
+    const all = agentContacts(values.agents, NO_SESSIONS, NO_GROUPS, undefined, { includeDisabled: true });
+    const contacts = all.filter((contact) => !contact.disabled);
+    const byId = new Map(all.map((contact) => [contact.agentId, contact]));
     // Switched-off bots: still room members, never a new message's target.
-    const disabled = new Set(
-      contactAgentRows(values.agents, { includeDisabled: true })
-        .filter((row) => row.disabled === true)
-        .map((row) => row.id)
-    );
+    const disabled = new Set(all.filter((contact) => contact.disabled).map((contact) => contact.agentId));
     return {
       contacts,
       disabled,

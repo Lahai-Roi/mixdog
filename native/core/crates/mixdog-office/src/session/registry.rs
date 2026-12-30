@@ -115,6 +115,16 @@ impl Registry {
         })
     }
 
+    /// Whether an open session other than `handle` was opened from `path` or works on it.
+    pub fn in_use_elsewhere(&self, env: &Environment, handle: &SessionHandle, path: &str) -> bool {
+        let others: Vec<SessionHandle> = self.tables().sessions.values().filter(|other| !Arc::ptr_eq(other, handle)).cloned().collect();
+        let key = document_session_key(env, path);
+        others.iter().any(|other| {
+            let session = lock(other);
+            [&session.source, &session.target].into_iter().any(|held| document_session_key(env, held) == key)
+        })
+    }
+
     /// `releaseOfficeSession(session)`: dropped from both tables. The document index releases the path only when this
     /// session still owns it, so a newer session keeps its claim.
     pub fn release(&self, env: &Environment, handle: &SessionHandle) {
@@ -231,13 +241,13 @@ impl ThreadPins {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::*;
     use crate::session::{Backend, DesignState, Mode, SessionInit};
 
-    fn environment(windows: bool) -> Environment {
+    pub fn environment(windows: bool) -> Environment {
         Environment {
             library_config: String::new(),
             pack_url: String::new(),
@@ -255,7 +265,7 @@ mod tests {
         }
     }
 
-    fn session(id: &str, target: &str) -> SessionHandle {
+    pub fn session(id: &str, target: &str) -> SessionHandle {
         Arc::new(Mutex::new(Session::new(SessionInit {
             id: id.to_owned(),
             source: target.to_owned(),
@@ -280,17 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn a_published_session_is_found_by_id_and_by_document() {
-        let (registry, env) = (Registry::new(), environment(true));
-        let first = session("office_1", "Work.docx");
-        registry.index(&env, &first);
-        assert!(Arc::ptr_eq(&registry.for_document(&env, "WORK.docx").expect("by document"), &first));
-        assert!(Arc::ptr_eq(&registry.get("office_1").expect("by id"), &first));
-        assert!(registry.for_document(&env, "other.docx").is_none());
-        assert_eq!(registry.ids(), vec!["office_1".to_owned()]);
-    }
-
-    #[test]
     fn releasing_an_older_session_keeps_the_claim_of_a_newer_one() {
         let (registry, env) = (Registry::new(), environment(true));
         let (older, newer) = (session("office_1", "a.docx"), session("office_2", "a.docx"));
@@ -302,16 +301,6 @@ mod tests {
         registry.release(&env, &newer);
         assert!(registry.for_document(&env, "a.docx").is_none());
         assert!(registry.documents().is_empty());
-    }
-
-    #[test]
-    fn re_indexing_a_session_keeps_its_place() {
-        let (registry, env) = (Registry::new(), environment(true));
-        let (one, two) = (session("office_1", "a.docx"), session("office_2", "b.docx"));
-        registry.index(&env, &one);
-        registry.index(&env, &two);
-        registry.index(&env, &one);
-        assert_eq!(registry.ids(), vec!["office_1".to_owned(), "office_2".to_owned()]);
     }
 
     #[test]

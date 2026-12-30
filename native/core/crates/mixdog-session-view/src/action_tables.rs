@@ -100,6 +100,8 @@ pub const ACTION_NAMESPACES: &[(&str, &[&str])] = &[
             "pruneWorktrees",
             "deleteWorktree",
             "setArchivedSessionWorktrees",
+            "restoreWorktree",
+            "keepWorktree",
             "setProjectConnectorEnabled",
             "clearProjectUndoSnapshots",
         ],
@@ -212,6 +214,7 @@ pub const ACTION_NAMESPACES: &[(&str, &[&str])] = &[
             "setWebSearchEnabled",
             "setWebSearchRoute",
             "setAutoEffortBase",
+            "setAutoEffortJudge",
             "setMemoryToolsEnabled",
             "setBuiltinToolEnabled",
             "installBuiltinFeature",
@@ -363,6 +366,8 @@ pub const ACTION_NAMESPACES: &[(&str, &[&str])] = &[
     ("tools", &["toolsStatus"]),
     ("memory", &["memoryControl", "recall"]),
     ("diagnostics", &["runDoctor"]),
+    ("storage", &["getStorageSummary", "listStorageItems", "previewStorageClean", "cleanStorage", "cancelStorageClean"]),
+    ("stats", &["getSharedStats", "previewStatsReport", "setStatsSharing"]),
 ];
 
 /// The positional argument order of a method whose declared order differs from the alphabetical order of the schema.

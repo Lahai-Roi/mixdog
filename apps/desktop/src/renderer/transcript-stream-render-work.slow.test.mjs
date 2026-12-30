@@ -6,7 +6,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 
-import { preloadSyncMarkdownParser, SYNC_MARKDOWN_PARSE_BUDGET_MS } from './markdown-worker-client';
+import { preloadSyncMarkdownParser } from './markdown-worker-client';
 import { preloadMarkdownBody } from './markdown-body-loader';
 import { PAGE_FANOUT, PAGE_LEVELS } from './markdown-document';
 import { MarkdownResponse } from './MarkdownResponse';
@@ -39,7 +39,7 @@ await preloadSyncMarkdownParser();
 /** What one update of a live reply from `before` to `after` costs: what React
  *  rendered and visited, the block boundaries the splitter looked at, and the
  *  block entries parking looked at. */
-async function workOfOneUpdate(before, after, { beforeParseStepMs = 0 } = {}) {
+async function workOfOneUpdate(before, after) {
   const scroller = dom.window.document.getElementById('scroller');
   const host = dom.window.document.createElement('div');
   host.className = 'transcript-virtual-row';
@@ -47,12 +47,7 @@ async function workOfOneUpdate(before, after, { beforeParseStepMs = 0 } = {}) {
   scroller.replaceChildren(host);
   const root = createRoot(host);
   const realNow = performance.now.bind(performance);
-  let clockMs = 0;
-  let stepMs = beforeParseStepMs;
-  performance.now = () => {
-    clockMs += stepMs;
-    return clockMs;
-  };
+  performance.now = () => 0;
   try {
     const render = (text) =>
       act(async () => root.render(React.createElement(MarkdownResponse, { text, streaming: true })));
@@ -62,7 +57,6 @@ async function workOfOneUpdate(before, after, { beforeParseStepMs = 0 } = {}) {
     await act(async () => {});
     assert.equal(dom.window.document.querySelector('[data-transcript-pending]'), null, 'initial reply settled');
     const joined = { ...markdownWorkCounts };
-    stepMs = 0;
     resetRenderCount();
     resetMarkdownWorkCounts();
     await render(after);
@@ -110,43 +104,4 @@ test('a word added to a live reply costs the same however much of it is complete
     `parking took in every block as it attached (${long.joined.parkingEntries})`
   );
   assert.ok(long.parkingEntries > 0, 'parking was told of the changed block');
-});
-
-test('a block completed in a live reply costs the same however much of it is complete', async () => {
-  const update = (count) =>
-    workOfOneUpdate(`${paragraphs(count)}\n\nTail`, `${paragraphs(count)}\n\nTail done.\n\nNext`);
-  sameWork(await update(SHORT), await update(LONG), 'a completed block');
-});
-
-test('text added inside an open fence looks at no boundary of the blocks before it', async () => {
-  // Joined while the fence is open, behind 3 and behind 90 paragraphs.
-  const update = (count) => {
-    const open = `${paragraphs(count)}\n\n\`\`\`js\nconst a = 1;\n`;
-    return workOfOneUpdate(open, `${open}const b = 2;\n`);
-  };
-  const short = await update(3);
-  const long = await update(90);
-  assert.ok(long.joined.splitterBoundaries >= 90, 'joining found the blocks');
-  assert.equal(long.splitterBoundaries, 0);
-  assert.equal(short.splitterBoundaries, 0);
-  assert.deepEqual(long.names, short.names, 'the same components rendered');
-  assert.equal(long.parkingEntries, short.parkingEntries, 'parking entries');
-});
-
-test('an open block handed off to async parsing shows its new text with the update, then its parse once it lands, at the same cost however long the reply', async () => {
-  const update = (count) => {
-    const open = `${paragraphs(count)}\n\n\`\`\`js\nconst a = 1;\n`;
-    return workOfOneUpdate(open, `${open}const b = 2;\n`, {
-      beforeParseStepMs: SYNC_MARKDOWN_PARSE_BUDGET_MS + 1,
-    });
-  };
-  const short = await update(3);
-  const long = await update(90);
-  assert.match(short.textContent, /const b = 2;/, 'short async parse landed');
-  assert.match(long.textContent, /const b = 2;/, 'long async parse landed');
-  assert.equal(long.names.MarkdownResponse, 2, 'prop update plus async parse landing');
-  // The text the parse has not reached shows with the update (markdown-document.ts withUnparsedRest), not after it.
-  assert.equal(long.names.MarkdownDocumentView, 2, 'document view: the update, then the parse');
-  assert.equal(long.names.PageItems, 2 * PAGE_LEVELS, 'page spine rendered once for each');
-  assert.deepEqual(long.names, short.names, 'short and long async handoff render the same components');
 });

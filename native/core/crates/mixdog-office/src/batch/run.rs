@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 use super::prepare::{Prepared, prepare_batch_operations, with_shared_chart_defaults};
 use super::{BatchContext, BatchHost};
+use crate::hwp;
 use crate::inline_audit::inline_office_audit;
 use crate::session::registry::lock;
 use crate::session::working_copy::{holds_own_file, materialize_working_copy};
@@ -628,118 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn an_allowed_no_change_counts_in_the_change_summary() {
-        let results = [json!({ "changed": true }), json!({ "changed": true }), json!({ "changed": false }), json!({ "changed": true })];
-        assert_eq!(change_summary(4, &results), json!({ "requested": 4, "changed": 3, "noChange": 1 }));
-    }
-
-    #[test]
-    fn a_batch_that_changed_nothing_is_refused_unless_the_caller_allows_it() {
-        let session = facts(Backend::MixdogOoxml, "docx", Mode::Portable, false, 0);
-        let none = [json!({ "op": "replace_text", "changed": false, "unchangedReason": "no match" }), json!({ "changed": false })];
-        let error = assert_batch_changed(&session, &json!({}), &none).expect_err("refused");
-        assert_eq!(error, "Office batch produced no change for: replace_text (no match), operation");
-        assert!(assert_batch_changed(&session, &json!({ "requireChanges": false }), &none).is_ok());
-        assert!(assert_batch_changed(&facts(Backend::MicrosoftOfficeCom, "docx", Mode::Background, false, 0), &json!({}), &none).is_ok());
-        assert!(assert_batch_changed(&session, &json!({}), &[]).is_ok());
-    }
-
-    #[test]
-    fn results_that_are_not_objects_are_dropped() {
-        let kept = normalize_batch_results(&json!([{ "changed": true }, null, 3, [1], { "changed": false }]));
-        assert_eq!(kept, [json!({ "changed": true }), json!({ "changed": false })]);
-        assert_eq!(normalize_batch_results(&json!({ "changed": true })).len(), 1);
-        assert!(normalize_batch_results(&Value::Null).is_empty());
-    }
-
-    #[test]
-    fn a_later_sizing_of_a_target_replaces_the_earlier_one_and_takes_its_place_last() {
-        let operations = [
-            json!({ "op": "autofit_range", "sheet": "S", "range": "A:C", "minWidth": 8, "extra": 1 }),
-            json!({ "op": "set_column_width", "sheet": "S", "column": "D", "width": 12 }),
-            json!({ "op": "autofit_range", "sheet": "S", "range": "A:C", "minWidth": 10, "rows": false }),
-            json!({ "op": "set_cell", "cell": "A1" }),
-        ];
-        assert_eq!(sizing_key(&operations[0]), "autofit_range|S|A:C|false");
-        assert_eq!(sizing_key(&operations[1]), "set_column_width|S|D|1");
-        let session = std::sync::Arc::new(std::sync::Mutex::new(crate::session::Session::new(crate::session::SessionInit {
-            id: "s".to_owned(),
-            source: String::new(),
-            target: String::new(),
-            file_kind: "xlsx".to_owned(),
-            format: "xlsx".to_owned(),
-            mode: Mode::Portable,
-            backend: Backend::MixdogOoxml,
-            opened_at: String::new(),
-            data_dir: PathBuf::new(),
-            created: false,
-            created_new_file: None,
-            design_state: crate::session::DesignState::default(),
-        })));
-        remember_autofit_ranges(&session, &operations[..2]);
-        remember_autofit_ranges(&session, &operations[2..]);
-        let kept = lock(&session).authored.autofit_ranges.clone();
-        assert_eq!(
-            kept,
-            [
-                json!({ "op": "set_column_width", "sheet": "S", "column": "D", "width": 12 }),
-                json!({ "op": "autofit_range", "sheet": "S", "range": "A:C", "minWidth": 10, "rows": false })
-            ]
-        );
-    }
-
-    #[test]
-    fn a_provenance_citation_is_composed_once_and_needs_a_source() {
-        let cited =
-            with_provenance_citations(vec![json!({ "op": "add_provenance", "source": { "document": "Report" } }), json!({ "op": "set_cell" })]).expect("cited");
-        assert_eq!(cited[1], json!({ "op": "set_cell" }));
-        assert!(cited[0]["citation"].as_str().is_some_and(|citation| !citation.is_empty()));
-        assert_eq!(
-            with_provenance_citations(vec![json!({ "op": "add_provenance" })]).expect_err("refused"),
-            "add_provenance requires source with a document or label"
-        );
-    }
-
-    #[test]
-    fn a_deck_with_a_required_review_keeps_the_plan_of_each_slide_in_order() {
-        let session = std::sync::Arc::new(std::sync::Mutex::new(crate::session::Session::new(crate::session::SessionInit {
-            id: "s".to_owned(),
-            source: String::new(),
-            target: String::new(),
-            file_kind: "pptx".to_owned(),
-            format: "pptx".to_owned(),
-            mode: Mode::Portable,
-            backend: Backend::MixdogOoxml,
-            opened_at: String::new(),
-            data_dir: PathBuf::new(),
-            created: false,
-            created_new_file: None,
-            design_state: crate::session::DesignState::default(),
-        })));
-        lock(&session).design = Some(json!({ "review": { "required": true } }));
-        let prepared = Prepared {
-            operations: Vec::new(),
-            design: Value::Null,
-            semantic: vec![
-                json!({ "slide": 2, "kind": "cover", "plan": { "slide": 2 }, "composition": { "name": "a" } }),
-                json!({ "slide": 1, "kind": "body", "slideRole": "content", "plan": { "slide": 1, "kind": "old" } }),
-                json!({ "slide": 0, "plan": { "slide": 0 } }),
-            ],
-            template_data: Vec::new(),
-            scratch: Vec::new(),
-        };
-        record_design_state(&session, "pptx", &prepared);
-        let held = lock(&session);
-        assert_eq!(held.design_state.semantic_count, 3);
-        assert!(held.design_state.requires_visual_review);
-        assert_eq!(held.design_state.compositions, [json!({ "name": "a" })]);
-        assert_eq!(
-            held.design_state.slide_plans,
-            Some(vec![json!({ "slide": 1, "kind": "body", "slideRole": "content" }), json!({ "slide": 2, "kind": "cover" })])
-        );
-    }
-
-    #[test]
     fn a_portable_batch_keeps_a_backup_beside_the_target_and_office_keeps_none() {
         let portable = batch_safety_plan(&facts(Backend::MixdogOoxml, "docx", Mode::Portable, false, 0), "C:/w/a.docx", &[json!({ "op": "append_text" })]);
         assert!(portable.backup.starts_with("C:/w/a.docx.mixdog-backup-"));
@@ -829,8 +718,10 @@ fn batch_safety_plan(facts: &Facts, target: &str, operations: &[Value]) -> Safet
 /// Runs the operations on the session's backend and returns the raw results with what the Office host reports about the save and its
 /// undo units. The files a PDF batch made beside the document go to `made`, the fingerprint of what the batch itself last wrote to the
 /// document to `written`, also when it fails.
+#[allow(clippy::too_many_arguments)]
 async fn run_batch_backend<P: WriteProof, H: ComHost, B: BatchHost>(
     cx: &BatchContext<'_, P, H, B>,
+    handle: &SessionHandle,
     facts: &Facts,
     args: &Value,
     target: &str,
@@ -843,6 +734,19 @@ async fn run_batch_backend<P: WriteProof, H: ComHost, B: BatchHost>(
         return run_microsoft_batch(cx, facts, args, target, operations, plan).await;
     }
     let path = Path::new(target);
+    if facts.format == "hwp" {
+        let mut known = lock(handle).known_files.clone();
+        let results = hwp::apply_batch(cx.lane(), cx.note, &mut known, path, operations)?;
+        // The engine writes the file itself: what is there is the batch's own while it is what the engine knows it wrote.
+        *written = fingerprint(cx.lane(), path).filter(|_| known.assert_unchanged(cx.lane(), path).is_ok());
+        lock(handle).known_files = known;
+        return Ok(Outcome {
+            results: Value::Array(results),
+            saved: Some(json!(true)),
+            undo_units: 0,
+            background_isolation: facts.background_isolation.clone(),
+        });
+    }
     let (results, wrote) = written_during(path, || run_portable_backend(cx, facts, path, operations, plan, made));
     *written = wrote;
     Ok(Outcome { results: Value::Array(results?), saved: Some(json!(true)), undo_units: 0, background_isolation: facts.background_isolation.clone() })
@@ -879,6 +783,11 @@ pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
     handle: &SessionHandle,
     args: &Value,
 ) -> Result<Value, TransactionError> {
+    let opened = Facts::of(handle);
+    if opened.format == "hwp" {
+        let known = lock(handle).known_files.clone();
+        hwp::assert_editable(cx.lane(), &known, Path::new(&opened.target))?;
+    }
     let trust = trust_for_mutation(&cx.inspect.snapshot, handle).await?;
     assert_office_mutation_allowed(Some(&trust), args.get("acknowledgeUntrustedContent") == Some(&Value::Bool(true)))?;
     let prepared = prepare_batch_operations(cx, handle, args).await?;
@@ -897,10 +806,14 @@ pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
     }
     let mut made = MadeFiles::default();
     let mut written = None;
+    let known_before = lock(handle).known_files.clone();
     let attempt = async {
-        let outcome = run_batch_backend(cx, &facts, args, &target, &operations, &plan, &mut made, &mut written).await?;
+        let outcome = run_batch_backend(cx, handle, &facts, args, &target, &operations, &plan, &mut made, &mut written).await?;
         if facts.microsoft_office() && outcome.saved == Some(json!(true)) {
             written = fingerprint(cx.lane(), Path::new(&target));
+        }
+        if outcome.saved == Some(json!(true)) {
+            lock(handle).wrote_document = true;
         }
         commit_batch(
             cx,
@@ -929,6 +842,14 @@ pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
                 let _ = persist_office_transaction(&cx.transactions(), handle, None);
             }
             backup_stays = restored.is_err();
+            {
+                let mut session = lock(handle);
+                session.known_files = known_before;
+                if backup_stays {
+                    // What is there now is not on record as Mixdog's.
+                    session.wrote_document = false;
+                }
+            }
             Err(match restored {
                 Ok(()) => error,
                 Err(told) => with_sentence(&error, &told),

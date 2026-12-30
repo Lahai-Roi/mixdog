@@ -730,8 +730,7 @@ function computeSubmitRisk(
     submitSteps.length === 0 ||
     submitSteps.some(
       (step) =>
-        !step.dom ||
-        step.dom.resolved !== true ||
+        step.dom?.resolved !== true ||
         step.dom.unresolved === true ||
         step.dom.inIframe === true ||
         step.dom.role === 'document'

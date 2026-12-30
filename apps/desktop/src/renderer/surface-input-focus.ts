@@ -71,6 +71,12 @@ export function holdFieldFocusOnPress(event: ReactMouseEvent<HTMLButtonElement>)
   if (active instanceof HTMLTextAreaElement && event.currentTarget.form?.contains(active)) event.preventDefault();
 }
 
+/** A mouse press on what opens or closes something beside the draft leaves the focus, and a syllable being composed, in the
+ *  draft; a finger's press takes it, and with it the keyboard. */
+export function keepDraftFocusOnPress(event: ReactMouseEvent): void {
+  if (!touchPrimaryPointer() && !isPhoneSurfaceMarked()) event.preventDefault();
+}
+
 export function shouldFocusSurfaceInput(
   event: ReactMouseEvent<HTMLElement>,
   ignoredNearestInteractiveSelector = ''
@@ -86,7 +92,7 @@ export function shouldFocusSurfaceInput(
   return !selection || selection.isCollapsed;
 }
 
-const PARKED_SURFACE_SELECTOR = '[inert],[aria-hidden="true"],[data-surface-active="false"]';
+export const PARKED_SURFACE_SELECTOR = '[inert],[aria-hidden="true"],[data-surface-active="false"]';
 
 /** Every mounted `aria-modal="true"` element, registered as it mounts,
  *  unmounts or flips the attribute: the keydown path never scans the document. */

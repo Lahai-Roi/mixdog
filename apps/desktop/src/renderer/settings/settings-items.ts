@@ -111,10 +111,13 @@ export type SettingsCategory =
   | 'plugins'
   | 'skills'
   | 'system'
+  | 'storage'
   | 'developer'
   | 'shortcuts'
+  | 'credits'
   | 'about'
   | 'display'
+  | 'composer'
   | 'work'
   | 'worktrees'
   | 'delegation'
@@ -184,6 +187,13 @@ export const SETTINGS_CATEGORIES = [
     label: 'Display',
     group: 'Basics',
     items: ['link-preview'],
+  },
+  // What shows around the message field, and where.
+  {
+    value: 'composer',
+    label: 'Composer',
+    group: 'Basics',
+    items: [],
   },
   // Context owns session lifecycle. The Memory master itself lives once in
   // General; curated memories are managed with their project.
@@ -259,6 +269,13 @@ export const SETTINGS_CATEGORIES = [
     group: 'Support',
     items: ['update'],
   },
+  // What the app's data takes on disk, and deleting it; plain "Storage" is a browser page's in the catalogs.
+  {
+    value: 'storage',
+    label: 'Settings: Storage',
+    group: 'Support',
+    items: [],
+  },
   // Runtime-driven developer toggles, grouped into headed sub-categories.
   {
     value: 'developer',
@@ -271,6 +288,12 @@ export const SETTINGS_CATEGORIES = [
   {
     value: 'shortcuts',
     label: 'Shortcuts',
+    group: 'Support',
+    items: [],
+  },
+  {
+    value: 'credits',
+    label: 'Sponsors',
     group: 'Support',
     items: [],
   },
@@ -328,9 +351,14 @@ export const SETTINGS_CATEGORIES = [
   },
 ] as const satisfies ReadonlyArray<SettingsCategoryItem>;
 
-/** Device-local pages a remote surface lists under "This device" (Theme, Display)
+/** A category's name as English shows it: a disambiguated label (renderer/i18n.ts) without its prefix. */
+export function shownSettingsCategoryLabel(category: SettingsCategoryItem): string {
+  return category.label.replace(/^Settings: /, '');
+}
+
+/** Device-local pages a remote surface lists under "This device" (Theme, Display, Composer)
  *  instead of among the connected PC's pages. */
-const DEVICE_PAGES = new Set<SettingsCategory>(['skin', 'display']);
+const DEVICE_PAGES = new Set<SettingsCategory>(['skin', 'display', 'composer']);
 export const DEVICE_SETTINGS_CATEGORIES: ReadonlyArray<SettingsCategoryItem> = SETTINGS_CATEGORIES.filter((category) =>
   DEVICE_PAGES.has(category.value)
 );
@@ -342,7 +370,7 @@ const MOVED_EXTENSION_CATEGORIES = new Set<SettingsCategory>(['git', 'skills', '
 const LOCAL_SETTINGS_CATEGORIES = SETTINGS_CATEGORIES.filter(
   (category) => !MOVED_EXTENSION_CATEGORIES.has(category.value)
 );
-// On a remote surface Theme and Display are device pages (DEVICE_SETTINGS_CATEGORIES), not the PC's.
+// On a remote surface the device pages (DEVICE_SETTINGS_CATEGORIES) are not the PC's.
 const REMOTE_OPEN_SETTINGS_CATEGORIES = LOCAL_SETTINGS_CATEGORIES.filter(
   (category) => !DEVICE_PAGES.has(category.value)
 );
@@ -350,11 +378,14 @@ const REMOTE_LEGACY_SETTINGS_CATEGORIES = REMOTE_OPEN_SETTINGS_CATEGORIES.filter
   (category) => !LEGACY_REMOTE_HIDDEN_SETTINGS_CATEGORIES.has(category.value)
 );
 
-export function categoryForSettingsItem(value: SettingsItemValue): SettingsCategory {
-  return (
-    SETTINGS_CATEGORIES.find((category) => (category.items as readonly SettingsItemValue[]).includes(value))?.value ||
-    'general'
-  );
+/** What Settings can be opened on: a setting, or a page as a whole. */
+export type SettingsSection = SettingsItemValue | SettingsCategory;
+
+export function categoryForSettingsItem(value: SettingsSection): SettingsCategory {
+  const page =
+    SETTINGS_CATEGORIES.find((category) => (category.items as readonly string[]).includes(value)) ??
+    SETTINGS_CATEGORIES.find((category) => category.value === value);
+  return page?.value ?? 'general';
 }
 
 export function settingsCategoryForSurface(
@@ -378,6 +409,33 @@ export function settingsCategoriesForSurface(
 ): ReadonlyArray<SettingsCategoryItem> {
   if (!remote) return LOCAL_SETTINGS_CATEGORIES;
   return hostOpenAccess ? REMOTE_OPEN_SETTINGS_CATEGORIES : REMOTE_LEGACY_SETTINGS_CATEGORIES;
+}
+
+/** The surface Settings opens on, as far as it decides its pages. */
+interface SettingsSurface {
+  remote: boolean;
+  hostOpenAccess: boolean;
+  /** The window of a server reached over SSH. */
+  serverWindow: boolean;
+  phone: boolean;
+}
+
+/** The pages a surface lists: the PC's, and on a remote one the device's own. */
+export function settingsPagesFor({ remote, hostOpenAccess, serverWindow, phone }: SettingsSurface): {
+  pages: ReadonlyArray<SettingsCategoryItem>;
+  devicePages: ReadonlyArray<SettingsCategoryItem>;
+} {
+  const shown = ({ value }: SettingsCategoryItem) =>
+    // Pairing, notification settings and browser credentials belong to this PC's window.
+    !(serverWindow && (value === 'connection' || value === 'auth' || value === 'notifications')) &&
+    // The Shortcuts reference is keyboard-only.
+    !(phone && value === 'shortcuts') &&
+    // Authentication manages this PC's own browser vault, which no remote surface can reach.
+    !(remote && value === 'auth');
+  return {
+    pages: settingsCategoriesForSurface(remote, hostOpenAccess).filter(shown),
+    devicePages: remote ? DEVICE_SETTINGS_CATEGORIES.filter(shown) : [],
+  };
 }
 
 const HARNESS_CATEGORIES: ReadonlySet<string> = new Set<HarnessSettingsCategory>([

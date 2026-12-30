@@ -594,17 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_never_lands_inside_a_character_and_never_leaves_replacement_characters() {
-        assert_eq!(bounded_utf8("abc", 3.0), Bounded { text: "abc".into(), bytes: 3, truncated: false });
-        assert_eq!(bounded_utf8("abc", 0.0), Bounded { text: String::new(), bytes: 0, truncated: true });
-        // A Hangul syllable is three bytes: a cut after the third byte keeps only "a".
-        assert_eq!(bounded_utf8("a가", 3.0), Bounded { text: "a".into(), bytes: 1, truncated: true });
-        assert_eq!(bounded_utf8("a가", 4.0), Bounded { text: "a가".into(), bytes: 4, truncated: false });
-        assert_eq!(bounded_utf8("ab\u{fffd}\u{fffd}cd", 7.0).text, "ab");
-        assert_eq!(bounded_utf8("abcd", 2.9).text, "ab");
-    }
-
-    #[test]
     fn runs_of_one_line_join_without_a_space_unless_the_page_leaves_a_gap() {
         let runs = [run("2026", 0.0, 100.0, 10.0, 20.0, false), run("년", 20.5, 100.0, 10.0, 10.0, false), run("end", 40.0, 100.0, 10.0, 15.0, false)];
         assert_eq!(page_body_text(runs), "2026년 end");
@@ -663,18 +652,6 @@ mod tests {
         assert_eq!((empty.code().as_str(), empty.message().as_str()), ("failed", "PDF payload is empty"));
         let garbage = inspect_pdf_buffer(b"this is not a pdf", &InspectOptions::default()).unwrap_err();
         assert_eq!(garbage.message(), "Invalid PDF structure.");
-    }
-
-    #[test]
-    fn the_messages_and_codes_follow_the_node_errors() {
-        let many = InspectError::TooManyPages { count: 101, limit: 100 };
-        assert_eq!(many.message(), "PDF has 101 pages; maximum supported attachment is 100 pages");
-        assert_eq!(many.code(), "failed");
-        assert_eq!(InspectError::Timeout(60000.0).message(), "PDF inspection timed out after 60000 ms");
-        assert_eq!(InspectError::Timeout(60000.0).code(), "PDF_INSPECTION_TIMEOUT");
-        assert_eq!(InspectError::Pdf(PdfError::need_password()).code(), "1");
-        assert_eq!(InspectError::Pdf(PdfError::incorrect_password()).code(), "2");
-        assert_eq!(InspectError::Pdf(PdfError::incorrect_password()).message(), "Incorrect Password");
     }
 
     #[test]

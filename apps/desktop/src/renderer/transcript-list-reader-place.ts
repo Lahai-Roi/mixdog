@@ -19,10 +19,11 @@ import {
   hiddenPositionsBefore,
   historyPositionOf,
 } from '../../../../packages/protocol-client/src/rows.ts';
+import { entryParseWaitMs, parseStreamingMarkdownAst } from './markdown-worker-client';
 import { usePaneKey } from './pane-key-context';
 import { useSurfaceActive } from './surface-activity';
 import { transcriptDockInset } from './transcript-list-dock-inset';
-import type { TranscriptRowModel } from './transcript-rows';
+import { groupSteps, type TranscriptRowModel } from './transcript-rows';
 
 /** A reader off the end: the stored record the row at the top of its view shows, and where that row stood. A reader
  *  who follows the end has none. */
@@ -42,6 +43,8 @@ export interface ReaderPlace {
    *  or text size shows the row at another height, and the place is the row's top either way. */
   readonly size?: number;
   readonly viewport?: { readonly width: number; readonly height: number };
+  /** The replies there were waited for (`unparsedAt`): the reader is taken there now, parsed or not. */
+  readonly ready?: true;
 }
 
 interface Kept {
@@ -126,6 +129,21 @@ export function openReaderPlace(pane: string, session: string, place: ReaderPlac
   keep(pane, session, { place, pending: true });
   changed();
 }
+
+/** Each list on screen tells its reader's place as it stands now. */
+const tellers = new Set<() => void>();
+
+/** Where the reader of the session is, in the pane that shows it; null for one who follows the end. */
+export function readerPlaceNow(session: string): ReaderPlace | null {
+  for (const tell of [...tellers]) tell();
+  for (const [pane, ofPane] of places) {
+    const place = scopes.has(pane) ? undefined : ofPane.get(session)?.place;
+    if (place) return place;
+  }
+  return null;
+}
+
+/** The record the place names is no longer in the history: the reader is at the end. */
 export function voidReaderPlace(pane: string, session: string): void {
   if (!kept(pane, session)) return;
   keep(pane, session, null);
@@ -224,7 +242,7 @@ export function useReaderPlaceVersion(): number {
 }
 
 function itemsOf(row: TranscriptRowModel) {
-  if ('items' in row) return row.items;
+  if (row._tag === 'ToolActivity') return groupSteps(row);
   return 'item' in row && row.item ? [row.item] : [];
 }
 
@@ -317,25 +335,17 @@ export function readerRows(viewport: Element): { from: number; to: number } | nu
   return views.get(viewport)?.() ?? null;
 }
 
-/** The row each list put its reader on, by the list's virtualizer: the place names that row's top. */
-const placedRows = new WeakMap<object, unknown>();
-
-/** The list of `instance` put its reader on the row `key`. */
-export function noteReaderPlaced(instance: object, key: unknown): void {
-  placedRows.set(instance, key);
-}
-
-/** Whether `item` is the row the list put its reader on and still crosses the top of the view at `top`: its size
- *  settling (a body that was not ready when the reader was put there) then moves what is under it, never its top.
- *  Once the reader has moved off the row it is a row like any other. */
+/** Whether `item` is the row the list put its reader on (`placedRow`) and still crosses the top of the view at `top`:
+ *  its size settling (a body that was not ready when the reader was put there) then moves what is under it, never its
+ *  top. Once the reader has moved off the row it is a row like any other. */
 export function holdsReaderTop(
-  instance: object,
+  placedRow: MutableRefObject<unknown>,
   item: { key: unknown; start: number; end: number },
   top: number
 ): boolean {
-  if (placedRows.get(instance) !== item.key) return false;
+  if (placedRow.current !== item.key) return false;
   if (item.start <= top && item.end > top) return true;
-  placedRows.delete(instance);
+  placedRow.current = undefined;
   return false;
 }
 
@@ -364,18 +374,25 @@ export function useFlowReaderPlace({
   viewport,
   rowsRef,
   hostRef,
+  placedRowRef,
   deviation,
   syncDockInset,
   painted,
+  unparsedAt,
 }: {
   sessionKey: string;
   viewport: { readonly current: HTMLDivElement | null };
   rowsRef: MutableRefObject<readonly TranscriptRowModel[]>;
   hostRef: MutableRefObject<FlowReaderHost>;
+  /** Takes the key of the row the reader is put on: the place names that row's top. */
+  placedRowRef: MutableRefObject<unknown>;
   deviation: { amount(): number };
   syncDockInset: () => boolean;
   /** The rows the list paints; without it every row does. */
   painted?: { readonly current: PaintedRows | null };
+  /** The replies a view put at `place` on the row `index` would show without their text, too long for the commit that
+   *  puts it there: it is put there once they are parsed. */
+  unparsedAt?: (index: number, place: ReaderPlace) => readonly string[];
 }): {
   pendingIndex: number;
   pendingPlace: ReaderPlace | null;
@@ -387,7 +404,7 @@ export function useFlowReaderPlace({
   const pane = useReaderPane();
   const active = useSurfaceActive();
   useReaderPlaceVersion();
-  const pendingPlace = active ? pendingReaderPlace(pane, sessionKey) : null;
+  const opened = active ? pendingReaderPlace(pane, sessionKey) : null;
   const placeRow = useCallback(
     (place: ReaderPlace): number => {
       const rows = rowsRef.current;
@@ -396,7 +413,22 @@ export function useFlowReaderPlace({
     },
     [painted, rowsRef]
   );
-  const placedAt = pendingPlace ? placeRow(pendingPlace) : -1;
+  const openedAt = opened ? placeRow(opened) : -1;
+  const unparsed = opened && !opened.ready && openedAt >= 0 ? (unparsedAt?.(openedAt, opened) ?? []) : [];
+  const waits = unparsed.length > 0;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `unparsed` is of the place as it was opened
+  useLayoutEffect(() => {
+    if (!opened || !waits) return undefined;
+    const go = () => {
+      if (pendingReaderPlace(pane, sessionKey) === opened)
+        openReaderPlace(pane, sessionKey, { ...opened, ready: true });
+    };
+    void Promise.all(unparsed.map((text) => parseStreamingMarkdownAst(text))).then(go);
+    const late = setTimeout(go, entryParseWaitMs(unparsed.reduce((units, text) => units + text.length, 0)));
+    return () => clearTimeout(late);
+  }, [opened, waits, pane, sessionKey]);
+  const pendingPlace = waits ? null : opened;
+  const placedAt = waits ? -1 : openedAt;
   // A place with no painted row under it is at the end: there is no row to mount for it.
   const pendingIndex = placedAt < rowsRef.current.length ? placedAt : -1;
 
@@ -476,6 +508,7 @@ export function useFlowReaderPlace({
     };
     const onScroll = (): void => tell(false);
     element.addEventListener('scroll', onScroll, { passive: true });
+    tellers.add(onScroll);
     views.set(element, inView);
     attachedRef.current = {
       element,
@@ -483,6 +516,7 @@ export function useFlowReaderPlace({
       sessionKey,
       release: () => {
         element.removeEventListener('scroll', onScroll);
+        tellers.delete(onScroll);
         views.delete(element);
         tell(true);
       },
@@ -518,7 +552,7 @@ export function useFlowReaderPlace({
     syncDockInset();
     const landedTop = host.landReaderPlace(index, row.key, place.top, place.find);
     if (landedTop !== null) {
-      noteReaderPlaced(hostRef, row.key);
+      placedRowRef.current = row.key;
       keep(pane, sessionKey, {
         place: { ...place, key: String(row.key), top: landedTop },
         pending: false,
@@ -528,7 +562,7 @@ export function useFlowReaderPlace({
     }
     keep(pane, sessionKey, { place: { ...place, key: String(row.key) }, pending: true });
     return false;
-  }, [active, hostRef, pane, placeRow, rowsRef, sessionKey, syncDockInset, viewport]);
+  }, [active, hostRef, pane, placedRowRef, placeRow, rowsRef, sessionKey, syncDockInset, viewport]);
 
   const settleOwedPlace = useCallback((): void => {
     const entry = kept(pane, sessionKey);

@@ -95,7 +95,7 @@ import type { SettingsConfirmation } from './settings/capability-data';
 import { useStableEvent } from './use-stable-event';
 
 const sidebarConfirmDialogModule = deferredModule(() => import('./settings/capability-controls'));
-function LazySidebarConfirmDialog(props: { options: SettingsConfirmation; portal?: boolean; onClose(): void }) {
+function LazySidebarConfirmDialog(props: { options: SettingsConfirmation; onClose(): void }) {
   const mod = useDeferredModule(sidebarConfirmDialogModule, { retry: true });
   if (!mod) return null;
   const Dialog = mod.SettingsConfirmDialog;
@@ -146,6 +146,9 @@ function busyPromptOptions(prompt: BusyPrompt) {
   };
 }
 
+/** Runs `run`, which archives or deletes the sessions, once their unsaved files are saved or discarded. */
+type CloseSessions = (sessionIds: readonly string[], run: () => void) => void;
+
 /** Archive and delete, guarded: a busy session asks first (the prompt state),
  *  a deleted bot's archived chat restores or goes for good with its bot. */
 function useBusyGuardedActions({
@@ -155,6 +158,7 @@ function useBusyGuardedActions({
   editor,
   onArchiveSession,
   onDeleteSession,
+  onCloseSessions,
 }: {
   sessions: readonly DesktopSessionSummary[];
   workingSessionIds: ReadonlySet<string> | undefined;
@@ -162,6 +166,7 @@ function useBusyGuardedActions({
   editor: ReturnType<typeof useSessionEditor>;
   onArchiveSession(sessionId: string, archived: boolean): Promise<void>;
   onDeleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
+  onCloseSessions: CloseSessions;
 }) {
   // Busy = the same signals the row status shows: a running turn, a turn
   // waiting on the user, or a session waiting on background work.
@@ -179,6 +184,9 @@ function useBusyGuardedActions({
     const first = sessions.find((session) => session.id === busyIds[0]);
     setBusyPrompt({ kind, count: busyIds.length, name: first ? sessionLabel(first) : '', run: confirmedRun });
   });
+  const guardClosing = useStableEvent<Parameters<BusyGuard>, void>((kind, ids, run) =>
+    guardBusy(kind, ids, () => onCloseSessions(ids, run))
+  );
   const archiveSession = useStableEvent((sessionId: string, archived: boolean) => {
     // Restoring a deleted bot's archived chat restores the bot; the host
     // brings its chat back out of 보관됨.
@@ -186,9 +194,17 @@ function useBusyGuardedActions({
     if (row?.agentDeleted === true && row.agentHome) {
       return restoreAgent({}, row.agentHome, sessionLabel(row)).then(() => undefined);
     }
-    if (!archived || !isBusy(sessionId)) return onArchiveSession(sessionId, archived);
-    guardBusy('archive', [sessionId], () => void onArchiveSession(sessionId, true).catch(() => {}));
+    if (!archived) return onArchiveSession(sessionId, false);
+    guardClosing('archive', [sessionId], () => void onArchiveSession(sessionId, true).catch(() => {}));
     return Promise.resolve();
+  });
+  /** Settled at once while the save question holds the deletion back. */
+  const deleteSession = useStableEvent((sessionId: string, options?: DesktopSessionDeleteOptions) => {
+    let done = Promise.resolve();
+    onCloseSessions([sessionId], () => {
+      done = onDeleteSession(sessionId, options).catch(() => {});
+    });
+    return done;
   });
   // Idle: arm the row's inline confirm. Busy: the dialog is the confirmation.
   const requestDelete = useStableEvent((sessionId: string) => {
@@ -201,7 +217,7 @@ function useBusyGuardedActions({
         confirmLabel: t('Delete'),
       }).then((approved) => {
         // It may have been restored while the question was open.
-        if (approved) return onDeleteSession(sessionId, { ifRetired: true }).catch(() => {});
+        if (approved) return deleteSession(sessionId, { ifRetired: true });
       });
       return;
     }
@@ -209,10 +225,10 @@ function useBusyGuardedActions({
       'delete',
       [sessionId],
       () => editor.setConfirmingSessionId(sessionId),
-      () => void onDeleteSession(sessionId).catch(() => {})
+      () => void deleteSession(sessionId)
     );
   });
-  return { busyPrompt, setBusyPrompt, guardBusy, archiveSession, requestDelete };
+  return { busyPrompt, setBusyPrompt, guardClosing, archiveSession, deleteSession, requestDelete };
 }
 
 const NO_PROJECTS: readonly DesktopProjectSummary[] = [];
@@ -444,7 +460,8 @@ function useBulkArchiveActions(
   onArchiveSession: (sessionId: string, archived: boolean) => Promise<void>,
   restoreSession: (sessionId: string, archived: false) => Promise<void>,
   onDeleteArchivedSessions: (sessionIds: readonly string[]) => Promise<void>,
-  guardBusy: BusyGuard
+  guardBusy: BusyGuard,
+  onCloseSessions: CloseSessions
 ) {
   const [bulkAction, setBulkAction] = useState<'' | 'archive-recent' | 'restore' | 'delete'>('');
   const updateSessionArchives = useCallback(
@@ -488,13 +505,17 @@ function useBulkArchiveActions(
       if (!approved) return;
     }
     // Nothing is asked about work in progress: a conversation at work is kept.
-    setBulkAction('delete');
-    try {
-      await onDeleteArchivedSessions(archivedRows.map((session) => session.id));
-    } finally {
-      setBulkAction('');
-    }
-  }, [bulkAction, archivedRows, onDeleteArchivedSessions]);
+    const ids = archivedRows.map((session) => session.id);
+    const run = async () => {
+      setBulkAction('delete');
+      try {
+        await onDeleteArchivedSessions(ids);
+      } finally {
+        setBulkAction('');
+      }
+    };
+    onCloseSessions(ids, () => void run());
+  }, [bulkAction, archivedRows, onDeleteArchivedSessions, onCloseSessions]);
   return { bulkAction, updateSessionArchives, deleteAllArchived };
 }
 
@@ -691,7 +712,15 @@ function useSessionFolderDrop(
   // key: 'favorites', 'recent' or 'project:<key>').
   const [dragged, setDragged] = useState(NO_DRAG);
   const draggedSessionId = dragged.id;
-  const setDraggedSession = useCallback((id: string, from = '') => setDragged(id ? { id, from } : NO_DRAG), []);
+  const dragTold = useRef(0);
+  // Told once the dragstart is over: the empty sections and folders a drag brings in move the rows, and Chromium ends a
+  // drag at once whose row is not under the pointer when its dragstart returns.
+  const setDraggedSession = useCallback((id: string, from = '') => {
+    window.clearTimeout(dragTold.current);
+    if (id) dragTold.current = window.setTimeout(() => setDragged({ id, from }));
+    else setDragged(NO_DRAG);
+  }, []);
+  useEffect(() => () => window.clearTimeout(dragTold.current), []);
   const [sessionDropKey, setSessionDropKey] = useState('');
   // The native event a drop target already took, so the scroller above it
   // neither re-handles nor clears it.
@@ -900,7 +929,10 @@ function useSidebarStatusPlacement({
   }, [graceDeadline, graceTick]);
   // Like the catalog: a session changes group once the reader's scroll is over.
   const statusPlacement = scrollHold.hold('placement', statusPlacementRef.current);
-  const statusRows = useCallback((ids: readonly string[]) => ids.flatMap((id) => sessionsById.get(id) ?? []), [sessionsById]);
+  const statusRows = useCallback(
+    (ids: readonly string[]) => ids.flatMap((id) => sessionsById.get(id) ?? []),
+    [sessionsById]
+  );
   const needsRows = useMemo(() => statusRows(statusPlacement.needs), [statusRows, statusPlacement.needs]);
   const workingRows = useMemo(() => statusRows(statusPlacement.working), [statusRows, statusPlacement.working]);
   return { attentionOf, statusPlacement, needsRows, workingRows };
@@ -965,7 +997,6 @@ interface SessionSidebarProps {
    *  the list stays mounted behind a hidden flag. */
   panelActive?: boolean;
   panelTitle?: string;
-  panelTitleDragProps?: React.HTMLAttributes<HTMLSpanElement>;
   children?: React.ReactNode;
   sessions: DesktopSessionSummary[];
   sessionsReady: boolean;
@@ -1006,6 +1037,7 @@ interface SessionSidebarProps {
   onDeleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
   /** Those of them still archived and with no work in progress. */
   onDeleteArchivedSessions(sessionIds: readonly string[]): Promise<void>;
+  onCloseSessions?: CloseSessions;
 }
 
 const NO_ORDER_MENU_ITEMS: Parameters<typeof sessionPanelHeader>[0]['orderMenuItems'] = [];
@@ -1016,12 +1048,10 @@ const NO_NEW_TASK = () => {};
 export const SessionSidebarPanelShell = React.memo(function SessionSidebarPanelShell({
   open,
   panelTitle = '',
-  panelTitleDragProps,
   children,
 }: {
   open: boolean;
   panelTitle?: string;
-  panelTitleDragProps?: React.HTMLAttributes<HTMLSpanElement>;
   children?: React.ReactNode;
 }) {
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -1054,7 +1084,6 @@ export const SessionSidebarPanelShell = React.memo(function SessionSidebarPanelS
       {sessionPanelHeader({
         panelActive: true,
         panelTitle,
-        panelTitleDragProps,
         setPanelActionSlot,
         orderMenuItems: NO_ORDER_MENU_ITEMS,
         onNewTask: NO_NEW_TASK,
@@ -1085,11 +1114,7 @@ export const SessionSidebar = React.memo(function SessionSidebar(props: SessionS
   if (!props.panelActive) sessionsMounted.current = true;
   if (!sessionsMounted.current) {
     return (
-      <SessionSidebarPanelShell
-        open={props.open}
-        panelTitle={props.panelTitle}
-        panelTitleDragProps={props.panelTitleDragProps}
-      >
+      <SessionSidebarPanelShell open={props.open} panelTitle={props.panelTitle}>
         {props.children}
       </SessionSidebarPanelShell>
     );
@@ -1101,7 +1126,6 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
   open,
   panelActive = false,
   panelTitle = '',
-  panelTitleDragProps,
   children,
   sessions: liveSessions,
   sessionsReady,
@@ -1127,6 +1151,7 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
   onFavoriteSession,
   onDeleteSession,
   onDeleteArchivedSessions,
+  onCloseSessions = (_sessionIds, run) => run(),
 }: SessionSidebarProps) {
   const hasSessionSurface = true;
   const recentScrollerRef = useRef<HTMLDivElement | null>(null);
@@ -1142,14 +1167,16 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
   const sessions = scrollHold.hold('sessions', liveSessions);
   const editor = useSessionEditor(sessions, onRenameSession);
   const attentionIndex = useSessionAttentionIndex();
-  const { busyPrompt, setBusyPrompt, guardBusy, archiveSession, requestDelete } = useBusyGuardedActions({
-    sessions,
-    workingSessionIds,
-    attentionIndex,
-    editor,
-    onArchiveSession,
-    onDeleteSession,
-  });
+  const { busyPrompt, setBusyPrompt, guardClosing, archiveSession, deleteSession, requestDelete } =
+    useBusyGuardedActions({
+      sessions,
+      workingSessionIds,
+      attentionIndex,
+      editor,
+      onArchiveSession,
+      onDeleteSession,
+      onCloseSessions,
+    });
   const [panelActionSlot, setPanelActionSlot] = useState<HTMLDivElement | null>(null);
   const { sidebarWidth, resizeStart, updateSidebarWidth, finishSidebarResize } = useSidebarWidth();
   const { showAgents, updateShowAgents } = useSidebarSessionFilter();
@@ -1271,7 +1298,8 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
     onArchiveSession,
     archiveSession,
     onDeleteArchivedSessions,
-    guardBusy
+    guardClosing,
+    onCloseSessions
   );
   const { visibleRecentRows, revealMoreRecentRows } = useRecentRowLimit(recentRows, selection);
   const sessionReorder = useSessionRowReorder({
@@ -1376,7 +1404,7 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
     sessionReorder,
     requestPrefetch,
     onResumeSession,
-    onDeleteSession,
+    onDeleteSession: deleteSession,
     requestDelete,
     onArchiveSession: archiveSession,
     onFavoriteSession,
@@ -1466,7 +1494,6 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
       {sessionPanelHeader({
         panelActive,
         panelTitle,
-        panelTitleDragProps,
         setPanelActionSlot,
         orderMenuItems: sessionOrderMenuItems(
           orderPrefs,
@@ -1513,7 +1540,7 @@ const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
       </div>
       <ScmContextMenu state={contextMenu} onClose={closeContextMenu} />
       {busyPrompt && (
-        <LazySidebarConfirmDialog portal options={busyPromptOptions(busyPrompt)} onClose={() => setBusyPrompt(null)} />
+        <LazySidebarConfirmDialog options={busyPromptOptions(busyPrompt)} onClose={() => setBusyPrompt(null)} />
       )}
       {sidebarResizeHandle({
         width: displayedSidebarWidth,

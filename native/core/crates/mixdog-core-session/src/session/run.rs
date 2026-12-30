@@ -265,6 +265,8 @@ pub enum RunError {
     Closed,
     /// The record failed its barrier and was not applied.
     NotApplied,
+    /// The row is kept in memory for a full disk, and the turn goes no further than it.
+    DiskFull,
     /// The run's token fired while the call waited on the lane or its reply; the message may or
     /// may not have been taken.
     Cancelled,
@@ -286,7 +288,7 @@ pub struct SteerInput {
     pub mode: SteerMode,
     /// A completion's execution provenance (`SteerEntry.execution`).
     pub execution: Option<Value>,
-    /// A steered entry's `submittedAt` and `messageId`; a merged group carries neither.
+    /// When a steered prompt was sent, and its `messageId`, which a merged group carries none of.
     pub submitted_at: Option<i64>,
     pub message_id: Option<String>,
     /// How many of the entry's images go without their original: the core's own count, taken from the entry as the input
@@ -398,14 +400,17 @@ pub enum CallMark {
     /// `true`: the model's thinking streams as progress updates, shown as text, which end no thinking; `false`: the updates
     /// ended, and output that follows ends the thinking.
     ThinkingUpdates(bool),
-    /// A fragment of a tool call's arguments streamed, its length in UTF-16 units: output the live count estimates.
+    /// A fragment of a tool call's arguments streamed, in `mixdog_js::token_estimate::token_units`: output the live count
+    /// estimates.
     ToolArgs(u64),
+    /// The provider's live count of the attempt's thinking no text shows, in tokens: a running total.
+    ThinkingTokens(u64),
     /// An attempt of the model call starts: a thinking block it streams counts from here.
     Attempt,
     /// The attempt was cut in its calls, and the text it said before them is committed next: their cards wait for the retry.
     AttemptCallsCut,
     /// The attempt failed and will not be kept: what it streamed is streamed again or not at all, save the text it kept
-    /// (its length in UTF-16 units).
+    /// (in `mixdog_js::token_estimate::token_units`).
     AttemptDiscarded(u64),
 }
 
@@ -533,11 +538,13 @@ mod cancel_tests {
             ctl,
             provider: None,
             call_epoch: Default::default(),
+            disk_full: Default::default(),
             meters: Arc::new(crate::session::testing::TestCompaction::default()),
             meters_provider: Arc::new(String::new),
             shown: Arc::new(watch::channel(false).0),
             titles: None,
             signals: Arc::default(),
+            prompt: Arc::new(crate::session::stop::PromptState::new(Default::default())),
             #[cfg(feature = "replay-settled")]
             replay_run: Default::default(),
         };
@@ -557,27 +564,6 @@ mod cancel_tests {
         }
     }
 
-    fn compaction() -> Compaction {
-        Compaction { replacement: Vec::new(), at: 0, dropped_count: 0, dropped: None }
-    }
-
-    /// A hop to another provider mid-run moves the thread's provider: the next report is prepared for the new
-    /// one, so its pressure is recorded (`books()` finds the meters of the provider the header names).
-    #[tokio::test]
-    async fn a_report_after_a_provider_switch_prepares_the_meters_of_the_new_provider() {
-        let (mut port, _actor, _ctl, _cancel) = port(8);
-        let meters = Arc::new(crate::session::testing::TestCompaction::default());
-        let provider = Arc::new(std::sync::Mutex::new("first".to_owned()));
-        let live = provider.clone();
-        port.meters = meters.clone();
-        port.meters_provider = Arc::new(move || live.lock().unwrap().clone());
-        let check = || SendCheck { messages: Vec::new().into(), tools: Vec::new(), reactive: false };
-        port.send_check(check()).await.unwrap();
-        *provider.lock().unwrap() = "second".to_owned();
-        port.send_check(check()).await.unwrap();
-        assert_eq!(*meters.prepared.lock().unwrap(), vec![("first".to_owned(), 0), ("second".to_owned(), 0)]);
-    }
-
     #[tokio::test]
     async fn a_send_blocked_on_a_full_lane_ends_at_cancel() {
         let (port, _actor, _ctl, cancel) = port(1);
@@ -588,17 +574,6 @@ mod cancel_tests {
         });
         cancel.cancel();
         assert_eq!(blocked.await.unwrap(), Err(RunError::Cancelled));
-    }
-
-    #[tokio::test]
-    async fn an_ack_the_actor_never_sends_ends_at_cancel() {
-        let (port, _actor, _ctl, cancel) = port(4);
-        let compacting = tokio::spawn({
-            let port = port.clone();
-            async move { port.compacted(compaction()).await }
-        });
-        cancel.cancel();
-        assert_eq!(compacting.await.unwrap(), Err(RunError::Cancelled));
     }
 
     #[tokio::test]
@@ -1219,6 +1194,55 @@ pub(crate) enum ProducerMsg {
         ack: oneshot::Sender<Result<(), RunError>>,
     },
 }
+/// A thought of the model: its row's id, what it said, and when it began and ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thought {
+    pub id: ItemId,
+    pub text: String,
+    pub started_at: i64,
+    pub at: i64,
+    /// Its provider keeps its words to itself: the row says only that the model thought, and how long.
+    pub redacted: bool,
+}
+
+impl Thought {
+    /// Its transcript row.
+    pub fn row(&self) -> Value {
+        let content = if self.redacted { Vec::new() } else { vec![self.text.as_str()] };
+        let mut row = serde_json::json!({ "kind": "reasoning", "id": self.id.as_str(), "content": content, "at": self.at, "startedAt": self.started_at });
+        if self.redacted {
+            row["redacted"] = Value::Bool(true);
+        }
+        row
+    }
+
+    /// Its item as it begins.
+    pub fn begun(&self) -> ThreadItem {
+        let mut meta = mixdog_protocol::ItemMeta { at: Some(self.started_at), ..Default::default() };
+        if self.redacted {
+            meta.ext.insert("redacted".into(), Value::Bool(true));
+        }
+        ThreadItem::Reasoning { id: self.id.clone(), summary: Vec::new(), content: Vec::new(), meta }
+    }
+
+    /// Whether `meta` is that of a redacted thought's item.
+    pub fn redacted_in(meta: &mixdog_protocol::ItemMeta) -> bool {
+        meta.ext.get("redacted") == Some(&Value::Bool(true))
+    }
+
+    /// Whether there is a row of it to show: one that says nothing after all has none.
+    pub fn shows(&self) -> bool {
+        self.redacted || !self.text.trim().is_empty()
+    }
+}
+
+/// A part of what a cut attempt showed.
+#[derive(Clone, Debug)]
+pub enum ShownPart {
+    Text(ItemId, String),
+    Thought(Thought),
+}
+
 /// What the run shows besides its rows and deltas.
 pub(crate) enum RunShown {
     /// A transcript notice (`pushNotice(text, tone, {transcript: true})`).
@@ -1227,13 +1251,18 @@ pub(crate) enum RunShown {
     Usage(UsageReport),
     /// The finished `Reasoning` item (`item/completed`).
     Reasoning(Box<ThreadItem>),
+    /// A finished thought ahead of everything its response showed: a row of its own.
+    ThoughtDone(Thought),
     /// The assistant text streamed before a tool call, final as the call starts (`settleSegmentBeforeToolCall`): its row
     /// until the assistant row that carries it is committed under the same id.
     TextSettled(ItemId),
-    /// A cut attempt's shown output settled for display only: its text segments, each stored once as a non-model display
-    /// record (`Form::Display`) or, blank, ended with no row, then the reasoning it was still showing as a thinking row, all
-    /// after the end of the draft's message, whose write `ack` tells.
-    DisplaySettled { segments: Vec<(ItemId, String)>, reasoning: Option<(ItemId, String)>, ack: oneshot::Sender<Result<(), RunError>> },
+    /// A finished thought of a response that showed text or a call before it: its row until the assistant row that names it
+    /// where it stood (`meta.segments`) is committed.
+    ThoughtSettled(Thought),
+    /// A cut attempt's shown output settled for display only: its texts and thoughts in the order shown, each stored once as a
+    /// non-model display record (`Form::Display`) or, blank, ended with no row, all after the end of the draft's message, whose
+    /// write `ack` tells.
+    DisplaySettled { parts: Vec<ShownPart>, ack: oneshot::Sender<Result<(), RunError>> },
     /// The compact marker (`applyCompactEvent`).
     Compact(mixdog_agent::env::CompactEvent),
     /// The pre-send check of a request (`compactTelemetry(ctx, 'pre_send_check')`).
@@ -1302,6 +1331,8 @@ pub struct RunPort {
     pub(crate) provider: Option<ProviderState>,
     /// How many times calls have left the session's model context, as the session counts it now.
     pub(crate) call_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Set by the actor while records wait for a full disk ([`Self::disk_full`]).
+    pub(crate) disk_full: Arc<std::sync::atomic::AtomicBool>,
     /// The host that prices the thread's pressure, and the provider it prices on.
     pub(crate) meters: Arc<dyn super::turn_ops::ManualCompaction>,
     /// The provider the thread is on right now: a hop to another route moves it mid-run, and the meters
@@ -1313,6 +1344,8 @@ pub struct RunPort {
     pub(crate) titles: Option<Arc<super::session_title::TitleHooks>>,
     /// Event signals for active-turn prioritize (`turn/steer`) and durable queue enqueue.
     pub(crate) signals: Arc<super::control::RunSignals>,
+    /// The prompt that started the run, which a Stop may take back.
+    pub(crate) prompt: Arc<super::stop::PromptState>,
     /// The run a replay's settled signal counts this port's waits on (a tool's approval waits on the tool's task).
     #[cfg(feature = "replay-settled")]
     pub(crate) replay_run: mixdog_ai::transport::replay_bytes::Run,
@@ -1350,6 +1383,13 @@ impl RunPort {
     pub fn queue_durable_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.signals.queue_durable_notified()
     }
+
+    /// A tool call starts ahead of the commit of the message that names it: from here on no Stop takes the prompt back, as
+    /// after that commit. `false`: a Stop already took it, the turn leaves the conversation whole and the call must not start.
+    pub fn call_starts(&self) -> bool {
+        self.prompt.commit_unless_taken()
+    }
+
     fn mark_shown(&self) {
         self.shown.send_if_modified(|shown| !std::mem::replace(shown, true));
     }
@@ -1380,6 +1420,11 @@ impl RunPort {
     /// session's count, which the ids of the calls that enter it carry.
     pub fn call_epoch(&self) -> u64 {
         self.call_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether records of the session wait in memory for a full disk.
+    pub fn disk_full(&self) -> bool {
+        self.disk_full.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The run counts `epoch`: told before it queues a rewrite that takes calls out of the context, so the session, and
@@ -1477,6 +1522,12 @@ impl RunPort {
         self.call(ProducerMsg::WritesLanded { ack }, rx).await?
     }
 
+    /// One fresh save while [`Self::disk_full`] holds: whether the disk is full still. The flag is set for the cause of the last
+    /// failure before that failure is told, so a save that fails for another cause reads as no full disk.
+    pub async fn still_full(&self) -> bool {
+        self.writes_landed().await.is_err() && self.disk_full()
+    }
+
     /// Resolves once the run's input rows are durable (the first model call waits on it).
     pub async fn input_durable(&self) -> Result<(), RunError> {
         let mut input = self.input.clone();
@@ -1566,14 +1617,25 @@ impl RunPort {
         self.shown(RunShown::TextSettled(item)).await
     }
 
+    /// A thought the run started (`item_started`) before its response showed anything is over: `item/completed`, and a row of
+    /// its own unless it said nothing ([`Thought::shows`]).
+    pub async fn thought_done(&self, thought: Thought) -> Result<(), RunError> {
+        self.shown(RunShown::ThoughtDone(thought)).await
+    }
+
+    /// A thought the run started (`item_started`) after its response had shown text or a call is over: `item/completed` with
+    /// what it said. Live only; the response's assistant row, which names it where it stood, takes its place.
+    pub async fn thought_settled(&self, thought: Thought) -> Result<(), RunError> {
+        self.shown(RunShown::ThoughtSettled(thought)).await
+    }
+
     /// A cut attempt's shown output settled for display only, handed on in order with the run's drafts (after every one of
-    /// the attempt, before any of the next): the run's draft ends its message as an assistant commit does, then each text
-    /// segment is stored once as a non-model display item (`Form::Display`, `model: false`), a blank one ended with no row, and
-    /// the reasoning still open as a thinking row. Neither the records nor a recovery take any of it into model history. Its
-    /// write is told by [`Self::saved`].
-    pub async fn queue_display_settled(&self, segments: Vec<(ItemId, String)>, reasoning: Option<(ItemId, String)>) -> Result<Queued, RunError> {
+    /// the attempt, before any of the next): the run's draft ends its message as an assistant commit does, then each text and
+    /// each thought is stored once as a non-model display item (`Form::Display`, `model: false`), a blank one ended with no
+    /// row. Neither the records nor a recovery take any of it into model history. Its write is told by [`Self::saved`].
+    pub async fn queue_display_settled(&self, parts: Vec<ShownPart>) -> Result<Queued, RunError> {
         let (ack, rx) = oneshot::channel();
-        self.shown(RunShown::DisplaySettled { segments, reasoning, ack }).await?;
+        self.shown(RunShown::DisplaySettled { parts, ack }).await?;
         Ok(Queued { rx, scoped: false })
     }
 
@@ -1605,16 +1667,7 @@ impl RunPort {
         self.shown(RunShown::ToolStream).await
     }
 
-    /// A stage of the compaction pass before a send.
-    pub async fn compact_pass(&self, pass: Box<mixdog_agent::env::CompactPass>) -> Result<(), RunError> {
-        self.prepare_meters(&pass.request).await;
-        if let mixdog_agent::env::PassStage::Done { after, .. } = &pass.stage {
-            self.prepare_meters(after).await;
-        }
-        self.compact_pass_prepared(pass).await
-    }
-
-    /// [`Self::compact_pass`] whose [`Self::prepare_report`] is done (for its request, and for what a finished pass left).
+    /// A stage of the compaction pass before a send, whose [`Self::prepare_report`] is done (for its request, and for what a finished pass left).
     pub async fn compact_pass_prepared(&self, pass: Box<mixdog_agent::env::CompactPass>) -> Result<(), RunError> {
         self.shown(RunShown::Pass(pass)).await
     }

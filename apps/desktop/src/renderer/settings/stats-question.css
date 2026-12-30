@@ -1,0 +1,37 @@
+.stats-promises {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--mx-text);
+  overflow-wrap: anywhere;
+}
+.stats-promises:lang(ko) {
+  word-break: keep-all;
+}
+.stats-promises > li {
+  display: flex;
+  gap: 8px;
+}
+.stats-promises > li > svg {
+  flex: none;
+  margin-top: calc((var(--mx-line-ui) - 16px) / 2);
+  color: var(--mx-accent);
+}
+/* In line with the promises' words. */
+.stats-privacy {
+  margin: 0 0 0 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mx-text-soft);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.stats-privacy:hover {
+  color: var(--mx-text);
+}

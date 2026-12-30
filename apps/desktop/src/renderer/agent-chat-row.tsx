@@ -1,4 +1,4 @@
-import { Link2, Timer } from 'lucide-react';
+import { Clock, SatelliteDish } from 'lucide-react';
 import {
   cloneElement,
   isValidElement,
@@ -24,6 +24,7 @@ import { t } from './i18n';
 import { FootHandover } from './transcript-height-motion';
 import { ChatSentAtContext, messageClockText, messageDayText, useClockStyle } from './transcript-message-time';
 import MarkdownBody from './MarkdownBody';
+import { ReplyMoreMenu } from './message-more-menu';
 import { CopyControl } from './transcript-primitives';
 import { oneLine } from './text-format';
 import { ChromeReimportButton, routineLoginRequiredSite, signInAgainOn } from './browser-login-recovery';
@@ -40,7 +41,7 @@ function openRoutines(sessionId: string) {
 }
 
 function RoutineGlyph({ kind }: { kind: 'schedule' | 'webhook' }) {
-  const Icon = kind === 'webhook' ? Link2 : Timer;
+  const Icon = kind === 'webhook' ? SatelliteDish : Clock;
   return <Icon size={12} aria-hidden="true" />;
 }
 
@@ -97,15 +98,6 @@ export function pruneLiveRunAt(activeRunIds?: ReadonlySet<string>, now = Date.no
 }
 
 registerIdleReclaim(() => pruneLiveRunAt());
-
-export function _liveRunAtSizeForTest(): number {
-  return liveRunAt.size;
-}
-
-export function _clearLiveRunAtForTest(): void {
-  liveRunAt.clear();
-  mountedLiveRuns.clear();
-}
 
 function routineRunId(item: TranscriptItem): string {
   return String((item.routine as { runId?: unknown } | undefined)?.runId ?? '');
@@ -236,9 +228,9 @@ export function AgentRoutineCard({ runs, sessionId }: { runs: readonly Transcrip
         <div className="mx-routine-body" role="status" aria-label={t('Running…')}>
           <span className="mx-routine-running">{t('Running…')}</span>
           <span className="mx-chat-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
           </span>
         </div>
       );
@@ -446,9 +438,9 @@ export function AgentTypingRow({
       >
         <div className="message-body">
           <span className="mx-chat-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
           </span>
         </div>
       </div>
@@ -480,7 +472,7 @@ export function AgentChatRow({
   /** The face's motion (the typing bubble's head-bob or latest message animation). */
   faceState?: AvatarMotionState;
   faceIndependent?: boolean;
-  /** What the reply's Copy response writes (the coding transcript's response footer copy). */
+  /** What the reply's Copy response writes (the coding transcript's response footer copy), and its ⋯ quotes or copies. */
   copyText?: string;
   children?: ReactNode;
 }) {
@@ -493,11 +485,14 @@ export function AgentChatRow({
   // The hand-off block takes the time onto its first line.
   const sharesTime = Boolean(time) && isValidElement(after) && after.type === LazyAgentHandoffBlock;
   const timedAfter = sharesTime ? cloneElement(after as ReactElement<{ time?: string }>, { time }) : null;
-  const copy = copyText ? (
-    <CopyControl value={copyText} label="Copy response" className="message-actions response-copy mx-chat-copy" />
+  const actions = copyText ? (
+    <div className="mx-chat-actions">
+      <CopyControl value={copyText} label="Copy response" className="message-actions response-copy" />
+      <ReplyMoreMenu text={copyText} />
+    </div>
   ) : null;
-  // Copy ends the time's line under the bubble; with no time line of its own it sits beside the bubble's foot.
-  const footed = Boolean(copy && time && !sharesTime);
+  // The actions end the time's line under the bubble; with no time line of its own they sit beside the bubble's foot.
+  const footed = Boolean(actions && time && !sharesTime);
   return (
     <>
       {place?.newDay && (
@@ -533,12 +528,12 @@ export function AgentChatRow({
             ) : (
               children
             )}
-            {footed ? null : copy}
+            {footed ? null : actions}
           </div>
           {footed ? (
             <div className="mx-chat-foot">
               <time className="mx-chat-time">{time}</time>
-              {copy}
+              {actions}
             </div>
           ) : (
             (timedAfter ?? (time && <time className="mx-chat-time">{time}</time>))

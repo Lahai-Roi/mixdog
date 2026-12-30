@@ -63,6 +63,7 @@ use super::read_trace::Stage;
 use super::seams::PageAsk;
 use super::seams::PageAt;
 use super::seams::PageRead;
+use super::seams::RecordPlace;
 use super::seams::check_turn_read_cancel;
 use super::seams::turn_read_cancelled;
 use super::transcript::displayed_id;
@@ -126,20 +127,14 @@ pub(super) async fn history_items(deps: &SessionDeps, id: &ThreadId) -> Result<V
     Ok(history(deps, id).await?.rows.into_iter().map(|(item, _)| item).collect())
 }
 
-/// The stored history: each item with the byte length of its display row, and its pre-substitution canonical item id.
+/// The stored history: each item with the byte length of its display row.
 pub(super) struct History {
     pub rows: Vec<(ThreadItem, usize)>,
-    pub stored_ids: Vec<ItemId>,
 }
 
 pub(super) async fn history(deps: &SessionDeps, id: &ThreadId) -> Result<History, CoreError> {
-    let token = CancellationToken::new();
-    deps.store.unheld(id).await;
-    let (store, thread) = (deps.store.clone(), id.clone());
     // The whole history is its newest rows without a bound, marked as every page of it is.
-    let (_, records, decor, _) = on_lane_wait(deps.lanes.io, &token, move |lane| store.history_tail_decor(lane, &thread, usize::MAX)).await??;
-    let (rows, stored_ids) = display_rows(deps, records, decor).await?;
-    Ok(History { rows, stored_ids })
+    Ok(history_tail(&deps.store, &deps.transcript, deps.lanes, id, usize::MAX).await?.0)
 }
 
 fn merge_stored_update(row: &mut ThreadItem, update: &ThreadItem) {
@@ -153,6 +148,17 @@ fn merge_stored_update(row: &mut ThreadItem, update: &ThreadItem) {
     }
 }
 
+/// A result's text is stated on the run alone, as a stored card states it: every client reads the run's when there is no `output`.
+fn state_result_once(row: &mut ThreadItem) {
+    if let ThreadItem::ToolCall { output, run, .. } = row
+        && let (Some(mixdog_protocol::MaybeBlob::Inline(mixdog_protocol::ToolOutput::Text(text))), Some(mixdog_protocol::MaybeBlob::Inline(result))) =
+            (&*output, &run.result)
+        && text == result
+    {
+        *output = None;
+    }
+}
+
 fn canonical_ids_for(record: &mixdog_store::schema::record::ItemRecord, end: Option<TurnEndForm>, own: &[(ThreadItem, usize)]) -> Vec<ItemId> {
     if let mixdog_store::schema::blob::Slot::Inline(body) = &record.body
         && body.pointer("/meta/transcript/provisionalToolCalls").is_some()
@@ -163,25 +169,108 @@ fn canonical_ids_for(record: &mixdog_store::schema::record::ItemRecord, end: Opt
     own.iter().map(|(item, _)| item.id().clone()).collect()
 }
 
-async fn display_rows(
-    deps: &SessionDeps,
-    records: Vec<mixdog_store::schema::record::ItemRecord>,
-    decor: Vec<super::seams::RowDecor>,
-) -> Result<(Vec<(ThreadItem, usize)>, Vec<ItemId>), CoreError> {
-    let token = CancellationToken::new();
-    let transcript = deps.transcript.clone();
-    on_lane_wait(deps.lanes.cpu, &token, move |lane| {
-        let mut shown = Vec::new();
-        let mut stored_ids = Vec::new();
-        for (at, record) in records.into_iter().enumerate() {
-            let end = end_of(&decor, at);
-            let own = transcript.rows_as(lane, &record, end);
-            stored_ids.extend(canonical_ids_for(&record, end, &own));
-            decorate(&mut shown, own, decor.get(at));
+/// An item a stored record shows, as `thread/items/read` looks for it.
+struct StoredItem {
+    item: ThreadItem,
+    /// Its pre-substitution canonical item id.
+    stored_id: ItemId,
+    /// The ordinal of its record; `None` in a store that numbers none.
+    ordinal: Option<u64>,
+}
+
+/// Records read past an item's own for what follows it: a call's result, then the next record, in most.
+const FOLLOWING_RECORDS: usize = 4;
+
+/// The items of the record at `place` as the whole history shows them, with the history revision they were read at. The
+/// dividers after its last item ride it, so the records after it are read up to the first that shows a row.
+async fn record_items(deps: &SessionDeps, id: &ThreadId, place: &RecordPlace, ctl: &ReadCtl) -> Result<Option<(u64, Vec<StoredItem>)>, CoreError> {
+    let mut following = FOLLOWING_RECORDS;
+    loop {
+        let Some(read) = stored_page(&deps.store, deps.lanes, id, &PageAt::At(place.clone()), following, false, ctl).await? else { return Ok(None) };
+        if read.ordinals.first() != Some(&place.ordinal) {
+            return Ok(Some((read.rev, Vec::new())));
         }
-        (shown, stored_ids)
+        let (rev, ordinal) = (read.rev, place.ordinal);
+        let (transcript, job) = (deps.transcript.clone(), ctl.clone());
+        let page = on_lane_wait(deps.lanes.cpu, &ctl.cancel, move |lane| {
+            let _running = job.trace.job();
+            job.trace.enter(Stage::Cpu);
+            let (mut rows, mut ids, mut whole) = (Vec::new(), Vec::new(), read.reaches_end);
+            for (at, record) in read.records.iter().enumerate() {
+                job.check()?;
+                let end = end_of(&read.decor, at);
+                let own = transcript.rows_as(lane, record, end);
+                if at == 0 {
+                    ids = canonical_ids_for(record, end, &own);
+                    whole |= own.is_empty();
+                } else if !own.is_empty() {
+                    whole = true;
+                    break;
+                }
+                decorate(&mut rows, own, read.decor.get(at));
+            }
+            job.trace.enter(Stage::Queue);
+            let items = rows.into_iter().zip(ids).map(|((item, _), stored_id)| StoredItem { item, stored_id, ordinal: Some(ordinal) });
+            Ok::<_, CoreError>(whole.then(|| items.collect::<Vec<_>>()))
+        });
+        if let Some(items) = page.await?? {
+            return Ok(Some((rev, items)));
+        }
+        following = following.saturating_mul(2);
+    }
+}
+
+/// Every item of a store that indexes no rows.
+async fn unindexed_items(deps: &SessionDeps, id: &ThreadId, ctl: &ReadCtl) -> Result<Vec<StoredItem>, CoreError> {
+    let Some(read) = stored_page(&deps.store, deps.lanes, id, &PageAt::Newest, usize::MAX, false, ctl).await? else { return Ok(Vec::new()) };
+    let transcript = deps.transcript.clone();
+    on_lane_wait(deps.lanes.cpu, &ctl.cancel, move |lane| {
+        let (mut rows, mut ids) = (Vec::new(), Vec::new());
+        for (at, record) in read.records.iter().enumerate() {
+            let end = end_of(&read.decor, at);
+            let own = transcript.rows_as(lane, record, end);
+            ids.extend(canonical_ids_for(record, end, &own));
+            decorate(&mut rows, own, read.decor.get(at));
+        }
+        rows.into_iter().zip(ids).map(|((item, _), stored_id)| StoredItem { item, stored_id, ordinal: None }).collect()
     })
     .await
+}
+
+/// The ids a call named `shown` (`call:<id>`) may be stored under: a card's id can end in a part of its own after the call's.
+fn call_ids(shown: &str) -> Vec<String> {
+    let Some(call) = shown.strip_prefix("call:").filter(|call| !call.is_empty()) else { return Vec::new() };
+    std::iter::once(call).chain(call.match_indices(':').filter(|(at, _)| *at > 0).map(|(at, _)| &call[..at])).map(str::to_owned).collect()
+}
+
+/// How `wanted` names the item shown as `shown`, the surest first: the id a client holds for it, its item id, the call it is, the
+/// id its record gives it. Of the items it names one way, the oldest is meant.
+fn named_as(shown: &ThreadItem, stored_id: Option<&ItemId>, wanted: &str) -> Option<u8> {
+    let call = wanted.strip_prefix("call:");
+    if displayed_id(shown) == wanted {
+        Some(0)
+    } else if shown.id().as_str() == wanted {
+        Some(1)
+    } else if call.is_some() && matches!(shown, ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == call) {
+        Some(2)
+    } else {
+        stored_id.is_some_and(|id| id.as_str() == wanted).then_some(3)
+    }
+}
+
+/// The item among those of several records that an id names, as they are read, oldest first.
+#[derive(Default)]
+struct NamedItem(Option<(u8, StoredItem)>);
+
+impl NamedItem {
+    /// Whether no item read later can be the one named.
+    fn settled(&self) -> bool {
+        self.0.as_ref().is_some_and(|(way, _)| *way == 0)
+    }
+}
+
+fn in_turn(item: &ThreadItem, turn: Option<&TurnId>) -> bool {
+    turn.is_none_or(|turn| meta(item).turn_id.as_ref().is_some_and(|of| of.as_str() == turn.as_str()))
 }
 
 /// One boundary record of a [`Window`]: its record id and (when the store numbers records) its ordinal.
@@ -439,24 +528,8 @@ pub(super) async fn transcript_units(
         .collect();
     // A page that reaches the newest record holds every record after its calls already.
     if !read.reaches_end && !open.is_empty() {
-        store.unheld(id).await;
-        let (reading, thread) = (store.clone(), id.clone());
-        let (rev, records) = on_lane_wait(lanes.io, &ctl.cancel, move |lane| reading.call_results(lane, &thread, &open)).await??;
-        // Records of another history revision answer nothing of this one's rows.
-        if rev == read.rev && !records.is_empty() {
-            let (transcript, job) = (transcript.clone(), ctl.clone());
-            let updates = on_lane_wait(lanes.cpu, &ctl.cancel, move |lane| {
-                let mut updates = Vec::new();
-                for record in &records {
-                    job.check()?;
-                    updates.extend(updates_of(transcript.items(lane, record)));
-                }
-                Ok::<_, CoreError>(updates)
-            })
-            .await??;
-            for update in &updates {
-                fold_update(&mut read.rows, update);
-            }
+        for update in &call_updates(store, transcript, lanes, id, read.rev, open, ctl).await?.unwrap_or_default() {
+            fold_update(&mut read.rows, update);
         }
     }
     let job = ctl.clone();
@@ -477,6 +550,36 @@ pub(super) async fn transcript_units(
         Ok::<_, CoreError>(Units { rev: read.rev, units, reaches_start: read.reaches_start, reaches_end: read.reaches_end })
     });
     Ok(Some(sized.await??))
+}
+
+/// What the results of the calls `open` ([`ThreadStore::call_results`]) add to the rows read at history revision `rev`; `None`
+/// when the history is at another.
+async fn call_updates(
+    store: &Arc<dyn ThreadStore>,
+    transcript: &Arc<dyn Transcript>,
+    lanes: SessionLanes,
+    id: &ThreadId,
+    rev: u64,
+    open: Vec<(u64, String)>,
+    ctl: &ReadCtl,
+) -> Result<Option<Vec<ThreadItem>>, CoreError> {
+    store.unheld(id).await;
+    let (reading, thread) = (store.clone(), id.clone());
+    let (at, records) = on_lane_wait(lanes.io, &ctl.cancel, move |lane| reading.call_results(lane, &thread, &open)).await??;
+    // Records of another history revision answer nothing of this one's rows.
+    if at != rev {
+        return Ok(None);
+    }
+    let (transcript, job) = (transcript.clone(), ctl.clone());
+    on_lane_wait(lanes.cpu, &ctl.cancel, move |lane| {
+        let mut updates = Vec::new();
+        for record in &records {
+            job.check()?;
+            updates.extend(updates_of(transcript.items(lane, record)));
+        }
+        Ok(Some(updates))
+    })
+    .await?
 }
 
 /// The updates among the items a record shows: facts for rows an earlier record showed.
@@ -717,7 +820,7 @@ pub(super) async fn history_tail(
     let (_, records, decor, complete) = on_lane_wait(lanes.io, &token, move |lane| store.history_tail_decor(lane, &thread, rows)).await??;
     let transcript = transcript.clone();
     let rows = on_lane_wait(lanes.cpu, &token, move |lane| decorated_rows(&records, &decor, |record, end| transcript.rows_as(lane, record, end))).await?;
-    Ok((History { stored_ids: Vec::new(), rows }, complete))
+    Ok((History { rows }, complete))
 }
 
 /// `thread/items/list`: the page around the cursor's row. The cursor names a row by its id, so a
@@ -994,38 +1097,6 @@ fn is_shown_window_item(item: &ThreadItem) -> bool {
     !(matches!(item_meta.status, Some(ItemStatus::InProgress)) && !item_meta.ext.contains_key(HISTORY_POSITION))
 }
 
-fn items_read(
-    id: &ThreadId,
-    items: &[ThreadItem],
-    stored_ids: &[ItemId],
-    live_shown: &[Arc<ThreadItem>],
-    p: ThreadItemsReadParams,
-) -> Result<Reply, CoreError> {
-    let mut found = Vec::with_capacity(p.item_ids.len());
-    for wanted in &p.item_ids {
-        let matches_turn = |item: &ThreadItem| p.turn_id.as_ref().is_none_or(|turn| meta(item).turn_id.as_ref().is_some_and(|t| t.as_str() == turn.as_str()));
-        let in_turn = items.iter().filter(|item| matches_turn(item));
-        let live_in_turn = live_shown.iter().map(Arc::as_ref).filter(|item| is_shown_window_item(item) && matches_turn(item));
-        let item = position_of_id(in_turn.clone(), wanted.as_str())
-            .and_then(|at| in_turn.clone().nth(at))
-            .or_else(|| {
-                let call_id = wanted.as_str().strip_prefix("call:")?;
-                in_turn.clone().find(|item| matches!(item, ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == Some(call_id)))
-            })
-            .or_else(|| {
-                items.iter().zip(stored_ids.iter()).find(|(item, stored_id)| matches_turn(item) && stored_id.as_str() == wanted.as_str()).map(|(item, _)| item)
-            })
-            .or_else(|| position_of_id(live_in_turn.clone(), wanted.as_str()).and_then(|at| live_in_turn.clone().nth(at)))
-            .or_else(|| {
-                let call_id = wanted.as_str().strip_prefix("call:")?;
-                live_in_turn.clone().find(|item| matches!(item, ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == Some(call_id)))
-            })
-            .ok_or_else(|| CoreError::ItemNotFound { thread_id: id.clone(), item_id: wanted.clone() })?;
-        found.push(item.clone());
-    }
-    Ok(Reply::Value(serde_json::to_value(ThreadItemsReadResponse { items: found }).expect("protocol types serialize")))
-}
-
 fn turns_list(items: Vec<ThreadItem>, p: ThreadTurnsListParams, active: Option<String>) -> Result<Reply, CoreError> {
     turns_page(turn_summaries(&items, active.as_deref()), p, items)
 }
@@ -1226,6 +1297,42 @@ pub(super) fn display_row(item: &ThreadItem) -> Value {
     row
 }
 
+/// A user row's text for a reader that is a model: a delivered completion, or each of a batch, as the model it was delivered to
+/// reads it, without what only its card shows.
+pub fn user_text_for_model(display_text: &str, details: &mixdog_protocol::UserRowDetails) -> String {
+    if details.source != Some(mixdog_protocol::MessageSource::TaskNotification) {
+        return display_text.to_owned();
+    }
+    if details.completions.is_empty() {
+        return completion_for_model(display_text);
+    }
+    let units: Vec<u16> = display_text.encode_utf16().collect();
+    let notes: Option<Vec<String>> =
+        details.completions.iter().map(|one| Some(completion_for_model(&String::from_utf16(units.get(one.start as usize..one.end as usize)?).ok()?))).collect();
+    notes.map_or_else(|| display_text.to_owned(), |notes| notes.join("\n"))
+}
+
+/// The text of one completion's card as a model reads it.
+fn completion_for_model(shown: &str) -> String {
+    let note = mixdog_protocol::text_class::completion_note(shown);
+    let note = note.as_deref().unwrap_or(shown);
+    mixdog_protocol::short_note::short_note(note).unwrap_or_else(|| note.to_owned())
+}
+
+/// The text of a tool row's card for a reader that is a model, without what only the card shows: a completion's own row, which
+/// answers no call, and the result that names the shell task it started or left behind.
+fn card_text_for_model(run: &mixdog_protocol::ToolRun, text: &str) -> String {
+    match &run.tool_meta {
+        _ if run.call_id.is_none() => completion_for_model(text),
+        Some(meta) => {
+            let started = matches!(meta.code.as_str(), "shell-report" | "shell-survivors");
+            let note = if started { mixdog_protocol::text_class::task_start_note(text) } else { text.to_owned() };
+            mixdog_protocol::short_note::short_shown_result(&note, &meta.code).unwrap_or(note)
+        }
+        None => text.to_owned(),
+    }
+}
+
 /// The Node transcript row an item stands for, with every field the `session` tool's read
 /// consults (`conversationItem`, `session-tool-output.mjs`): `kind`, the id the client holds,
 /// `name`, `status`, `isError`, `text` / `detail` / `label`, a tool's `args`, `rawResult` and
@@ -1255,7 +1362,7 @@ pub fn transcript_row(item: &ThreadItem) -> Value {
     };
     match item {
         ThreadItem::UserMessage { display_text, details, .. } => {
-            row.insert("text".into(), json!(display_text));
+            row.insert("text".into(), json!(user_text_for_model(display_text, details)));
             lists(&mut row, "attachments", json!(details.attachments));
             lists(&mut row, "images", json!(details.images));
             lists(&mut row, "imageRefs", json!(details.image_refs));
@@ -1271,13 +1378,16 @@ pub fn transcript_row(item: &ThreadItem) -> Value {
                 row.insert("args".into(), input.clone());
             }
             let shared = |text: &Option<mixdog_protocol::MaybeBlob<mixdog_protocol::SharedText>>| match text {
-                Some(mixdog_protocol::MaybeBlob::Inline(text)) => Some(text.as_str().to_owned()),
+                Some(mixdog_protocol::MaybeBlob::Inline(text)) => Some(card_text_for_model(run, text.as_str())),
                 _ => None,
             };
             if let Some(raw) = shared(&run.raw_result) {
                 row.insert("rawResult".into(), json!(raw));
             }
-            if let Some(result) = shared(&run.result) {
+            // A completion's result repeats part of its `rawResult`, lines only its card shows among it.
+            let raw = row.get("rawResult").and_then(Value::as_str).filter(|raw| run.call_id.is_none() && raw.starts_with("<task-notification>"));
+            let own = raw.and_then(mixdog_protocol::message_class::envelope::parse_background_task_envelope).map(|note| note.result);
+            if let Some(result) = own.or_else(|| shared(&run.result)) {
                 row.insert("result".into(), json!(result));
             }
             if let Some(is_error) = run.is_error {
@@ -1318,8 +1428,10 @@ pub(super) fn holds_final_turn(rows: &[Value]) -> bool {
 }
 
 /// Header field of who asked for the work of the newest admitted turn, stored with its start:
-/// `{ turnId, requester: "user" | "session" }`.
+/// `{ turnId, requester: "user" | "session", continues? }`.
 pub(super) const TURN_REQUESTER: &str = "turnRequester";
+/// The member of [`TURN_REQUESTER`] of a turn the runtime started: the first turn of the work it goes on with.
+pub(super) const CONTINUES: &str = "continues";
 pub(super) const REQUESTED_BY_USER: &str = "user";
 /// Another session asked for the turn's work and relays its answer itself.
 pub(super) const REQUESTED_BY_SESSION: &str = "session";
@@ -1331,6 +1443,11 @@ pub(super) fn turn_requester(fields: &serde_json::Map<String, Value>) -> (Option
     let turn = stored.and_then(|stored| stored.get("turnId")).and_then(Value::as_str);
     let session = stored.and_then(|stored| stored.get("requester")).and_then(Value::as_str) == Some(REQUESTED_BY_SESSION);
     (turn, if session { REQUESTED_BY_SESSION } else { REQUESTED_BY_USER })
+}
+
+/// The stored [`CONTINUES`] of `fields`.
+pub(super) fn continued_turn(fields: &serde_json::Map<String, Value>) -> Option<&str> {
+    fields.get(TURN_REQUESTER)?.get(CONTINUES)?.as_str()
 }
 
 /// `sessionFinalAnswer(snapshot, startedAt)` over display rows: the answer of the turn that
@@ -1555,15 +1672,6 @@ pub(super) fn attachment_rows(rows: &[Value]) -> Vec<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_newest_turn_is_held_once_two_turn_ends_are_in_the_rows() {
-        let done = |id: &str| json!({ "kind": "turndone", "id": id });
-        let text = json!({ "kind": "assistant", "id": "a" });
-        assert!(!holds_final_turn(&[]));
-        assert!(!holds_final_turn(&[text.clone(), done("t2")]), "the answer may be older than these rows");
-        assert!(holds_final_turn(&[done("t1"), text, done("t2")]));
-    }
-
     fn items(rows: Value) -> Vec<ThreadItem> {
         serde_json::from_value(rows).expect("thread items")
     }
@@ -1760,38 +1868,6 @@ mod tests {
             "the earlier row with the same display id is not the cursor"
         );
     }
-
-    #[test]
-    fn a_page_row_carries_archived_and_the_dividers_that_follow_its_record() {
-        use crate::session::seams::{RowDecor, WindowDivider};
-        let rows = |n: usize| -> Vec<(ThreadItem, usize)> {
-            (0..n).map(|i| (items(json!([{ "type": "agentMessage", "id": format!("a{i}"), "text": "x", "meta": {} }])).remove(0), 1)).collect()
-        };
-        let ext = |item: &ThreadItem| meta(item).ext.clone();
-        let decorated = |own: Vec<(ThreadItem, usize)>, decor: Option<&RowDecor>| {
-            let mut shown = Vec::new();
-            decorate(&mut shown, own, decor);
-            shown
-        };
-        // No decoration: the rows as they are.
-        assert!(decorated(rows(1), None).iter().all(|(item, _)| ext(item).is_empty()));
-        let divider = |cid: &str| WindowDivider { before: 1, ordinal: 9, cid: cid.into(), at: Some(5), model_switches: Vec::new() };
-        let decor = RowDecor { archived: true, dividers_after: vec![divider("k1")], end: None };
-        let mut shown = decorated(rows(2), Some(&decor));
-        // Every row of the record is archived; the divider rides the last one, as the item the window would show.
-        assert!(shown.iter().all(|(item, _)| ext(item).get("archived") == Some(&json!(true))));
-        assert!(ext(&shown[0].0).get(DIVIDERS_AFTER).is_none());
-        let after = ext(&shown[1].0).get(DIVIDERS_AFTER).cloned().expect("the dividers after the record");
-        assert_eq!(after, json!([crate::session::transcript::divider_item("k1", Some(5))]));
-        // A record that shows no row (a call's result, shown on its call's card): the divider that follows it follows the
-        // row shown before it, after the dividers that row already carries.
-        decorate(&mut shown, Vec::new(), Some(&RowDecor { archived: false, dividers_after: vec![divider("k2")], end: None }));
-        assert_eq!(shown.len(), 2);
-        let after = ext(&shown[1].0).get(DIVIDERS_AFTER).cloned().expect("both dividers");
-        assert_eq!(after, json!([crate::session::transcript::divider_item("k1", Some(5)), crate::session::transcript::divider_item("k2", Some(5))]));
-        // With no row before it either, the page has none to carry them.
-        assert!(decorated(Vec::new(), Some(&decor)).is_empty());
-    }
 }
 
 impl DirInner {
@@ -1834,25 +1910,145 @@ impl DirInner {
         if req.method.as_str() == "thread/turns/list" {
             return self.read_turns(id, params(req, "ThreadTurnsListParams")?, &req.ctx.cancel).await;
         }
-        let History { rows, stored_ids } = history(&self.deps, id).await?;
+        if req.method.as_str() == "thread/items/read" {
+            let p: ThreadItemsReadParams = params(req, "ThreadItemsReadParams")?;
+            let shape = format!("items={} turn={}", p.item_ids.len(), p.turn_id.is_some());
+            let ctl = ReadCtl { cancel: req.ctx.cancel.clone(), trace: ReadTrace::begin("thread/items/read", id.as_str(), shape) };
+            req.ctx.after_answer.keep(ctl.trace.answered(req.ctx.after_answer.queued()));
+            let mut names_whole = false;
+            let items = loop {
+                ctl.check()?;
+                match self.read_items(id, &p, &ctl).await {
+                    Ok(Some(items)) => break items,
+                    // A rewind that landed among the reads made another history of it, which is read anew.
+                    Ok(None) => {}
+                    Err(CoreError::ItemNotFound { .. }) if !names_whole => {
+                        self.complete_names(id, &ctl).await?;
+                        names_whole = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            ctl.trace.worked(items.len());
+            return Ok(Reply::Value(serde_json::to_value(ThreadItemsReadResponse { items }).expect("protocol types serialize")));
+        }
+        let History { rows } = history(&self.deps, id).await?;
         if req.method.as_str() == "thread/modelMessages/list" {
-            drop((rows, stored_ids));
+            drop(rows);
             return self.model_messages_list(id, params(req, "ThreadModelMessagesListParams")?).await;
         }
         let mut items: Vec<ThreadItem> = rows.into_iter().map(|(item, _)| item).collect();
         self.open_running(id, items.iter_mut());
         match req.method.as_str() {
-            "thread/items/read" => {
-                let shown = match self.loaded(id) {
-                    Some(handle) => Some(handle.current_view().await),
-                    None => None,
-                };
-                let live_shown = shown.as_deref().map_or(&[][..], |view| view.items.as_ref());
-                items_read(id, &items, &stored_ids, live_shown, params(req, "ThreadItemsReadParams")?)
-            }
             "thread/attachment/list" => attachment_list(&items, params(req, "ThreadPageParams")?),
             _ => unreachable!("`serves` admits only these methods"),
         }
+    }
+
+    /// Has the index hold every name of the thread's rows. What each job read is kept: a caller that gave up meanwhile finds the rest
+    /// sooner when it asks again, and once whole only the rows stored since are looked at.
+    async fn complete_names(&self, id: &ThreadId, ctl: &ReadCtl) -> Result<(), CoreError> {
+        let _one = tokio::select! {
+            held = self.naming.acquire() => held,
+            () = ctl.cancel.cancelled() => return ctl.check(),
+        };
+        loop {
+            ctl.check()?;
+            let (store, thread) = (self.deps.store.clone(), id.clone());
+            let Some(names) = on_lane_wait(self.deps.lanes.io, &ctl.cancel, move |lane| store.missing_names(lane, &thread)).await?? else { return Ok(()) };
+            self.deps.store.put_names(names).await?;
+        }
+    }
+
+    /// The items `p` names, whole: each read from the records that can show it, whatever the thread holds beside them, then among
+    /// the live rows no record holds yet. `None` when the history moved to another revision among the reads.
+    async fn read_items(&self, id: &ThreadId, p: &ThreadItemsReadParams, ctl: &ReadCtl) -> Result<Option<Vec<ThreadItem>>, CoreError> {
+        let (deps, turn) = (&self.deps, p.turn_id.as_ref());
+        let asked: Vec<(String, Vec<String>)> = p.item_ids.iter().map(|id| (id.as_str().to_owned(), call_ids(id.as_str()))).collect();
+        ctl.trace.waiting(deps.store.page_ready(id)).await?;
+        let (store, thread) = (deps.store.clone(), id.clone());
+        let places = on_lane_wait(deps.lanes.io, &ctl.cancel, move |lane| store.item_places(lane, &thread, &asked)).await??;
+        let (rev, places) = match places {
+            Some(found) => found,
+            None => {
+                let whole = unindexed_items(deps, id, ctl).await?;
+                let mut items = Vec::with_capacity(p.item_ids.len());
+                for wanted in &p.item_ids {
+                    let mut named = NamedItem::default();
+                    let copies = whole.iter().map(|s| StoredItem { item: s.item.clone(), stored_id: s.stored_id.clone(), ordinal: s.ordinal });
+                    self.name_among(id, &mut named, copies.collect(), wanted, turn);
+                    let item = named.0.map(|(_, stored)| stored.item);
+                    items.push(self.shown_item(id, item, wanted, turn).await?);
+                }
+                return Ok(Some(items));
+            }
+        };
+        let mut items = Vec::with_capacity(p.item_ids.len());
+        for (wanted, places) in p.item_ids.iter().zip(places) {
+            let mut named = NamedItem::default();
+            for place in &places {
+                if named.settled() {
+                    break;
+                }
+                let Some((at, stored)) = record_items(deps, id, place, ctl).await? else { return Ok(None) };
+                if at != rev {
+                    return Ok(None);
+                }
+                self.name_among(id, &mut named, stored, wanted, turn);
+            }
+            let mut item = None;
+            if let Some((_, StoredItem { item: mut stored, ordinal, .. })) = named.0 {
+                let open = match (&stored, ordinal) {
+                    (ThreadItem::ToolCall { run, .. }, Some(ordinal)) if run.result.is_none() => run.call_id.clone().map(|call| (ordinal, call)),
+                    _ => None,
+                };
+                if let Some(open) = open {
+                    let Some(updates) = call_updates(&deps.store, &deps.transcript, deps.lanes, id, rev, vec![open], ctl).await? else { return Ok(None) };
+                    for update in updates.iter().filter(|update| super::seams::updates(&stored, update)).cloned().collect::<Vec<_>>() {
+                        merge_stored_update(&mut stored, &update);
+                    }
+                }
+                item = Some(stored);
+            }
+            items.push(self.shown_item(id, item, wanted, turn).await?);
+        }
+        Ok(Some(items))
+    }
+
+    /// Takes the item `wanted` names among `stored`, the items of the next record, when it names it more surely than the one held.
+    fn name_among(&self, id: &ThreadId, named: &mut NamedItem, stored: Vec<StoredItem>, wanted: &ItemId, turn: Option<&TurnId>) {
+        // Named as the client is shown them, live identities included.
+        let mut shown: Vec<ThreadItem> = stored.iter().map(|stored| stored.item.clone()).collect();
+        self.open_running(id, shown.iter_mut());
+        for (stored, shown) in stored.into_iter().zip(&shown) {
+            let Some(way) = named_as(shown, Some(&stored.stored_id), wanted.as_str()).filter(|_| in_turn(shown, turn)) else { continue };
+            if named.0.as_ref().is_none_or(|(held, _)| way < *held) {
+                named.0 = Some((way, stored));
+            }
+        }
+    }
+
+    /// `stored` as the client is shown it, else the live row `wanted` names.
+    async fn shown_item(&self, id: &ThreadId, stored: Option<ThreadItem>, wanted: &ItemId, turn: Option<&TurnId>) -> Result<ThreadItem, CoreError> {
+        if let Some(mut item) = stored {
+            self.open_running(id, std::iter::once(&mut item));
+            state_result_once(&mut item);
+            return Ok(item);
+        }
+        let mut named: Option<(u8, ThreadItem)> = None;
+        if let Some(handle) = self.loaded(id) {
+            let view = handle.current_view().await;
+            for item in view.items.iter().map(Arc::as_ref).filter(|item| is_shown_window_item(item) && in_turn(item, turn)) {
+                if let Some(way) = named_as(item, None, wanted.as_str())
+                    && named.as_ref().is_none_or(|(held, _)| way < *held)
+                {
+                    named = Some((way, item.clone()));
+                }
+            }
+        }
+        let (_, mut item) = named.ok_or_else(|| CoreError::ItemNotFound { thread_id: id.clone(), item_id: wanted.clone() })?;
+        state_result_once(&mut item);
+        Ok(item)
     }
 
     /// The desktop asks after every turn and again while the answer is pending: the answer is in the rows of

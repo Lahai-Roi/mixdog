@@ -15,6 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::jobs::ExecRuntime;
 use super::jobs::JobOutputChunk;
+use super::jobs::PromptOutcome;
+use super::jobs::PromptRefusal;
+use super::jobs::PromptReply;
 use super::task::CancelOutcome;
 use super::task::cancel_job;
 use super::task::send_kill;
@@ -24,6 +27,8 @@ use super::task::send_kill;
 pub struct StoppableJob {
     pub task_id: String,
     pub command: String,
+    /// What a person is shown it as.
+    pub label: String,
 }
 
 /// The running shells control of one runtime over the process manager that spawned them.
@@ -43,6 +48,11 @@ impl ShellControl {
 
     pub fn runtime(&self) -> &Arc<ExecRuntime> {
         &self.runtime
+    }
+
+    /// A person's reply to an open prompt ([`ExecRuntime::reply_to_prompt`]).
+    pub async fn reply_to_prompt(&self, id: &str, reply: PromptReply, by: &str) -> Result<PromptOutcome, PromptRefusal> {
+        self.runtime.reply_to_prompt(&self.processes, id, reply, by).await
     }
 
     /// Settles `id` as `state`: confirmed stopped once the settlement is stored.
@@ -212,7 +222,7 @@ impl ShellControl {
 
     /// `listStoppableShellJobs`.
     pub fn list_stoppable(&self, owner: &ThreadId) -> Vec<StoppableJob> {
-        self.owned_background(owner).into_iter().map(|row| StoppableJob { task_id: row.task_id, command: row.command }).collect()
+        self.owned_background(owner).into_iter().map(|row| StoppableJob { task_id: row.task_id, command: row.command, label: row.label }).collect()
     }
 
     /// Reads visible combined output of `owner`'s background shell job from `offset`, optionally

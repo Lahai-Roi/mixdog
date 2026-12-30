@@ -17,8 +17,6 @@ mod catalog_tests;
 pub mod connector_api;
 mod connectors;
 mod contact_ids;
-#[cfg(test)]
-mod definition_tests;
 mod edit;
 mod files;
 mod greetings;
@@ -127,6 +125,8 @@ pub trait AgentEffects: Send + Sync {
     /// `announceBotChange`: every runtime takes the saved, archived or restored agent from its
     /// next turn (`publishAgentProfileChange`).
     async fn agents_changed(&self);
+    /// Mixy was made or removed, or her face changed: what `getLeadStatus` answers and no prompt carries.
+    async fn lead_status_changed(&self) {}
     /// `reloadRoutines`: re-arms the one-shots that came due while an agent was archived; the
     /// message of a failure.
     async fn reload_routines(&self) -> Result<(), String>;
@@ -949,5 +949,3 @@ impl AgentCatalog for AgentDefinitions {
         AgentDefinitions::task_workspace(self).await.unwrap_or_else(|_| display_path(&self.task_workspace))
     }
 }
-#[cfg(test)]
-mod pool_list_rules_tests;

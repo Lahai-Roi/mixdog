@@ -1,7 +1,8 @@
 //! The data of a slide chart: the embedded workbook, the Excel it starts, and everything the chart operations do around it.
 //!
 //! The Excel a chart starts for its data is tracked in the session's [`ChartExcel`](crate::state::ChartExcel) so the session's
-//! cleanup quits it, and the process ids that were not there before the operation began are its own.
+//! cleanup quits it: only the process of the chart workbook's own application, and only one that was not there before the
+//! operation began.
 
 use crate::com::Decimal;
 use crate::com::Error;
@@ -75,15 +76,11 @@ pub(crate) fn register_chart_excel_application(
         }
         return Ok(());
     }
+    // An Excel whose process cannot be told is not tracked: it is left to PowerPoint.
     if process_id > 0 {
-        context.chart_excel.add_process(process_id);
+        let start_ticks = context.env.platform.process_start_ticks(process_id);
+        context.chart_excel.insert_application(&key, object, process_id, start_ticks);
     }
-    for running in excel_process_ids(&context.env) {
-        if !process_ids_before.contains(&running) {
-            context.chart_excel.add_process(running);
-        }
-    }
-    context.chart_excel.insert_application(&key, object);
     Ok(())
 }
 
@@ -506,7 +503,7 @@ pub(crate) fn close_chart_data(env: &Env<'_>, chart: &Com, sample_data: bool, ex
         if count(&application.member("Workbooks")?)? == 0 {
             let handle = window_handle(&application);
             let process_id = if handle != 0 { env.platform.process_id_for_window(handle) } else { 0 };
-            if process_id > 0 && !excel_before.contains(&process_id) {
+            if process_id > 0 && !excel_before.contains(&process_id) && env.platform.process_start_ticks(process_id) > 0 {
                 application.set_member("DisplayAlerts", boolean(false))?;
                 application.call_member("Quit", &[])?;
             }
@@ -526,14 +523,6 @@ mod tests {
     use crate::ps::payload::parse_payload;
 
     #[test]
-    fn column_letters_count_like_excel() {
-        assert_eq!(column_letters(1), "A");
-        assert_eq!(column_letters(3), "C");
-        assert_eq!(column_letters(27), "AA");
-        assert_eq!(column_letters(0), "");
-    }
-
-    #[test]
     fn the_data_block_has_a_header_row_and_a_row_per_point_with_the_item_names_for_missing_categories() {
         let specs = array_of(&parse_payload("[{\"name\":\"Sales\",\"values\":[1,2.5,3]},{\"name\":\"Cost\",\"values\":[4]}]").unwrap());
         let categories = vec![Value::string("2023"), Value::Int(2024)];
@@ -548,31 +537,5 @@ mod tests {
         assert_eq!(matrix.get(&[1, 1]), Some(&Com::I4(1)));
         assert_eq!(matrix.get(&[3, 2]), Some(&Com::Empty));
         assert!(matches!(matrix.get(&[2, 1]), Some(Com::Decimal(_))));
-    }
-
-    #[test]
-    fn the_position_names_are_those_of_add_chart_and_anything_else_is_outside_end() {
-        assert_eq!(label_position(&Value::string("Center")), -4108);
-        assert_eq!(label_position(&Value::string("inside_base")), 4);
-        assert_eq!(label_position(&Value::string("inside_end")), 3);
-        assert_eq!(label_position(&Value::string("outside_end")), 2);
-        assert_eq!(label_position(&Value::string("best_fit")), 2);
-    }
-
-    #[test]
-    fn false_equals_false_in_the_types_powershell_converts_it_to() {
-        assert!(equals_false(&Value::Bool(false)));
-        assert!(equals_false(&Value::Int(0)));
-        assert!(equals_false(&Value::string("false")));
-        assert!(!equals_false(&Value::Null));
-        assert!(!equals_false(&Value::Bool(true)));
-        assert!(!equals_false(&Value::string("no")));
-    }
-
-    #[test]
-    fn the_values_of_every_series_are_gathered_for_the_category_label_test() {
-        let series = parse_payload("[{\"values\":[1,-2]},{\"values\":[3]},{\"name\":\"none\"}]").unwrap();
-        // A series with no values reads as one `$null` item, as `@($_.values)` does.
-        assert_eq!(series_values(&series).len(), 4);
     }
 }

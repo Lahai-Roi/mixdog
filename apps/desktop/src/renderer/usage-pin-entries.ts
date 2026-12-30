@@ -3,18 +3,22 @@
 // for the flyout chunk.
 import { t } from './i18n';
 import { record } from './record-utils';
-import { SUBSCRIPTIONS, type Subscription } from './subscription-providers';
+import { orderedSubscriptions, SUBSCRIPTIONS, type Subscription } from './subscription-providers';
 import { expandableAccounts, type UsageAccount, type UsageAccountPool } from './usage-account-pools';
 import type { UsageRecord } from './usage-dashboard-store';
 import { usageNumber } from './usage-format';
 import { displayUsagePercent } from './usage-percent';
 import { usageResetSchedule as resetSchedule, usageTimestamp as timestamp } from './usage-window-text';
 
+function everyRow(value: unknown): UsageRecord[] {
+  const dashboard = record(value);
+  return Array.isArray(dashboard.rows) ? dashboard.rows.map(record) : [];
+}
+
 /** The dashboard's rows as the usage surfaces list them: a row whose quota another provider's row shows
  *  (`sameQuotaAs`) is left out, so that quota is listed once. */
 export function usageRows(value: unknown): UsageRecord[] {
-  const dashboard = record(value);
-  return Array.isArray(dashboard.rows) ? dashboard.rows.map(record).filter((row) => !row.sameQuotaAs) : [];
+  return everyRow(value).filter((row) => !row.sameQuotaAs);
 }
 
 export { usageNumber };
@@ -48,6 +52,24 @@ export function subscriptionRow(dashboard: unknown, subscription: Subscription):
       return pattern ? pattern.test(`${id} ${label}`) : id === subscription.provider;
     }) || {}
   );
+}
+
+/** The subscription a provider id belongs to, under any of the ids its rows carry. */
+export function subscriptionOf(provider: string): Subscription | undefined {
+  return SUBSCRIPTIONS.find(
+    (subscription) => subscription.provider === provider || ROW_MATCHERS[subscription.key]?.(provider, '')
+  );
+}
+
+/** The subscription whose row lists the quota a provider uses: its own, or the one that shows the same account's. */
+export function listingSubscription(dashboard: unknown, provider: string): Subscription | undefined {
+  const own = subscriptionOf(provider);
+  if (!own) return undefined;
+  const rows = everyRow(dashboard);
+  const row =
+    rows.find((candidate) => candidate.id === provider) ??
+    rows.find((candidate) => subscriptionOf(String(candidate.id || '')) === own);
+  return row?.sameQuotaAs ? subscriptionOf(String(row.sameQuotaAs)) : own;
 }
 
 export function quotaWindows(row: UsageRecord): UsageRecord[] {
@@ -127,13 +149,15 @@ export function usagePinRosterFromSetup(setup: unknown): UsagePinRosterEntry[] {
 }
 
 /** Real entries, plus a neutral slot of the same shape for every roster
- *  provider whose quota is not known yet, in subscription order. */
+ *  provider whose quota is not known yet, in the subscriptions' shared order
+ *  (`stored`, bot-order-store). */
 export function usagePinEntriesWithRoster(
   real: readonly UsagePinEntry[],
   roster: readonly UsagePinRosterEntry[],
-  mode: UsageRailBars
+  mode: UsageRailBars,
+  stored: readonly string[]
 ): UsagePinEntry[] {
-  return SUBSCRIPTIONS.flatMap((subscription): UsagePinEntry[] => {
+  return orderedSubscriptions(stored).flatMap((subscription): UsagePinEntry[] => {
     const entry = real.find((candidate) => candidate.key === subscription.key);
     if (entry) return [entry];
     const known = roster.find((candidate) => candidate.key === subscription.key);
@@ -309,6 +333,12 @@ function pinWindowName(label: string): string {
   const count = /^(\d+)([HD])$/i.exec(label.trim());
   if (count) return t(count[2].toUpperCase() === 'H' ? '{{n}}-hour' : '{{n}}-day', { n: count[1] });
   return label;
+}
+
+/** A limit's shown name in words: its period's, then the models it meters (`weekly FABLE`). */
+export function usageWindowWords(label: string): string {
+  const [period, ...models] = label.split(' ');
+  return [pinWindowName(period), ...models].join(' ');
 }
 
 function pinWindowUsage(window: UsagePinWindow): string {

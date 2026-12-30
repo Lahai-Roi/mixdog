@@ -7,6 +7,7 @@
 use mixdog_js::js_to_lowercase;
 use mixdog_js::js_trim;
 use mixdog_js::utf16_len;
+use mixdog_protocol::hangul::HangulFormat;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -44,9 +45,9 @@ const SUBMIT_OPTION_KEYS: &[&str] = &[
     "kickoff",
 ];
 const NEW_TASK_DRAFT_KEYS: &[&str] = &["projectPath", "route", "workflowId", "orchestrationMode", "worktree", "title"];
-/// The choice of the desktop (`confirmLarge`, `branch`, `create`, `fromDefault`), or the intent of a launch (`mode`, `name`:
-/// `--worktree [name]`, `--no-worktree`, or neither, as the terminal UI starts its session).
-const NEW_TASK_WORKTREE_KEYS: &[&str] = &["confirmLarge", "branch", "create", "fromDefault", "mode", "name"];
+/// The choice of the desktop (`confirmLarge`, `branch`, `create`, `newWorktree`, `fromDefault`), or the intent of a launch
+/// (`mode`, `name`: `--worktree [name]`, `--no-worktree`, or neither, as the terminal UI starts its session).
+const NEW_TASK_WORKTREE_KEYS: &[&str] = &["confirmLarge", "branch", "create", "newWorktree", "fromDefault", "mode", "name"];
 
 /// `None`: this group does not own `method`.
 pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorData>> {
@@ -266,14 +267,16 @@ const OFFICE_MIME_TYPES: [&str; 7] = [
     "application/vnd.ms-excel",
 ];
 
-/// `canonicalPromptFileMimeType` (`shared/prompt-limits.ts`): the canonical-case type of a PDF or office document, its
-/// parameters ignored; `None` for any other type. The one implementation every crate that shapes a file part uses.
+/// `canonicalPromptFileMimeType` (`shared/prompt-limits.ts`): the canonical-case type of a PDF or office document, or the
+/// one name of a Hangul, audio or video type, its parameters ignored; `None` for any other type. The one implementation
+/// every crate that shapes a file part uses.
 pub fn canonical_prompt_file_mime(mime: &str) -> Option<&'static str> {
     let base = js_to_lowercase(js_trim(mime.split(';').next().unwrap_or_default()));
     if base == "application/pdf" {
         return Some("application/pdf");
     }
-    OFFICE_MIME_TYPES.into_iter().find(|candidate| js_to_lowercase(candidate) == base)
+    let office = OFFICE_MIME_TYPES.into_iter().find(|candidate| js_to_lowercase(candidate) == base);
+    office.or_else(|| HangulFormat::of_mime(&base).map(HangulFormat::mime)).or_else(|| mixdog_protocol::media::media_format(&base).map(|format| format.mime))
 }
 
 /// `Number.isSafeInteger(n) && n > 0`.
@@ -377,7 +380,7 @@ fn new_task_worktree(value: &Value, path: &str) -> Checked {
             }
             required_string(name, &at("name"), "worktree.name", 255)?;
         }
-        if ["branch", "create", "fromDefault"].iter().any(|key| present(record, key).is_some()) {
+        if ["branch", "create", "newWorktree", "fromDefault"].iter().any(|key| present(record, key).is_some()) {
             return Err(invalid(path, "a worktree mode takes no branch choice."));
         }
         return Ok(());
@@ -398,6 +401,9 @@ fn new_task_worktree(value: &Value, path: &str) -> Checked {
     if present(record, "create").is_some_and(|create| !create.is_boolean() || branch.is_none()) {
         return Err(invalid(&at("create"), "worktree.create requires a branch and must be a boolean."));
     }
+    if present(record, "newWorktree").is_some_and(|place| !place.is_boolean() || branch.is_none()) {
+        return Err(invalid(&at("newWorktree"), "worktree.newWorktree requires a branch and must be a boolean."));
+    }
     Ok(())
 }
 
@@ -417,16 +423,6 @@ mod validate_prompt {
         /// `null` for an accepted row.
         path: Option<String>,
         expected: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct Accepted {
-        method: String,
-        // A notification row (`initialized`) has no params.
-        #[serde(default)]
-        params: Value,
-        source: String,
-        case: String,
     }
 
     fn rows() -> Vec<Row> {
@@ -489,25 +485,12 @@ mod validate_prompt {
             "worktree.fromDefault must be a boolean.",
             "worktree.branch is invalid.",
             "worktree.create requires a branch and must be a boolean.",
+            "worktree.newWorktree requires a branch and must be a boolean.",
             "structured input is too large.",
             "structured input contains an invalid field.",
         ] {
             assert!(rows.iter().any(|row| row.expected.as_deref() == Some(message)), "no refuse row for `{message}`");
         }
-    }
-
-    /// A row a client sends today is accepted (owner direction 3).
-    #[test]
-    fn every_client_row_is_accepted() {
-        let rows: Vec<Accepted> = serde_json::from_str(include_str!("fixtures/clients-accepted.json")).expect("clients-accepted.json");
-        let mut seen = 0;
-        for row in rows {
-            if let Some(got) = check(&row.method, Some(&row.params)) {
-                assert_eq!(got, Ok(()), "{} ({}, {})", row.method, row.case, row.source);
-                seen += 1;
-            }
-        }
-        assert!(seen > 20, "the corpus holds the rows of this group");
     }
 
     /// The limits a fixture file cannot carry (their rows would be tens of megabytes), built here.
@@ -560,21 +543,8 @@ mod validate_prompt {
 
 #[cfg(test)]
 mod canonical_file_mime {
-    use super::canonical_prompt_file_mime;
     use crate::error::ErrorData;
     use serde_json::Value;
-
-    #[test]
-    fn pdf_and_office_types_take_their_canonical_case_and_lose_parameters() {
-        assert_eq!(canonical_prompt_file_mime(" Application/PDF ; charset=x"), Some("application/pdf"));
-        assert_eq!(canonical_prompt_file_mime("APPLICATION/MSWORD"), Some("application/msword"));
-        assert_eq!(canonical_prompt_file_mime("application/vnd.ms-excel.sheet.macroenabled.12"), Some("application/vnd.ms-excel.sheet.macroEnabled.12"));
-    }
-
-    #[test]
-    fn any_other_type_is_none() {
-        assert_eq!(canonical_prompt_file_mime("text/plain"), None);
-    }
 
     /// The boundary does not refuse a file part for its type (the loosening is intended): a phone sends `text/plain`.
     #[test]

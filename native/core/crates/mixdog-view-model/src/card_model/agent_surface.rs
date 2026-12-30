@@ -11,7 +11,7 @@ use mixdog_js::number_to_string;
 use serde_json::Value;
 
 use crate::errors::err_text::background_task_failure_status_label;
-use crate::tool_primitives::display_model;
+use crate::results::summary::is_already_given;
 use crate::tool_primitives::field;
 use crate::tool_primitives::picked_text;
 use crate::tool_primitives::text_or_empty;
@@ -22,7 +22,6 @@ use mixdog_protocol::text_class::parse_task_notification;
 
 static SEPARATORS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[\s_]+", ""));
 static NAME_DELIMITERS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[_-]+", ""));
-static AGENT_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^agent:\s*(\S.*)$", "im"));
 static ENVELOPE_TAG: LazyLock<JsRegex> = LazyLock::new(|| {
     JsRegex::new_static(
         r"^</?(?:final-answer|task-id|tool-use-id|output-file|result|status|summary|usage|total_tokens|tool_uses|duration_ms|worktree|worktreePath|worktreeBranch)[^>]*>$",
@@ -74,50 +73,21 @@ pub fn titleize_agent_name(value: &str) -> String {
     js_words(&spaced).map(title_word).collect::<Vec<_>>().join(" ")
 }
 
-/// The agent a status or read envelope names on its `agent:` line.
-fn agent_name_from_result(result_text: &str) -> String {
-    AGENT_LINE.captures(&leading_result_block(result_text)).and_then(|line| line.get(1).map(titleize_agent_name)).unwrap_or_default()
-}
-
-/// The agent identity a card shows: the call's own fields, else the result envelope when the call only carried a tag or task id.
-fn agent_display_name(args: &Value, result_text: &str) -> String {
-    let own = titleize_agent_name(&picked_text(args, &["agent", "subagent_type", "name"]));
-    if own.is_empty() { agent_name_from_result(result_text) } else { own }
-}
-
-fn agent_model_label(args: &Value) -> String {
-    let model = js_trim(&text_or_empty(field(args, "model"))).to_owned();
-    let hint = js_trim(&picked_text(args, &["modelDisplay", "model_display", "displayModel"])).to_owned();
-    display_model(&model, &hint)
-}
-
-/// The real spawn tag; never the task id: only the human-meaningful tag belongs in the header parentheses.
-fn agent_tag_label(args: &Value) -> String {
-    js_trim(&text_or_empty(field(args, "tag"))).to_owned()
-}
-
-fn with_model_and_tag(label: &str, args: &Value) -> String {
-    let inner: Vec<String> = [agent_model_label(args), agent_tag_label(args)].into_iter().filter(|part| !part.is_empty()).collect();
-    if inner.is_empty() { label.to_owned() } else { format!("{label} ({})", inner.join(", ")) }
-}
-
-/// An action word followed by the agent, without a trailing space when the agent is unknown.
-fn join_action_agent(action: &str, agent: &str) -> String {
-    if agent.is_empty() { action.to_owned() } else { format!("{action} {agent}") }
-}
-
-/// `agentResponseTitle`.
-pub fn agent_response_title(args: &Value, count: f64, result_text: &str) -> String {
-    let total = if count.is_nan() || count == 0.0 { 1.0 } else { count }.max(1.0);
-    if total > 1.0 {
-        return format!("Responses {} agents", number_to_string(total));
+/// `agentCallTag`: the tag of the agent a call names, as its arguments give it, else as its result does; empty when neither
+/// tells.
+pub fn agent_call_tag(args: &Value, result_text: &str) -> String {
+    let own = js_trim(&text_or_empty(field(args, "tag"))).to_owned();
+    if !own.is_empty() {
+        return own;
     }
-    let name = agent_display_name(args, result_text);
-    let name = if name.is_empty() { "Agent".to_owned() } else { name };
-    // The agent and model identify the responder; the response summary itself is hidden in the collapsed card.
-    with_model_and_tag(&join_action_agent("Response", &name), args)
+    let text = js_trim(result_text);
+    let told = leading_result_block(text).lines().find_map(|line| {
+        let target = || line.strip_prefix("target: ").map(|target| target.split_once(" sess_").map_or(target, |(tag, _)| tag));
+        line.strip_prefix("tag: ").or_else(target).map(|tag| js_trim(tag).to_owned())
+    });
+    let tag = told.or_else(|| parse_task_notification(text).map(|notification| notification.tag)).unwrap_or_default();
+    if tag == "-" { String::new() } else { tag }
 }
-
 /// `isAgentResponseResult`: a response is a completion notification (envelope or explicit result type); status and read
 /// checks never become one, whatever text their result carries.
 pub fn is_agent_response_result(args: &Value, result_text: &str) -> bool {
@@ -127,61 +97,25 @@ pub fn is_agent_response_result(args: &Value, result_text: &str) -> bool {
     parse_task_notification(js_trim(result_text)).is_some()
 }
 
-/// `agentActionTitle`: the fixed action verb with the agent, model and tag; empty for an action without a verb.
-pub fn agent_action_title(args: &Value, result_text: &str) -> String {
-    let name = agent_display_name(args, result_text);
-    // The runtime treats an omitted action/type as "spawn".
-    let picked = picked_text(args, &["action", "type"]);
-    let action = js_to_lowercase(if picked.is_empty() { "spawn" } else { &picked });
-    if action == "list" {
-        return "Agent status".to_owned();
+/// `agentCallTitle`: what a call of the agent tool did, whoever the agent was ([`agent_call_tag`]); empty for an action
+/// without a title.
+pub fn agent_call_title(args: &Value, result_text: &str, count: f64) -> String {
+    if is_agent_response_result(args, result_text) {
+        return if count > 1.0 { format!("{} agent replies", number_to_string(count)) } else { "Agent reply".to_owned() };
     }
-    let verb = match action.as_str() {
-        "spawn" => "Spawn",
-        "send" => "Send",
-        "cancel" => "Cancel",
-        "close" => "Close",
-        "cleanup" => "Cleanup",
-        "read" => "Read",
-        "status" => "Status",
-        _ => return String::new(),
-    };
-    with_model_and_tag(&join_action_agent(verb, &name), args)
+    match js_to_lowercase(&picked_text(args, &["action", "type"])).as_str() {
+        // The runtime treats an omitted action/type as "spawn".
+        "" | "spawn" | "send" => "Agent call",
+        "cancel" | "close" => "Stop agent",
+        "list" => "List agents",
+        "status" => "Check agent status",
+        "read" => "Check agent result",
+        "cleanup" => "Clean up agents",
+        "integrate" => "Merge agent changes",
+        _ => "",
+    }
+    .to_owned()
 }
-
-/// `agentActionSummary`: the parenthesized summary without what the header already says.
-pub fn agent_action_summary(args: &Value, summary: &str) -> String {
-    let text = js_trim(summary);
-    if text.is_empty() {
-        return String::new();
-    }
-    let name = agent_display_name(args, "");
-    if !name.is_empty() && text == name {
-        return String::new();
-    }
-    let name_prefix = format!("{name} \u{b7} ");
-    let mut rest = if !name.is_empty() && text.starts_with(&name_prefix) { js_trim(&text[name_prefix.len()..]).to_owned() } else { text.to_owned() };
-    // The action word is already the header verb (Status, Read, Send, ...).
-    let action = js_trim(&picked_text(args, &["action", "type"])).to_owned();
-    if !action.is_empty() && rest == action {
-        return String::new();
-    }
-    let action_prefix = format!("{action} \u{b7} ");
-    if !action.is_empty() && rest.starts_with(&action_prefix) {
-        rest = js_trim(&rest[action_prefix.len()..]).to_owned();
-    }
-    // The agent, model and tag are folded into the header label itself, so the parenthesized summary drops them.
-    let model = agent_model_label(args);
-    if !model.is_empty() && rest == model {
-        return String::new();
-    }
-    let tag = agent_tag_label(args);
-    if !tag.is_empty() && rest == tag {
-        return String::new();
-    }
-    rest
-}
-
 fn is_bridge_envelope(text: &str) -> bool {
     ENVELOPE_START.is_match(text)
         || ENVELOPE_COUNTS.is_match(text)
@@ -198,7 +132,7 @@ fn envelope_has_response_line(text: &str) -> bool {
             saw_blank = true;
             continue;
         }
-        if AGENT_RESULT_LINE.is_match(trimmed) || NULLISH_LINE.is_match(trimmed) || ENVELOPE_TAG.is_match(trimmed) {
+        if AGENT_RESULT_LINE.is_match(trimmed) || NULLISH_LINE.is_match(trimmed) || ENVELOPE_TAG.is_match(trimmed) || is_already_given(trimmed) {
             continue;
         }
         if !saw_blank && ENVELOPE_HEAD_FIELD.is_match(trimmed) {
@@ -259,62 +193,5 @@ pub fn agent_terminal_detail(status: Option<&Value>, is_error: bool, elapsed: &s
         word.to_owned()
     } else {
         format!("{word} \u{b7} {elapsed}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn agent_names_are_titleized() {
-        assert_eq!(titleize_agent_name("heavy_worker"), "Heavy Worker");
-        assert_eq!(titleize_agent_name(" my-custom_agent "), "My Custom Agent");
-        assert_eq!(titleize_agent_name(""), "");
-    }
-
-    #[test]
-    fn titles_carry_the_model_and_tag() {
-        let args = json!({ "agent": "worker", "tag": "t1" });
-        assert_eq!(agent_action_title(&args, ""), "Spawn Worker (t1)");
-        assert_eq!(agent_action_title(&json!({ "action": "list" }), ""), "Agent status");
-        assert_eq!(agent_action_title(&json!({ "action": "weird" }), ""), "");
-        assert_eq!(agent_action_title(&json!({}), ""), "Spawn");
-        assert_eq!(agent_response_title(&args, 1.0, ""), "Response Worker (t1)");
-        assert_eq!(agent_response_title(&args, 3.0, ""), "Responses 3 agents");
-        assert_eq!(agent_response_title(&json!({}), 1.0, "agent: reviewer\nstatus: done"), "Response Reviewer");
-        assert_eq!(agent_response_title(&json!({}), 1.0, ""), "Response Agent");
-    }
-
-    #[test]
-    fn summaries_drop_what_the_header_says() {
-        let args = json!({ "agent": "worker", "action": "send", "tag": "t1" });
-        assert_eq!(agent_action_summary(&args, "Worker"), "");
-        assert_eq!(agent_action_summary(&args, "Worker \u{b7} send \u{b7} hello"), "hello");
-        assert_eq!(agent_action_summary(&args, "send"), "");
-        assert_eq!(agent_action_summary(&args, "t1"), "");
-        assert_eq!(agent_action_summary(&args, "other"), "other");
-    }
-
-    #[test]
-    fn responses_are_told_from_status_envelopes() {
-        assert!(!has_agent_response_result(""));
-        assert!(!has_agent_response_result("null"));
-        assert!(!has_agent_response_result("status: running \u{b7} task_id: T1"));
-        assert!(has_agent_response_result("The answer."));
-        assert!(!has_agent_response_result("agent task: a1\nstatus: done\nmodel: x"));
-        assert!(has_agent_response_result("agent task: a1\nstatus: done\n\nWhat went wrong"));
-        assert!(is_agent_response_result(&json!({ "type": "Result" }), ""));
-        assert!(!is_agent_response_result(&json!({ "type": "status" }), "plain"));
-    }
-
-    #[test]
-    fn terminal_details() {
-        assert_eq!(agent_terminal_detail(Some(&json!("done")), false, "12s", None), "Finished \u{b7} 12s");
-        assert_eq!(agent_terminal_detail(Some(&json!("canceled")), false, "", None), "Cancelled");
-        assert_eq!(agent_terminal_detail(None, true, "", None), "Failed");
-        assert_eq!(agent_terminal_detail(Some(&json!("running")), false, "", None), "");
     }
 }

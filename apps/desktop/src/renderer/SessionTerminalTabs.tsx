@@ -9,37 +9,53 @@ import { useForegroundMedia } from './media-lifecycle';
 import { getTerminalActivityStates, holdTerminalFocus, subscribeTerminalActivity } from './terminal-activity-store';
 import type { TerminalActivityState } from '../shared/terminal-activity';
 import { wrappedNavigationIndex } from './list-navigation';
-import { DockHeaderRow, requestPaneDockClose, scrollTabListByWheel, type DockAction } from './pane-dock-chrome';
 import {
-  closeSessionTerminalTab,
+  DockHeaderRow,
+  DockOverflowMenu,
+  requestPaneDockClose,
+  scrollTabListByWheel,
+  type DockAction,
+  type DockHeaderPart,
+  withWindowAction,
+} from './pane-dock-chrome';
+import {
+  moveToPanelActions,
+  type SideViewArrangement,
+  SideViewArrangementProvider,
+  SideViewHeader,
+  SideViewScope,
+  SideViewTitle,
+} from './side-view-title';
+import {
   getSessionTerminalTabs,
   followSessionTerminalRoot,
   holdShownSessionTerminal,
   openSessionTerminalTab,
   renameSessionTerminalTab,
   selectSessionTerminalTab,
+  sessionTerminalTabsAway,
   subscribeSessionTerminalTabs,
   takePendingTerminalInput,
   type SessionTerminalTab,
   terminalReplaced,
   terminalRootLabel,
 } from './session-terminal-tabs';
+import { useTabsHere } from './separate/out-parts';
+import { panelGrip } from './separate/part-menu';
 import { requestTerminalFocus } from './terminal-command-request';
-import { forgetTerminalRun } from './terminal-run-status';
+import { endTerminalTab } from './terminal-tab-end';
 import {
   cachedShellProfiles,
   loadShellProfiles,
   type ShellProfile,
   type ShellProfilesState,
 } from './terminal-shell-profiles';
-import {
-  ScmContextMenu,
-  elementMenuPoint,
-  isContextMenuKey,
-  pointerMenuPoint,
-  type ScmContextMenuState,
-} from './ScmContextMenu';
+import { type contextMenuRowProps, ScmContextMenu } from './ScmContextMenu';
+import { tabCloseItems, useTabMenu } from './tab-close-menu';
 import './tab-strip.css';
+
+/** Where the terminal stands: `attachedLeafId`'s side panel, or a dock it can be moved from. */
+export type SessionTerminalPlace = { arrangement: SideViewArrangement; attachedLeafId?: string };
 
 const ARROW_OFFSETS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
 
@@ -176,7 +192,7 @@ function TerminalTabItem({
   activity,
   onSelect,
   onClose,
-  onMenu,
+  menuProps,
   onRename,
 }: {
   id: string;
@@ -186,7 +202,7 @@ function TerminalTabItem({
   activity?: TerminalActivityState;
   onSelect(): void;
   onClose(): void;
-  onMenu(title: string, point: { x: number; y: number }): void;
+  menuProps: ReturnType<typeof contextMenuRowProps>;
   onRename(): void;
 }) {
   return (
@@ -202,10 +218,7 @@ function TerminalTabItem({
         if ((event.target as Element).closest('.browser-tab-close')) return;
         onRename();
       }}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        onMenu(title, pointerMenuPoint(event));
-      }}
+      {...menuProps}
     >
       <button
         type="button"
@@ -216,11 +229,6 @@ function TerminalTabItem({
         className="browser-tab-select"
         title={title}
         onClick={onSelect}
-        onKeyDown={(event) => {
-          if (!isContextMenuKey(event)) return;
-          event.preventDefault();
-          onMenu(title, elementMenuPoint(event.currentTarget));
-        }}
       >
         <Terminal size={16} aria-hidden="true" />
         <span>{title}</span>
@@ -308,6 +316,8 @@ export function SessionTerminalTabs({
   attachOnly = false,
   expanded = false,
   onToggleExpanded,
+  place,
+  onClose,
 }: {
   sessionId: string;
   cwd: string | null;
@@ -317,8 +327,18 @@ export function SessionTerminalTabs({
   attachOnly?: boolean;
   expanded?: boolean;
   onToggleExpanded?(): void;
+  place?: SessionTerminalPlace;
+  /** In a window of its own: ends the panel, whose tabs then keep the folders they have. */
+  onClose?(): void;
 }) {
-  const state = useSyncExternalStore(subscribeSessionTerminalTabs, () => getSessionTerminalTabs(sessionId));
+  const attached = place?.attachedLeafId !== undefined;
+  const all = useSyncExternalStore(subscribeSessionTerminalTabs, () => getSessionTerminalTabs(sessionId));
+  const tabsHere = useTabsHere('terminal', sessionId, all.tabs);
+  // The selected tab can stand in a window of its own.
+  const state = {
+    tabs: tabsHere,
+    activeId: tabsHere.some((tab) => tab.id === all.activeId) ? all.activeId : (tabsHere.at(-1)?.id ?? ''),
+  };
   const activity = useSyncExternalStore(subscribeTerminalActivity, getTerminalActivityStates);
   // The selected tab of a shown terminal in a focused, visible window is the
   // one the user is looking at: it holds focus, so it never turns "finished".
@@ -334,13 +354,27 @@ export function SessionTerminalTabs({
   const hasUnboundTab = state.tabs.some((tab) => !tab.cwd);
   // biome-ignore lint/correctness/useExhaustiveDependencies: hasTabs/hasUnboundTab bind newly opened tabs to the session execution root without reselecting.
   useEffect(() => {
+    if (onClose) return;
     followSessionTerminalRoot(sessionId, cwd, followedRoot.current !== null && followedRoot.current !== cwd);
     followedRoot.current = cwd;
   }, [sessionId, cwd, hasTabs, hasUnboundTab]);
-  // Showing a closed terminal creates its fresh tab (in the execution root).
+  // Showing a closed terminal creates its fresh tab (in the execution root); a window of its own ends with its last tab.
   useEffect(() => {
-    if (active && !getSessionTerminalTabs(sessionId).tabs.length) openSessionTerminalTab(sessionId, '', cwd ?? '');
-  }, [active, sessionId, cwd]);
+    if (active && !onClose && !getSessionTerminalTabs(sessionId).tabs.length)
+      openSessionTerminalTab(sessionId, '', cwd ?? '');
+  }, [active, sessionId, cwd, onClose]);
+  const closePanel = onClose ?? (() => requestPaneDockClose('terminal', sessionId));
+  // The dock closes with its last tab; the attached terminal stays, on a new one.
+  const leaveEmpty = () => {
+    if (attached) openSessionTerminalTab(sessionId, '', cwd ?? '');
+    else closePanel();
+  };
+  const hadTabs = useRef(hasTabs);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the last tab going to another window is the trigger.
+  useEffect(() => {
+    if (hadTabs.current && !hasTabs && active && !onClose && sessionTerminalTabsAway(sessionId)) leaveEmpty();
+    hadTabs.current = hasTabs;
+  }, [hasTabs]);
   const [shells, setShells] = useShellProfiles();
   const profiles = shells.status === 'ready' ? shells.profiles : null;
   useEffect(() => {
@@ -371,14 +405,14 @@ export function SessionTerminalTabs({
   }, [defaultProfile?.label]);
   const tabTitles = terminalTabTitles(state.tabs, profiles, knownDefaultLabel);
   const closeTab = (id: string) => {
-    if (!closeSessionTerminalTab(sessionId, id)) return;
-    if (!getSessionTerminalTabs(sessionId).tabs.length) requestPaneDockClose('terminal', sessionId);
-    // Dispose after the pane has unmounted so its cleanup cannot re-persist
-    // the disposed terminal's view state.
-    setTimeout(() => void disposeTerminalPane(id), 0);
-    forgetTerminalRun(sessionId, id);
+    const ended = endTerminalTab(sessionId, id);
+    if (!ended || getSessionTerminalTabs(sessionId).tabs.length) return;
+    // A window of its own goes with the panel: only once the shell is ended.
+    if (onClose) void ended.finally(onClose);
+    else leaveEmpty();
   };
-  const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
+  const tabIds = state.tabs.map((tab) => tab.id);
+  const { menu, closeMenu, tabMenuProps } = useTabMenu(tabIds);
   const [renamingId, setRenamingId] = useState('');
   // A restarting tab's pane stays unmounted until its old process is gone, so
   // the remount starts a fresh shell under the same tab.
@@ -404,114 +438,134 @@ export function SessionTerminalTabs({
     setRenamingId('');
     requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus());
   };
-  const openMenu = (id: string, title: string, point: { x: number; y: number }) =>
-    setMenu({
-      label: title,
-      ...point,
-      items: [
-        { id: 'rename', label: t('Rename'), onSelect: () => startRename(id) },
-        {
-          id: 'restart',
-          label: t('Restart'),
-          onSelect: () => {
-            takePendingTerminalInput(id);
-            selectSessionTerminalTab(sessionId, id);
-            // Nothing of this tab's is left to restart: its pane goes on with the other device's terminal.
-            if (!terminalReplaced(id)) setRestartingId(id);
-            requestTerminalFocus(sessionId, id);
-          },
-        },
-        {
-          id: 'clear',
-          label: t('Clear'),
-          onSelect: () => {
-            selectSessionTerminalTab(sessionId, id);
-            void clearTerminalPane(id);
-            requestTerminalFocus(sessionId, id);
-          },
-        },
-        { id: 'close-tab', label: t('Close tab'), separatorBefore: true, onSelect: () => closeTab(id) },
-        {
-          id: 'close-others',
-          label: t('Close Others'),
-          disabled: state.tabs.length < 2,
-          onSelect: () => {
-            for (const other of state.tabs) if (other.id !== id) closeTab(other.id);
-          },
-        },
-      ],
-    });
+  const restartTab = (id: string) => {
+    takePendingTerminalInput(id);
+    selectSessionTerminalTab(sessionId, id);
+    // Nothing of this tab's is left to restart: its pane goes on with the other device's terminal.
+    if (!terminalReplaced(id)) setRestartingId(id);
+    requestTerminalFocus(sessionId, id);
+  };
+  const clearTab = (id: string) => {
+    selectSessionTerminalTab(sessionId, id);
+    void clearTerminalPane(id);
+    requestTerminalFocus(sessionId, id);
+  };
+  const menuItems = (id: string) =>
+    tabCloseItems(
+      {
+        ids: tabIds,
+        id,
+        activeId: state.activeId,
+        before: [
+          { id: 'rename', label: t('Rename'), onSelect: () => startRename(id) },
+          { id: 'restart', label: t('Restart'), onSelect: () => restartTab(id) },
+          { id: 'clear', label: t('Clear'), onSelect: () => clearTab(id) },
+        ],
+      },
+      (closing, show) => {
+        if (show) selectSessionTerminalTab(sessionId, show);
+        for (const other of closing) closeTab(other);
+      }
+    );
   const openTab = (shell: string) => {
     const created = openSessionTerminalTab(sessionId, shell, cwd ?? '');
     requestTerminalFocus(sessionId, created.id);
   };
   const shellActions = shellMenuActions(shells, defaultShellLabel, openTab, () => setShells({ status: 'loading' }));
 
+  const toolbar = (
+    <div className="browser-tab-toolbar">
+      <div
+        ref={strip}
+        className="browser-tab-list"
+        role="tablist"
+        aria-label={t('Terminal tabs')}
+        onWheel={(event) => scrollTabListByWheel(event, strip.current)}
+        onKeyDown={(event) => {
+          const offset = ARROW_OFFSETS[event.key] ?? 0;
+          if ((!offset && event.key !== 'Home' && event.key !== 'End') || !state.tabs.length) return;
+          event.preventDefault();
+          const index = state.tabs.findIndex((tab) => tab.id === state.activeId);
+          const next = wrappedNavigationIndex(event.key, index, state.tabs.length, offset);
+          selectSessionTerminalTab(sessionId, state.tabs[next].id);
+          strip.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+        }}
+      >
+        {state.tabs.map((tab) =>
+          tab.id === renamingId ? (
+            <TerminalTabRename
+              key={tab.id}
+              title={tabTitles.get(tab.id) ?? ''}
+              onDone={(name) => endRename(tab.id, name)}
+            />
+          ) : (
+            <TerminalTabItem
+              key={tab.id}
+              id={tab.id}
+              title={tabTitles.get(tab.id) ?? ''}
+              isActive={tab.id === state.activeId}
+              activity={activity.get(tab.id)}
+              onSelect={() => {
+                selectSessionTerminalTab(sessionId, tab.id);
+                requestTerminalFocus(sessionId, tab.id);
+              }}
+              onClose={() => closeTab(tab.id)}
+              menuProps={tabMenuProps(tab.id, tabTitles.get(tab.id) ?? '')}
+              onRename={() => startRename(tab.id)}
+            />
+          )
+        )}
+      </div>
+      <ScmContextMenu state={menu && { ...menu, items: menuItems(menu.id) }} onClose={closeMenu} />
+      <button
+        type="button"
+        className="browser-tab-new"
+        aria-label={t('New tab')}
+        data-tooltip={t('New tab')}
+        onClick={() => openTab('')}
+      >
+        <Plus size={16} />
+      </button>
+    </div>
+  );
+  const actions: DockAction[] = [
+    ...shellActions,
+    // A single attached tab has no strip to carry its own menu.
+    ...(attached
+      ? [
+          { id: 'restart', label: t('Restart'), separatorBefore: true, onSelect: () => restartTab(state.activeId) },
+          { id: 'clear', label: t('Clear'), onSelect: () => clearTab(state.activeId) },
+        ]
+      : moveToPanelActions(place?.arrangement, 'terminal')),
+  ];
+
+  const part: DockHeaderPart = { kind: 'terminal', sessionId };
   return (
     <div className="session-terminal-tabs">
-      <DockHeaderRow
-        onClose={() => requestPaneDockClose('terminal', sessionId)}
-        expanded={expanded}
-        onToggleExpanded={onToggleExpanded}
-        expandLabel={t('Expand terminal')}
-        restoreLabel={t('Restore terminal')}
-        actions={shellActions}
-        left={
-          <div className="browser-tab-toolbar">
-            <div
-              ref={strip}
-              className="browser-tab-list"
-              role="tablist"
-              aria-label={t('Terminal tabs')}
-              onWheel={(event) => scrollTabListByWheel(event, strip.current)}
-              onKeyDown={(event) => {
-                const offset = ARROW_OFFSETS[event.key] ?? 0;
-                if ((!offset && event.key !== 'Home' && event.key !== 'End') || !state.tabs.length) return;
-                event.preventDefault();
-                const index = state.tabs.findIndex((tab) => tab.id === state.activeId);
-                const next = wrappedNavigationIndex(event.key, index, state.tabs.length, offset);
-                selectSessionTerminalTab(sessionId, state.tabs[next].id);
-                strip.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
-              }}
-            >
-              {state.tabs.map((tab) =>
-                tab.id === renamingId ? (
-                  <TerminalTabRename
-                    key={tab.id}
-                    title={tabTitles.get(tab.id) ?? ''}
-                    onDone={(name) => endRename(tab.id, name)}
-                  />
-                ) : (
-                  <TerminalTabItem
-                    key={tab.id}
-                    id={tab.id}
-                    title={tabTitles.get(tab.id) ?? ''}
-                    isActive={tab.id === state.activeId}
-                    activity={activity.get(tab.id)}
-                    onSelect={() => {
-                      selectSessionTerminalTab(sessionId, tab.id);
-                      requestTerminalFocus(sessionId, tab.id);
-                    }}
-                    onClose={() => closeTab(tab.id)}
-                    onMenu={(title, point) => openMenu(tab.id, title, point)}
-                    onRename={() => startRename(tab.id)}
-                  />
-                )
-              )}
-            </div>
-            <ScmContextMenu state={menu} onClose={() => setMenu(null)} />
-            <button
-              type="button"
-              className="browser-tab-new"
-              aria-label={t('New tab')}
-              data-tooltip={t('New tab')}
-              onClick={() => openTab('')}
-            >
-              <Plus size={16} />
-            </button>
-          </div>
-        }
-      />
+      {place?.attachedLeafId !== undefined ? (
+        <SideViewArrangementProvider value={place.arrangement}>
+          <SideViewScope id="terminal" leafId={place.attachedLeafId} active={active}>
+            <SideViewHeader className="session-panel-header" editing={renamingId !== ''} {...panelGrip(part)}>
+              <SideViewTitle className="session-panel-title">{t('Terminal')}</SideViewTitle>
+              {state.tabs.length > 1 && toolbar}
+              <div className="session-panel-header-actions">
+                <DockOverflowMenu items={withWindowAction(actions, part)} />
+              </div>
+            </SideViewHeader>
+          </SideViewScope>
+        </SideViewArrangementProvider>
+      ) : (
+        <DockHeaderRow
+          part={part}
+          onClose={closePanel}
+          expanded={expanded}
+          onToggleExpanded={onToggleExpanded}
+          expandLabel={t('Expand terminal')}
+          restoreLabel={t('Restore terminal')}
+          actions={actions}
+          left={toolbar}
+        />
+      )}
       <div className="session-terminal-tab-panels">
         {state.tabs
           .filter((tab) => tab.id === state.activeId && tab.id !== restartingId)

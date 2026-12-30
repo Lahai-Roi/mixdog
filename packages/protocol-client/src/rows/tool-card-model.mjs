@@ -2,7 +2,7 @@ import { formatToolSurface } from './tool-surface.mjs';
 import { pluralize, toolCallDisplayIdentity } from './tool-primitives.mjs';
 import { deriveAggregateCardModel } from './tool-card-model/aggregate-card.mjs';
 import { isShellTool } from './tool-card-model/shell-surface.mjs';
-import { SKILL_SURFACE_NAMES } from './tool-card-model/agent-surface.mjs';
+import { agentCallTag, isAgentTool, SKILL_SURFACE_NAMES } from './tool-card-model/agent-surface.mjs';
 import { commonCardFields, readCardInput } from './tool-card-model/card-input.mjs';
 import { resolveDisplayedResult } from './tool-card-model/displayed-result.mjs';
 import { deriveCardStatus } from './tool-card-model/card-status.mjs';
@@ -33,9 +33,8 @@ export {
 } from './tool-card-model/terminal-status.mjs';
 export { isShellTool, shellDisplayStatus, shellHeader } from './tool-card-model/shell-surface.mjs';
 export {
-  agentActionSummary,
-  agentActionTitle,
-  agentResponseTitle,
+  agentCallTag,
+  agentCallTitle,
   agentTerminalDetail,
   hasAgentResponseResult,
   isAgentResponseResult,
@@ -50,6 +49,7 @@ export {
   backgroundTaskResultTitle,
   isBackgroundTaskResponseArgs,
   isBackgroundTaskTool,
+  namedTask,
   resolveBackgroundTaskMeta,
 } from './tool-card-model/background-task.mjs';
 export {
@@ -68,7 +68,8 @@ export { pluralize as plural };
  *
  * @param {object} input Tool item fields (name/args/result/rawResult/isError/
  *   errorCount/callErrorCount/exitErrorCount/count/completedCount/startedAt/
- *   completedAt/aggregate/categories/doneCategories/headerFinalized/nowMs).
+ *   completedAt/aggregate/categories/doneCategories/headerFinalized/nowMs/
+ *   startedTask).
  * @param {object} options { truncate(text,width), maxResultChars, formatElapsed(ms) }.
  */
 export function deriveToolCardModel(input = {}, options = {}) {
@@ -88,7 +89,7 @@ export function deriveToolCardModel(input = {}, options = {}) {
   const display = resolveDisplayedResult(base, surface, options.translate);
   const status = deriveCardStatus(base, surface, display);
   const detail = deriveCardDetail(base, surface, display, status);
-  const header = deriveCardHeader(base, surface, display, status, detail);
+  const header = deriveCardHeader(base, surface, display, status);
 
   return {
     aggregate: false,
@@ -118,6 +119,7 @@ export function deriveToolCardModel(input = {}, options = {}) {
     isSkillSurface: surface.isSkillSurface,
     isAgentSurfaceCard: detail.isAgentSurfaceCard,
     isAgentResponse: detail.isAgentResponse,
+    ...(isAgentTool(normalizedName) ? { agentTag: agentCallTag(parsedArgs, base.rt) } : {}),
     isBackgroundResponse: display.isBackgroundResponse,
     isBackgroundMetadataResult: display.isBackgroundMetadataResult,
     backgroundMeta: display.backgroundMeta,

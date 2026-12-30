@@ -11,7 +11,7 @@ use mixdog_js::{json_number, slice_utf16, to_number_of, value_to_string};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::adapter_http::{JsonPost, PostReply};
+use super::adapter_http::{JsonPost, PostReply, read_status, with_job};
 use super::catalog_fetch::Auth;
 use super::download::{AdapterError, Limits, PublicFetch, download_public_media, parse_json_body};
 use super::image_api::{GeneratedImage, truthy};
@@ -28,9 +28,6 @@ const TOTAL_TIMEOUT_MS: i64 = 900_000;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// A speech request answers with the whole file: up to 60,000 characters of text read aloud.
 const SPEECH_TIMEOUT: Duration = Duration::from_secs(300);
-/// Each poll needs its own ceiling: one hung request would otherwise keep the loop from ever
-/// reaching its deadline check.
-const POLL_REQUEST_TIMEOUT_MS: i64 = 60_000;
 
 /// Time for the poll loop: the clock and the wait between polls.
 #[async_trait]
@@ -354,6 +351,36 @@ pub async fn start_transform(
     Ok(ProviderRun { id, seconds: Some(seconds), resolution: Some("720p".to_owned()), paid_in_usd: true })
 }
 
+/// The next status reply of the run `job` to read. [`read_status`] waits out what passes; any other failed read but a
+/// refusal says nothing of a run already paid for, so it is asked about again while its budget lasts.
+#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
+pub(super) async fn next_status(
+    http: &dyn JsonPost,
+    pacer: &dyn Pacer,
+    request: (&str, &[(String, String)]),
+    timing: (u64, i64),
+    (label, job): (&str, &str),
+    checks: &mut StatusChecks,
+    cancel: &CancellationToken,
+) -> Result<PostReply, AdapterError> {
+    let named = |error: AdapterError| if error.message.ends_with(&format!("(job {job})")) { error } else { with_job(error, job) };
+    loop {
+        let reply = match read_status(http, pacer, request, timing, (label, job), cancel).await {
+            Ok(reply) => reply,
+            Err(error) if cancel.is_cancelled() => return Err(error),
+            // Only a spent budget carries this status: a request that got no answer has none.
+            Err(error) if error.status == Some(504) => return Err(named(checks.over(label))),
+            Err(error) => {
+                checks.unread(error);
+                continue;
+            }
+        };
+        if let Some(reply) = checks.reply(&format!("{label} poll"), Ok(reply)).map_err(named)? {
+            return Ok(reply);
+        }
+    }
+}
+
 /// Follows a started run to its end and downloads what it made; the length and size it was asked for are billed when the
 /// answer does not report its own.
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
@@ -366,22 +393,12 @@ pub async fn collect_video(
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
-    let headers = headers(auth);
+    let (url, headers) = (format!("{}/videos/{}", auth.base_url, run.id), headers(auth));
     let duration = run.seconds.unwrap_or_default();
     let deadline = pacer.now() + TOTAL_TIMEOUT_MS;
     let mut checks = StatusChecks::default();
     loop {
-        if cancel.is_cancelled() {
-            return Err(media("canceled".to_owned(), "MEDIA_CANCELED", 499));
-        }
-        if pacer.now() > deadline {
-            return Err(checks.over("xAI video"));
-        }
-        pacer.sleep(POLL_INTERVAL_MS).await;
-        let remaining = (deadline - pacer.now()).max(1);
-        let timeout = Duration::from_millis(remaining.min(POLL_REQUEST_TIMEOUT_MS) as u64);
-        let answer = http.get(&format!("{}/videos/{}", auth.base_url, run.id), &headers, timeout, cancel).await;
-        let Some(poll) = checks.reply("xAI video poll", answer)? else { continue };
+        let poll = next_status(http, pacer, (&url, &headers), (POLL_INTERVAL_MS, deadline), ("xAI video", &run.id), &mut checks, cancel).await?;
         let data: Value = mixdog_js::json_parse(&poll.body).unwrap_or_else(|_| json!({}));
         if let Some(progress) = data.get("progress").and_then(Value::as_f64) {
             on_progress(progress);

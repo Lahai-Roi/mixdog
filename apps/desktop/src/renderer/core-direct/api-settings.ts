@@ -1,6 +1,8 @@
+import { storedActivityRailState, writeActivityRailLayout } from '../../shared/activity-rail-layout';
 import type { DesktopApi } from '../../shared/contract';
 import { NOTIFICATION_PC_DEVICE_ID, type NotificationPreferencesState } from '../../shared/contract-notifications';
 import type { DesktopRemoteConnectionState } from '../../shared/contract-workspace';
+import { diskNoticeDismissal } from '../../shared/desktop-notice';
 import { notificationPreferencesStateOf, notificationWriteMode } from '../../shared/notification-state';
 import { PROVIDER_MODELS_EVENT } from '../../shared/provider-models';
 import { SETTINGS_CHANGED_EVENT } from '../../shared/settings-changed';
@@ -13,6 +15,8 @@ import {
   requiredNotificationVolume,
   requiredSessionRetentionSetting,
 } from '../../shared/settings-input';
+import { SETUP_HOST_REQUEST_METHOD, setupOpenRequestOf, type SetupOpenRequest } from '../../shared/setup-open-request';
+import { shownOncePath } from '../../shared/shown-once';
 import { windowOfReply } from './client.ts';
 import type { DirectContext } from './context.ts';
 import { withDirectErrors } from './errors.ts';
@@ -62,10 +66,17 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
   // subscribes: the reads told while nobody listened go to the first subscriber.
   const hostRequestListeners = new Set<(requestId: string) => void>();
   const unheardHostRequests: string[] = [];
+  const openRequestListeners = new Set<(request: SetupOpenRequest) => void>();
   connection.onEvent((event) => {
     if (event.type !== 'notification') return;
     const { method, params } = (event as { notification: { method: string; params?: { id?: unknown } } }).notification;
-    if (method !== 'setup/hostRequest' || typeof params?.id !== 'string' || !params.id) return;
+    if (method !== SETUP_HOST_REQUEST_METHOD || typeof params?.id !== 'string' || !params.id) return;
+    const open = setupOpenRequestOf(params, connection.notify);
+    if (open) {
+      if (openRequestListeners.size === 0) open.decline();
+      for (const listener of [...openRequestListeners]) listener(open);
+      return;
+    }
     if (hostRequestListeners.size === 0) unheardHostRequests.push(params.id);
     for (const listener of [...hostRequestListeners]) listener(params.id);
   });
@@ -73,7 +84,7 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
   // The pairing card's QR renderer loads with the first pairing read, not with the window.
   const access = async (name: string, args: unknown[] = []) => {
     const descriptor = await op(name, args);
-    const { remoteAccessInfoFromDescriptor } = await import('../../main/remote-access-window.ts');
+    const { remoteAccessInfoFromDescriptor } = await import('../../main/remote-access-info.ts');
     return remoteAccessInfoFromDescriptor(descriptor);
   };
 
@@ -88,6 +99,16 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
     readActivityRailPins: () => op('readActivityRailPins'),
     updateActivityRailPins: (pins, initializeIfMissing) => op('updateActivityRailPins', [pins, initializeIfMissing]),
     subscribeActivityRailPins: events.activityRailPins,
+    updateActivityRailLayout: (layout, revision) => {
+      // Read from the host: the held section may not have the newer rail yet.
+      const current = async () =>
+        storedActivityRailState(record(record(await ctx.call('config/read', { keys: ['desktop'] })).config).desktop);
+      return withDirectErrors(writeActivityRailLayout(ctx.call, current, layout, revision));
+    },
+    activityRailMovesAll: async () => {
+      await connection.whenAppSnapshot();
+      return connection.protocolClient()?.server?.capabilities?.remote?.activityRailLayout === true;
+    },
     // The preload sent this and left the answer: a failed announcement is not the caller's.
     notifyProviderModelsChanged: (origin) => {
       void op('notifyProviderModelsChanged', [origin]).catch(() => undefined);
@@ -141,6 +162,13 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
     readMarkdownDefaultView: () => op('readMarkdownDefaultView'),
     // The lane's route takes the user-data directory first (the main process's own path); the core needs none.
     writeMarkdownDefaultView: (view) => op('writeMarkdownDefaultView', ['', view]),
+    readReplyStyle: () => op('readReplyStyle'),
+    writeReplyStyle: (style) => op('writeReplyStyle', [style]),
+    dismissDiskNotice: (volume) =>
+      withDirectErrors(ctx.call('config/value/write', diskNoticeDismissal(volume)).then(() => undefined)),
+    noteShownOnce: async (what, value) => {
+      await withDirectErrors(ctx.call('config/value/write', { path: shownOncePath(what), value }));
+    },
     rotateRemoteAccess: () => access('remoteAccessRotate'),
     revokeRemoteAccessClient: (clientId) => access('remoteAccessRevokeClient', [clientId]),
     setRemoteAccessEnabled: (enabled) => op('remoteAccessSetEnabled', [enabled]),
@@ -156,6 +184,10 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
       hostRequestListeners.add(listener);
       for (const requestId of unheardHostRequests.splice(0)) listener(requestId);
       return () => void hostRequestListeners.delete(listener);
+    },
+    subscribeSetupOpenRequests: (listener) => {
+      openRequestListeners.add(listener);
+      return () => void openRequestListeners.delete(listener);
     },
     getRemoteConnectionState: () =>
       withDirectErrors(ctx.call('remoteAccess/state', {}) as Promise<DesktopRemoteConnectionState>),

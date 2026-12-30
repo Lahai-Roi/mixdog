@@ -96,15 +96,18 @@ impl SessionUsageService {
         Ok(session_usage_snapshot(&bucket))
     }
 
-    /// A session on an ACP agent's route is counted by what the agent says its context holds, as the session's own
-    /// readout is: the turns' token sums are no size of it. An agent that reported nothing countable leaves the
-    /// session no figure, not zero.
+    /// A session on an ACP agent's route whose turns carried no measured tokens is counted by what the agent says its
+    /// context holds. An agent that reported nothing countable leaves the session no figure, not zero.
     async fn read_as_agent_reports(&self, session_id: &str, totals: &mut Value) {
         let Ok(header) = self.threads.header(&ThreadId::from(session_id)).await else { return };
         if !header.get("provider").and_then(Value::as_str).is_some_and(|provider| provider.starts_with("acp-")) {
             return;
         }
         let Some(totals) = totals.as_object_mut() else { return };
+        let count = |key: &str| totals.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        if count("tokens") > 0.0 && count("unmeasuredTurns") < count("turns") {
+            return;
+        }
         let stale = header.get("lastContextTokensStaleAfterCompact") == Some(&Value::Bool(true));
         let reported = header.get("lastContextTokens").and_then(Value::as_f64).filter(|used| *used > 0.0 && !stale);
         match reported {
@@ -119,6 +122,14 @@ impl SessionUsageService {
         }
     }
 
+    /// The cache hit rate the session's own readout shows, `null` when it shows none; no value for a session whose record
+    /// keeps no readout, whose rate is the ledger's.
+    async fn conversation_cache_hit(&self, session_id: &str) -> Option<Value> {
+        let header = self.threads.header(&ThreadId::from(session_id)).await.ok()?;
+        let readout = header.get("usageReadout").filter(|readout| readout.is_object())?;
+        Some(mixdog_agent::compact::pressure::conversation_cache_hit(readout).map_or(Value::Null, Value::from))
+    }
+
     pub async fn read(&self, session_id: &str, options: Option<&Value>) -> Result<Value, CoreError> {
         let others = other_session_ids(options, session_id);
         let agents = options.and_then(|o| o.get("agents")) == Some(&Value::Bool(true));
@@ -127,6 +138,9 @@ impl SessionUsageService {
         result.insert("sessionId".into(), Value::String(session_id.to_owned()));
         if let Value::Object(own) = self.totals(Self::ids_for(&scopes, session_id), vec![]).await? {
             result.extend(own);
+        }
+        if let Some(rate) = self.conversation_cache_hit(session_id).await {
+            result.insert("cacheHitRate".into(), rate);
         }
         if agents {
             let named = others.iter().flat_map(|id| Self::ids_for(&scopes, id)).collect();

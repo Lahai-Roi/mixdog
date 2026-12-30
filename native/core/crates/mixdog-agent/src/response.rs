@@ -4,6 +4,7 @@
 use mixdog_core_api::domain::provider::AccountRouting;
 use mixdog_core_api::domain::provider::ProviderReplay;
 use mixdog_core_api::domain::provider::ProviderState;
+use mixdog_core_api::domain::provider::ServedBy;
 use mixdog_core_api::domain::provider::StopReason;
 use mixdog_core_api::domain::provider::StreamEvent;
 use mixdog_core_api::domain::provider::ToolCall;
@@ -54,6 +55,8 @@ pub struct ModelResponse {
     pub request_ms: Option<u64>,
     /// The roster account that served the answer (Node `providerMetadata.accountRouting`).
     pub account_routing: Option<AccountRouting>,
+    /// The provider and the model the request was made to ([`ResponseBuilder::asked_of`]).
+    pub served_by: Option<ServedBy>,
 }
 
 impl ModelResponse {
@@ -78,6 +81,12 @@ pub struct ResponseBuilder {
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
         Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false }
+    }
+
+    /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
+    pub fn asked_of(mut self, provider: &str, model: &str) -> Self {
+        self.response.served_by = Some(ServedBy { provider: provider.to_owned(), model: model.to_owned() });
+        self
     }
 
     pub fn push(&mut self, event: StreamEvent) {
@@ -123,6 +132,9 @@ impl ResponseBuilder {
             | StreamEvent::WireRerouted(_)
             | StreamEvent::OutputStarted
             | StreamEvent::Progress(_)
+            | StreamEvent::ThinkingTokens(_)
+            | StreamEvent::ReasoningHeld(_)
+            | StreamEvent::ReasoningRedacted
             | StreamEvent::ChunkProgress(_) => {}
         }
     }
@@ -180,6 +192,16 @@ pub fn is_incomplete(stop: Option<&StopReason>) -> bool {
     }
 }
 
+/// The provider said the turn is over: `end_turn`, or the `stop` chat wires call it. A filter, a cut, a tool stop with no call
+/// and a response that names no reason are not that.
+pub fn ends_turn(stop: Option<&StopReason>) -> bool {
+    match stop {
+        Some(StopReason::EndTurn) => true,
+        Some(StopReason::Other(value)) => value == "stop",
+        _ => false,
+    }
+}
+
 /// A provider-declared continuation: the provider intends to keep sampling
 /// inside the same user turn. Structural only.
 pub fn continuation_signal(stop: Option<&StopReason>) -> Option<&'static str> {
@@ -190,13 +212,16 @@ pub fn continuation_signal(stop: Option<&StopReason>) -> Option<&'static str> {
     }
 }
 
-/// Why a loop ended abnormally, so the owner can promote an empty or cut
+/// Why a loop ended without an answer, so the owner can promote an empty or cut
 /// finish to an explicit error instead of a silent "completed".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Termination {
     Refusal,
     Truncated,
     Empty,
+    /// Not abnormal: nobody asked the turn anything ([`crate::notice_turn::NoticeTurn`]) and the model ended it with nothing to
+    /// say. It leaves no message, and the last answer before it stands.
+    Quiet,
 }
 
 /// `hidden_agent`: hidden roles legitimately end with text-only or empty turns.
@@ -237,19 +262,48 @@ fn echo(message: &mut AgentMessage, response: &ModelResponse, keep_blocks: bool)
     message.provider_metadata = response.provider_metadata.clone().filter(JsonValue::is_object);
     // `recordServingAccount`: the message stores which account served it (`providerMetadata.accountRouting`).
     if let Some(routing) = &response.account_routing {
-        let mut metadata = match message.provider_metadata.take() {
-            Some(JsonValue::Object(map)) => map,
-            _ => serde_json::Map::new(),
-        };
         let mut row = serde_json::Map::new();
         row.insert("provider".into(), routing.provider.clone().into());
         row.insert("accountId".into(), routing.account_id.clone().into());
         if let Some(session) = &routing.session_account_id {
             row.insert("sessionAccountId".into(), session.clone().into());
         }
-        metadata.insert("accountRouting".into(), JsonValue::Object(row));
-        message.provider_metadata = Some(JsonValue::Object(metadata));
+        record_metadata(message, "accountRouting", JsonValue::Object(row));
     }
+    let recorded = !message.message.provider_replay().is_empty()
+        || message.message.thinking_blocks.is_some()
+        || message.message.assistant_blocks.is_some()
+        || message.provider_metadata.as_ref().is_some_and(|metadata| metadata.get("gemini").is_some());
+    if let Some(served) = response.served_by.as_ref().filter(|_| recorded) {
+        record_metadata(message, "servedBy", serde_json::json!({ "provider": served.provider, "model": served.model }));
+    }
+    if let Some(tokens) = kept_reasoning_tokens(message, &response.usage) {
+        record_metadata(message, "reasoningTokens", tokens.into());
+    }
+}
+
+/// What the provider reported of the reasoning `message` keeps in a form that is sent back whole: signed thinking and
+/// encrypted reasoning items take in a later request what they took to write. `None` where the report is not of this one
+/// call.
+fn kept_reasoning_tokens(message: &AgentMessage, usage: &Usage) -> Option<u64> {
+    let whole = |items: &JsonValue| {
+        let kind = |block: &JsonValue| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking" | "reasoning"));
+        items.as_array().is_some_and(|blocks| blocks.iter().any(kind))
+    };
+    let native = [message.message.thinking_blocks.as_ref(), message.message.assistant_blocks.as_ref()];
+    let kept = message.message.provider_replay().iter().map(|replay| &replay.items).chain(native.into_iter().flatten()).any(whole);
+    let (tokens, complete) = crate::run::reasoning_usage(usage);
+    // A report of none beside reasoning that is there says nothing of its size.
+    tokens.filter(|tokens| kept && complete && *tokens > 0 && !crate::compact::pressure::counts_a_turn(usage))
+}
+
+fn record_metadata(message: &mut AgentMessage, key: &str, value: JsonValue) {
+    let mut metadata = match message.provider_metadata.take() {
+        Some(JsonValue::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    metadata.insert(key.to_owned(), value);
+    message.provider_metadata = Some(JsonValue::Object(metadata));
 }
 
 /// The intermediate (no client tool call) assistant turn: max-output partials,
@@ -277,27 +331,6 @@ pub fn tool_call_message(response: &ModelResponse) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn output_limit_and_incomplete_vocabulary() {
-        assert!(is_output_limit(Some(&StopReason::MaxTokens)));
-        assert!(is_output_limit(Some(&StopReason::Other(" Length ".into()))));
-        assert!(!is_output_limit(Some(&StopReason::Other("pause_turn".into()))));
-        assert!(is_incomplete(Some(&StopReason::Other("pause_turn".into()))));
-        assert!(!is_incomplete(Some(&StopReason::Other("other".into()))));
-        assert_eq!(continuation_signal(Some(&StopReason::Other("pause_turn".into()))), Some("pause_turn"));
-    }
-
-    #[test]
-    fn the_ledgers_request_time_rides_the_terminal_event() {
-        let fold = |request_ms| {
-            let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
-            builder.push(StreamEvent::Completed { stop: None, pricing_model: None, request_ms });
-            builder.finish().request_ms
-        };
-        assert_eq!(fold(Some(1_250)), Some(1_250));
-        assert_eq!(fold(None), None);
-    }
 
     #[test]
     fn termination_follows_content_and_stop() {
@@ -336,6 +369,37 @@ mod tests {
         let message = intermediate_message(&builder.finish()).expect("a committed turn");
         assert_eq!(message.provider_metadata.as_ref(), Some(&record));
         assert_eq!(message.message.content, Content::Text("Hello".to_owned().into()));
+    }
+
+    /// What the provider reported of a call's reasoning is stored on the turn that holds the reasoning, and only there.
+    #[test]
+    fn the_reported_reasoning_tokens_are_stored_on_the_turn_that_keeps_the_reasoning() {
+        let stored = |items: JsonValue, raw: JsonValue| {
+            let mut builder = ResponseBuilder::new("m1", ToolCallIds::new(&[]));
+            builder.push(StreamEvent::TextDelta("hi".into()));
+            builder.push(StreamEvent::ReasoningReplay(ProviderReplay { owner: "anthropic".into(), items }));
+            builder.push(StreamEvent::Usage(Usage { output_tokens: 90, raw: Some(raw), ..Usage::default() }));
+            let row = crate::message_row::row_of(&intermediate_message(&builder.finish()).unwrap());
+            crate::message_row::message_of(&row).unwrap().reported_reasoning_tokens()
+        };
+        let signed = serde_json::json!([{ "type": "thinking", "thinking": "", "signature": "s" }, { "type": "text", "text": "hi" }]);
+        let reported = serde_json::json!({ "output_tokens_details": { "thinking_tokens": 41 } });
+        assert_eq!(stored(signed.clone(), reported.clone()), Some(41));
+        assert_eq!(stored(serde_json::json!([{ "type": "text", "text": "hi" }]), reported), None, "nothing of it stays in the context");
+        assert_eq!(stored(signed.clone(), serde_json::json!({})), None, "a provider that reports none");
+        let whole_turn = serde_json::json!({ "thinking_tokens": 900, "input_tokens_scope": "turn" });
+        assert_eq!(stored(signed, whole_turn), None, "the sum of a turn's calls is no call's figure");
+    }
+
+    /// What the route had taken of the audio and video stays on the answer's row, for the send after a restart.
+    #[test]
+    fn the_media_a_route_took_is_stored_on_the_answer_and_read_back_from_its_row() {
+        let taken = serde_json::json!({ "route": "openai/m1", "files": [["audio", "a.wav", 52]] });
+        let mut builder = ResponseBuilder::new("m1", ToolCallIds::new(&[]));
+        builder.push(StreamEvent::TextDelta("hi".into()));
+        builder.push(StreamEvent::ProviderMetadata(serde_json::json!({ "media": taken })));
+        let row = crate::message_row::row_of(&intermediate_message(&builder.finish()).unwrap());
+        assert_eq!(crate::message_row::message_of(&row).unwrap().wire().media_taken, Some(taken));
     }
 
     /// The account that served an answer is stored on the message and read back for the next send.

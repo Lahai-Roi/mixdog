@@ -311,7 +311,7 @@ diverge('model', 'open', [
   'route/set|contextPercent 0 (the runtime snaps it to a 10% step from 10 to 100, as the phone sent it)',
 ]);
 diverge('model', 'wording', ['route/set|model null', 'route/set|model too long']);
-diverge('prompt', 'wording', ['turn/start|text null only']);
+diverge('prompt', 'wording', ['turn/start|text null only', 'thread/start|worktree newWorktree beside a mode']);
 diverge('prompt', 'open', [
   'turn/start|stored text part',
   'turn/start|image stored by reference',
@@ -445,9 +445,11 @@ const CLIENT_REFUSALS = new Set([
   'protocol-client project/deleteWorktree: deleteWorktree input.entryId must be a non-empty string.',
   'protocol-client project/getProjectBranchMenu: getProjectBranchMenu input.projectPath must be a non-empty path.',
   'protocol-client project/inspectProjectBranch: projectPath must be a non-empty path.',
+  'protocol-client project/keepWorktree: keepWorktree input.entryId must be a non-empty string.',
   'protocol-client project/manageProjectBranch: projectPath must be a non-empty path.',
   'protocol-client project/mergeProjectBranch: mergeProjectBranch input.projectPath must be a non-empty path.',
   'protocol-client project/removeWorktree: capability removeWorktree received an invalid number of arguments.',
+  'protocol-client project/restoreWorktree: restoreWorktree input.entryId must be a non-empty string.',
   'protocol-client project/selectProjectBranch: selectProjectBranch input.projectPath must be a non-empty path.',
   'protocol-client project/setProjectConnectorEnabled: capability setProjectConnectorEnabled received an invalid number of arguments.',
   'protocol-client skills/skillsStatus: projectPath must be a string.',

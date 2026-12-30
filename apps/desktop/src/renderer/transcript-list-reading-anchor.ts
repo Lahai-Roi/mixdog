@@ -1,3 +1,5 @@
+import type { TranscriptRowModel } from './transcript-rows';
+
 export interface InnerReadingAnchor {
   node: HTMLElement;
   viewportOffset: number;
@@ -14,11 +16,29 @@ export interface LiveAnchor {
   index: number;
   /** Tracked edge relative to the scroller's content origin (`logicalTop + viewportOffset`). */
   documentEdge: number;
-  /** Tracked edge relative to the viewport's top (`rowRect[edge] - viewRect.top`). */
+  /** Tracked edge relative to the viewport's top (`anchorEdgeAt`). */
   viewportOffset: number;
-  edge: 'top' | 'bottom';
+  /** `line`: the row's `inner` point. */
+  edge: 'top' | 'bottom' | 'line';
   /** Visible block inside a crossing row, used on width changes so re-wrapped prose above the reader does not shift the visible line. */
   inner?: InnerReadingAnchor;
+}
+
+/** Whether the row stands under the transcript's live end: what a running turn adds comes above it and moves it down.
+ *  A turn's gap goes with the row it opens. */
+export function underLiveEnd(rows: readonly TranscriptRowModel[], index: number): boolean {
+  const row = rows[index];
+  if (row?._tag === 'TurnGap') return underLiveEnd(rows, index + 1);
+  return (
+    row?._tag === 'Thinking' || row?._tag === 'BandRest' || (row?._tag === 'UserMessage' && Boolean(row.item.steer))
+  );
+}
+
+/** Whether the row, drawn as `el`, still grows at its end: a reply until all of it is revealed, the tool group a running
+ *  turn ends in. */
+export function growsAtEnd(row: TranscriptRowModel, el: HTMLElement): boolean {
+  if (row._tag === 'ToolActivity') return Boolean(row.open);
+  return (row._tag === 'AssistantPart' && Boolean(row.live)) || Boolean(el.querySelector('.message.streaming'));
 }
 
 /** The view went `by` px down its content: the lines it is held by went as far up in it. */
@@ -27,6 +47,22 @@ export function scrollAnchors(anchors: readonly LiveAnchor[], by: number): void 
     anchor.viewportOffset -= by;
     if (anchor.inner) anchor.inner.viewportOffset -= by;
   }
+}
+
+/** Whether a line drawn at `offset` is still where it is held: a scroll and a row's end each land on a whole device pixel,
+ *  and what both miss by would add up over the corrections of a drag. What the reader scrolls is taken off the held places
+ *  first (`scrollAnchors`). */
+export const standsWhereHeld = (held: number, offset: number): boolean => Math.abs(held - offset) < 1;
+
+/** Where a row's `edge`, drawn at `offset`, is held. */
+export function heldRowOffset(
+  before: readonly LiveAnchor[],
+  key: unknown,
+  edge: LiveAnchor['edge'],
+  offset: number
+): number {
+  const held = before.find((anchor) => anchor.key === key && anchor.edge === edge)?.viewportOffset;
+  return held !== undefined && standsWhereHeld(held, offset) ? held : offset;
 }
 
 /** True when the browser clamped `nativeTop` against a `nativeMaxTop` that
@@ -67,6 +103,24 @@ export function measureAnchorDrift(
   return { drift: logicalTop + viewportEdge - documentTop, clamped };
 }
 
+/** Where the view goes in a frame in which rows ease shut and leave the end above `kept`, the offset that keeps the reader's
+ *  place: toward that end in step with them, undefined where the place can be kept. `end`: the end as painted. `shifts`
+ *  and `left`: what the rows moved this frame, and what each still has to go, by index; `from`: the first under the place. */
+export function towardLowerEnd(
+  kept: number,
+  end: number,
+  shifts: readonly { index: number; delta: number }[],
+  left: readonly { index: number; delta: number }[],
+  from: number
+): number | undefined {
+  const sum = (rows: readonly { index: number; delta: number }[]) =>
+    rows.reduce((total, { index, delta }) => (index >= from ? total + delta : total), 0);
+  const moved = sum(shifts);
+  const rest = sum(left);
+  const short = kept - Math.max(0, end - rest);
+  return moved < 0 && rest >= 0 && short >= 0.5 ? kept - (short * moved) / (moved - rest) : undefined;
+}
+
 const INNER_ANCHOR_BLOCKS =
   'h1, h2, h3, h4, h5, h6, p, pre, .markdown-code-lines, li, blockquote, table, tr, hr, .tool-activity-item, .reasoning-block';
 
@@ -93,8 +147,9 @@ function heldCharacterTop(range: Range, { node, offset }: NonNullable<InnerReadi
   return (drawnCharacter(range, node, offset) ?? drawnCharacter(range, node, offset, -1))?.top;
 }
 
-/** The first line of text in `block` that begins in the view. `held` is kept while its character stands on that line:
- *  taken anew at every width of a drag, the start of the line would walk back through the text. */
+/** The first line of text in `block` that begins in the view. `held` is kept while its character stands on that line, on
+ *  the one the rounding of a correction took just over the top, or on the one under a line it brought in there: taken anew
+ *  at every width of a drag, the start of the line would walk through the text. */
 function firstLineInView(
   block: HTMLElement,
   viewRect: DOMRect,
@@ -106,14 +161,20 @@ function firstLineInView(
     text,
   });
   const range = block.ownerDocument.createRange();
+  const heldTop = held && block.contains(held.node) ? heldCharacterTop(range, held) : undefined;
+  if (held && heldTop !== undefined && heldTop < viewRect.top - 0.5 && heldTop > viewRect.top - 1.5)
+    return at(held, heldTop);
   const walker = block.ownerDocument.createTreeWalker(block, 4 /* NodeFilter.SHOW_TEXT */);
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     range.selectNodeContents(node);
-    const line = [...range.getClientRects()].find((rect) => rect.height > 0 && rect.top >= viewRect.top - 0.5);
+    const lines = [...range.getClientRects()].filter((rect) => rect.height > 0 && rect.top >= viewRect.top - 0.5);
+    const [line] = lines;
     if (!line) continue;
     if (line.top >= viewRect.bottom) return undefined;
-    const heldTop = held && block.contains(held.node) ? heldCharacterTop(range, held) : undefined;
-    if (held && heldTop !== undefined && Math.abs(heldTop - line.top) < 0.5) return at(held, heldTop);
+    if (held && heldTop !== undefined) {
+      const under = line.top < viewRect.top + 0.5 && lines.find((rect) => rect.top > line.top + 0.5);
+      if ([line, under].some((rect) => rect && Math.abs(heldTop - rect.top) < 0.5)) return at(held, heldTop);
+    }
     let first = 0;
     let last = node.length - 1;
     while (first < last) {
@@ -128,7 +189,7 @@ function firstLineInView(
 }
 
 /** The block or line of a crossing row at the top of the view. `held`, what the row was held by, is returned as it is
- *  while it stands within half a pixel of its place: that much is not corrected, and would add up over a drag. */
+ *  while it stands where it is held. */
 export function captureInnerReadingAnchor(
   rowEl: HTMLElement,
   viewRect: DOMRect,
@@ -139,7 +200,7 @@ export function captureInnerReadingAnchor(
     held?.node === next.node &&
     held.text === next.text &&
     held.ratio === next.ratio &&
-    Math.abs(held.viewportOffset - next.viewportOffset) < 0.5
+    standsWhereHeld(held.viewportOffset, next.viewportOffset)
     ? held
     : next;
 }
@@ -194,4 +255,17 @@ export function innerReadingPlace(inner: InnerReadingAnchor): number | undefined
 /** Where the line that holds the reader within the anchor's row stands now; undefined when none does. */
 export function heldLineTop({ inner }: LiveAnchor, rowEl: HTMLElement): number | undefined {
   return inner?.documentTop !== undefined && rowEl.contains(inner.node) ? innerReadingPlace(inner) : undefined;
+}
+
+/** Where the anchor's tracked edge stands in its row `rowEl` now, from the viewport's top; undefined once its line is not
+ *  laid out. `rowRect`: the row's box, where it is read already. */
+export function anchorEdgeAt(
+  { edge, inner }: LiveAnchor,
+  rowEl: HTMLElement,
+  viewTop: number,
+  rowRect?: DOMRect
+): number | undefined {
+  if (edge !== 'line') return (rowRect ?? rowEl.getBoundingClientRect())[edge] - viewTop;
+  const point = inner && rowEl.contains(inner.node) ? innerReadingPoint(inner) : undefined;
+  return point === undefined ? undefined : point - viewTop;
 }

@@ -9,6 +9,7 @@
 
 pub mod append;
 pub mod bucket;
+pub mod corrections;
 pub mod db;
 #[cfg(test)]
 mod dst_tests;
@@ -29,11 +30,13 @@ pub mod requests;
 pub mod rollup;
 mod route_merge;
 pub mod schema;
+pub mod share;
 pub mod stats;
 pub mod sums;
 // Calendar-day keys and `NaiveDate` adapters over `mixdog_js::time`, which owns the zone and
 // the DST rules; nothing outside this crate needs them.
 mod time;
+mod uses;
 pub mod writer;
 
 pub use error::LedgerError;

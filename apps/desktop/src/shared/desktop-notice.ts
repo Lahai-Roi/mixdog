@@ -8,11 +8,26 @@ export const DESKTOP_NOTICE_CODES = [
   'secret-storage-failed',
   'conversation-save-failed',
   'offload-prune-blocked',
+  'worktrees-first-cleanup',
   'memory-runtime-preparing',
   'remote-restore-declined',
   'settings-import-unfinished',
+  'disk-low',
 ] as const;
 export type DesktopNoticeCode = (typeof DESKTOP_NOTICE_CODES)[number];
+
+/** The notices of a condition that lasts: a client that connects later shows them too, until the user puts them away or the
+ *  condition ends. */
+export const isLastingNotice = (code: unknown): boolean => code === 'disk-low';
+
+/** The volume a low-disk notice is about, as the core's key has it. */
+export const diskNoticeVolume = (key: string): string => key.slice('disk-low:'.length);
+
+/** The setting that a volume's low-disk notice was put away now; the core withdraws it everywhere for a day. */
+export const diskNoticeDismissal = (volume: string) => ({
+  path: 'desktop.diskNoticeDismissedAt',
+  value: { volume, at: Date.now() },
+});
 
 export interface DesktopNotice {
   /** One condition (e.g. `provider-sign-in:anthropic`): raised once until it changes. */

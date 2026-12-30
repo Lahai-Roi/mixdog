@@ -13,6 +13,7 @@ import { PAGE_MEDIA_SHOWN, resourceFailureReason, servePageFetches, withPageFetc
 import { isPreviewCancelled } from './remote-file-range';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { serveBlockedNetwork, withBlockedNetwork } from './visualize-blocked-network';
+import { onceSized } from './visualize-frame-size';
 
 const PREVIEW_FRAME_PATH = '/preview-frame';
 export const DESKTOP_PREVIEW_FRAME_URL = 'mixdog-media://preview-frame/index.html';
@@ -444,21 +445,22 @@ export function openSandboxedPagePreview(source: string | LocalPageSource, title
     failures.push(failure);
     showFailures();
   };
-  const unload = loadSandboxedPage(
-    frame,
-    bridged(page.html),
-    undefined,
-    whole && (async () => bridged(await whole())),
-    rest &&
-      (async () => {
-        try {
-          return bridged(await rest(fail));
-        } catch (error) {
-          if (!isPreviewCancelled(error)) fail({ reference: title, reason: resourceFailureReason(error) });
-          throw error;
-        }
-      })
-  );
+  const load = () =>
+    loadSandboxedPage(
+      frame,
+      bridged(page.html),
+      undefined,
+      whole && (async () => bridged(await whole())),
+      rest &&
+        (async () => {
+          try {
+            return bridged(await rest(fail));
+          } catch (error) {
+            if (!isPreviewCancelled(error)) fail({ reference: title, reason: resourceFailureReason(error) });
+            throw error;
+          }
+        })
+    );
   const unserve = serve
     ? servePageFetches(frame, serve, (failure) => {
         // What the page asks for by its own scripts was never served here.
@@ -490,6 +492,9 @@ export function openSandboxedPagePreview(source: string | LocalPageSource, title
   showFailures();
   overlay.append(frame);
   document.body.append(overlay);
+  let unload = onceSized(frame, () => {
+    unload = load();
+  });
   return dismiss;
 }
 

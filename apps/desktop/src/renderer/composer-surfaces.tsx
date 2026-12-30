@@ -5,7 +5,7 @@ import type { RefObject } from 'react';
 import React from 'react';
 import { composerAttachmentSource } from './attachment-menu';
 import { AttachmentCard, composerCardKind, composerCardMeta } from './attachment-card';
-import { openAttachmentSource, useAttachmentContextMenu, type AttachmentOpenFile } from './attachment-context-menu';
+import { useAttachmentContextMenu, type AttachmentOpenFile } from './attachment-context-menu';
 import { CapabilityIcon } from './CapabilityIcon';
 import type { FileMatch } from '../shared/file-match';
 import type { MentionItem } from './composer-mention-rows';
@@ -350,7 +350,7 @@ export function AttachmentChips({
   onEdit: (attachment: ComposerAttachment) => void;
   onError: (message: string) => void;
 }) {
-  const { menuProps, menuElement } = useAttachmentContextMenu(onOpenFile);
+  const { menuProps, menuElement, pressed } = useAttachmentContextMenu(onOpenFile);
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: the chip list container keeps its tag; the label names the attachments
     <div className="composer-attachments" aria-label={t('Attachments')}>
@@ -358,6 +358,8 @@ export function AttachmentChips({
       {attachments.map((attachment) => {
         const editable = attachment.kind === 'text' && attachment.source === 'paste';
         const image = attachment.kind === 'image';
+        // A paste is edited by a press, and one that is lost has nothing to open.
+        const opens = !editable && !attachment.parked?.lost;
         // A chip whose payload is still being read back draws the card it drew before; what needs its bytes reads them.
         const preview = attachment.parked?.preview;
         const unread = attachmentUnread(attachment);
@@ -369,16 +371,18 @@ export function AttachmentChips({
           onError(t('{{name}} could not be read back. Remove it and attach it again.', { name: attachment.name }));
         let imageUrl: string | undefined;
         if (image) imageUrl = unread ? preview?.imageUrl : `data:${attachment.mimeType};base64,${attachment.data}`;
-        const open = () => {
+        const open = (event: React.MouseEvent<HTMLElement>) => {
           onError('');
-          if (!unread) openAttachmentSource(composerAttachmentSource(attachment), onOpenFile);
-          else readBack().then((held) => openAttachmentSource(composerAttachmentSource(held), onOpenFile), readFailed);
+          const openSource = pressed(event);
+          if (!unread) openSource(composerAttachmentSource(attachment));
+          else readBack().then((held) => openSource(composerAttachmentSource(held)), readFailed);
         };
         return (
           <AttachmentCard
             key={attachment.id}
             kind={composerCardKind(attachment)}
             name={attachment.name}
+            mimeType={attachment.mimeType}
             imageUrl={imageUrl}
             imageDraggable={unread ? false : undefined}
             content={image || unread ? undefined : attachment.data}
@@ -389,14 +393,16 @@ export function AttachmentChips({
               !unread && attachment.contentDigest?.of === attachment.data ? attachment.contentDigest.sha256 : undefined
             }
             meta={unread ? preview?.meta : composerCardMeta(attachment)}
+            problem={attachment.parked?.lost ? t('Could not be read') : undefined}
             menu={
               unread
-                ? menuProps(composerAttachmentSource({ ...attachment, data: ' ' }), () =>
-                    readBack().then(composerAttachmentSource)
-                  )
-                : menuProps(composerAttachmentSource(attachment))
+                ? menuProps(composerAttachmentSource({ ...attachment, data: ' ' }), {
+                    load: () => readBack().then(composerAttachmentSource),
+                    opens,
+                  })
+                : menuProps(composerAttachmentSource(attachment), { opens })
             }
-            onOpen={image ? open : undefined}
+            onOpen={opens ? open : undefined}
             onEdit={editable ? () => onEdit(attachment) : undefined}
             onRemove={() => onRemove(attachment)}
           />

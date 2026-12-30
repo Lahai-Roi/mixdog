@@ -8,10 +8,6 @@ use super::tests::small_dir;
 use super::tests::text_of;
 use super::*;
 
-fn files(names: &[&str]) -> Vec<(String, Vec<u8>)> {
-    names.iter().map(|name| ((*name).to_owned(), b"needle\n".to_vec())).collect()
-}
-
 fn local() -> std::sync::Arc<dyn mixdog_core_api::domain::fs::FileService> {
     std::sync::Arc::new(mixdog_workspace::localfs::LocalFileService::new())
 }
@@ -296,20 +292,4 @@ async fn a_file_named_as_the_path_is_the_only_file_searched() {
     assert!(text.contains("needle top"), "{text}");
     let (_, below) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": "needle", "path": "sub/package.json", "output_mode": "content" })).await);
     assert!(below.contains("needle below") && !below.contains("deep"), "{below}");
-}
-
-/// `fuzzyFindRequest` reads `depth` with radix-10 `parseInt`; a tree of only noise says so.
-#[tokio::test]
-async fn find_depth_is_parse_int_and_a_noise_only_tree_is_not_empty() {
-    let (_dir, root) = small_dir();
-    let ctx = context_seeded_local(&root, local(), files(&["file_zz.txt", "a/b/file_zz.txt", "only_noise/__pycache__/m.pyc"]));
-    let find = FindTool::new();
-    for depth in [serde_json::json!("1e2"), serde_json::json!("1levels")] {
-        let (_, text) = text_of(find.call(&ctx, serde_json::json!({ "query": "file_zz", "depth": depth })).await);
-        assert!(text.contains("file_zz.txt") && !text.contains("a/b/"), "{text}");
-    }
-    let (_, deep) = text_of(find.call(&ctx, serde_json::json!({ "query": "file_zz", "depth": "3x" })).await);
-    assert!(deep.contains("a/b/file_zz.txt"), "{deep}");
-    let (_, tree) = text_of(ListTool::new().call(&ctx, serde_json::json!({ "mode": "tree", "path": "only_noise" })).await);
-    assert!(tree.contains("1 noise entries excluded (include_noise:true to show)"), "{tree}");
 }

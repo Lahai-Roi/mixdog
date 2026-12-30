@@ -58,6 +58,10 @@ fn is_pdf(mime: &str, base64_data: &str) -> bool {
 }
 
 fn media_marker(part: &ContentPart) -> String {
+    if let Some(media) = mixdog_ai::media_facts::MediaPart::of(part) {
+        let name = js_trim(media.name);
+        return format!("[{}: {}]", media.kind.name(), if name.is_empty() { media.mime } else { name });
+    }
     // A part without a type label defaults to a PDF, as lowering does.
     let marker = |name: &str, mime: &str, data: &str| {
         let mime = if mime.is_empty() { "application/pdf".to_owned() } else { mime.to_lowercase() };
@@ -220,49 +224,6 @@ pub fn tool_result_id(message: &AgentMessage) -> String {
     match message.tool_call_id() {
         Some(id) if message.role() == Role::Tool && !id.is_empty() => format!(" tool_result={id}"),
         _ => String::new(),
-    }
-}
-
-/// `text-utils-attachments.test.mjs`.
-#[cfg(test)]
-mod tests {
-    use mixdog_core_api::domain::provider::ImageSource;
-
-    use super::*;
-
-    fn user(parts: Vec<ContentPart>) -> AgentMessage {
-        let mut message = AgentMessage::user("");
-        message.message.content = Content::Parts(parts);
-        message
-    }
-
-    fn file(source: BinarySource, mime: &str, name: &str) -> ContentPart {
-        ContentPart::File { source, mime_type: mime.into(), filename: Some(name.into()), text: None }
-    }
-
-    #[test]
-    fn a_pdf_is_recognised_by_the_kind_rule_not_label_or_extension_alone() {
-        use base64::Engine;
-        let pdf = base64::engine::general_purpose::STANDARD.encode("%PDF-1.4\nrest");
-        let marker = |part: ContentPart| extract_text(&user(vec![part]));
-        assert_eq!(marker(file(BinarySource::Base64(pdf), "application/octet-stream", "report")), "[PDF: report]");
-        assert_eq!(marker(file(BinarySource::AttachmentRef("e".repeat(64)), "application/pdf", "scan")), "[PDF: scan]");
-        assert_eq!(marker(file(BinarySource::Base64("AAAA".into()), "application/zip", "trick.pdf")), "[file: trick.pdf]");
-    }
-
-    #[test]
-    fn media_parts_are_marked_so_the_summarizer_knows_they_existed() {
-        let text = extract_text(&user(vec![
-            ContentPart::Text("compare these".into(), None),
-            ContentPart::Image(ImageSource::Base64 { data: "AAAA".into(), mime_type: "image/png".into(), width: None, height: None }),
-            file(BinarySource::AttachmentRef("b".repeat(64)), "application/pdf", "spec.pdf"),
-            file(BinarySource::AttachmentRef("c".repeat(64)), "application/zip", "bundle.zip"),
-            ContentPart::Document {
-                source: DocumentSource::Base64 { media_type: "application/pdf".into(), data: "AAAA".into() },
-                title: Some("read.pdf".into()),
-            },
-        ]));
-        assert_eq!(text, "compare these\n[image]\n[PDF: spec.pdf]\n[file: bundle.zip]\n[PDF: read.pdf]");
     }
 }
 

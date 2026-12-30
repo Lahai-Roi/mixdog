@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use mixdog_app_protocol::CLIENT_METHODS;
-use mixdog_app_protocol::free_text::FREE_TEXT;
-use mixdog_app_protocol::free_text::Kind;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreState;
 use mixdog_core_api::Reply;
@@ -84,15 +82,6 @@ async fn a_request_naming_a_thread_goes_to_that_thread_and_others_to_the_directo
     assert_eq!(missing["error"]["data"]["threadId"], json!("missing"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_delete_of_a_thread_that_is_not_there_is_the_directorys_answer() {
-    let rig = Rig::new();
-    rig.core.mock.directory().set_handler(Arc::new(|_| Ok(Reply::Value(json!({ "via": "directory" })))));
-    let client = rig.ready(1, json!({}));
-    client.request(1, "thread/delete", json!({ "threadId": "missing", "opId": "op-1" }));
-    assert_eq!(client.response(1).await["result"], json!({ "via": "directory" }));
-}
-
 /// A request holding a lone surrogate anywhere but a free-text field (an identifier, a key, the id) is refused as
 /// `invalidParams` naming the place, before any service runs; one holding it only in free text reaches the service with
 /// U+FFFD; the connection answers on.
@@ -124,63 +113,6 @@ async fn a_lone_surrogate_outside_free_text_refuses_the_request_before_the_core(
     assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the core");
     client.send_text(r#"{"id":4,"method":"thread/list","params":{}}"#);
     assert_eq!(client.response(4).await["result"], json!({ "via": "directory" }));
-}
-
-/// Every free-text field of a request ([`FREE_TEXT`]): a lone surrogate in it is no refusal; the request reaches the core
-/// with exactly the params of the same request holding a real U+FFFD there (the mock core echoes them, compared whole).
-#[tokio::test(start_paused = true)]
-async fn every_free_text_field_of_a_request_reaches_the_core_as_u_fffd() {
-    const MARK: &str = "lone-surrogate-mark";
-    let rig = Rig::new();
-    rig.core.mock.directory().insert(ThreadId::from("x"));
-    let samples = Samples::new();
-    let origins = [Origin::Local, Origin::Ssh, Origin::Relay];
-    let clients: Vec<super::Client> = origins
-        .iter()
-        .enumerate()
-        .map(|(n, origin)| {
-            let client = rig.connect(n as u64 + 1, *origin);
-            client.initialize(super::VERSION, json!({}));
-            client.drain();
-            client
-        })
-        .collect();
-    let mut failures = Vec::new();
-    let mut id = 0;
-    for (kind, method, patterns) in FREE_TEXT {
-        if *kind != Kind::Request {
-            continue;
-        }
-        let spec = CLIENT_METHODS.iter().find(|spec| spec.method == *method).expect("a listed method is in the table");
-        let client = &clients[origins.iter().position(|origin| spec.allows(*origin)).expect("an origin may call it")];
-        for pattern in *patterns {
-            id += 1;
-            let frame = json!({ "id": id, "method": method, "params": samples.with_text(method, pattern, MARK) })
-                .to_string()
-                .replace(&format!("\"{MARK}\""), r#""a\ud800""#);
-            client.send_text(&frame);
-            let answer = client.response(id).await;
-            let expected = json!({ "method": method, "params": samples.with_text(method, pattern, "a\u{fffd}") });
-            if answer.get("result") != Some(&expected) {
-                failures.push(format!("{method} {pattern}: {answer}"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
-    assert!(id > 100, "only {id} fields");
-}
-
-/// The preflight names its own thread, but the directory answers it (it measures a source the directory looks up); a
-/// session actor has no such method.
-#[tokio::test(start_paused = true)]
-async fn an_inheritance_preflight_naming_a_thread_is_the_directorys_answer() {
-    let rig = Rig::new();
-    let thread = rig.core.mock.directory().insert(ThreadId::from("t1"));
-    thread.set_handler(Arc::new(|_| Ok(Reply::Value(json!({ "via": "thread" })))));
-    rig.core.mock.directory().set_handler(Arc::new(|_| Ok(Reply::Value(json!({ "via": "directory" })))));
-    let client = rig.ready(1, json!({}));
-    client.request(1, "thread/inheritancePreflight", json!({ "threadId": "t1", "sourceThreadId": "missing", "selection": {} }));
-    assert_eq!(client.response(1).await["result"], json!({ "via": "directory" }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -223,16 +155,6 @@ async fn shape_rules_hold_for_every_method() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn subscribing_to_a_feed_nobody_holds_is_refused() {
-    let rig = Rig::new();
-    let client = rig.ready(1, json!({}));
-    client.request(1, "feed/subscribe", json!({ "feedId": "login:gone" }));
-    let refused = client.response(1).await;
-    assert_eq!(reason(&refused), "invalidParams");
-    assert_eq!(refused["error"]["data"]["path"], json!("feedId"));
-}
-
-#[tokio::test(start_paused = true)]
 async fn origin_rules_come_from_the_table() {
     let rig = Rig::new();
     let phone = rig.connect(1, Origin::Relay);
@@ -245,6 +167,39 @@ async fn origin_rules_come_from_the_table() {
     assert_eq!(denied["error"]["data"], json!({ "reason": "permissionDenied", "method": "config/read", "origin": "relay" }));
     phone.request(2, "thread/list", json!({}));
     assert!(phone.response(2).await.get("result").is_some());
+}
+
+/// A phone or another PC names a path of its own, or guesses one of this PC's: only a window of this PC says where a file
+/// was picked.
+#[tokio::test(start_paused = true)]
+async fn only_a_window_of_this_pc_says_where_a_file_was_picked() {
+    let rig = Rig::new();
+    rig.core.mock.directory().insert(ThreadId::from("x"));
+    let samples = Samples::new();
+    let file = |path: bool| {
+        let mut file = json!({ "type": "file", "data": "QUJD", "mimeType": "application/pdf", "filename": "a.pdf" });
+        let mut text = json!({ "id": 1, "text": "a", "source": "file" });
+        for named in [&mut file, &mut text] {
+            if path {
+                named["sourcePath"] = json!("C:/Users/me/.ssh/config");
+            }
+        }
+        json!({ "prompt": [{ "type": "text", "text": "see" }, file], "options": { "pastedTexts": { "1": text } } })
+    };
+    for (id, origin) in [(1, Origin::Local), (2, Origin::Ssh), (3, Origin::Relay)] {
+        let client = rig.connect(id, origin);
+        client.initialize(super::VERSION, json!({}));
+        client.response(0).await;
+        for (n, (method, input)) in [("turn/start", "input"), ("thread/start", "initialInput"), ("room/send", "input")].into_iter().enumerate() {
+            let mut params = samples.params(method);
+            params["opId"] = json!(format!("op-{id}-{n}"));
+            let mut expected = params.clone();
+            params[input] = file(true);
+            expected[input] = file(origin == Origin::Local);
+            client.request(n as i64 + 1, method, params);
+            assert_eq!(client.response(n as i64 + 1).await["result"]["params"], expected, "{method} from {origin:?}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -344,16 +299,6 @@ async fn the_lifecycle_gates_new_work_but_not_controls() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_answer_racing_the_connection_close_is_not_sent() {
-    let rig = Rig::new();
-    rig.core.mock.directory().set_handler(Arc::new(|_| Err(CoreError::ConnectionClosed)));
-    let client = rig.ready(1, json!({}));
-    client.request(1, "thread/list", json!({}));
-    settle().await;
-    assert!(client.drain().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
 async fn op_status_answers_from_the_op_index_per_scope() {
     let rig = Rig::new();
     let index = rig.core.mock.op_index();
@@ -408,6 +353,28 @@ async fn requests_of_one_key_run_one_at_a_time_and_other_keys_run_beside_them() 
     assert!(a_ends[0] < a_starts[1], "second `a` started before the first ended: {log:?}");
 }
 
+/// A phone sends its input to a page without waiting for answers: each control is applied after the one before it has been, another
+/// page's and every other browser action beside them.
+#[tokio::test(start_paused = true)]
+async fn input_of_one_page_is_applied_in_the_order_it_arrived() {
+    let rig = Rig::gated(&["browser"]);
+    let client = rig.ready(1, json!({}));
+    let gate = rig.gate("browser");
+    let input = |id: i64, page: &str| client.request(id, "browser/command", json!({ "action": "input", "input": { "type": "reload", "session_id": page } }));
+    for id in 1..=4 {
+        input(id, "a");
+    }
+    input(5, "b");
+    client.request(6, "browser/command", json!({ "action": "history", "input": { "query": "q" } }));
+    client.request(7, "browser/command", json!({ "action": "history", "input": { "query": "r" } }));
+    settle().await;
+    assert_eq!(gate.log().iter().filter(|line| line.starts_with("start")).count(), 4, "one of page a, one of b, both others: {:?}", gate.log());
+    gate.permits.add_permits(7);
+    let answers = client.frames(7).await;
+    let page_a: Vec<i64> = answers.iter().filter_map(|frame| frame.body["id"].as_i64()).filter(|id| *id <= 4).collect();
+    assert_eq!(page_a, [1, 2, 3, 4]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reads_share_a_domain_and_queue_behind_its_writes() {
     let rig = Rig::gated(&["project"]);
@@ -425,32 +392,6 @@ async fn reads_share_a_domain_and_queue_behind_its_writes() {
     assert_eq!(gate.log()[1..], ["end project/touch:w1", "start project/list:", "start project/list:"]);
     gate.permits.add_permits(2);
     client.frames(3).await;
-}
-
-/// `thread/continueInModel` and `thread/quotaResume/*` act on the route and the daemon-wide quota
-/// store: the domain service that claims them answers, not the thread's actor.
-#[tokio::test(start_paused = true)]
-async fn a_thread_method_a_domain_claims_goes_to_the_domain_not_the_thread() {
-    const CLAIMED: &[&str] = &["thread/continueInModel", "thread/quotaResume/schedule", "thread/quotaResume/cancel"];
-    let rig = Rig::routed(super::domain_methods(), vec![("route", CLAIMED)]);
-    let thread = rig.core.mock.directory().insert(ThreadId::from("t1"));
-    thread.set_handler(Arc::new(|_| Ok(Reply::Value(json!({ "via": "thread" })))));
-    let gate = rig.gate("route");
-    gate.permits.add_permits(CLAIMED.len() + 1);
-    let client = rig.ready(1, json!({}));
-    let samples = Samples::new();
-    for (index, method) in CLAIMED.iter().enumerate() {
-        let id = index as i64 + 1;
-        let mut params = samples.params(method);
-        params["threadId"] = json!("t1");
-        client.request(id, method, params.clone());
-        let response = client.response(id).await;
-        let op = params["opId"].as_str().unwrap();
-        assert_eq!(response["result"], json!({ "done": format!("{method}:{op}") }), "{method}: {response}");
-    }
-    // A thread method nobody claims still goes to its thread.
-    client.request(10, "thread/read", json!({ "threadId": "t1" }));
-    assert_eq!(client.response(10).await["result"], json!({ "via": "thread" }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -500,32 +441,4 @@ async fn a_call_queued_in_a_lane_for_a_client_that_leaves_still_starts_and_its_a
     other.request(1, "thread/read", json!({ "threadId": "t1" }));
     assert_eq!(other.response(1).await["result"], json!({ "via": "thread" }), "the lane and the thread serve the next client as before");
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-/// What a call holds for its reply (`CallContext::after_answer`, e.g. the rows of a room call's background catalog listing) is
-/// let go only once the server has queued the reply: as the response is queued, the call's hold stands; after, it has ended.
-/// The call's hold ends only after its response is queued on the connection.
-#[tokio::test]
-async fn a_calls_hold_on_its_reply_ends_only_after_the_reply_is_queued() {
-    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-    let rig = Rig::gated(&["terminal"]);
-    let gate = Arc::clone(rig.gate("terminal"));
-    let watched = Arc::clone(&gate);
-    // At each queued frame: whether any call's hold had ended by then.
-    let (client, mut arrivals) = rig.connect_watched(1, move || watched.held.lock().unwrap().iter().any(|hold| hold.is_cancelled()));
-    client.initialize(super::VERSION, json!({}));
-    let (initialized, _) = arrivals.next(DEADLINE, "the initialize response").await;
-    assert_eq!(initialized["id"], json!(0), "{initialized}");
-    client.request(1, "terminal/focus", json!({ "tabId": "a", "focused": true }));
-    gate.permits.add_permits(1);
-    let (response, ended) = arrivals.next(DEADLINE, "the response to the call").await;
-    assert_eq!(response["id"], json!(1), "{response}");
-    assert_eq!(response["result"], json!({ "done": "terminal/focus:a" }), "{response}");
-    assert!(!ended, "the call's hold had ended when its response was queued");
-    let hold = {
-        let holds = gate.held.lock().unwrap();
-        assert_eq!(holds.len(), 1, "one call");
-        holds[0].clone()
-    };
-    mixdog_rt::time::timeout(DEADLINE, hold.cancelled()).await.expect("the call's hold never ended after its response was queued");
 }

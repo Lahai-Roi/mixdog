@@ -17,14 +17,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
-use crate::locks::path_key;
+use crate::repo::on_lane;
 use crate::worktree::errors;
+use crate::worktree::housekeeping::prune_own_registrations;
 use crate::worktree::manager::GitWorktree;
 use crate::worktree::manager::RepoFacts;
 use crate::worktree::manager::Worktrees;
 use crate::worktree::manager::entry_json;
 use crate::worktree::merge::parse_status_paths;
 use crate::worktree::ownership::pid_alive_or_unknown;
+use crate::worktree::paths::same_path as same;
 
 /// What admitting the affected folders produced: the sessions that retain them. Dropping it
 /// ends the admission.
@@ -87,10 +89,6 @@ pub struct ManageRequest {
     pub target_commit: Option<String>,
     pub confirmed: bool,
     pub force: bool,
-}
-
-fn same(left: &str, right: &str) -> bool {
-    path_key(Path::new(left)) == path_key(Path::new(right))
 }
 
 impl Worktrees {
@@ -318,13 +316,13 @@ impl Worktrees {
             .await?
             .into_iter()
             .find(|w| w.branch.as_deref() == Some(branch) && !same(&w.path, &facts.top_level.to_string_lossy()));
-        // A stale (prunable) unmanaged registration: drop exactly that one and go on.
-        if holder.as_ref().is_some_and(|h| h.prunable) {
-            let path = holder.as_ref().map(|h| h.path.clone()).unwrap_or_default();
-            if self.find_by_path(&path, cancel).await?.is_none() {
-                self.scm().git.outcome(cancel, cwd, &["worktree", "prune"], &RunOptions::default()).await?;
-                holder = None;
-            }
+        // What is left of a checkout of Mixdog's own holds nothing; anybody else's can be on a drive that is away.
+        if let Some(left) = holder.as_ref().filter(|h| h.prunable).map(|h| h.path.clone())
+            && self.find_by_path(&left, cancel).await?.is_none()
+        {
+            let (common, data) = (facts.common_dir.clone(), self.data_dir().to_path_buf());
+            let dropped = on_lane(self.scm().lane, cancel, move || prune_own_registrations(&common, &data)).await?;
+            holder = holder.filter(|_| !dropped.iter().any(|path| same(&path.to_string_lossy(), &left)));
         }
         if let Some(holder) = holder {
             let record = self.find_by_path(&holder.path, cancel).await?;
@@ -511,7 +509,9 @@ impl Worktrees {
         if let Some(record) = &record {
             let own = std::process::id();
             let leases = self.leases_of(record, cancel).await?;
-            if leases.iter().any(|l| pid_alive_or_unknown(l.owner.pid) && (removing || l.owner.pid != Some(own))) {
+            // The admission of a removal names the sessions that have their place in the folder.
+            let stays = |session: &String| removing && admitted.retained_session_ids.contains(session);
+            if leases.iter().any(|l| pid_alive_or_unknown(l.owner.pid) && (l.owner.pid != Some(own) || stays(&l.owner.session_id))) {
                 return Err(errors::busy(errors::RefusalReason::WorkspaceLease));
             }
         }

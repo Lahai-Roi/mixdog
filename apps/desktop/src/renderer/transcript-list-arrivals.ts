@@ -3,12 +3,27 @@ import { carriedFirsts, keptFrom } from './list-carry';
 import type { TranscriptFlowModel } from './transcript-flow-virtualizer';
 import { isThreadDivider } from './transcript-primitives';
 import type { TranscriptRowModel } from './transcript-rows';
+import { keysBehind } from './turn-fold';
 
 const NO_ARRIVALS: ReadonlySet<unknown> = new Set();
 
 /** The keys of the rows committed. Its own reading: the ones made of the rows listed (rows leaving aside) are carried on
  *  from another list. */
 const rowKeysOf = carriedFirsts((row: TranscriptRowModel) => row.key);
+
+type TurnWorkRow = Extract<TranscriptRowModel, { _tag: 'TurnWork' }>;
+
+/** Whether the line `row` comes over work that began under words which stay: where it takes the place of words, it stands
+ *  there at once. */
+const comesAlone = (
+  row: TurnWorkRow,
+  indexOfKey: (key: unknown) => number,
+  had: (key: TranscriptRowModel['key']) => boolean
+): boolean => !row.rows.some((own) => own._tag === 'AssistantPart' && had(own.key) && indexOfKey(own.key) < 0);
+
+/** Whether the line `row` of work that is over comes with that work: `had` what was drawn, or stood behind a line. */
+const comesWithWork = (row: TurnWorkRow, had: (key: TranscriptRowModel['key']) => boolean): boolean =>
+  !row.rows.some((own) => own._tag === 'ToolActivity' && had(own.key));
 
 /** The keys eligible to ease in that `committed` did not have, drawn after the first of its rows that `rows` keeps: rows arriving
  *  live (history drawn in comes before it). None when the transcript shows another session, showed nothing, or keeps
@@ -30,12 +45,30 @@ function liveArrivals(
     if (first >= 0) break;
   }
   if (first < 0) return NO_ARRIVALS;
-  const known = rowKeysOf(committed.rows);
-  const from = Math.max(first + 1, keptFrom(rows, committed.rows));
+  // The rows from `kept` on are the ones to read: those before it are known.
+  const kept = keptFrom(rows, committed.rows);
+  const from = Math.max(first + 1, kept);
+  const before = rowKeysOf(committed.rows);
+  const unfolded = new Set<unknown>();
+  const behind = new Set<unknown>();
+  for (let at = kept; at < committed.rows.length; at += 1) {
+    const row = committed.rows[at];
+    if (row?._tag !== 'TurnWork') continue;
+    for (const own of row.rows) behind.add(own.key);
+    // What stood behind a line was there, and is no arrival where the lines went with the choice of how much shows.
+    if (indexOfKey(row.key) < 0) for (const key of keysBehind(row)) unfolded.add(key);
+  }
+  const known = { has: (key: TranscriptRowModel['key']) => before.has(key) || unfolded.has(key) };
   const arrived = new Set<unknown>();
   for (let at = from; at < rows.length; at += 1) {
     const row = rows[at];
     if (known.has(row.key)) continue;
+    if (row._tag === 'TurnWork') {
+      const comes = row.line
+        ? comesAlone(row, indexOfKey, known.has)
+        : comesWithWork(row, (key) => behind.has(key) || known.has(key));
+      if (!comes) continue;
+    }
     if (row._tag === 'TurnGap') {
       const next = rows[at + 1];
       // A queued prompt arriving eases in with the gap it stands under; a sent prompt's gap takes its room at once, with

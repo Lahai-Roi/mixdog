@@ -1,9 +1,25 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentProps,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { VisualizePaneView } from '../shared/visualize';
 import { postToPage, visualizeFeedbackPageMessage } from '../shared/visualize-feedback';
-import { useMediaResume } from './media-resume';
+import { pageMediaPause, pageMediaSeek, useMediaResume } from './media-resume';
+import { isBlankFrame, onceSized } from './visualize-frame-size';
 import { enforceVisualizeFrameCap, noteVisualizeFrame, noteVisualizePageMessage } from './visualize-live-frames';
-import { rememberVisualizePage, visualizePageFields, visualizePageRecord } from './visualize-page-memory';
+import {
+  rememberVisualizePage,
+  takeVisualizePageLanding,
+  visualizePageFields,
+  visualizePagePlaces,
+  visualizePageRecord,
+} from './visualize-page-memory';
 
 /** How long a reloaded page may take to run its page script before it is
  *  shown without its scroll position restored. */
@@ -64,7 +80,9 @@ export function useFrameBuffer<S extends FrameBufferSpec>(
     }
     ids.current += 1;
     const id = ids.current;
-    if (retires?.(front, spec)) {
+    // Out of sight, the shown frame may still wait for its page: that one never starts.
+    const waiting = frontFrame.current && isBlankFrame(frontFrame.current) && spec.doc === front.doc;
+    if (waiting || retires?.(front, spec)) {
       clearTimers();
       setFront({ ...spec, id });
       setBack(null);
@@ -116,8 +134,6 @@ export function useFrameBuffer<S extends FrameBufferSpec>(
     });
     return () => cancelAnimationFrame(handle);
   }, [frontPainted, front.id]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a second frame is the trigger
-  useEffect(enforceVisualizeFrameCap, [back?.id]);
 
   // The shown page's scroll, as its page script reports it; the pending
   // page's `ready` says its script is there to take the restored scroll (and
@@ -133,7 +149,13 @@ export function useFrameBuffer<S extends FrameBufferSpec>(
         noteVisualizePageMessage(frontFrame.current, message);
         const key = frontKeyRef.current;
         if (message.type === 'ready') placeFront.current();
+        else if (key && putBack.current && message.type === 'sounds' && frontFrame.current) {
+          const places = visualizePagePlaces(key, frontRevisionRef.current);
+          if (places.length) postToPage(frontFrame.current, { type: 'media-to', places: [...places] });
+        }
         // Until it is put back, what the page says is not yet the user's.
+        else if (key && !putBack.current && message.type === 'media')
+          rememberVisualizePage(key, { media: { places: message.places, revision: frontRevisionRef.current } });
         else if (key && !putBack.current && message.type === 'filled')
           rememberVisualizePage(key, { fields: message.fields, revision: frontRevisionRef.current });
         else if (key && !putBack.current && message.type === 'scrolled')
@@ -147,7 +169,7 @@ export function useFrameBuffer<S extends FrameBufferSpec>(
         (message.type === 'ready' ||
           message.type === 'tweaks' ||
           message.type === 'filled' ||
-          message.type === 'playing') &&
+          message.type === 'media') &&
         event.source === backFrame.current?.contentWindow
       ) {
         // Elements, Comment and Tweaks bind to the shown frame, which this one
@@ -234,6 +256,43 @@ const embeddedPolicy = (page: boolean, spec: { networkAllowed: boolean }) =>
 const sameFrameSource = (left: { src: string; revision: number }, right: { src: string; revision: number }): boolean =>
   left.src === right.src && left.revision === right.revision;
 
+/** One page's frame, for its whole life: shown at once, or behind the shown one (`pending`) until it takes its place. */
+function PageFrame({
+  frameRef,
+  src,
+  pending,
+  onLoad,
+  className,
+  ...frame
+}: ComponentProps<'iframe'> & {
+  frameRef: RefObject<HTMLIFrameElement | null>;
+  src: string;
+  pending: boolean;
+  onLoad(): void;
+}) {
+  useLayoutEffect(() => {
+    const element = frameRef.current;
+    // A parked session's pane has no address yet: its frame stays blank for the one that comes.
+    if (!element || !src || !isBlankFrame(element)) return undefined;
+    return onceSized(element, () => {
+      element.src = src;
+      enforceVisualizeFrameCap();
+    });
+  }, [frameRef, src]);
+  return (
+    <iframe
+      ref={frameRef}
+      {...frame}
+      className={pending ? `${className ?? ''} visualize-frame-pending`.trim() : className}
+      aria-hidden={pending || undefined}
+      tabIndex={pending ? -1 : undefined}
+      onLoad={(event) => {
+        if (!isBlankFrame(event.currentTarget)) onLoad();
+      }}
+    />
+  );
+}
+
 function BufferedFrame({
   src,
   revision,
@@ -282,29 +341,39 @@ function BufferedFrame({
   const frameProps = { title, className, sandbox, referrerPolicy, allow: 'fullscreen' };
   return (
     <div className="visualize-frame-stack">
-      <iframe
+      <PageFrame
         key={front.id}
-        ref={frontFrame}
+        frameRef={frontFrame}
         src={front.src}
+        pending={false}
         {...frameProps}
         {...embeddedPolicy(page, front)}
         onLoad={() => frontLoaded(front.id)}
       />
       {back ? (
-        <iframe
+        <PageFrame
           key={back.id}
-          ref={backFrame}
+          frameRef={backFrame}
           src={back.src}
+          pending
           {...frameProps}
           {...embeddedPolicy(page, back)}
-          className={`${className ?? ''} visualize-frame-pending`.trim()}
-          aria-hidden="true"
-          tabIndex={-1}
           onLoad={backLoaded}
         />
       ) : null}
     </div>
   );
+}
+
+/** A player goes on where it stood in the window it comes from, whatever this one remembers of it from before. */
+function landMedia(node: HTMLMediaElement, { time, playing }: { time: number; playing: boolean }): void {
+  const land = () => {
+    pageMediaSeek(node, time);
+    if (playing) void node.play()?.catch(() => undefined);
+    else pageMediaPause(node);
+  };
+  if (node.readyState >= 1) land();
+  else node.addEventListener('loadedmetadata', land, { once: true });
 }
 
 export function PaneContent({
@@ -332,6 +401,15 @@ export function PaneContent({
     onError: media?.onError,
     keepPosition: true,
   });
+  const pageKey = memory ? `${memory.pane}\0${doc}` : '';
+  const player = useCallback(
+    (node: HTMLMediaElement | null) => {
+      resume(node);
+      const landed = node && pageKey ? takeVisualizePageLanding(pageKey)?.media : undefined;
+      if (node && landed) landMedia(node, landed);
+    },
+    [resume, pageKey]
+  );
   if (pane.kind === 'html') {
     // A project page from the tokenized loopback page server: its own origin,
     // never the app's, and no top-level navigation or popups.
@@ -368,10 +446,10 @@ export function PaneContent({
   if (pane.kind === 'image') return <img src={pane.url} alt={pane.label} />;
   if (pane.kind === 'audio') {
     // biome-ignore lint/a11y/useMediaCaption: agent-produced media carries no caption track.
-    return <audio ref={resume} src={pane.url} controls />;
+    return <audio ref={player} src={pane.url} controls />;
   }
   // biome-ignore lint/a11y/useMediaCaption: agent-produced media carries no caption track.
-  return <video ref={resume} src={pane.url} controls />;
+  return <video ref={player} src={pane.url} controls />;
 }
 
 /** Revoked outside network: the permissive page must not keep running while its replacement loads. */

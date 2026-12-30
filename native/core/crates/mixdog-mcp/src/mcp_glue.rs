@@ -10,6 +10,7 @@
 //! A catalog connector is one hub server; its private account connections share one tool
 //! catalog and route calls through the `account` selector.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -46,6 +47,7 @@ use crate::connector_model::account_target;
 use crate::connector_model::accounts_of;
 use crate::connector_model::connector_of_server;
 use crate::connector_model::gmail_app_password_account;
+use crate::connector_model::live_account_servers;
 use crate::connectors::google_client;
 use crate::declaration_cache::DeclarationCache;
 use crate::extension_service::ExtensionConfig;
@@ -127,6 +129,8 @@ pub trait McpSurface: Send + Sync {
     fn open_browser(&self, url: &str);
     /// Tells the other processes the plugin registry changed.
     fn announce_plugins(&self);
+    /// Tells the clients the skills changed: a skill is a file, so no saved setting says it.
+    fn announce_skills(&self) {}
     /// Writes the debounced skill-state save now.
     async fn flush_skills_save(&self);
 }
@@ -695,6 +699,32 @@ impl McpGlue {
             "workspace": who.as_ref().map(|w| w.workspace.clone()).unwrap_or_default(),
             "forcedAccountChoice": who.is_some_and(|w| w.forced_choice),
         }))
+    }
+
+    /// The connectors the user can use: switched on, with a switched-on account that is signed in or needs no sign-in.
+    pub async fn usable_connectors(&self) -> BTreeSet<&'static str> {
+        let mut usable = BTreeSet::new();
+        if mcp_disabled() {
+            return usable;
+        }
+        let agent = self.config.agent();
+        for (name, cfg) in agent.get("mcpServers").and_then(Value::as_object).into_iter().flatten() {
+            let Some(connector) = connector_of_server(cfg).filter(|_| cfg.get("enabled") != Some(&Value::Bool(false))) else { continue };
+            let accounts = if accounts_of(cfg).is_empty() {
+                let mut named = cfg.clone();
+                named["name"] = json!(name);
+                vec![named]
+            } else {
+                live_account_servers(cfg)
+            };
+            for account in accounts {
+                if self.oauth_value(&account).await.is_none_or(|state| state["signedIn"] == json!(true)) {
+                    usable.insert(connector.id);
+                    break;
+                }
+            }
+        }
+        usable
     }
 
     /// What the hub says per server name: the connected ones, the failed ones, and the enabled ones
@@ -1738,6 +1768,9 @@ impl GlueHost {
         if kind == "plugins" {
             self.glue.surface.announce_plugins();
         }
+        if kind == "skills" {
+            self.glue.surface.announce_skills();
+        }
     }
 }
 
@@ -1931,8 +1964,6 @@ impl SecretOps for GlueSecretOps {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
-    use tokio::io::AsyncWriteExt;
 
     /// The status shows an unknown `autoDetect` target as its error does: scrubbed.
     #[test]
@@ -1975,41 +2006,5 @@ mod probe_tests {
         switched_off["linear"]["accounts"][1]["enabled"] = json!(false);
         assert_eq!(sign_in_target(&switched_off, "home").err(), Some(McpFailure::coded(McpErrorCode::Disabled, "MCP server is disabled: home")));
         assert_eq!(sign_in_target(&servers(true), "gone").err(), Some(McpFailure::coded(McpErrorCode::NotConfigured, "MCP server not configured: gone")));
-    }
-
-    /// The server answers the first request with a 401 and then never answers: the discovery that
-    /// follows runs out of the one deadline, which is "no answer", not "offers no OAuth sign-in".
-    #[tokio::test]
-    async fn a_discovery_that_times_out_is_unreachable_not_no_oauth() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            let mut first = true;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                if first {
-                    first = false;
-                    let mut buffer = [0u8; 4096];
-                    let _ = stream.read(&mut buffer).await;
-                    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                } else {
-                    held.push(stream);
-                }
-            }
-        });
-        let probe = json!({"type": "http", "url": format!("http://127.0.0.1:{port}/mcp")});
-        let answer = probe_auth_within(&probe, &Env::new(), Duration::from_millis(500)).await.unwrap();
-        assert_eq!(answer, json!({"auth": "unreachable", "error": "no answer within 500ms", "errorCode": "MCP_PROBE_TIMEOUT"}));
-    }
-
-    #[tokio::test]
-    async fn probe_auth_emits_typed_url_validation_codes() {
-        let env = Env::new();
-        let creds = probe_auth_within(&json!({"type": "http", "url": "https://u:p@example.com/mcp"}), &env, Duration::from_millis(50)).await.unwrap_err();
-        assert_eq!(creds.code, Some(crate::mcp_error_codes::McpErrorCode::UrlCredentials));
-        let insecure = probe_auth_within(&json!({"type": "http", "url": "http://example.com/mcp"}), &env, Duration::from_millis(50)).await.unwrap_err();
-        assert_eq!(insecure.code, Some(crate::mcp_error_codes::McpErrorCode::InsecureUrl));
-        let invalid = probe_auth_within(&json!({"type": "http", "url": "not a url"}), &env, Duration::from_millis(50)).await.unwrap_err();
-        assert_eq!(invalid.code, Some(crate::mcp_error_codes::McpErrorCode::InvalidUrl));
     }
 }

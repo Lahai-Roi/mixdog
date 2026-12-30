@@ -3,7 +3,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
-import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
+import { launchPuppeteerBrowser } from './test-support/browser-launch.mjs';
 
 // The card's row as Composer renders it for a started chat: +, the route label and the model trigger
 // (ComposerModelControls), a take's discard while dictating, then mic and send.

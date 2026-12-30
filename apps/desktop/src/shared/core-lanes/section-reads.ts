@@ -1,14 +1,14 @@
 // The desktop operations whose answer is state the core already pushes (desktop-services.md §2.4, §3): the main
 // process reads the sections its connection holds and normalizes them into the value the caller gets. Nothing is requested from the core and nothing is cached here:
 // each call reads the held store as it is.
-import type { ActivityRailPinsState } from '../activity-rail-pins';
+import { storedActivityRailState, type ActivityRailState } from '../activity-rail-layout';
 import type { DesktopEditorSettings, DesktopSettings } from '../contract';
 import type { NotificationPreferencesState } from '../contract-notifications';
 import type { DesktopSectionsSnapshot } from '../contract-sections';
 import { activeOverrides, migratedAtOf, notificationPreferencesStateOf, storedOverrides } from '../notification-state';
 import { desktopSettingsFromConfig } from '../desktop-settings';
-import { storedPinsState } from '../activity-rail-pins';
 import { markdownDefaultViewSetting } from '../editor-settings';
+import { type ReplyStyle, replyStyleSetting } from '../reply-style';
 import { terminalActivityRows } from '../terminal-protocol';
 
 /** What only this process knows. */
@@ -71,6 +71,7 @@ export const SECTION_READ_CONFIG: Readonly<Record<string, readonly string[]>> = 
   readSettings: ['agent', 'desktop'],
   readActivityRailPins: ['desktop'],
   readMarkdownDefaultView: ['desktop'],
+  readReplyStyle: ['desktop'],
   listConversationNotifications: ['notifications'],
   notificationPreferencesState: ['notifications'],
 };
@@ -83,8 +84,8 @@ export function readSettings(snapshot: DesktopSectionsSnapshot): DesktopSettings
   });
 }
 
-export function readActivityRailPins(snapshot: DesktopSectionsSnapshot): ActivityRailPinsState | null {
-  return storedPinsState(configTree(snapshot, 'desktop').activityRailPins);
+export function readActivityRailPins(snapshot: DesktopSectionsSnapshot): ActivityRailState | null {
+  return storedActivityRailState(configTree(snapshot, 'desktop'));
 }
 
 /** The application UI always uses native scale: Node ignores what is stored and the core's key accepts only 1. */
@@ -97,6 +98,10 @@ export function readMarkdownDefaultView(
   snapshot: DesktopSectionsSnapshot
 ): DesktopEditorSettings['markdownDefaultView'] {
   return markdownDefaultViewSetting(record(configTree(snapshot, 'desktop').editor).markdownDefaultView);
+}
+
+export function readReplyStyle(snapshot: DesktopSectionsSnapshot): ReplyStyle {
+  return replyStyleSetting(configTree(snapshot, 'desktop').replyStyle);
 }
 
 /** `listConversationNotifications`: the overrides in force now (an expired mute is not listed). */
@@ -128,11 +133,24 @@ export async function notificationPreferencesState(
   });
 }
 
-/** `visualizeRemoteViewing(sessionId)`: whether a paired device shows the session. The core
- *  publishes the sessions they show as `hostState` key `remoteViewing` = { sessionIds }. */
+/** `visualizeRemoteViewing(sessionId)`: whether a paired device shows the session's visualize panel. The core
+ *  publishes `hostState` key `remoteViewing` = { sessionIds, conversationIds }. */
 export function visualizeRemoteViewing(snapshot: DesktopSectionsSnapshot, args: readonly unknown[]): boolean {
-  const shown = record(held(snapshot, 'hostState', 'remoteViewing')).sessionIds;
-  return Array.isArray(shown) && shown.includes(String(args[0] || ''));
+  return remoteViewingNames(snapshot, 'sessionIds', args[0]);
+}
+
+/** `visualizeRemoteConversation(sessionId)`: whether a paired device has the conversation in view, its panel open or not. */
+export function visualizeRemoteConversation(snapshot: DesktopSectionsSnapshot, args: readonly unknown[]): boolean {
+  return remoteViewingNames(snapshot, 'conversationIds', args[0]);
+}
+
+function remoteViewingNames(
+  snapshot: DesktopSectionsSnapshot,
+  list: 'sessionIds' | 'conversationIds',
+  sessionId: unknown
+): boolean {
+  const shown = record(held(snapshot, 'hostState', 'remoteViewing'))[list];
+  return Array.isArray(shown) && shown.includes(String(sessionId || ''));
 }
 
 /** The value of a whole section the connection holds. A section the core has not pushed is an error, never an empty

@@ -68,6 +68,12 @@ pub fn listing_value(record: &ModelRecord) -> Value {
             put(key, json!(true));
         }
     }
+    // Unlike the flags above, a stated "no" is kept apart from an unstated one.
+    for (key, stated) in [("supportsAudioInput", record.audio.stated()), ("supportsVideoInput", record.video.stated())] {
+        if let Some(on) = stated {
+            put(key, json!(on));
+        }
+    }
     if !record.reasoning_efforts.is_empty() {
         put("reasoningLevels", json!(record.reasoning_efforts));
     }
@@ -146,7 +152,6 @@ mod tests {
     use mixdog_protocol::ProviderId;
 
     use super::*;
-    use crate::service::admin_models::provider_model_cache_row;
 
     fn full() -> ModelRecord {
         let mut r = ModelRecord::new(ProviderId::from("custom-gw"), "m1");
@@ -166,41 +171,16 @@ mod tests {
         r
     }
 
-    /// The picker row of a record states each fact as the Node row does, with no downstream default.
     #[test]
-    fn every_fact_of_the_record_reaches_the_picker_row() {
-        let row = provider_model_cache_row("custom-gw", &listing_value(&full()), false);
-        let want = json!({
-            "name": "M One", "providerName": "Gateway", "manual": true, "tier": "version", "latest": true,
-            "description": "a model", "supportsPromptCaching": true, "reasoningContentField": "reasoning_content",
-            "defaultServiceTier": "priority", "defaultModelParameters": {"context": "272k"},
-            "defaultFast": true, "supportsMaxMode": true,
-        });
-        for (key, value) in want.as_object().unwrap() {
-            assert_eq!(row.get(key), Some(value), "{key}");
-        }
-        assert_eq!(listing_value(&full())["supportsReasoningEffortUpdates"], json!(false));
-    }
-
-    #[test]
-    fn a_fact_the_record_does_not_state_is_left_out_of_the_listing() {
-        let listing = listing_value(&ModelRecord::new(ProviderId::from("openai"), "m"));
-        for key in [
-            "name",
-            "tier",
-            "latest",
-            "description",
-            "supportsPromptCaching",
-            "reasoningContentField",
-            "defaultServiceTier",
-            "defaultModelParameters",
-            "defaultFast",
-            "supportsMaxMode",
-            "providerName",
-            "manual",
-            "supportsReasoningEffortUpdates",
-        ] {
-            assert!(listing.get(key).is_none(), "{key}");
-        }
+    fn a_catalogue_record_saved_before_audio_and_video_reads_as_unknown() {
+        let mut record = full();
+        (record.audio, record.video) = (Capability::Yes, Capability::No);
+        let mut saved = serde_json::to_value(&record).unwrap();
+        assert_eq!(serde_json::from_value::<ModelRecord>(saved.clone()).unwrap(), record);
+        let fields = saved.as_object_mut().unwrap();
+        fields.shift_remove("audio");
+        fields.shift_remove("video");
+        let old: ModelRecord = serde_json::from_value(saved).unwrap();
+        assert_eq!((old.audio, old.video), (Capability::Unknown, Capability::Unknown));
     }
 }

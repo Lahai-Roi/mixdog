@@ -50,7 +50,9 @@ export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [
                   ms otherwise); MIXDOG_TEST_TIMEOUT_MS overrides, 0 disables.
   --import        forwarded to node (desktop passes its test-env and tsx loaders).
   --expose-gc     forwarded to node (the retention suites skip without it).
-  --test-*        forwarded to node --test (e.g. --test-name-pattern, --test-only).
+  --test-*        forwarded to node --test (e.g. --test-only).
+  --test-name-pattern <regex>
+                  only the tests whose name matches; the run fails when none does.
   --coverage      collect V8 coverage (NODE_V8_COVERAGE, no dependency) and fold
                   it into .runtime/coverage/coverage.json, which answers "did the
                   suite execute this function?" — see scripts/coverage-query.mjs.
@@ -216,7 +218,7 @@ export function parseArgs(argv) {
       const spec = argv[++index];
       if (spec === undefined) throw new Error('--import requires a value');
       options.nodeArgs.push(arg, spec);
-    } else if (arg === '--test-timeout' || arg === '--test-concurrency') {
+    } else if (['--test-timeout', '--test-concurrency', '--test-name-pattern', '--test-skip-pattern'].includes(arg)) {
       const value = argv[++index];
       if (value === undefined) throw new Error(`${arg} requires a value`);
       options.nodeArgs.push(`${arg}=${value}`);
@@ -352,6 +354,16 @@ function hasChangeSelection(options) {
   );
 }
 
+function runsWholeLane(options) {
+  const narrowed =
+    options.filters.length > 0 ||
+    options.excludeLanes ||
+    options.excludePaths ||
+    options.shardWeights ||
+    options.nodeArgs.some((arg) => arg.startsWith('--test-shard'));
+  return !narrowed && !hasChangeSelection(options);
+}
+
 function resolveChangedFiles(changes, options, cwd = process.cwd()) {
   if (options.changed) return changes.changedFiles(cwd);
   if (options.changedSince !== undefined) return changes.changedFiles(cwd, options.changedSince);
@@ -480,6 +492,7 @@ async function run(options) {
       testTimeoutMs: options.lane === 'fast' ? DEFAULT_TEST_TIMEOUT_MS : LONG_TEST_TIMEOUT_MS,
       orderByDuration: options.lane !== 'fast',
       durationHints,
+      suite: runsWholeLane(options) ? options.lane : undefined,
     }
   );
 }

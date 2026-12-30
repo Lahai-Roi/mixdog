@@ -28,6 +28,8 @@ use mixdog_protocol::ConnectionKind;
 use mixdog_tools::policy::action::GrantKey;
 use mixdog_tools::policy::action::parse_kind;
 use mixdog_tools::policy::card::COMMAND_DETAIL;
+use mixdog_tools::policy::card::EFFECT_DETAIL;
+use mixdog_tools::policy::card::EFFECT_UNVERIFIED;
 use mixdog_tools::policy::card::command_detail;
 use mixdog_tools::policy::card::detail_limit;
 use mixdog_tools::policy::offer::Caller;
@@ -50,7 +52,8 @@ type Obj = Map<String, Value>;
 const HUMAN_REQUEST_KINDS: [&str; 6] = ["approval", "outbound", "secret", "takeover", "permission", "connector"];
 const CONNECTOR_WIDEN_LEVELS: [&str; 2] = ["needs_approval", "auto"];
 const CONNECTOR_LEVELS: [&str; 3] = ["disabled", "needs_approval", "auto"];
-const DETAIL_FIELDS: [&str; 12] = ["to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
+const DETAIL_FIELDS: [&str; 13] =
+    [EFFECT_DETAIL, "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
 const TEXT_LIMIT: usize = 200;
 const PAYLOAD_LIMIT: usize = 40_000;
 const FAVICON_DATA_URL_LIMIT: usize = 16 * 1024;
@@ -146,9 +149,16 @@ fn kind_of(input: &Obj) -> Option<&str> {
     input.get("kind").and_then(Value::as_str)
 }
 
+/// Whether the card's effect was read from its command alone ([`EFFECT_UNVERIFIED`]): judged as a permanent delete whatever its
+/// category asks, so it is answered once and only by a click on the card.
+pub(super) fn effect_unverified(input: &Obj) -> bool {
+    kind_of(input) == Some("outbound") && input.get("outbound").and_then(|card| card.get("details")?.get(EFFECT_DETAIL)?.as_str()) == Some(EFFECT_UNVERIFIED)
+}
+
 /// `grantActionOf(input)`.
 fn grant_action_of(input: &Obj) -> String {
     match kind_of(input) {
+        Some("outbound") if effect_unverified(input) => String::new(),
         Some("outbound") => {
             let grant = text(input.get("grantAction"), TEXT_LIMIT);
             if grant.is_empty() { text(input.get("outbound").and_then(|o| o.get("category")), TEXT_LIMIT) } else { grant }
@@ -564,6 +574,11 @@ const DELEGATED_KINDS: [&str; 6] = ["", "approval", "outbound", "permission", "s
 /// never waits on the surface's lookup.
 pub fn is_delegated(ask: &ApprovalAsk) -> bool {
     DELEGATED_KINDS.contains(&Hook::of(ask).kind())
+}
+
+/// Whether `ask` is a question (`ask_user`), which the chats that handed the session work show a copy of.
+pub(super) fn is_question(ask: &ApprovalAsk) -> bool {
+    matches!(Hook::of(ask), Hook::Question)
 }
 
 /// `requestToolApproval`'s delegation step (`tool-approval.mjs:225-230`, `delegationSurface`): the card of a sub-agent's

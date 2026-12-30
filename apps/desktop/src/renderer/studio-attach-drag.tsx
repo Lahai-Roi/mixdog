@@ -16,6 +16,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { AttachmentOpenFile } from './attachment-context-menu';
+import { hideDragImage } from './drag-lift';
 import { dataTransferHasDroppableFiles, MIXDOG_ABSOLUTE_PATHS_MIME, MIXDOG_PROJECT_PATHS_MIME } from './file-drag';
 import { t } from './i18n';
 import { MarkdownOpenFileContext } from './MarkdownLink';
@@ -26,7 +27,7 @@ import {
   type StudioSlotTarget,
   studioSlotOccupant,
 } from './studio-attachments';
-import { StudioInputIcon } from './studio-input-icon';
+import { StudioInputIcon, StudioPicture } from './studio-input-icon';
 import type { StudioReference } from './studio-media-types';
 import { namedFileType, studioMediaExtension } from './studio-pane-support';
 import type { MediaAsset, StudioClip, StudioInput } from './studio-support';
@@ -189,17 +190,6 @@ export function studioDragOut(source: OwnDragSource, originalUrl: (assetId: stri
   return out(clip.mime, name, clip.base64 ? `data:${clip.mime};base64,${clip.base64}` : '');
 }
 
-let blankImage: HTMLImageElement | null = null;
-
-/** The drag's own picture stays out of sight: the ghost below follows the pointer and says what letting go does. */
-function hideDragImage(transfer: DataTransfer): void {
-  if (!blankImage) {
-    blankImage = document.createElement('img');
-    blankImage.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-  }
-  transfer.setDragImage(blankImage, 0, 0);
-}
-
 export interface StudioDragHub {
   source: StudioDragSource | null;
   fit: StudioDropFit | null;
@@ -279,6 +269,7 @@ export function useStudioDragHub({
   onFiles,
   onRemove,
   originalUrl = () => '',
+  originalPath = () => '',
 }: {
   active: boolean;
   /** Whether `node` is part of this pane: its root or its session panel. */
@@ -291,6 +282,8 @@ export function useStudioDragHub({
   onRemove(target: StudioSlotTarget, item: StudioSlotItem<StudioReference>): void;
   /** A work's original on the Studio's media lane, for dragging it out of the app; '' offers none. */
   originalUrl?: (assetId: string) => string;
+  /** A work's original on disk, for the app's other windows, which take files by their path; '' offers none. */
+  originalPath?: (assetId: string) => string;
 }): { hub: StudioDragHub; ghost: ReactNode } {
   const [source, setSource] = useState<StudioDragSource | null>(null);
   /** The drag started in this pane, which alone shows its ghost. */
@@ -307,8 +300,8 @@ export function useStudioDragHub({
   const relayedNow = useRef<{ action: StudioDropAction | null } | null>(null);
   const overElsewhere = useRef(false);
   const ghostRef = useRef<HTMLDivElement>(null);
-  const handlers = useRef({ within, fitOf, onPlace, onAsset, onFiles, onRemove, originalUrl });
-  handlers.current = { within, fitOf, onPlace, onAsset, onFiles, onRemove, originalUrl };
+  const handlers = useRef({ within, fitOf, onPlace, onAsset, onFiles, onRemove, originalUrl, originalPath });
+  handlers.current = { within, fitOf, onPlace, onAsset, onFiles, onRemove, originalUrl, originalPath };
   const settle = useCallback((next: StudioDragSource | null, owned = false) => {
     sourceRef.current = next;
     ownRef.current = owned;
@@ -491,6 +484,9 @@ export function useStudioDragHub({
         event.dataTransfer.effectAllowed = next.from === 'slot' ? 'copyMove' : 'copy';
         if (out) event.dataTransfer.setData('DownloadURL', out);
         event.dataTransfer.setData(STUDIO_ITEM_TYPE, next.from);
+        const path = next.from === 'asset' ? handlers.current.originalPath(next.asset.id) : '';
+        if (path) event.dataTransfer.setData(MIXDOG_ABSOLUTE_PATHS_MIME, JSON.stringify([path]));
+        // The ghost below follows the pointer and says what letting go does.
         hideDragImage(event.dataTransfer);
         started = { source: next, mark, relay };
         settle(next, true);
@@ -553,11 +549,7 @@ export function StudioDragGhost({
       data-small={source.from === 'slot' ? '' : undefined}
       aria-hidden="true"
     >
-      {source.look ? (
-        <img src={source.look} alt="" draggable={false} />
-      ) : (
-        <StudioInputIcon input={studioDragInputs(source)[0]} />
-      )}
+      <StudioPicture src={source.look} input={studioDragInputs(source)[0]} />
       {badge && (
         <span className="studio-drag-badge" data-tone={badge.danger ? 'danger' : undefined}>
           {badge.icon}

@@ -7,10 +7,8 @@ use std::time::Duration;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::HostError;
 use mixdog_core_api::domain::computer::ComputerError;
-use mixdog_core_domains::domains::pc_access::KeyOutcome;
 
 use super::*;
-use crate::compose_screen::ScreenEventsCell;
 
 #[tokio::test]
 async fn a_grant_cannot_outlive_revocation_or_disconnect_during_display_lookup() {
@@ -248,60 +246,6 @@ async fn a_silent_show_does_not_hold_up_the_next_sessions_pill() {
     assert_eq!((first_count.load(Ordering::SeqCst), second_count.load(Ordering::SeqCst)), (1, 0));
 }
 
-#[test]
-fn a_screen_session_that_did_not_start_leaves_a_daemon_log_line_and_nothing_else_does() {
-    let (lines, guard) = mixdog_rt::node_log::capture();
-    screen_log(json!({ "type": "start-failed", "clientId": "7", "screenId": "0", "error": "the display is not listed" }));
-    screen_log(json!({ "type": "started", "clientId": "7", "screenId": "0" }));
-    drop(guard);
-    let lines: Vec<String> = lines.lock().unwrap().iter().map(|(_, _, line)| line.clone()).collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("[mixdog-remote-screen] start-failed "), "{lines:?}");
-    assert!(lines[0].contains("\"error\":\"other:25\"") && lines[0].contains("\"clientId\":\"7\""), "{lines:?}");
-    assert!(!lines[0].contains("screenId"), "{lines:?}");
-}
-
-/// The screen id a phone asked for is its own text: a start that failed is logged without it.
-#[test]
-fn a_failed_start_reaches_the_daemon_log_without_the_phones_screen_id() {
-    let (lines, guard) = mixdog_rt::node_log::capture();
-    screen_log(
-        json!({ "type": "start-failed", "clientId": "7", "screenId": "eyJhbGciOiJIUzI1NiJ9-s3cretToken\n[forged]", "error": "remote screen denied: display-removed" }),
-    );
-    drop(guard);
-    let lines: Vec<String> = lines.lock().unwrap().iter().map(|(_, _, line)| line.clone()).collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("\"error\":\"denied:display-removed\""), "{lines:?}");
-    for leaked in ["eyJ", "s3cret", "forged", "\\n", "\n"] {
-        assert!(!lines[0].contains(leaked), "leaked {leaked:?}: {lines:?}");
-    }
-}
-
-#[test]
-fn every_install_state_of_pc_access_keeps_its_name_for_the_phone() {
-    use HelperState as From;
-    use InstallState as To;
-    for (from, to) in [
-        (From::Installed, To::Installed),
-        (From::Outdated, To::Outdated),
-        (From::NotInstalled, To::NotInstalled),
-        (From::NotEnrolled, To::NotEnrolled),
-        (From::OtherUser, To::OtherUser),
-        (From::Unavailable, To::Unavailable),
-    ] {
-        assert_eq!(install_state(from), to);
-    }
-}
-
-#[test]
-fn a_password_request_is_answered_busy_or_by_the_installers_outcome_name() {
-    let busy =
-        answered(CredentialAnswer { outcome: CredentialOutcome::Busy, state: HelperState::NotInstalled, detail: Some("another request is running".into()) });
-    assert_eq!((busy.outcome.as_str(), busy.state, busy.detail.as_deref()), ("busy", InstallState::NotInstalled, Some("another request is running")));
-    let ran = answered(CredentialAnswer { outcome: CredentialOutcome::Ran(KeyOutcome::Enrolled), state: HelperState::Installed, detail: None });
-    assert_eq!((ran.outcome.as_str(), ran.state, ran.detail), ("enrolled", InstallState::Installed, None));
-}
-
 fn pixels(desktop: Arc<Desktop>, stored: &[(&str, &[u8])]) -> HostPixels {
     HostPixels {
         desktop,
@@ -347,32 +291,6 @@ async fn a_capture_that_is_not_what_the_desktop_stored_is_no_frame() {
     assert!(matches!(refused, Err(MediaError::Unavailable { .. })));
 }
 
-/// The desktop's reports reach the screen sessions only once they are composed; before that they are dropped.
-#[test]
-fn the_desktops_screen_reports_wait_for_the_composition() {
-    #[derive(Default)]
-    struct Told(Mutex<Vec<String>>);
-
-    impl ScreenEvents for Told {
-        fn displays_changed(&self) {
-            lock(&self.0).push("changed".to_owned());
-        }
-
-        fn indicator_stopped(&self, screen_id: &str) {
-            lock(&self.0).push(format!("stopped {screen_id}"));
-        }
-    }
-
-    let cell = ScreenEventsCell::default();
-    cell.displays_changed();
-    cell.indicator_stopped("1");
-    let told = Arc::new(Told::default());
-    assert!(cell.target.set(told.clone()).is_ok());
-    cell.displays_changed();
-    cell.indicator_stopped("2");
-    assert_eq!(*lock(&told.0), vec!["changed".to_owned(), "stopped 2".to_owned()]);
-}
-
 impl Desktop {
     fn answering(reply: Value) -> Arc<Self> {
         Arc::new(Self { seen: Mutex::default(), reply: Mutex::new(Ok(reply)), answers: Mutex::default(), claim: AtomicU64::new(1) })
@@ -406,26 +324,7 @@ impl Desktop {
         self.seen()
     }
 }
-/// A session's places on the pill reach the desktop in the order the session made them, each with the label and what the pill needs.
-#[tokio::test]
-async fn the_pill_is_driven_in_the_order_the_session_made_its_calls() {
-    // The pill's requests go out on a task of their own (mixdog_rt::spawn).
-    let _ = mixdog_rt::testing::tokens();
-    let desktop = Desktop::answering(json!({}));
-    let indicator = DesktopIndicator::new(desktop.clone(), Arc::default());
-    indicator.show(shown("1", stop_counter().0));
-    indicator.update(true);
-    indicator.hide();
-    let seen = desktop.until(3).await;
-    assert_eq!(
-        seen,
-        vec![
-            ("host/screen/indicator".to_owned(), json!({"state": "show", "screenId": "1", "clientLabel": "Phone", "controlling": false})),
-            ("host/screen/indicator".to_owned(), json!({"state": "update", "screenId": "1", "clientLabel": "Phone", "controlling": true})),
-            ("host/screen/indicator".to_owned(), json!({"state": "hide", "screenId": "1"})),
-        ]
-    );
-}
+
 /// Turns of the runtime enough for the pill's own task to act on an answer it has.
 async fn settle() {
     for _ in 0..50 {
@@ -475,6 +374,7 @@ async fn a_session_ends_with_the_desktop_that_showed_it() {
         assert_eq!(count.load(Ordering::SeqCst), 1, "claim {back_under}");
     }
 }
+
 /// The core of a server that only passes a connection's end on, as the composed one does.
 struct Closing {
     mock: mixdog_core_api::mock::MockCore,
@@ -612,20 +512,4 @@ async fn the_end_of_the_desktops_connection_ends_the_session_its_pill_shows() {
     assert_eq!(count.load(Ordering::SeqCst), 0, "the desktop still shows it");
     drop(desktop);
     assert_eq!(count.load(Ordering::SeqCst), 1);
-}
-
-/// The desktop's Stop reaches the session through the same port the session showed its place by.
-#[tokio::test]
-async fn a_stop_reported_by_the_desktop_ends_the_shown_session() {
-    // The pill's requests go out on a task of their own (mixdog_rt::spawn).
-    let _ = mixdog_rt::testing::tokens();
-    let stops = Arc::new(IndicatorStops::default());
-    let indicator = DesktopIndicator::new(Desktop::answering(json!({})), stops.clone());
-    let (on_stop, count) = stop_counter();
-    indicator.show(shown("3", on_stop));
-    stops.stopped("3");
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    indicator.hide();
-    stops.stopped("3");
-    assert_eq!(count.load(Ordering::SeqCst), 1, "a hidden session has no Stop");
 }

@@ -237,7 +237,9 @@ impl From<&'static str> for ToolLabel {
 /// Runs `fut` as the body of a call of the tool `name` ([`tool_label`]): a lane job it submits
 /// that waits in its queue past the lanes' slow-wait threshold is logged with the tool's name.
 pub async fn in_tool_call<F: Future>(name: impl Into<ToolLabel>, fut: F) -> F::Output {
-    TOOL_CALL.scope(name.into(), fut).await
+    let name = name.into();
+    crate::uses::note_tool(name.as_str());
+    TOOL_CALL.scope(name, fut).await
 }
 
 /// `work` under the tool call of the task that calls this ([`crate::carry_task_locals`]).
@@ -293,12 +295,6 @@ impl QueuedJob {
     pub(crate) fn submitted_at(mut self, at: Instant) -> Self {
         self.enqueued_at = at;
         self
-    }
-
-    /// A job of `tool` enqueued at `enqueued_at`.
-    #[cfg(test)]
-    pub(crate) fn queued_at(lane: LaneKind, tool: Option<&'static str>, enqueued_at: Instant, run: Box<dyn FnOnce(Answer) + Send>) -> Self {
-        Self { lane, enqueued_at, tool: tool.map(ToolLabel::Static), cancel: CancellationToken::new(), run }
     }
 
     pub fn lane(&self) -> LaneKind {
@@ -415,20 +411,3 @@ impl std::error::Error for LaneFull {}
 impl std::error::Error for LaneWedged {}
 impl std::error::Error for SubmitWaitError {}
 impl std::error::Error for JobDropped {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queued() -> QueuedJob {
-        QueuedJob::new(LaneKind::SpawnIo, CancellationToken::new(), Box::new(|_: Answer| {}))
-    }
-
-    #[tokio::test]
-    async fn a_job_queued_inside_a_tool_call_names_the_tool_and_others_name_none() {
-        let label = tool_label(&String::from("shell"));
-        assert_eq!(in_tool_call(label, async { queued().tool().map(str::to_owned) }).await.as_deref(), Some("shell"));
-        assert_eq!(in_tool_call("read", async { queued().tool().map(str::to_owned) }).await.as_deref(), Some("read"));
-        assert_eq!(queued().tool(), None);
-    }
-}

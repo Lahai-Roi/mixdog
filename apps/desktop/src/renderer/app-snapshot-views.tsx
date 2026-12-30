@@ -1,5 +1,15 @@
 import type React from 'react';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { deferredModule, useDeferredModule } from './deferred-module';
 import { InitialSurface } from './InitialSurface';
 import { useMobileRemoteSurface } from './mobile-surface';
@@ -21,6 +31,7 @@ import {
 } from './desktop-snapshot-store';
 import { EMPTY_SNAPSHOT, type Snapshot } from './desktop-types';
 import { todoPresent, todoProgress } from './session-goal-presentation';
+import { GoalIslandShowsContext } from './session-goal-submission';
 import { draftModelSelectionFromSnapshot } from './draft-pane-prefs-store';
 import { focusedDraftModelSelection } from './use-focused-draft-route';
 import { createSurfaceHoldSignal, PaneSurfaceCover } from './PaneSurfaceGate';
@@ -31,6 +42,7 @@ import { defaultSessionLaneStore, useSessionLane, useSessionLaneSelector } from 
 import { useSessionLaneRead } from './use-session-lane-read';
 import { useReturnHold } from './conversation-return-hold';
 import { useSessionWork } from './session-work';
+import { atWork, useSessionCost } from './session-ledger-cost';
 import { useSessionEntryTrace } from './use-session-entry-trace';
 import { useBootConversationHold } from './use-boot-conversation-hold';
 import { isRemoteHostRenderer } from './remote-ui-projection';
@@ -67,6 +79,7 @@ import {
   recordContextPrefetchOwnerReading,
   useEffectiveCompactEpoch,
 } from './session-context-prefetch';
+import { useHiddenSessionRailSections } from './session-rail-folds';
 import { useSessionRailOpen } from './session-rail-layout';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
 
@@ -346,12 +359,14 @@ function PaneContextPrefetch({
   children: React.ReactNode;
 }) {
   const railOpen = useSessionRailOpen(paneLeafId);
+  const contextShown = !useHiddenSessionRailSections().includes('context');
   const wantsContextPrefetch =
     !hidden &&
     !held &&
     surfaceVisible &&
     !mobileSurface &&
     railOpen &&
+    contextShown &&
     Boolean(sessionId) &&
     !roomIdOfSession(sessionId);
   const preparingContextLane = useSessionLaneSelector(
@@ -442,9 +457,9 @@ function useShownPaneLane(
   const entryKey = `${sessionId}\n${visit}`;
   const shownLaneRef = useRef<{ entry: string; lane: Snapshot } | null>(null);
   const shownLane = !hidden && shownLaneRef.current?.entry === entryKey ? shownLaneRef.current.lane : null;
-  const lane = hidden
-    ? heldSnapshot
-    : (heldSnapshot ?? (presentedFresh && !live && !shownLane ? null : (liveLane ?? shownLane)));
+  // What the phone stored of its last view is shown for want of the current state, marked so by the connection's own line.
+  const awaitsLive = presentedFresh && !live && !liveLane?.transcriptStored;
+  const lane = hidden ? heldSnapshot : (heldSnapshot ?? (awaitsLive && !shownLane ? null : (liveLane ?? shownLane)));
   useLayoutEffect(() => {
     shownLaneRef.current = !hidden && lane && !heldSnapshot && sessionId ? { entry: entryKey, lane } : null;
   }, [entryKey, heldSnapshot, hidden, lane, sessionId]);
@@ -849,7 +864,13 @@ function GoalIslandPlaceholder({ snapshot, onPress }: { snapshot: Snapshot; onPr
 /** Goal capsule for the composer, on its own part of the lane: a shown session's To-do
  *  segment stays at 0/0 with no Goal or step list. */
 export function PaneGoalIsland({ sessionId, hidden }: { sessionId: string; hidden: boolean }) {
-  const snapshot = usePaneSlice(hidden ? '' : sessionId, goalIslandSlice);
+  const lane = usePaneSlice(hidden ? '' : sessionId, goalIslandSlice);
+  const shows = useContext(GoalIslandShowsContext);
+  const snapshot = useMemo(() => {
+    if (shows === 'all') return lane;
+    const finished = lane.goal?.status === 'complete' || lane.goal?.status === 'stopped';
+    return { ...lane, todo: null, goal: finished ? null : lane.goal };
+  }, [lane, shows]);
   const goalPresent = Boolean(snapshot.goal) || todoPresent(snapshot.todo);
   const module = useDeferredModule(sessionGoalModule, { load: false });
   const [failed, setFailed] = useState(false);
@@ -888,7 +909,14 @@ export function PaneContextIndicator({
   onViewDetails?: () => void;
 }) {
   const snapshot = usePaneSlice(hidden ? '' : sessionId, contextSlice);
-  return <ContextUsageIndicator snapshot={snapshot} onViewDetails={onViewDetails} />;
+  const [cardOpen, setCardOpen] = useState(false);
+  // The ring's card, the one place that shows it, opens at rest far more than mid-turn: its cost is read once settled.
+  const cost = useSessionCost(hidden ? '' : sessionId, snapshot, cardOpen && !atWork(snapshot));
+  const priced = useMemo(
+    () => (snapshot.stats ? { ...snapshot, stats: { ...snapshot.stats, costUsd: cost?.usd ?? 0 } } : snapshot),
+    [snapshot, cost]
+  );
+  return <ContextUsageIndicator snapshot={priced} onOpenChange={setCardOpen} onViewDetails={onViewDetails} />;
 }
 
 /** The composer line's speed and cache-hit readout, on the lane's usage totals. */

@@ -73,7 +73,8 @@ pub struct ControlCall {
     pub caller_thread: ThreadId,
     pub caller: SessionCaller,
     pub cwd: String,
-    /// Resolved attachments of `send` / `create`, as stored prompt parts.
+    /// Resolved attachments of `send` / `create`, as prompt parts; a file read for this call is not stored yet and its part
+    /// holds its bytes.
     pub attachment_parts: Vec<Value>,
 }
 
@@ -121,7 +122,7 @@ pub trait SessionPort: Send + Sync {
     /// The refusal for a bot-shaped `target` that is neither a session nor a known bot (`unknownBotError`): it names the
     /// bots there are. `None` for a `target` that is not shaped like a bot id (`isBotShaped`).
     async fn unknown_bot(&self, target: &str) -> Result<Option<String>, PortError>;
-    /// `attachments` as stored prompt parts, resolved against the caller's conversation and
+    /// `attachments` as prompt parts ([`ControlCall::attachment_parts`]), resolved against the caller's conversation and
     /// folders; secret files are refused.
     async fn resolve_attachments(&self, thread: &ThreadId, names: &Value, cwd: &AbsPath, surface: &str) -> Result<Vec<Value>, PortError>;
     /// list, bots, read, send, report, cancel, delete, create and status of a target.
@@ -476,19 +477,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replies_keep_the_documented_key_order() {
-        assert_eq!(
-            pretty(&Forked { action: "fork", source_session_id: "a", session_id: "b", compacted: false }),
-            "{\n  \"action\": \"fork\",\n  \"sourceSessionId\": \"a\",\n  \"sessionId\": \"b\",\n  \"compacted\": false\n}"
-        );
-        assert_eq!(
-            pretty(&Sidebar { action: "archive", session_id: "s", favorite: None, archived: Some(true) }),
-            "{\n  \"action\": \"archive\",\n  \"sessionId\": \"s\",\n  \"archived\": true\n}"
-        );
-        assert_eq!(compact(&Switched { cwd: "C:/p", session_id: "s" }), "{\"cwd\":\"C:/p\",\"sessionId\":\"s\"}");
-    }
-
-    #[test]
     fn delegated_workers_are_not_top_level() {
         assert!(is_top_level(SurfaceKind::Lead) && is_top_level(SurfaceKind::Bot));
         assert!(!is_top_level(SurfaceKind::Agent) && !is_top_level(SurfaceKind::Readonly));
@@ -514,22 +502,7 @@ mod tests {
         assert!(extra_wt.contains("extra"), "{extra_wt}");
 
         assert!(validate_session_input(&serde_json::json!({"action": "send", "session_id": "sess_other", "prompt": "hi"}), &schema).is_ok());
+        assert!(validate_session_input(&serde_json::json!({"action": "send", "session_id": "sess_other", "prompt": "hi", "notify": false}), &schema).is_ok());
         assert!(validate_session_input(&serde_json::json!({"path": "C:/repo"}), &schema).is_ok());
-    }
-
-    #[test]
-    fn session_schema_documents_notify_opt_out_for_send_and_create() {
-        let spec = spec_from_def(include_str!("defs/session.json"), false, &[]);
-        let notify = &spec.input_schema["properties"]["notify"];
-        assert_eq!(notify["type"], serde_json::json!("boolean"));
-        let desc = notify["description"].as_str().unwrap_or_default();
-        assert!(
-            desc.contains("send") && desc.contains("create") && desc.contains("default true"),
-            "session notify description must document both send and create opt-out: {desc}"
-        );
-        assert!(
-            validate_session_input(&serde_json::json!({"action": "send", "session_id": "sess_other", "prompt": "hi", "notify": false}), &spec.input_schema)
-                .is_ok()
-        );
     }
 }

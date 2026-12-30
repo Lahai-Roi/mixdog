@@ -2,11 +2,13 @@
 // the bar or in an open panel moves nothing in the frame it lands, and what it
 // displaces is eased to its new place.
 import assert from 'node:assert/strict';
-import test, { after } from 'node:test';
+import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 import { leftOutLibraries } from './test-support/left-out-libraries.mjs';
+import { pageAssets } from './test-support/page-assets.mjs';
+import { warmPage } from './test-support/shared-chrome.mjs';
 import { installVirtualClock, VIRTUAL_CLOCK_ARGS } from './test-support/virtual-clock.mjs';
 
 const resolveDir = fileURLToPath(new URL('.', import.meta.url));
@@ -77,7 +79,7 @@ const PAGE = `
     const box = island.getBoundingClientRect();
     const layer = island.hasAttribute('data-glide') ? getComputedStyle(island, '::before') : null;
     out.frame = [box.left + (layer ? parseFloat(layer.left) : 0), box.right - (layer ? parseFloat(layer.right) : 0)];
-    for (const node of island.querySelectorAll('.composer-island-pill > [data-probe]')) out['seg:' + node.dataset.probe] = rect(node);
+    for (const node of island.querySelectorAll('.composer-island-pill [data-probe]')) out['seg:' + node.dataset.probe] = rect(node);
     const head = island.querySelector('.composer-island-phead');
     if (head) out.head = rect(head);
     for (const row of island.querySelectorAll('.agent-pool-row')) {
@@ -153,6 +155,7 @@ const PANELS_PAGE = `
   const statusOf = (path) => statuses[path] ?? { ...base, root: path, files: [] };
   let statusLatency = 0;
   let statusFails = false;
+  let reviewFails = false;
   // The entry's own review read, held unanswered while set; counted as it is asked.
   let reviewHeld = false;
   let heldReviews = 0;
@@ -163,7 +166,7 @@ const PANELS_PAGE = `
     sections: { core: async () => false, snapshot: async () => ({ status: 'ready', entries: [{ section: 'agentPool', key: null, revision: 1, value: [] }] }), subscribe: () => () => {} },
     // A status read answers what the checkout was when it started, after the time a real git status takes.
     gitStatus: async (path) => { const read = statusOf(path); if (statusLatency) await new Promise((resolve) => setTimeout(resolve, statusLatency)); if (statusFails) throw new Error('fatal: Unable to create index.lock'); return read; },
-    gitReview: async (path) => ({ repository: true, root: path, base: 'HEAD', files: statusOf(path).files.map((f) => ({ ...f, untracked: false })) }),
+    gitReview: async (path) => { if (reviewFails) throw new Error('offline'); return { repository: true, root: path, base: 'HEAD', files: statusOf(path).files.map((f) => ({ ...f, untracked: false })) }; },
     invokeCapability: async (request) => {
       if (request.capability === 'getBranchMenu') return { value: { workspace, branches: [], occupancy: [], retainedWorktree: null } };
       if (reviewHeld && request.capability === 'getTurnReviewDiff') {
@@ -179,16 +182,18 @@ const PANELS_PAGE = `
   const goal = { id: 'g', title: 'Polish the notes', objective: 'Polish the demo notes, keep a long watch running and report what changed once both helper agents have finished.',
     status: 'active', timeUsedMs: 76 * 60_000, startedAt: Date.now() - 76 * 60_000 };
   window.__shells = (commands) => defaultSessionLaneStore.apply({ sessionId: id, snapshot: { sessionId: id, goal, todo,
-    shellJobs: { count: commands.length, jobs: commands.map((command, index) => ({ taskId: 'j' + index, command, startedAt: Date.now() })) } } });
+    shellJobs: { count: commands.length, jobs: commands.map((command, index) => ({ taskId: 'j' + index, command, startedAt: Date.now() - 10000 })) } } });
   window.__shells(['npm test', 'npm run watch']);
   const root = createRoot(document.getElementById('dock'));
   // The session's checkout (its workspace folder), which the Git segment reads.
+  let branch = 'feature/panels';
+  let project = cwd;
   window.__checkout = (folder) => flushSync(() => root.render(
     React.createElement(ComposerDock, {
       sessionId: id, reviewSessionId: id, goalSubmissionId: '', showProjectSelector: false,
       goalIsland: React.createElement(SessionGoalIsland, { snapshot: { sessionId: id, goal, todo } }),
       reviewItems, reviewActive: true, reviewBusy: false,
-      reviewCwd: cwd, workspace: { ...workspace, cwd: folder }, onOpenSessionDiff: () => {},
+      reviewCwd: project, workspace: { ...workspace, branch, cwd: folder }, onOpenSessionDiff: () => {},
       children: React.createElement('form', { className: 'composer', style: { height: '96px' } }),
     })));
   window.__checkout(cwd);
@@ -232,8 +237,19 @@ const PANELS_PAGE = `
     void requestDockGitState(cwd);
   };
   window.__statusLatency = (latency) => { statusLatency = latency; };
-  // The checkout committed and pushed while the island was away; it mounts again (remembering its segments' widths)
-  // on a new turn whose entry review stays out, its status reads failing with \`fails\`. Read once no reserve is left,
+  // The folder's checkout on another branch: the session's workspace names it, Git evidence asks for its status.
+  window.__switchBranch = (next, patch) => {
+    branch = next;
+    window.__checkout(cwd);
+    window.__gitChange({ branch: next, ...patch });
+  };
+  window.__statusFails = (fails) => { statusFails = fails; };
+  window.__remount = () => {
+    flushSync(() => root.render(null));
+    window.__checkout(cwd);
+  };
+  // The checkout committed and pushed while the island was away; it mounts again on a new
+  // turn whose entry review stays out, its status reads failing with \`fails\`. Read once no segment is undecided,
   // or after 2s.
   window.__remountClean = async (fails) => {
     for (let i = 0; i < 10; i += 1) await frame();
@@ -243,19 +259,69 @@ const PANELS_PAGE = `
     flushSync(() => root.render(null));
     reviewItems = [{ kind: 'user', id: 'u-next', text: 'next' }, { kind: 'turndone', id: 'done-next' }];
     window.__checkout(cwd);
-    const reserves = () => [...document.querySelectorAll('.composer-island-pill > .composer-island-reserve')];
+    const reserves = () => [...document.querySelectorAll('.composer-island-pill [data-island-pending]')];
     const start = performance.now();
     while (reserves().length && performance.now() - start < 2000) await frame();
     for (let i = 0; i < 10; i += 1) await frame();
     const pill = document.querySelector('.composer-island-pill');
-    const content = [...pill.children].filter((node) => !node.matches('.composer-island-reserve') && node.getClientRects().length);
+    const content = [...pill.querySelectorAll('.composer-island-seg')].filter((node) => node.getClientRects().length);
     const end = Math.max(...content.map((node) => node.getBoundingClientRect().right));
     return {
       heldReviews,
       reserves: reserves().map((node) => node.dataset.islandPending + ' ' + node.getBoundingClientRect().width),
-      files: Boolean(document.querySelector('.composer-island-pill > .turn-review-segment')),
-      git: Boolean(document.querySelector('.composer-island-pill > .composer-island-git')),
+      files: Boolean(document.querySelector('.composer-island-pill .turn-review-segment')),
+      git: Boolean(document.querySelector('.composer-island-pill .composer-island-git')),
       trailing: pill.getBoundingClientRect().right - parseFloat(getComputedStyle(pill).paddingRight) - end,
+    };
+  };
+  // The phone goes to the background while a turn runs (its caches drop) and comes back to a mounted-anew island on a
+  // later stretch of the transcript, the entry's review read out. Every frame of its first ones, as painted.
+  window.__returnFromBackground = async () => {
+    for (let i = 0; i < 10; i += 1) await frame();
+    window.dispatchEvent(new Event('mixdog:idle-reclaim'));
+    reviewHeld = true;
+    statusLatency = 120;
+    flushSync(() => root.render(null));
+    reviewItems = [{ kind: 'user', id: 'u-next', text: 'next' }, { kind: 'turndone', id: 'done-next' }];
+    const wide = (selector) => document.querySelector('.composer-island-pill ' + selector)?.getBoundingClientRect().width ?? 0;
+    const parts = () => {
+      const pill = document.querySelector('.composer-island-pill');
+      const boxes = [...pill.children].filter((node) => node.getClientRects().length).map((node) => ({ empty: !node.querySelector('svg, span') && !node.matches('.composer-island-divider'), box: box(node) }));
+      return {
+        branch: wide('.composer-island-seg-branch .composer-island-seg-text') > 0,
+        files: wide('.turn-review-segment') > 0,
+        git: wide('.composer-island-git') > 0,
+        holes: boxes.filter(({ empty, box: at }) => empty && at.width > 0).map(({ box: at }) => at.width),
+        width: box(document.querySelector('.composer-island')).width,
+      };
+    };
+    window.__checkout(cwd);
+    const frames = [parts()];
+    for (let i = 0; i < 30; i += 1) {
+      await frame();
+      frames.push(parts());
+    }
+    return { heldReviews, frames };
+  };
+  // The session mounted anew in a folder whose changes were never read, the reads failing until told otherwise.
+  window.__openUnread = (folder) => {
+    reviewFails = true;
+    project = folder;
+    flushSync(() => root.render(null));
+    window.__checkout(folder);
+  };
+  window.__reviewsAnswer = () => {
+    reviewFails = false;
+    window.dispatchEvent(new Event('mixdog:git-changed'));
+  };
+  window.__slot = async () => {
+    for (let i = 0; i < 40; i += 1) await frame();
+    const slot = document.querySelector('.composer-island-slot');
+    return {
+      slot: box(slot).height,
+      own: box(slot.querySelector('.composer-island-stage')).height,
+      files: Boolean(slot.querySelector('.turn-review-segment')),
+      undecided: slot.querySelectorAll('[data-island-pending]').length,
     };
   };
   // Another checkout's status as git reads it.
@@ -266,11 +332,9 @@ const PANELS_PAGE = `
     for (let i = 0; i < 10; i += 1) await frame();
     const read = () => ({
       island: box(document.querySelector('.composer-island')),
-      git: Boolean(document.querySelector('.composer-island-pill > .composer-island-git')),
-      files: Boolean(document.querySelector('.composer-island-pill > .turn-review-segment')),
+      git: Boolean(document.querySelector('.composer-island-pill .composer-island-git')),
+      files: Boolean(document.querySelector('.composer-island-pill .turn-review-segment')),
       panel: Boolean(shown('.composer-island-git-panel')),
-      // The segment, or the room it keeps while it is undecided.
-      gitRoom: Boolean(document.querySelector('.composer-island-pill > :is(.composer-island-git, [data-island-pending="git"])')),
     });
     const frames = [read()];
     let rest = 0;
@@ -291,24 +355,9 @@ const PANELS_PAGE = `
   };
 `;
 
-/** Every key of both snapshots whose box differs by more than half a pixel. */
-function moved(a, b, keys = Object.keys(a)) {
-  return keys
-    .filter((key) => a[key] && b[key])
-    .filter((key) => a[key].some((value, index) => Math.abs(value - b[key][index]) > 0.5))
-    .map((key) => `${key} ${a[key].map(Math.round)} -> ${b[key].map(Math.round)}`);
-}
-
-/** The pill's width through the frames, to half a pixel, each run of equal ones once. */
-function widthRuns(frames) {
-  return frames
-    .map((frame) => Math.round(frame.island.width * 2) / 2)
-    .filter((width, index, all) => index === 0 || width !== all[index - 1]);
-}
-
-let shared = null;
-function sharedBrowser() {
-  shared ??= (async () => {
+let built = null;
+function bundles() {
+  built ??= (async () => {
     const plugins = [
       {
         name: 'worker-stub',
@@ -330,30 +379,29 @@ function sharedBrowser() {
         jsx: 'automatic',
         logLevel: 'silent',
         plugins,
-        loader: { ...loader, '.jpg': 'dataurl' },
+        loader: { ...loader, '.jpg': 'dataurl', '.webm': 'empty' },
       });
     const [script, panels, styles] = await Promise.all([
       bundle(PAGE, 'tsx'),
       bundle(PANELS_PAGE, 'tsx'),
       bundle('@import "./ui/tokens.css"; @import "./styles.css"; @import "./desktop.css";', 'css'),
     ]);
-    const browser = await puppeteer.launch({
-      ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-      headless: true,
-      args: VIRTUAL_CLOCK_ARGS,
-    });
-    return {
-      browser,
-      js: script.outputFiles.find((file) => file.path.endsWith('.out')).text,
-      panelsJs: panels.outputFiles.find((file) => file.path.endsWith('.out')).text,
-      css: styles.outputFiles.find((file) => file.path.endsWith('.out')).text,
-    };
+    const [js, panelsJs, css] = [script, panels, styles].map(
+      ({ outputFiles }) => outputFiles.find((file) => file.path.endsWith('.out')).text
+    );
+    return { js: pageAssets(js, css), panelsJs: pageAssets(panelsJs, css) };
   })();
-  return shared;
+  return built;
 }
-after(async () => {
-  if (shared) await (await shared).browser.close();
-});
+const launch = (options) => puppeteer.launch({ ...options, args: VIRTUAL_CLOCK_ARGS });
+
+/** Every key of both snapshots whose box differs by more than half a pixel. */
+function moved(a, b, keys = Object.keys(a)) {
+  return keys
+    .filter((key) => a[key] && b[key])
+    .filter((key) => a[key].some((value, index) => Math.abs(value - b[key][index]) > 0.5))
+    .map((key) => `${key} ${a[key].map(Math.round)} -> ${b[key].map(Math.round)}`);
+}
 
 const SURFACES = [
   { name: 'desktop', viewport: { width: 1280, height: 800 }, phone: false },
@@ -361,79 +409,26 @@ const SURFACES = [
 ];
 
 async function islandPage(t, surface, script = 'js') {
-  const { browser, css, ...scripts } = await sharedBrowser();
-  const js = scripts[script];
-  const page = await browser.newPage();
-  t.after(() => page.close());
+  const { [script]: load } = await bundles();
+  const page = await warmPage(t, { launch });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
   await page.setViewport(surface.viewport);
   await page.setContent(
-    `<!doctype html><html${surface.phone ? ' data-mixdog-mobile-tabs' : ''}><head><style>${css}
-      #pane { position: fixed; inset: 0; display: flex; flex-direction: column; }
-      #pane > .fill { flex: 1 1 0; min-height: 0; }
-      #dock { flex: none; width: 100%; max-width: 760px; margin: 0 auto; padding: 0 12px 12px; }
-    </style></head><body><section class="conversation" id="pane"><div class="fill"></div><div class="composer-region" id="dock"></div></section></body></html>`
+    `<!doctype html><html${surface.phone ? ' data-mixdog-mobile-tabs' : ''}><head></head><body><section class="conversation" id="pane"><div class="fill"></div><div class="composer-region" id="dock"></div></section></body></html>`
   );
   await installVirtualClock(page);
-  await page.addScriptTag({ content: js });
+  await load(
+    page,
+    `#pane { position: fixed; inset: 0; display: flex; flex-direction: column; }
+    #pane > .fill { flex: 1 1 0; min-height: 0; }
+    #dock { flex: none; width: 100%; max-width: 760px; margin: 0 auto; padding: 0 12px 12px; }`
+  );
   return page;
 }
 
 for (const surface of SURFACES) {
-  test(`bar (${surface.name}): a segment arriving, leaving or gaining a digit settles at once without glide animations`, async (t) => {
-    const page = await islandPage(t, surface);
-    const neighbours = ['seg:branch', 'seg:files', 'frame'];
-    const cases = [
-      ['the agents segment arrives', () => window.__pool([window.__agent('a')])],
-      [
-        'its count gains a digit',
-        () => window.__pool(Array.from({ length: 10 }, (_, index) => window.__agent(`a${index}`))),
-      ],
-      ['the agents segment leaves', () => window.__pool([])],
-    ];
-    for (const [label, apply] of cases) {
-      const { before, start, end, glides } = await page.evaluate(
-        (body) => window.__change(new Function(`return (${body})()`)),
-        apply.toString()
-      );
-      assert.equal(glides, 0, `${label}: no glide animations run`);
-      assert.deepEqual(moved(start, end, neighbours), [], `${label}: settled without a second jump`);
-      assert.deepEqual(moved(before, end, ['composer']), [], `${label}: the composer stays`);
-      assert.ok(
-        Math.abs(end.island[1] + end.island[3] - (before.island[1] + before.island[3])) <= 0.5,
-        `${label}: the island stays anchored above the composer`
-      );
-    }
-  });
-
-  test(`bar (${surface.name}): a commit that leaves a commit to push keeps the Git segment in every frame and moves the pill once; the push takes it away once`, async (t) => {
-    const page = await islandPage(t, surface, 'panelsJs');
-    await page.waitForSelector('.composer-island-pill > .composer-island-git');
-    await page.waitForSelector('.composer-island-pill > .turn-review-segment');
-    const frames = await page.evaluate(() =>
-      window.__watch(
-        () => window.__gitChange({ files: [], ahead: 1 }),
-        (at) => !at.files
-      )
-    );
-    assert.ok(frames[0].git && frames[0].files, 'Git and the changed files are shown before the commit');
-    assert.ok(!frames.at(-1).files, 'the changed files have left');
-    const gone = frames.filter((frame) => !frame.git).length;
-    assert.equal(gone, 0, `the Git segment left for ${gone} of ${frames.length} frames`);
-    const widths = widthRuns(frames);
-    assert.ok(widths.length <= 2, `the pill moved more than once: ${widths.join(' -> ')}`);
-    const pushed = await page.evaluate(() =>
-      window.__watch(
-        () => window.__gitChange({ ahead: 0 }),
-        (at) => !at.git
-      )
-    );
-    const presence = pushed.map((frame) => frame.git).filter((git, i, all) => i === 0 || git !== all[i - 1]);
-    assert.deepEqual(presence, [true, false], 'the push takes the Git segment away once');
-  });
-
   test(`agents panel (${surface.name}): rows arriving or leaving resize immediately without glide animations, and a failing row moves below the running one`, async (t) => {
     const page = await islandPage(t, surface);
     await page.evaluate(() => {
@@ -503,400 +498,42 @@ for (const surface of SURFACES) {
       );
     }
   });
-
-  test(`agents panel (${surface.name}): a kind whose first agent leaves keeps its place: the rows after it stay where they were`, async (t) => {
-    const page = await islandPage(t, surface);
-    await page.evaluate(() =>
-      window.__pool([
-        window.__agent('w1', { startedAt: Date.now() - 300_000 }),
-        window.__agent('r2', { agent: 'reviewer', startedAt: Date.now() - 200_000 }),
-        window.__agent('w3', { startedAt: Date.now() - 100_000 }),
-      ])
-    );
-    await page.click('.composer-island-seg-agents');
-    const { before, start, end } = await page.evaluate(() =>
-      window.__change(() =>
-        window.__pool([
-          window.__agent('r2', { agent: 'reviewer', startedAt: Date.now() - 200_000 }),
-          window.__agent('w3', { startedAt: Date.now() - 100_000 }),
-        ])
-      )
-    );
-    assert.deepEqual(moved(start, end), [], 'settled without a second jump');
-    assert.deepEqual(
-      moved(before, end, ['row:w3', 'row:r2', 'composer']),
-      [],
-      'the rows after it and the composer stay'
-    );
-  });
-
-  test(`agents panel (${surface.name}): the times in sight tick, those scrolled out wait, and are right once scrolled to`, async (t) => {
-    const page = await islandPage(t, surface);
-    await page.evaluate(() => window.__pool(Array.from({ length: 40 }, (_, index) => window.__agent(`w${index}`))));
-    await page.click('.composer-island-seg-agents');
-    const [opened, ticked, scrolled] = await page.evaluate(async () => {
-      const pass = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-      const list = document.querySelector('.composer-island-agents');
-      // Each row's time in seconds, whether it stands in the list's box, and the seconds since the first reading.
-      const start = Date.now();
-      const read = () => {
-        const box = list.getBoundingClientRect();
-        const times = [...list.querySelectorAll('.agent-pool-row time')].map((time) => {
-          const { top, bottom } = time.getBoundingClientRect();
-          const [minutes, seconds] = time.textContent.split(':').map(Number);
-          return { seen: bottom > box.top && top < box.bottom, seconds: minutes * 60 + seconds };
-        });
-        return { times, passed: (Date.now() - start) / 1000 };
-      };
-      const readings = [read()];
-      await pass(5_000);
-      readings.push(read());
-      list.scrollTop = list.scrollHeight;
-      await frame();
-      await frame();
-      await frame();
-      readings.push(read());
-      return readings;
-    });
-    const present = (at, index) => {
-      const late = opened.times[index].seconds + at.passed - at.times[index].seconds;
-      return Math.abs(late) <= 1.5;
-    };
-    const seen = ticked.times.filter((time) => time.seen).length;
-    assert.ok(seen > 3 && seen < 40, `${seen} of 40 rows in sight`);
-    for (const [index, time] of ticked.times.entries()) {
-      if (time.seen) assert.ok(present(ticked, index), `row ${index}, in sight, ticks`);
-      else assert.equal(time.seconds, opened.times[index].seconds, `row ${index}, out of sight, waits`);
-    }
-    assert.ok(scrolled.times[39].seen && !ticked.times[39].seen, 'the last row came into sight');
-    for (const [index, time] of scrolled.times.entries()) {
-      if (time.seen) assert.ok(present(scrolled, index), `row ${index}, scrolled to, is right`);
-    }
-  });
-
-  test(`agents panel (${surface.name}): folding or unfolding a kind moves only the body's room: the foot and head ride the island's edges, the foot and the later kinds' rows never move`, async (t) => {
-    const page = await islandPage(t, surface);
-    await page.evaluate(() =>
-      window.__pool([
-        window.__agent('r1', { agent: 'reviewer' }),
-        window.__agent('r2', { agent: 'reviewer' }),
-        window.__agent('w1'),
-        window.__agent('w2'),
-        window.__agent('w3'),
-      ])
-    );
-    await page.click('.composer-island-seg-agents');
-    for (const label of ['fold', 'unfold']) {
-      const { frames, glided } = await page.evaluate(() => window.__foldFrames(0));
-      assert.ok(glided, `${label}: the island's height changes`);
-      const [first] = frames;
-      assert.ok(Object.keys(first.rows).length === 3, `${label}: the later kind's rows are read`);
-      for (const [index, at] of frames.entries()) {
-        const where = `${label}, frame ${index}`;
-        const bottom = (box) => box[1] + box[3];
-        assert.ok(Math.abs(bottom(at.foot) - bottom(at.island)) <= 0.5, `${where}: the foot off the island's bottom`);
-        assert.ok(Math.abs(at.head[1] - at.island[1]) <= 0.5, `${where}: the head off the island's top`);
-        assert.deepEqual(moved({ foot: first.foot }, { foot: at.foot }), [], `${where}: the foot moved`);
-        assert.deepEqual(moved(first.rows, at.rows), [], `${where}: a later kind's row moved`);
-      }
-    }
-  });
-
-  test(`agents panel (${surface.name}): a row's state, clock or list overflow moves no other row's columns`, async (t) => {
-    const page = await islandPage(t, surface);
-    await page.evaluate(() => window.__pool(['a', 'b', 'c'].map((tag) => window.__agent(tag))));
-    await page.click('.composer-island-seg-agents');
-    const cases = [
-      [
-        'b is queued instead of running a clock',
-        `() => window.__pool([window.__agent('a'), window.__agent('b', { status: 'queued', stage: 'queued' }), window.__agent('c')])`,
-        ['a', 'c'],
-      ],
-      [
-        "a's clock passes the hour",
-        `() => window.__pool([window.__agent('a', { turnStartedAt: new Date(Date.now() - 3_700_000).toISOString() }), window.__agent('b', { status: 'queued', stage: 'queued' }), window.__agent('c')])`,
-        ['b', 'c'],
-      ],
-      [
-        'the list grows past its room and scrolls',
-        `() => window.__pool([window.__agent('a'), window.__agent('b', { status: 'queued', stage: 'queued' }), window.__agent('c'), ...Array.from({ length: 9 }, (_, i) => window.__agent('x' + i))])`,
-        ['a', 'b', 'c'],
-      ],
-    ];
-    for (const [label, body, tags] of cases) {
-      const { before, end } = await page.evaluate(
-        (source) => window.__change(new Function(`return (${source})()`)),
-        body
-      );
-      const keys = tags.flatMap((tag) => [`copy:${tag}`, `mark:${tag}`]).filter((key) => before[key]);
-      // Rows may move as a whole (the panel grows); their columns may not move within them.
-      const relative = (snapshot) =>
-        Object.fromEntries(
-          keys.map((key) => {
-            const row = snapshot[`row:${key.split(':')[1]}`];
-            const box = snapshot[key];
-            return [key, [box[0] - row[0], box[2], box[3]]];
-          })
-        );
-      assert.deepEqual(moved(relative(before), relative(end)), [], `${label}: the other rows' columns stay`);
-    }
-  });
 }
-
-test('Git segment: a switch to a clean folder never shows the Git segment of the folder left', async (t) => {
-  const page = await islandPage(t, SURFACES[0], 'panelsJs');
-  await page.waitForSelector('.composer-island-pill > .composer-island-git');
-  const clean = '/repo/wt-clean';
-  // There and back once, so the clean folder's changes (none) are known when the switch is made again.
-  await page.evaluate(
-    (folder) =>
-      window.__watch(
-        () => window.__checkout(folder),
-        (at) => !at.git
-      ),
-    clean
-  );
-  await page.evaluate(() =>
-    window.__watch(
-      () => window.__checkout('/repo/wt'),
-      (at) => at.git
-    )
-  );
-  const frames = await page.evaluate(
-    (folder) =>
-      window.__watch(
-        () => {
-          window.__statusLatency(120);
-          window.__checkout(folder);
-        },
-        (at) => !at.git
-      ),
-    clean
-  );
-  assert.ok(frames[0].git, 'the Git segment is shown in the folder with changes');
-  const kept = frames.slice(1).filter((frame) => frame.git).length;
-  assert.equal(kept, 0, `the clean folder showed a Git segment for ${kept} frames`);
-  const widths = widthRuns(frames);
-  assert.ok(widths.length === 2 && widths[1] < widths[0], `the pill did not close up once: ${widths.join(' -> ')}`);
-});
-
-test('Git segment: a switch to a folder with only commits to push keeps its room until its Git segment shows', async (t) => {
-  const page = await islandPage(t, SURFACES[0], 'panelsJs');
-  await page.waitForSelector('.composer-island-pill > .composer-island-git');
-  const ahead = '/repo/wt-ahead';
-  await page.evaluate((folder) => window.__folderStatus(folder, { ahead: 1 }), ahead);
-  // There and back once, so the folder's changes (none) and its status are known when the switch is made again. The
-  // changed files' segment is the project's, not the checkout's: it stays through every switch.
-  await page.evaluate(
-    (folder) =>
-      window.__watch(
-        () => window.__checkout(folder),
-        (at) => at.git
-      ),
-    ahead
-  );
-  await page.evaluate(() =>
-    window.__watch(
-      () => window.__checkout('/repo/wt'),
-      (at) => at.git
-    )
-  );
-  const frames = await page.evaluate(
-    (folder) =>
-      window.__watch(
-        () => {
-          window.__statusLatency(120);
-          window.__checkout(folder);
-        },
-        (at) => at.git
-      ),
-    ahead
-  );
-  assert.ok(frames.at(-1).git, 'the folder with a commit to push shows the Git segment');
-  const lost = frames.filter((frame) => !frame.gitRoom).length;
-  assert.equal(lost, 0, `the Git segment and its room left for ${lost} of ${frames.length} frames`);
-  const widths = widthRuns(frames);
-  assert.equal(widths.length, 1, `the pill's width moved: ${widths.join(' -> ')}`);
-});
-
-test('Git segment: a commit while the Git tab is open keeps the segment and its tab in every frame', async (t) => {
-  const page = await islandPage(t, SURFACES[0], 'panelsJs');
-  await page.waitForSelector('.composer-island-pill > .composer-island-git');
-  await page.waitForSelector('.composer-island-pill > .turn-review-segment');
-  await page.click('.composer-island-git-main');
-  await page.waitForSelector('.composer-island-git-panel');
-  // The changes answer at once; the status read that says a commit waits takes a real read's time.
-  const frames = await page.evaluate(() =>
-    window.__watch(
-      () => window.__gitChange({ files: [], ahead: 1 }),
-      (at) => !at.files
-    )
-  );
-  assert.ok(frames[0].panel, 'the Git tab is open before the commit');
-  assert.ok(!frames.at(-1).files, 'the changed files have left');
-  const lost = frames.filter((frame) => !frame.git || !frame.panel).length;
-  assert.equal(lost, 0, `the Git segment or its tab left for ${lost} of ${frames.length} frames`);
-});
-
-test('Git segment: a status read already under way when the commit lands does not decide it', async (t) => {
-  const page = await islandPage(t, SURFACES[0], 'panelsJs');
-  await page.waitForSelector('.composer-island-pill > .composer-island-git');
-  await page.waitForSelector('.composer-island-pill > .turn-review-segment');
-  const frames = await page.evaluate(() =>
-    window.__watch(
-      () => {
-        // Started before the commit: it answers the checkout as it was (nothing to push).
-        window.__statusReadUnderWay(300);
-        window.__gitChange({ files: [], ahead: 1 }, 300);
-      },
-      (at) => !at.files
-    )
-  );
-  assert.ok(!frames.at(-1).files, 'the changed files have left');
-  const gone = frames.filter((frame) => !frame.git).length;
-  assert.equal(gone, 0, `the Git segment left for ${gone} of ${frames.length} frames`);
-});
 
 for (const [label, fails] of [
   ['a clean checkout', false],
   ['a failed status read', true],
 ]) {
-  test(`bar (phone 412): a remount with remembered widths, its entry review still out, leaves no room for segments decided absent (${label})`, async (t) => {
+  test(`bar (phone 412): a remount, its entry review still out, leaves no room for segments decided absent (${label})`, async (t) => {
     const page = await islandPage(
       t,
       { name: 'phone 412', viewport: { width: 412, height: 915, isMobile: true, hasTouch: true }, phone: true },
       'panelsJs'
     );
-    await page.waitForSelector('.composer-island-pill > .composer-island-git');
-    await page.waitForSelector('.composer-island-pill > .turn-review-segment');
+    await page.waitForSelector('.composer-island-pill .composer-island-git');
+    await page.waitForSelector('.composer-island-pill .turn-review-segment');
     const read = await page.evaluate((statusFails) => window.__remountClean(statusFails), fails);
     assert.ok(read.heldReviews > 0, 'the entry review is still out');
     assert.ok(!read.files && !read.git, 'the changes and Git segments are absent');
-    assert.deepEqual(read.reserves, [], 'no segment keeps a reserve');
+    assert.deepEqual(read.reserves, [], 'no segment stays undecided');
     assert.ok(read.trailing <= 1, `the pill keeps ${read.trailing}px of blank after its last segment`);
   });
 }
 
-test("the island's one-line rows stand on the 32px pitch, agents' and shells' alike, and a shell's Stop (12px) or Dismiss (16px) is a mark in the strong ink", async (t) => {
-  const agents = await islandPage(t, SURFACES[0]);
-  await agents.evaluate(() => window.__pool(['a', 'b'].map((tag) => window.__agent(tag))));
-  await agents.click('.composer-island-seg-agents');
-  await agents.waitForSelector('.composer-island-panel .agent-pool-row');
-  const agentRows = await agents.$$eval('.composer-island-panel .agent-pool-row', (rows) =>
-    rows.map((row) => row.getBoundingClientRect().height)
-  );
-  assert.ok(agentRows.length === 2);
-  for (const height of agentRows) assert.ok(Math.abs(height - 32) <= 0.5, `an agent row ${height}px`);
-  const shells = await islandPage(t, SURFACES[0], 'panelsJs');
-  await shells.waitForSelector('.composer-island-seg-shell');
-  await shells.click('.composer-island-seg-shell');
-  await shells.waitForSelector('.composer-island-panel .composer-island-row');
-  const read = await shells.evaluate(() => {
-    const probe = document.createElement('span');
-    probe.style.color = 'var(--mx-text)';
-    document.querySelector('.composer-island-panel').append(probe);
-    const strong = getComputedStyle(probe).color;
-    probe.remove();
-    return {
-      strong,
-      rows: [...document.querySelectorAll('.composer-island-panel .composer-island-row')].map(
-        (row) => row.getBoundingClientRect().height
-      ),
-      marks: [...document.querySelectorAll('.composer-island-panel .composer-island-row-actions > [data-icon]')].map(
-        (button) => {
-          const svg = button.querySelector('svg').getBoundingClientRect();
-          return { icon: button.dataset.icon, size: [svg.width, svg.height], color: getComputedStyle(button).color };
-        }
-      ),
-    };
-  });
-  assert.ok(read.rows.length === 2 && read.marks.length > 0, JSON.stringify(read));
-  for (const height of read.rows) assert.ok(Math.abs(height - 32) <= 0.5, `a shell row ${height}px`);
-  for (const mark of read.marks) {
-    // Stop's filled square at the 12px state marks' size, so it weighs no more than the row's clock.
-    const size = mark.icon === 'stop' ? 12 : 16;
-    assert.deepEqual(mark.size, [size, size], "a shell mark's size");
-    assert.equal(mark.color, read.strong, "a shell mark's ink at rest");
-  }
-});
-
-test('a command too long for a narrow pane is cut on its one line, its icon, clock and button on the row centre', async (t) => {
-  const page = await islandPage(t, { viewport: { width: 440, height: 800 } }, 'panelsJs');
-  await page.evaluate(() =>
-    window.__shells([
-      'Start-Sleep -Milliseconds 1900 -Verbose -ErrorAction Stop; Get-Content queue.log',
-      'powershell -NoProfile -ExecutionPolicy Bypass -File D:\\work\\logs\\queue.ps1',
-    ])
-  );
-  await page.waitForSelector('.composer-island-seg-shell');
-  await page.click('.composer-island-seg-shell');
-  await page.waitForSelector('.composer-island-panel .composer-island-row');
-  const rows = await page.$$eval('.composer-island-panel .composer-island-row', (nodes) =>
-    nodes.map((row) => {
-      const middle = (node) => {
-        const box = node.getBoundingClientRect();
-        return (box.top + box.bottom) / 2;
-      };
-      const name = row.querySelector('.composer-island-shell-command');
-      const parts = { icon: '.sidebar-resource-icon', clock: '.agent-activity-elapsed', button: '[data-icon="stop"]' };
-      return {
-        height: row.getBoundingClientRect().height,
-        cut: name.scrollWidth > name.clientWidth,
-        shifted: Object.keys(parts).filter(
-          (part) => Math.abs(middle(row.querySelector(parts[part])) - middle(row)) > 0.5
-        ),
-      };
-    })
-  );
-  assert.deepEqual(rows, Array(2).fill({ height: 32, cut: true, shifted: [] }));
-});
-
-test('each panel family opens at its final size and place, and closes back to the pill where it was', async (t) => {
-  const page = await islandPage(t, SURFACES[0], 'panelsJs');
-  for (const [family, trigger] of [
-    ['a panel of its own (shells)', '.composer-island-seg-shell'],
-    ['a panel carried in the pill (git)', '.composer-island-git-main'],
-    ['the Goal drawer', '.session-goal-trigger'],
-  ]) {
-    await t.test(family, async () => {
-      // A tall room first, then a floor so high the panel is held under its
-      // content: the room the panel opens into moved while the pill rested.
-      const free = await page.evaluate((selector) => window.__openTab(selector, 96), trigger);
-      const natural = free.frames[0].island.height;
-      const floor = 96 + free.room - natural + 40;
-      const held = await page.evaluate((selector, height) => window.__openTab(selector, height), trigger, floor);
-      assert.ok(
-        held.frames[0].island.height < natural - 20,
-        `held under its content: ${natural} -> ${held.frames[0].island.height}`
+for (const surface of SURFACES) {
+  test(`bar (${surface.name}): back from the background, its entry review still out, the island shows its last known branch, files and Git from the first frame`, async (t) => {
+    const page = await islandPage(t, surface, 'panelsJs');
+    await page.waitForSelector('.composer-island-pill .composer-island-git');
+    await page.waitForSelector('.composer-island-pill .turn-review-segment');
+    const { heldReviews, frames } = await page.evaluate(() => window.__returnFromBackground());
+    assert.ok(heldReviews > 0, 'the entry review is still out');
+    for (const [index, frame] of frames.entries()) {
+      assert.deepEqual(
+        { ...frame, width: undefined },
+        { branch: true, files: true, git: true, holes: [], width: undefined },
+        `frame ${index}`
       );
-      for (const [label, run] of [
-        ['free', free],
-        ['held', held],
-      ]) {
-        const [first] = run.frames;
-        for (const [index, at] of run.frames.entries()) {
-          const where = `${label}, frame ${index}`;
-          assert.ok(at.overflow <= 0, `${where}: the island scrolls itself by ${at.overflow}px`);
-          assert.ok(
-            Math.abs(at.island.width - first.island.width) <= 0.5,
-            `${where}: width ${first.island.width} -> ${at.island.width}`
-          );
-          assert.ok(
-            Math.abs(at.island.height - first.island.height) <= 0.5,
-            `${where}: height ${first.island.height} -> ${at.island.height}`
-          );
-          assert.ok(
-            Math.abs(at.head - first.head) <= 0.5 && Math.abs(at.end - first.end) <= 0.5,
-            `${where}: head or foot slid`
-          );
-        }
-        assert.deepEqual(
-          moved({ pill: Object.values(run.pill) }, { pill: Object.values(run.back) }),
-          [],
-          `${label}: the pill comes back where it was`
-        );
-      }
-    });
-  }
-});
+      assert.equal(frame.width, frames[0].width, `frame ${index}: the pill's width moved`);
+    }
+  });
+}

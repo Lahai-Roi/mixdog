@@ -1,5 +1,5 @@
-import type { BrowserWindow, WebContents } from 'electron';
-import { dialog, screen } from 'electron';
+import type { WebContents } from 'electron';
+import { dialog, ipcMain, screen } from 'electron';
 
 import { DESKTOP_IPC, type DesktopRemoteBrowserStreamFrame, type DesktopRemoteBrowserTab } from '../../shared/contract';
 import { createDialogFolderMemory } from '../dialog-folder-memory';
@@ -13,7 +13,8 @@ import type { BrowserHostFoundation } from './host-types';
 import type { BrowserEmulationOwner } from './host-policy';
 import { closePage, type createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserLocalPrompts } from './local-prompts';
-import { browserPageGeometry } from './page-geometry';
+import { type BrowserPageLists, createBrowserPageLists } from './page-lists';
+import { browserPageGeometry, browserPageSize } from './page-geometry';
 import { createBrowserPageSurface } from './page-surface';
 import { createPageInputDispatcher } from './page-surface-control';
 import { createBrowserPresentationReads } from './presentation-reads';
@@ -78,6 +79,7 @@ function createBrowserHostTabs(
 function createBrowserHostRemoteControl(options: {
   sessionTabs: SessionTabStrip;
   prompts: ReturnType<typeof createBrowserLocalPrompts>;
+  lists: BrowserPageLists;
   remoteDrive: ReturnType<typeof createBrowserRemoteDrive>;
   state: BrowserGuestStateStore;
   cdp: Cdp;
@@ -105,8 +107,9 @@ function createBrowserHostRemoteControl(options: {
     {
       geometryChanged: options.remoteMedia?.geometryChanged,
       captured: options.remoteMedia?.captured,
-      tabs: options.sessionTabs,
+      tabs: options.lists.closing(options.sessionTabs, (sessionId) => options.sessions.currentGuest(sessionId)),
       dialog: (guest) => options.prompts.describe(guest).dialog,
+      list: (guest, viewport) => options.lists.describe(guest, 'client', viewport),
       drive: options.remoteDrive,
       state,
       cdp,
@@ -127,15 +130,19 @@ function createBrowserHostRemoteControl(options: {
       },
       leave,
       assertResolvedUrlAllowed: urls.assertResolvedUrlAllowed,
-      dispatchPageInput: createPageInputDispatcher({
-        state,
-        cdp,
-        dispatchInput: options.dispatchInput,
-        dialogOwner: options.dialogOwner,
-        leave,
-        urlPolicy: options.urlPolicy,
-        assertUrl: urls.assertResolvedUrlAllowed,
-      }),
+      dispatchPageInput: createPageInputDispatcher(
+        {
+          state,
+          cdp,
+          dispatchInput: options.dispatchInput,
+          dialogOwner: options.dialogOwner,
+          leave,
+          lists: options.lists,
+          urlPolicy: options.urlPolicy,
+          assertUrl: urls.assertResolvedUrlAllowed,
+        },
+        'client'
+      ),
       publishFrame: (frame) => options.publishRemoteFrame?.(frame) ?? Promise.resolve(),
     },
     { onStreamedPageChanged: options.onStreamedPageChanged }
@@ -143,10 +150,10 @@ function createBrowserHostRemoteControl(options: {
 }
 
 export function createBrowserHostPresentation(options: {
-  window: BrowserWindow;
   base: Pick<
     BrowserHostFoundation,
     | 'sessions'
+    | 'views'
     | 'state'
     | 'cdp'
     | 'leave'
@@ -174,19 +181,21 @@ export function createBrowserHostPresentation(options: {
   onStreamedPageChanged?: (sessionId: string) => void;
   onDiagnostic?: (event: string, data: Record<string, unknown>) => void;
 }) {
-  const { window, lifecycle, tools } = options;
-  const { sessions, state, cdp, leave, urls, display, sendToRenderer, urlPolicy } = options.base;
+  const { lifecycle, tools } = options;
+  const { sessions, views, state, cdp, leave, urls, display, sendToRenderer, urlPolicy } = options.base;
   // A streaming phone's viewport wins over the PC pane's size and preset; the
   // pane's come back when the phone stops (explicit stop or lapsed lease).
   const remoteDrive = createBrowserRemoteDrive({
     setGeometry: (guest, size, zoom) => pageSurface.setGeometry(guest, size, zoom),
-    paneGeometry: (sessionId) => pageSurface.paneGeometry(sessionId),
+    paneGeometry: (guest) => pageSurface.paneGeometry(views.viewerOf(guest) ?? ''),
     // The owner remembers the pane's viewport, so an agent `emulation` with overrides: null returns to it.
     emulate: async (guest, config) => {
       await options.emulationOwner.applyPane(guest, config);
     },
     fitMetrics: (guest, viewport) => tools.emulation.fitMetrics(guest, viewport),
     unfitMetrics: (guest) => tools.emulation.unfitMetrics(guest),
+    pageSize: browserPageSize,
+    capturing: (guest) => cdp.capturing(guest),
     drivingChanged: (sessionId, driving) =>
       sendToRenderer(DESKTOP_IPC.browserRemoteViewerChanged, {
         sessionId,
@@ -214,8 +223,8 @@ export function createBrowserHostPresentation(options: {
     uploads: tools.refActions,
     chooseFiles:
       options.chooseBrowserFiles ??
-      (async (multiple) => {
-        const result = await dialog.showOpenDialog(window, {
+      (async (multiple, guest: WebContents) => {
+        const result = await dialog.showOpenDialog(views.windowOfGuest(guest), {
           ...uploadFolder.startIn(),
           properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
         });
@@ -228,9 +237,16 @@ export function createBrowserHostPresentation(options: {
     permissions: options.base.partition.permissions,
     onPersonControl: (owner, signal) => cdp.stopDriving(owner, signal),
   });
+  const lists = createBrowserPageLists({
+    ipc: ipcMain,
+    partition: () => options.base.partition.session,
+    state,
+    press: tools.dispatchInput,
+  });
   const remote = createBrowserHostRemoteControl({
     sessionTabs,
     prompts,
+    lists,
     remoteDrive,
     state,
     cdp,
@@ -258,29 +274,39 @@ export function createBrowserHostPresentation(options: {
   const sharedTextureRendering = browserSharedTextureRendering();
   const displayCapture = createBrowserDisplayCapture(sharedTextureRendering);
   const pageSurface = createBrowserPageSurface({
-    ensureGuest: lifecycle.ensureGuest,
-    currentGuest: (sessionId) => sessions.currentGuest(sessionId),
-    agentPage: (sessionId) => sessions.agentPage(sessionId),
-    userTouched: (sessionId, guest) => {
+    ensureGuest: async (viewer, ensuring) => {
+      if (views.emptied(viewer)) throw new Error('The browser page closed; its window is closing.');
+      const guest = await lifecycle.ensureGuest(views.sessionOf(viewer), ensuring);
+      return views.currentGuest(viewer) ?? guest;
+    },
+    currentGuest: views.currentGuest,
+    sizes: views.has,
+    agentPage: views.agentPage,
+    userTouched: (viewer, guest) => {
       options.retainGuest(guest);
-      lifecycle.claimPage(sessionId, guest);
+      lifecycle.claimPage(views.sessionOf(viewer), guest);
     },
     remoteDriven: (guest) => remoteDrive.driven(guest),
     dialogOwner,
     leave,
-    tabs: sessionTabs,
-    downloads: options.base.partition.downloadLedger.shown,
+    tabs: lists.closing(views.strip(sessionTabs), views.currentGuest),
+    downloads: {
+      list: (viewer) => options.base.partition.downloadLedger.shown.list(views.sessionOf(viewer)),
+      act: (viewer, id, act) => options.base.partition.downloadLedger.shown.act(views.sessionOf(viewer), id, act),
+    },
     state,
     cdp,
     dispatchInput: tools.dispatchInput,
     urlPolicy,
     prompts,
+    lists,
     assertUrl: urls.assertResolvedUrlAllowed,
     capture: (guest, geometryKey, pixels, signal) =>
       cdp.bounded(displayCapture(guest, geometryKey, pixels, signal), 2000, 'Browser display capture', signal),
     releaseCapture: displayCapture.release,
     captureTexture: (guest, documentId, pixels) =>
       options.base.displayTextures.acquire(guest, documentId, pixels.width, pixels.height),
+    texturePainted: options.base.displayTextures.painted,
     ...browserPageGeometry(sharedTextureRendering),
   });
   const stopFollowingScale = followBrowserDisplayScale(screen, () => pageSurface.refreshScale(), options.onDiagnostic);
@@ -288,5 +314,12 @@ export function createBrowserHostPresentation(options: {
     capture: (owner, signal, texture) => pageSurface.frame(owner, '', signal, texture),
     bounded: cdp.bounded,
   });
-  return { remoteDrive, tabs, remote, remoteTabs, pageSurface, stopFollowingScale, presentationReads };
+  views.onMoved((sessionId, guests, ended) => {
+    lists.moved(guests);
+    if (!ended) return;
+    presentationReads.release(ended);
+    pageSurface.release(ended);
+    pageSurface.returned(sessionId, guests);
+  });
+  return { remoteDrive, tabs, remote, remoteTabs, pageSurface, lists, stopFollowingScale, presentationReads };
 }

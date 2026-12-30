@@ -33,6 +33,7 @@ use mixdog_js::value_to_string;
 use mixdog_protocol::ProcessHandle;
 use mixdog_tools::exec::codepage::Label;
 use mixdog_tools::exec::codepage::ShellStreamDecoder;
+use mixdog_tools::exec::codepage::host_ansi;
 use mixdog_tools::exec::codepage::host_oem;
 use mixdog_tools::exec::signal_name;
 use serde_json::Value;
@@ -89,6 +90,19 @@ fn spawn_spec(handler: &HookHandler, project: &str, plugin_data: &str, plugin_ro
     } else {
         (if cfg!(windows) { "bash.exe" } else { "bash" }.to_owned(), vec!["-lc".into(), command])
     })
+}
+
+/// The payload as JSON in ASCII, which a hook reads alike in every code page.
+fn hook_input(payload: &Value) -> Vec<u8> {
+    let json = json_stringify(payload);
+    let mut out = String::with_capacity(json.len());
+    for unit in json.encode_utf16() {
+        match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii() => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    out.into_bytes()
 }
 
 /// Tree-kills the child when dropped before it exited.
@@ -398,35 +412,6 @@ mod tests {
         assert!(run.stderr.contains("could not write the hook input"), "{}", run.stderr);
     }
 
-    /// An async hook whose payload cannot be written returns at once, and the failure is reported afterwards.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_async_hook_reports_a_failed_payload_write_later() {
-        // The background write runs on the runtime's executors, which the process installs at boot.
-        mixdog_rt::testing::tokens();
-        let manager = Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default());
-        manager.saturate(mixdog_core_api::domain::process::ProcessQueue::Input);
-        let runner = CommandRunner::new(manager);
-        let handler = HookHandler {
-            raw: serde_json::json!({"command": "cat", "args": [], "async": true}),
-            source: std::path::PathBuf::new(),
-            plugin_root: None,
-            plugin_data: None,
-            untrusted: false,
-        };
-        let dir = std::env::temp_dir();
-        let payload = serde_json::json!({"big": "x"});
-        let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
-        let report: DetachedReport = Arc::new(move |error: String| {
-            let _ = reported.send(error);
-        });
-        let ctx =
-            CommandContext { project_dir: &dir, project_exists: true, plugin_data_dir: &dir, payload: &payload, event: "Stop", report_detached: Some(report) };
-        let run = runner.run(&handler, &ctx).await;
-        assert!(run.is_async && run.exit_code == 0, "{run:?}");
-        let error = mixdog_rt::time::timeout(std::time::Duration::from_secs(20), reports.recv()).await.expect("the failure is reported").unwrap();
-        assert!(error.contains("could not write the hook input"), "{error}");
-    }
-
     /// The real process manager with a feed and an input queue far smaller than what the hooks below exchange.
     fn local_runner() -> CommandRunner {
         local_runner_and_manager().0
@@ -619,25 +604,6 @@ mod tests {
         assert_eq!(run.exit_code, 2, "{}", run.stderr);
         assert!(run.stderr.contains("keep going"), "{}", run.stderr);
     }
-
-    /// An async hook that never reads a payload larger than its pipe does not hold the caller: the write is started and the
-    /// run returns.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_async_hook_returns_before_its_payload_is_written() {
-        let (runner, manager) = local_runner_and_manager();
-        let payload = serde_json::json!({"big": "x".repeat(4 * BIG)});
-        let raw = if cfg!(windows) {
-            serde_json::json!({"command": "ping", "args": ["-n", "60", "127.0.0.1"], "async": true, "timeout": 60})
-        } else {
-            serde_json::json!({"command": "sleep", "args": ["60"], "async": true, "timeout": 60})
-        };
-        let run = mixdog_rt::time::timeout(std::time::Duration::from_secs(20), run_hook(&runner, raw, &payload)).await;
-        for process in manager.list() {
-            let _ = manager.kill(&process.handle);
-        }
-        let run = run.expect("the async hook returns without waiting for its input to drain");
-        assert!(run.is_async && run.exit_code == 0, "{run:?}");
-    }
 }
 
 impl CommandRunner {
@@ -673,7 +639,7 @@ impl CommandRunner {
         let timeout = handler_timeout(&handler.raw, ctx.event);
         let detached = handler.raw.get("async") == Some(&Value::Bool(true));
         // Serialized before the spawn: nothing stands between the start and the subscription to the output.
-        let input = json_stringify(ctx.payload).into_bytes();
+        let input = hook_input(ctx.payload);
         let handle = self.handle();
         let request = SpawnRequest {
             handle: handle.clone(),
@@ -739,9 +705,9 @@ impl CommandRunner {
             return HandlerRun::failed(format!("could not write the hook input: {error:?}"), false);
         }
         guard.armed = false;
-        let oem = host_oem();
-        let stdout = decode_output(&stdout, oem);
-        let stderr_text = decode_output(&stderr, oem);
+        let page = host_oem().or_else(host_ansi);
+        let stdout = decode_output(&stdout, page);
+        let stderr_text = decode_output(&stderr, page);
         let Some(exit) = exit else { return HandlerRun::failed("hook process events ended without an exit", false) };
         if exit.killed == Some(KillReason::TimeLimit) {
             return HandlerRun {

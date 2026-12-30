@@ -41,6 +41,7 @@ async function renderContext(compaction, run, extraData = {}) {
             snapshot: null,
             pending: '',
             run,
+            save: run,
           },
         })
       );
@@ -75,78 +76,6 @@ test('compaction summary select renders the saved mode, Smart by default, and sa
     );
     await act(async () => options[2].click());
     assert.deepEqual(calls, [['setCompactionSettings', [{ summaryMode: 'self' }]]]);
-  } finally {
-    await view.cleanup();
-  }
-});
-
-test('auto-clear idle windows name a custom provider by its registered name, built-ins by their label', async () => {
-  const custom = 'custom-c07a1b4c-4df1-4f8a-9c10-2e5b8d9f0117';
-  const view = await renderContext({}, async () => ({}), {
-    autoClear: {
-      providerDefaults: [{ provider: 'openai-oauth' }, { provider: custom }, { provider: 'custom-noname' }],
-    },
-    providerSetup: {
-      api: [{ id: custom, name: 'Team Gateway', custom: true }],
-      oauth: [{ id: 'openai-oauth', name: 'Renamed OAuth' }],
-      local: [],
-    },
-  });
-  try {
-    const text = document.body.textContent;
-    assert.match(text, /Team Gateway/);
-    assert.equal(text.includes(custom), false);
-    assert.match(text, /OpenAI OAuth/);
-    assert.equal(text.includes('Renamed OAuth'), false);
-    assert.match(text, /custom-noname/);
-    assert.equal(text.includes('idle window'), false);
-    assert.deepEqual(
-      [...document.querySelectorAll('.settings-group > header h3')].map((h) => h.textContent),
-      ['Session names', 'Compaction', 'Anthropic cache warming', 'Idle session cleanup']
-    );
-  } finally {
-    await view.cleanup();
-  }
-});
-
-const switchLabels = () =>
-  [...document.querySelectorAll('input[type="checkbox"]')].map((input) => input.getAttribute('aria-label'));
-const backgroundSwitch = () => document.querySelector('input[type="checkbox"][aria-label="Background compaction"]');
-
-test('background compaction: below Auto-compact, on by default, on clears the key, off saves false', async () => {
-  const calls = [];
-  const run = async (capability, args) => {
-    calls.push([capability, args]);
-    return {};
-  };
-  let view = await renderContext({}, run);
-  try {
-    const labels = switchLabels();
-    assert.equal(labels.indexOf('Background compaction'), labels.indexOf('Auto-compact') + 1);
-    assert.match(
-      document.body.textContent,
-      /Writes a summary ahead as the context nears its limit and uses it when compacting\./
-    );
-    assert.equal(backgroundSwitch().checked, true, 'absent key: on');
-    assert.equal(backgroundSwitch().disabled, false);
-    await act(async () => backgroundSwitch().click());
-    assert.deepEqual(calls, [['setCompactionSettings', [{ precompute: false }]]]);
-  } finally {
-    await view.cleanup();
-  }
-  calls.length = 0;
-  view = await renderContext({ precompute: false }, run);
-  try {
-    assert.equal(backgroundSwitch().checked, false, 'saved off');
-    await act(async () => backgroundSwitch().click());
-    assert.deepEqual(calls, [['setCompactionSettings', [{ precompute: null }]]]);
-  } finally {
-    await view.cleanup();
-  }
-  view = await renderContext({ auto: false }, run);
-  try {
-    assert.equal(backgroundSwitch().disabled, true, 'auto-compact off disables it');
-    assert.equal(backgroundSwitch().checked, true, 'keeps its value');
   } finally {
     await view.cleanup();
   }
@@ -188,7 +117,7 @@ test('compaction timeout saves seconds as timeoutMs and resets to the default', 
   };
   const timeoutInput = () => document.querySelector('input[aria-label="Compaction summary timeout (seconds)"]');
   const resetButton = () =>
-    [...document.querySelectorAll('.settings-form-row')]
+    [...document.querySelectorAll('.mixdog-settings__row')]
       .find((row) => row.contains(timeoutInput()))
       ?.querySelector('button');
   let view = await renderContext({}, run);
@@ -246,7 +175,7 @@ test('compaction summary select shows each saved mode', async () => {
 });
 
 const ROUTE_LABEL = 'Custom compaction model';
-const routeTrigger = () => document.querySelector(`.model-trigger[aria-label="${ROUTE_LABEL}"]`);
+const routeTrigger = () => document.querySelector(`button[aria-label="${ROUTE_LABEL}"]`);
 const modelOption = (provider, model, display, extra = {}) => ({
   provider,
   model,

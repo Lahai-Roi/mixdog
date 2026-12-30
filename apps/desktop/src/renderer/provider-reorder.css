@@ -1,0 +1,13 @@
+/* Arranging model providers (provider-reorder.ts), in the usage flyout and on
+   the Providers page: where the shared line (drag-feedback.css) stands. */
+/* Cards: midway in the group's 16px gap. */
+.settings-group-body[data-provider-block][data-drop-position="before"]::after {
+  top: -12px;
+}
+.settings-group-body[data-provider-block][data-drop-position="after"]::after {
+  bottom: -12px;
+}
+/* The flyout's list clips at its top edge. */
+.sidebar-usage-row:first-child[data-drop-position="before"]::after {
+  top: 0;
+}

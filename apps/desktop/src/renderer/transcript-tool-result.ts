@@ -2,11 +2,14 @@ import type { TranscriptItem } from './desktop-types';
 import { errorMessageText } from './ErrorNotice';
 import { t } from './i18n';
 import { localizeCodedError } from './localized-error';
-import { asRecord } from './text-format';
+import { asRecord, formatElapsed } from './text-format';
 import type { ToolHeaderFailure } from './transcript-tool-core';
 import {
+  knownStatus,
   parseBackgroundTaskEnvelope,
   shortMachineId,
+  shortTaskId,
+  statusKey,
   TOOL_ACTIVITY_ROUTINE_RESULT,
   toolActivityCleanOutput,
   toolActivityFailureBody,
@@ -15,6 +18,7 @@ import {
   toolActivityShortError,
   toolActivityStripInstructions,
   type ParsedBackgroundTask,
+  type ShellRunEnd,
 } from '../shared/tool-output-facts';
 import {
   TOOL_DETAIL_LABELS,
@@ -29,40 +33,15 @@ export { toolActivityCleanOutput, toolActivityIsCompleted, toolActivityStripInst
 
 export type ToolActivityStructuredKind = 'plan' | 'todos' | 'questions' | '';
 
-function statusKey(status: string): string {
-  return status
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-}
-
 /** A task or tool status in the active language; an unknown status stays as the runtime wrote it. */
-export function toolStatusLabel(status: string): string {
-  switch (statusKey(status)) {
-    case 'queued':
-      return TOOL_DETAIL_LABELS.queued;
-    case 'running':
-      return TOOL_DETAIL_LABELS.running;
-    case 'completed':
-      return TOOL_DETAIL_LABELS.completed;
-    case 'failed':
-      return TOOL_DETAIL_LABELS.failed;
-    case 'cancelled':
-    case 'canceled':
-      return TOOL_DETAIL_LABELS.cancelled;
-    case 'timeout':
-    case 'timed_out':
-      return TOOL_DETAIL_LABELS.timeout;
-    case 'pending':
-      return TOOL_DETAIL_LABELS.pending;
-    default:
-      return status;
-  }
+function toolStatusLabel(status: string): string {
+  const known = knownStatus(status);
+  return known ? TOOL_DETAIL_LABELS[known] : status;
 }
 
 function normalizeStructuredStatus(status: unknown): string {
   const value = statusKey(String(status || 'pending'));
-  if (/^(?:complete|completed|done|success|succeeded|checked)$/.test(value)) return 'completed';
+  if (toolActivityIsCompleted(value)) return 'completed';
   if (/^(?:active|current|in_progress|inprogress|running)$/.test(value)) return 'in_progress';
   if (/^(?:error|failed|failure)$/.test(value)) return 'failed';
   return value || 'pending';
@@ -299,10 +278,17 @@ export function localizeToolHeaderFailure(failure: ToolHeaderFailure | null | un
 
 /** A failed foreground command: "실패 · fatal: permission denied", or the exit
  *  when the command said nothing. */
-export function toolActivityShellFailureLabel(facts: { exit: string; reason: string }, _current: string): ToolOutcome {
+export function toolActivityShellFailureLabel(facts: { exit: string; reason: string }): ToolOutcome {
   const code = facts.exit && Number(facts.exit) !== 0 ? t('Exit {{code}}', { code: facts.exit }) : '';
   const reason = localizeToolFailureReason(facts.reason);
   return toolActivityOutcome(t('Failed'), code, '', reason);
+}
+
+/** "시간 초과 · 5초": how the app, or a signal, ended a command the app waited for. */
+export function toolActivityRunEndLabel(end: ShellRunEnd): string {
+  if (end.cancelled) return toolStatusLabel('cancelled');
+  if (!end.timeoutMs) return toolActivityCompact([t('Failed'), end.signal]);
+  return toolActivityCompact([toolStatusLabel('timeout'), formatElapsed(end.timeoutMs)]);
 }
 
 /** A non-zero exit, a timeout or a signal makes a finished task a failure even
@@ -371,10 +357,10 @@ export function toolActivityLocalizeTaskList(text: string): string {
       const count = /^background tasks:\s*(\d+)\s*$/i.exec(line.trim());
       if (count) return t('Background tasks: {{count}}', { count: Number(count[1]) });
       const row = /^- (\S+) ([^\s/]+)\/(\S+) (\S+)(?: label=(.*?))?(?: error=(.*))?$/.exec(line.trim());
-      if (!row) return line;
+      if (!row) return shortMachineId(line);
       const [, id, surface, operation, status, label, error] = row;
       return toolActivityCompact([
-        shortMachineId(id),
+        shortTaskId(id),
         surfaceLabel(surface),
         operation === surface ? '' : toolActivityActionLabel(operation),
         toolStatusLabel(status),
@@ -385,9 +371,36 @@ export function toolActivityLocalizeTaskList(text: string): string {
     .join('\n');
 }
 
+const NOTE_UNIT_MS: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1_000 };
+
+/** A time as the app writes it into a note (`4.6s`, `2m 5s`, `5m`), in the active language and whole seconds; '' under one. */
+export function toolActivityNoteTime(text: string): string {
+  const parts = [...text.matchAll(/(\d+(?:\.\d+)?)([hms])/g)];
+  if (parts.length === 0) return text;
+  return formatElapsed(parts.reduce((ms, [, count, unit]) => ms + Number(count) * NOTE_UNIT_MS[unit], 0));
+}
+
+/** What is left to say of a `task` cancel once its row names the task: nothing when it is done, else what still runs.
+ *  Null for any other text. */
+export function toolActivityCancelReceipt(text: string): string | null {
+  const status = /^status: (completed|cancel-pending|cancel-unconfirmed)\ntask_id: \S+\n(cancelled: )?/.exec(text);
+  if (!status || (status[1] === 'completed') !== Boolean(status[2])) return null;
+  if (status[1] === 'cancel-pending')
+    return t('The command has ended, but processes it started are still running. They are being stopped.');
+  if (status[1] === 'cancel-unconfirmed') return t('The stop request was sent, but the command has not ended yet.');
+  return '';
+}
+
 type ToolActivityBackgroundTask = {
-  meta: string;
+  /** The command a finished shell task ran; '' for any other task. */
+  command: string;
+  /** A finished shell task. */
+  completion: boolean;
+  id: string;
+  state: string;
   body: string;
+  /** The task left nothing to read: `body` is the failure in words, or empty. */
+  silent: boolean;
   failed: boolean;
   running: boolean;
   outcome: string;
@@ -403,9 +416,17 @@ export function toolActivityBackgroundTask(text: string): ToolActivityBackground
   const background = parsed.running && parsed.source === 'block' && (!parsed.surface || parsed.surface === 'shell');
   const statusLabel = background ? TOOL_DETAIL_LABELS.background : result.statusLabel;
   const failureHint = toolActivityBackgroundFailureHint(parsed);
+  const state = toolActivityCompact([
+    result.failed ? result.outcome : statusLabel,
+    toolActivityNoteTime(parsed.duration),
+  ]);
   return {
-    meta: toolActivityCompact([result.failed ? result.outcome : statusLabel, shortMachineId(parsed.taskId)]),
+    command: parsed.command,
+    completion: parsed.shellSummary,
+    id: shortTaskId(parsed.taskId),
+    state,
     body: toolActivityFailureBody(parsed.bodyText, parsed.error, failureHint),
+    silent: !toolActivityFailureBody(parsed.bodyText, parsed.error, ''),
     failed: result.failed,
     running: parsed.running,
     outcome: result.outcome,

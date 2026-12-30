@@ -112,8 +112,17 @@ impl ProviderAdapter for VersionedAdapter {
     fn cache_warm(&self) -> Option<&dyn mixdog_core_api::domain::cache_warm::CacheWarmSend> {
         self.inner.cache_warm()
     }
+    fn input_count(&self) -> Option<&dyn mixdog_core_api::domain::input_count::InputCount> {
+        self.inner.input_count()
+    }
     async fn media_support(&self, request: &ModelRequest) -> mixdog_core_api::domain::provider::MediaSupport {
         self.inner.media_support(request).await
+    }
+    async fn media_wire(&self, request: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        self.inner.media_wire(request).await
+    }
+    async fn learn_media(&self, request: &ModelRequest) -> Result<(), ProviderError> {
+        self.inner.learn_media(request).await
     }
     async fn takes_vision(&self, request: &ModelRequest) -> bool {
         self.inner.takes_vision(request).await

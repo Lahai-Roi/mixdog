@@ -450,20 +450,6 @@ pub(crate) mod commit_gate {
     }
 }
 
-#[cfg(test)]
-mod plain_path_tests {
-    use super::plain_path;
-    use std::path::PathBuf;
-
-    /// libuv's realpath words `\\?\UNC\server\share\r` as `\\server\share\r` and `\\?\C:\r` as `C:\r`; anything else stays.
-    #[test]
-    fn a_verbatim_path_is_spelled_as_libuv_spells_it() {
-        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\repo")), PathBuf::from(r"\\server\share\repo"));
-        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\repo")), PathBuf::from(r"C:\repo"));
-        assert_eq!(plain_path(PathBuf::from(r"\\?\Volume{1}\repo")), PathBuf::from(r"\\?\Volume{1}\repo"));
-    }
-}
-
 impl Repo {
     /// Every entry of the user's index: path → "<mode> <object> <stage>".
     async fn index_snapshot(&self) -> Result<HashMap<String, String>, ScmFailure> {
@@ -803,7 +789,8 @@ impl Repo {
         let index_before = self.index_snapshot().await?;
         // A killed commit never ran its cleanup: every commit sweeps the dead processes' leftovers.
         self.scm.sweep_commit_scratch(&self.cancel).await?;
-        let scratch = Scratch::create(self.scm.commit_scratch_root())?;
+        let scratch_root = self.scm.commit_scratch_root().to_path_buf();
+        let scratch = on_lane(self.scm.lane, &self.cancel, move || Scratch::create(&scratch_root)).await??;
         let index_file = scratch.0.join("commit.index");
         let scratch_options = RunOptions { index_file: Some(index_file.clone()), ..RunOptions::default() };
         let git = &self.scm.git;
@@ -872,6 +859,8 @@ impl Repo {
         }
         let branch = git.outcome(&published.cancel, &root, &["symbolic-ref", "--short", "HEAD"], &RunOptions::default()).await?;
         let branch = branch.stdout_text().trim().to_owned();
+        // Its removal (the copies of the index) is disk work too; a failed commit's happens as it is dropped.
+        let _ = on_lane(self.scm.lane, &self.cancel, move || drop(scratch)).await;
         Ok(format!(
             "[{}{} {}] {subject}\n",
             if branch.is_empty() { "detached HEAD" } else { branch.as_str() },

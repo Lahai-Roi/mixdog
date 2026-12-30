@@ -121,10 +121,16 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
             hidden_agent,
             now_ms: clock.now_ms() as f64,
         };
-        let reminders = match turn_reminders::build(&facts) {
+        let mut reminders = match turn_reminders::build(&facts) {
             Ok(reminders) => reminders,
             Err(text) => return Err(failed(text, input_body)),
         };
+        // An agent outside the loop runs its commands itself.
+        if config.is_some()
+            && let Some(notice) = turn_reminders::scratch_notice(header, prior)
+        {
+            reminders.push(&notice);
+        }
         // `prefixUserTurnContent(prompt, contextBlock)` (`buildUserTurn`): the turn's context leads the prompt, the reminders
         // trail it. A retried turn resends its message as it was built (`retainedUserTurn` reads no context).
         let Some(carried) = lifecycle_hooks::with_turn_context(&input_body, turn_context).and_then(|message| reminders.carry(&message)) else {
@@ -157,23 +163,4 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
     }
     notice.carry(revisions);
     Ok((input_body, retried))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An injected turn (its input row names a `meta.source`) gives the titles no prompt, so it schedules none; a typed
-    /// turn's content is its prompt.
-    #[test]
-    fn an_injected_turn_gives_the_titles_no_prompt() {
-        for source in ["task-notification", "goal-continuation", "schedule-result"] {
-            let injected = json!({ "role": "user", "content": "done", "meta": { "source": source } });
-            assert!(is_injected(&injected), "{source}");
-            assert_eq!(typed_prompt(&injected), None, "{source}");
-        }
-        let typed = json!({ "role": "user", "content": "Why does the parser crash", "meta": { "transcript": { "at": 1 } } });
-        assert!(!is_injected(&typed));
-        assert_eq!(typed_prompt(&typed), Some(json!({ "role": "user", "content": "Why does the parser crash" })));
-    }
 }

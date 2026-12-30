@@ -9,13 +9,8 @@ import { useBrowserSiteFavicon } from './browser-page-identity';
 import { useLoadableFavicon } from './link-kind-icon';
 import { scrollTabListByWheel } from './pane-dock-chrome';
 import { wrappedNavigationIndex } from './list-navigation';
-import {
-  ScmContextMenu,
-  elementMenuPoint,
-  isContextMenuKey,
-  pointerMenuPoint,
-  type ScmContextMenuState,
-} from './ScmContextMenu';
+import { ScmContextMenu } from './ScmContextMenu';
+import { tabCloseItems, useTabMenu } from './tab-close-menu';
 import './tab-strip.css';
 
 const ARROW_OFFSETS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
@@ -49,31 +44,8 @@ export function BrowserTabStrip({
   const strip = useRef<HTMLDivElement | null>(null);
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
-  const openMenu = (tab: BrowserStripTab, title: string, point: { x: number; y: number }) => {
-    const others = tabs.filter((other) => other.id !== tab.id && other.closable !== false);
-    setMenu({
-      label: title,
-      ...point,
-      items: [
-        {
-          id: 'close-tab',
-          label: t('Close tab'),
-          disabled: busy || tab.closable === false,
-          onSelect: () => void run(() => onClose(tab.id)),
-        },
-        {
-          id: 'close-others',
-          label: t('Close Others'),
-          disabled: busy || !others.length,
-          onSelect: () =>
-            void run(async () => {
-              for (const other of others) await onClose(other.id);
-            }),
-        },
-      ],
-    });
-  };
+  const { menu, closeMenu, tabMenuProps } = useTabMenu(tabs.map((tab) => tab.id));
+  const closable = (id: string) => tabs.find((tab) => tab.id === id)?.closable !== false;
   const activeId = tabs.find((tab) => tab.active)?.id;
   // biome-ignore lint/correctness/useExhaustiveDependencies: the selected tab changing is the trigger; the body only reads the DOM.
   useEffect(() => {
@@ -127,10 +99,7 @@ export function BrowserTabStrip({
                 event.preventDefault();
                 if (tab.closable !== false) void run(() => onClose(tab.id));
               }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                openMenu(tab, title, pointerMenuPoint(event));
-              }}
+              {...tabMenuProps(tab.id, title)}
             >
               <button
                 type="button"
@@ -142,11 +111,6 @@ export function BrowserTabStrip({
                 className="browser-tab-select"
                 title={`${title}\n${tab.url}`}
                 onClick={() => void run(() => onSelect(tab.id))}
-                onKeyDown={(event) => {
-                  if (!isContextMenuKey(event)) return;
-                  event.preventDefault();
-                  openMenu(tab, title, elementMenuPoint(event.currentTarget));
-                }}
               >
                 {tab.loading ? <ProgressSpinner size={16} aria-hidden="true" /> : <BrowserTabGlyph tab={tab} />}
                 {tab.owner ? (
@@ -174,7 +138,27 @@ export function BrowserTabStrip({
           );
         })}
       </div>
-      <ScmContextMenu state={menu} onClose={() => setMenu(null)} />
+      <ScmContextMenu
+        state={
+          menu && {
+            ...menu,
+            items: tabCloseItems(
+              {
+                ids: tabs.map((tab) => tab.id).filter((id) => id === menu.id || closable(id)),
+                id: menu.id,
+                activeId,
+                disabled: busy,
+              },
+              (closing, show) =>
+                run(async () => {
+                  if (show) await onSelect(show);
+                  for (const id of closing) await onClose(id);
+                })
+            ).map((item) => (item.id === 'close-tab' && !closable(menu.id) ? { ...item, disabled: true } : item)),
+          }
+        }
+        onClose={closeMenu}
+      />
       {onCreate && (
         <button
           type="button"

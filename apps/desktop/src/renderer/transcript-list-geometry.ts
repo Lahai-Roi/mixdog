@@ -1,4 +1,5 @@
-import { TRANSCRIPT_BAND_LEAD_PX, TRANSCRIPT_THINKING_ROW_PX } from './transcript-virtual-cache';
+import type { TranscriptRowModel } from './transcript-rows';
+import { TRANSCRIPT_BAND_STEP_PX, TRANSCRIPT_THINKING_ROW_PX } from './transcript-virtual-cache';
 
 function pixelRatio(): number {
   return typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
@@ -32,6 +33,11 @@ export function laidOutLength(value: number): number {
   return Number.isInteger(value) && Number.isInteger(dpr) ? value : value + LAYOUT_UNIT / 2 / dpr;
 }
 
+/** What a reply the run went on past adds to its row's variant (transcript-list-estimates.ts): the line of its time under
+ *  its text, so its height is learned apart from the same reply without one. */
+export const replyTimeVariant = (row: TranscriptRowModel | undefined): string =>
+  row?._tag === 'AssistantPart' && row.intermediate ? 'timed' : '';
+
 const FOOTER = '.response-footer';
 /** The class of a `BandRest` row's content. */
 export const BAND_REST = 'transcript-band-rest';
@@ -41,20 +47,21 @@ export const leadsIn = (row: Element): boolean => row.querySelector(`${FOOTER} >
 
 /** Gives `room`, the content of a `BandRest` row, the height the end line above it leaves of the working band's: none, when
  *  the line is a status phrase and stands in the band's whole slot. With rows between the two (`data-whole`) it is all of
- *  the band's, less the lead a waiting phrase gives back once it ends. The band counted as one size, so the line and the
- *  room make up that size, not two rounded up apart (at 110%: 27 and 17 device pixels of 44, not 27 and 18). */
+ *  the band's under those, less the lead a waiting phrase gives back once it ends. The band counted as one size, so the line
+ *  and the room make up that size, not two rounded up apart (at 110%: 27 and 17 device pixels of 44, not 27 and 18). */
 export function fitBandRest(room: HTMLElement | null): void {
   if (!room) return;
   let row = room.closest('.transcript-virtual-row')?.previousElementSibling;
   while (row && !row.querySelector(FOOTER)) row = row.previousElementSibling;
   const led = row ? leadsIn(row) : false;
   const slot = row ? footerSlot(row) : TRANSCRIPT_THINKING_ROW_PX;
-  const line = led ? slot - TRANSCRIPT_BAND_LEAD_PX : slot;
-  const band = ceilRowHeight(TRANSCRIPT_BAND_LEAD_PX + line);
-  const waits = Boolean(row?.querySelector(`${FOOTER} > .turn-status.waiting`));
-  const whole = waits ? ceilRowHeight(line) : band;
-  const under = led ? 0 : band - ceilRowHeight(line);
-  setRoom(room, 'height', room.dataset.whole ? whole : under);
+  const line = led ? slot - TRANSCRIPT_BAND_STEP_PX : slot;
+  if (room.dataset.whole) {
+    const waits = Boolean(row?.querySelector(`${FOOTER} > .turn-status.waiting`));
+    setRoom(room, 'height', ceilRowHeight(line + (waits ? 0 : TRANSCRIPT_BAND_STEP_PX)));
+    return;
+  }
+  setRoom(room, 'height', led ? 0 : ceilRowHeight(TRANSCRIPT_BAND_STEP_PX + line) - ceilRowHeight(line));
 }
 
 /** Fits the room under the reply row `row`, whose end line came or changed. False when the list ends in neither that room
@@ -77,9 +84,9 @@ export function rowBox(element: Element, height = element.getBoundingClientRect(
 }
 
 /** The height a turn's status line takes at the end of its reply's row, its lead included; 0 where the row has none. */
-function footerSlot(element: Element): number {
+export function footerSlot(element: Element): number {
   const height = element.querySelector(FOOTER)?.getBoundingClientRect().height ?? 0;
-  return height > 0 && leadsIn(element) ? height + TRANSCRIPT_BAND_LEAD_PX : height;
+  return height > 0 && leadsIn(element) ? height + TRANSCRIPT_BAND_STEP_PX : height;
 }
 
 /** The whole device pixels a row `height` px tall takes. The status line it may end in (`slot`) counts by itself, as the
@@ -104,13 +111,16 @@ export function willEndRowOnPixelChangeMargin(element: HTMLElement, box: RowBox)
 
 /** Ends the row `element`, laid out as `box`, on a whole device pixel; the size it then takes, which the list's model holds
  *  it at. A scroll offset is a whole number of them, so rows ending in between left a followed view a different fraction off
- *  its end at every height: what stands under them moved up and down by it. The status line it ends in starts on one too. */
+ *  its end at every height: what stands under them moved up and down by it. What it is short of one comes over the line it
+ *  ends in: the status line stands on that pixel where the working line did. */
 export function endRowOnPixel(element: HTMLElement, box: RowBox): number {
   const { height, slot } = box;
   const size = rowSize(box);
   setRoom(element, 'marginBottom', size - height);
   const footer = slot > 0 && height > slot ? element.querySelector<HTMLElement>(FOOTER) : null;
-  if (footer) setRoom(footer, 'top', ceilRowHeight(height - slot) - (height - slot));
+  if (footer) setRoom(footer, 'top', size - height);
+  const band = element.querySelector<HTMLElement>(':scope > [data-tag="Thinking"]');
+  if (band) setRoom(band, 'top', size - height);
   return size;
 }
 
@@ -150,11 +160,10 @@ export function firstRowEndingFrom(
 export function transcriptThreadInset(thread: Element): number {
   return Number.parseFloat(window.getComputedStyle(thread).paddingTop) || 0;
 }
-
 export interface ShiftedReadingAnchor {
   index: number;
   documentEdge: number;
-  edge: 'top' | 'bottom';
+  edge: 'top' | 'bottom' | 'line';
   inner?: { documentTop?: number };
 }
 
@@ -175,9 +184,4 @@ export function shiftReadingAnchors(
     if (candidate.inner?.documentTop !== undefined) candidate.inner.documentTop += above;
     if (candidate !== held) candidate.documentEdge += above + (candidate.edge === 'bottom' ? own : 0);
   }
-}
-
-/** Native reader motion is the only scroll authority until idle. */
-export function shouldDeferTranscriptScrollAdjustment(hasReaderGesture: boolean): boolean {
-  return hasReaderGesture;
 }

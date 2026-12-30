@@ -3,12 +3,14 @@ import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/s
 import type { TranscriptItem, TranscriptRoomRow } from './desktop-types';
 import { showLocalizedErrorToast } from './desktop-toasts';
 import { t } from './i18n';
+import { mediaRefusalText } from './localized-error';
 import MarkdownBody from './MarkdownBody';
 import { MarkdownSessionContext } from './MarkdownLink';
 import { RoomMemberFace, useRoomContacts } from './agent-room-parts';
 import { useAgentRoom } from './agent-room-store';
 import { modelDisplayName, providerDisplayName } from './provider-display';
 import { quotaRemainingLabel } from './quota-continue';
+import { localizeSessionNotice } from './session-notice';
 import { CopyControl } from './transcript-primitives';
 import { useClockForNext } from './use-clock';
 
@@ -123,9 +125,9 @@ export function RoomTranscriptRow({ item }: { item: TranscriptItem }) {
         <RoomMemberFace member={member} state="typing" independent />
         <span>{member.name}</span>
         <span className="agent-room-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
+          <i className="hop-dot" />
+          <i className="hop-dot" />
+          <i className="hop-dot" />
         </span>
       </div>
     );
@@ -135,11 +137,21 @@ export function RoomTranscriptRow({ item }: { item: TranscriptItem }) {
     if (!room.failed) return null;
     // A run of failures is one row naming every member and the reason.
     const names = room.names?.length ? room.names.join(', ') : member.name;
+    const reason = mediaRefusalText(room.code, room.reason || '') || room.reason;
     return (
-      <div className="agent-room-pass">
+      <div className="agent-room-pass" title={reason === room.reason ? undefined : room.reason}>
         <RoomMemberFace member={member} />
         {t('{{name}} · could not reply', { name: names })}
-        {room.reason ? ` · ${room.reason}` : ''}
+        {reason ? ` · ${reason}` : ''}
+      </div>
+    );
+  }
+  if (room.kind === 'notice') {
+    const coded = localizeSessionNotice(room);
+    return (
+      <div className="agent-room-pass" role="status">
+        <RoomMemberFace member={member} />
+        {coded ? `${member.name} · ${coded.text}` : item.text}
       </div>
     );
   }

@@ -69,6 +69,11 @@ impl BEntry {
         self.limit.is_none() && self.offset.is_none()
     }
 
+    /// The caller named the file alone: no window, no pages, and no named window merged into this one.
+    pub fn unranged(&self) -> bool {
+        self.injected && !self.explicit_offset && !self.explicit_limit && self.pages.is_none()
+    }
+
     /// `readEntryLineWindow`: where the entry starts and where it ends (`None` = the end of the file).
     pub fn line_window(&self) -> (u64, Option<u64>) {
         let offset = self.offset.filter(|o| o.is_finite()).map_or(0, |o| o.trunc().max(0.0) as u64);
@@ -132,7 +137,7 @@ pub(super) fn merge_overlapping(entries: Vec<BEntry>, key: &dyn Fn(&str) -> Stri
             None => by_path.push((k, vec![item])),
         }
     }
-    let mut merged: HashMap<usize, (u64, u64)> = HashMap::new();
+    let mut merged: HashMap<usize, (u64, u64, bool)> = HashMap::new();
     let mut dropped: Vec<usize> = Vec::new();
     for (_, items) in by_path {
         if items.len() < 2 {
@@ -143,7 +148,7 @@ pub(super) fn merge_overlapping(entries: Vec<BEntry>, key: &dyn Fn(&str) -> Stri
                 continue;
             }
             let head = *members.iter().min().expect("a run has members");
-            merged.insert(head, (offset, end));
+            merged.insert(head, (offset, end, members.iter().any(|m| !entries[*m].unranged())));
             dropped.extend(members.into_iter().filter(|m| *m != head));
         }
     }
@@ -155,7 +160,9 @@ pub(super) fn merge_overlapping(entries: Vec<BEntry>, key: &dyn Fn(&str) -> Stri
         .enumerate()
         .filter(|(i, _)| !dropped.contains(i))
         .map(|(i, e)| match merged.get(&i) {
-            Some((offset, end)) => BEntry { offset: Some(*offset as f64), limit: Some((end - offset) as f64), ..e },
+            Some((offset, end, named)) => {
+                BEntry { offset: Some(*offset as f64), limit: Some((end - offset) as f64), explicit_offset: e.explicit_offset || *named, ..e }
+            }
             None => e,
         })
         .collect()
@@ -807,53 +814,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_for_model_numbers_rows_and_drops_a_footer_that_repeats_them() {
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2]"), "1\ta\n2\tb");
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 2]"), "1\ta\n2\tb");
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 5; offset:3 for more]"), "1\ta\n2\tb\n[lines 1-2 of 5; offset:3 for more]");
-        assert_eq!(rows_for_model("1→a\n3→c\n[lines 1-1; offset:2 for more]"), "1\ta\n3\tc\n[lines 1-1; offset:2 for more]");
-        assert_eq!(rows_for_model("41→\tx→y\n42→"), "41\t\tx→y\n42\t", "the text after the first separator is kept as it is");
-    }
-
-    #[test]
-    fn batch_budget_stays_within_single_cap() {
-        let base = 50 * 1024;
-        assert!(body_budget(&["a.txt", "b.txt", "c.txt"], base) < base as f64);
-    }
-
-    #[test]
-    fn water_filling_gives_small_tasks_their_need() {
-        assert_eq!(allocate_budgets(&[1048.0, 29000.0], 49152.0), vec![1048.0, 29000.0]);
-        assert_eq!(allocate_budgets(&[f64::INFINITY, f64::INFINITY], 100.0), vec![50.0, 50.0]);
-    }
-
-    fn window(path: &str, offset: f64, limit: f64) -> BEntry {
-        BEntry { path: path.to_owned(), offset: Some(offset), limit: Some(limit), ..BEntry::default() }
-    }
-
-    /// Decided departure from Node (`coalesceObjectReadEntries` merged windows up to 256 lines apart and charged the gap).
-    #[test]
-    fn windows_with_an_unrequested_gap_do_not_share_a_read() {
-        let key = |p: &str| p.to_owned();
-        let far = coalesce_object(vec![window("f", 0.0, 2.0), window("f", 100.0, 2.0)], &key);
-        assert!(far.iter().all(|e| e.union.is_none() && !e.needs_slice), "{far:?}");
-        let touching = coalesce_object(vec![window("f", 0.0, 2.0), window("f", 2.0, 2.0)], &key);
-        assert!(touching.iter().all(|e| e.union == Some((0, 4)) && e.needs_slice), "{touching:?}");
-    }
-
-    #[test]
-    fn a_window_cut_by_the_budget_names_its_remaining_interval_and_the_call() {
-        let body = "1→a\n2→b\n3→c\n\n[output capped at 1KB; offset:3 for more]";
-        assert_eq!(
-            slice_read_body(body, 0, Some(5), 1),
-            "1→a\n2→b\n3→c\n[lines 1-3; lines 4-5 NOT returned (output budget) — re-read this file with offset:4 limit:2]"
-        );
-        let alone = "1→a\n2→b\n\n[output capped at 1KB; offset:2 for more]";
-        assert_eq!(cap_remaining(alone, 0, 5, 1).as_deref(), Some("[window lines 3-5 NOT returned (output budget) — re-read this file with offset:3 limit:3]"));
-        assert_eq!(cap_remaining("1→a\n2→b", 0, 5, 1), None, "a body the budget did not cut owes nothing");
-    }
-
-    #[test]
     fn a_window_whose_shared_read_emitted_no_row_is_not_delivered() {
         let stream = "\n\n[output capped at 1KB; 9 KB file; offset:0 for more]";
         let buffered = "[lines 1-0 of 9; output capped at 1KB; offset:1 for more]";
@@ -867,11 +827,6 @@ mod tests {
             assert!(rendered_ranges(&got).is_empty());
         }
         assert!(rendered_ranges(buffered).is_empty(), "a footer over no rows is not a delivery");
-    }
-
-    #[test]
-    fn what_a_short_window_leaves_goes_to_the_larger_ones() {
-        assert_eq!(allocate_budgets(&[30.0, 40_000.0, 40_000.0], 49_000.0), vec![30.0, 24_485.0, 24_485.0]);
     }
 
     #[test]

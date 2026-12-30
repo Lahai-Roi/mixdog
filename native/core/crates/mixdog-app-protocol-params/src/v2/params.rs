@@ -740,6 +740,34 @@ pub struct ProjectDeleteWorktreeParams {
 
 has_op_id!(ProjectDeleteWorktreeParams);
 
+/// Params of `project/restoreWorktree`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ProjectRestoreWorktreeParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub input: JsonValue,
+}
+
+has_op_id!(ProjectRestoreWorktreeParams);
+
+/// Params of `project/keepWorktree`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ProjectKeepWorktreeParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub input: JsonValue,
+}
+
+has_op_id!(ProjectKeepWorktreeParams);
+
 /// Params of `project/setArchivedSessionWorktrees`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -2207,6 +2235,34 @@ pub struct ConfigSetAutoEffortBaseParams {
 
 has_op_id!(ConfigSetAutoEffortBaseParams);
 
+/// Params of `config/setAutoEffortJudge`: the changed fields of the judge choice, and an API key to store.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ConfigSetAutoEffortJudgeParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub judge: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+/// The key never prints; a `{:?}` of the params says only that one is held.
+impl std::fmt::Debug for ConfigSetAutoEffortJudgeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigSetAutoEffortJudgeParams")
+            .field("op_id", &self.op_id)
+            .field("thread_id", &self.thread_id)
+            .field("judge", &self.judge)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+has_op_id!(ConfigSetAutoEffortJudgeParams);
+
 /// Params of `config/setBuiltinToolEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -2435,6 +2491,8 @@ pub struct ChannelGetChannelSettingsParams {
 pub struct ChannelGetChannelSetupParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<JsonValue>,
 }
 
 /// Params of `channel/getChannelWorkerStatus`.
@@ -2471,6 +2529,8 @@ pub struct ChannelSaveScheduleParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
     pub entry: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<JsonValue>,
 }
 
 has_op_id!(ChannelSaveScheduleParams);
@@ -2571,6 +2631,8 @@ pub struct ChannelSaveWebhookParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
     pub entry: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<JsonValue>,
 }
 
 has_op_id!(ChannelSaveWebhookParams);
@@ -6018,6 +6080,10 @@ pub struct BrowserCommandParams {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<JsonValue>,
+    /// The place of an `input` action in its sender's queue: `{v: 1, stream, run, seq}` (`RemoteWebrtcRelayInputOrder`). Once one of a
+    /// run fails, the rest of that run is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<JsonValue>,
 }
 
 /// Params of `visualize/command`.

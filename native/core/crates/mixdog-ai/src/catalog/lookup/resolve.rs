@@ -14,6 +14,7 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
+use super::rates::AUDIO_KEYS;
 use super::rates::Obj;
 use super::rates::RATE_KEYS;
 use super::rates::litellm_media_pricing;
@@ -33,10 +34,29 @@ const SIMPLE_PREFIXES: [&str; 10] =
     ["anthropic/", "openai/", "gemini/", "google/", "xai/", "azure_ai/", "deepseek/", "openrouter/anthropic/", "openrouter/openai/", "vertex_ai/"];
 const BEDROCK_PREFIXES: [&str; 2] = ["anthropic.", "bedrock/anthropic."];
 
-const CAPABILITY_FLAGS: [&str; 6] =
-    ["supportsVision", "supportsFunctionCalling", "supportsWebSearch", "supportsPromptCaching", "supportsFastMode", "supportsReasoning"];
-const GUESSED_FLAGS: [&str; 5] = ["supportsVision", "supportsFunctionCalling", "supportsWebSearch", "supportsPromptCaching", "supportsReasoning"];
-const PRICING_FIELDS: [&str; 17] = [
+const CAPABILITY_FLAGS: [&str; 8] = [
+    "supportsVision",
+    "supportsAudioInput",
+    "supportsVideoInput",
+    "supportsFunctionCalling",
+    "supportsWebSearch",
+    "supportsPromptCaching",
+    "supportsFastMode",
+    "supportsReasoning",
+];
+const GUESSED_FLAGS: [&str; 7] = [
+    "supportsVision",
+    "supportsAudioInput",
+    "supportsVideoInput",
+    "supportsFunctionCalling",
+    "supportsWebSearch",
+    "supportsPromptCaching",
+    "supportsReasoning",
+];
+/// The audio and video flags, whose `false` is a statement too: a signed-in account's list outranks the catalogue both ways.
+const MEDIA_FLAGS: [&str; 2] = ["supportsAudioInput", "supportsVideoInput"];
+const PRICING_FIELDS: [&str; 21] = [
+    DATED_PRICING,
     "inputCostPerM",
     "outputCostPerM",
     "cacheReadCostPerM",
@@ -46,6 +66,9 @@ const PRICING_FIELDS: [&str; 17] = [
     "ultrafastPricing",
     "flexPricing",
     "offPeakMultiplier",
+    "inputAudioCostPerM",
+    "cacheReadAudioCostPerM",
+    "inputImageCostPerM",
     "outputImageCostPerM",
     "outputVideoCostPerM",
     "outputCostPerImage",
@@ -55,6 +78,10 @@ const PRICING_FIELDS: [&str; 17] = [
     "pricingProvider",
     "supportsPromptCaching",
 ];
+
+/// The price of a model's own days beside its rates ([`registry::dated_pricing`], its `rates` in the metadata's fields); what a
+/// request costs on one of them, `price_usage` decides.
+pub const DATED_PRICING: &str = "datedPricing";
 
 fn nn(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null))
@@ -118,6 +145,8 @@ pub fn normalize(entry: &Value) -> Option<Obj> {
         m.insert("regionalUplift".into(), e["regional_endpoint_uplift_multiplier"].clone());
     }
     put(&mut m, "supportsVision", capability(e.get("supports_vision")));
+    put(&mut m, "supportsAudioInput", capability(e.get("supports_audio_input")));
+    put(&mut m, "supportsVideoInput", capability(e.get("supports_video_input")));
     put(&mut m, "supportsFunctionCalling", capability(e.get("supports_function_calling")));
     let web = if e.get("supports_web_search") == Some(&Value::Bool(true)) || e.get("supports_websearch") == Some(&Value::Bool(true)) {
         Some(Value::Bool(true))
@@ -213,6 +242,17 @@ fn merge_metadata(base: Option<Obj>, overlay: Option<Obj>, preserve_costs: bool,
     for key in RATE_KEYS {
         let value = if !preserve_costs && nn(overlay.get(key)) { overlay.get(key) } else { base.get(key) };
         put(&mut out, key, value.cloned());
+    }
+    if !preserve_costs {
+        // A source without a rate of its own for audio may repeat its text rate there, which says less than another's own
+        // audio rate. With no audio rate left, audio costs the text rate.
+        for (key, text) in AUDIO_KEYS.into_iter().zip(["inputCostPerM", "cacheReadCostPerM"]) {
+            let own = |meta: &Obj| meta.get(key).filter(|rate| Some(*rate) != meta.get(text)).cloned();
+            match own(&overlay).or_else(|| own(&base)) {
+                Some(rate) => out.insert(key.into(), rate),
+                None => out.shift_remove(key),
+            };
+        }
     }
     let tiers = if !preserve_costs && is_array_nonempty(overlay.get("pricingTiers")) {
         overlay["pricingTiers"].clone()
@@ -322,13 +362,10 @@ fn listed_rates(row: &Value) -> Obj {
 }
 
 fn scaled_rates(row: Option<&Value>, factor: f64) -> Obj {
-    RATE_KEYS
-        .iter()
-        .map(|k| {
-            let scaled = row.and_then(|r| r.get(*k)).filter(|v| !v.is_null()).map_or(Value::Null, |v| jnum(number(Some(v)) * factor));
-            ((*k).to_owned(), scaled)
-        })
-        .collect()
+    let scaled = |key: &str| row.and_then(|r| r.get(key)).filter(|v| !v.is_null()).map(|v| jnum(number(Some(v)) * factor));
+    let mut out: Obj = RATE_KEYS.iter().map(|k| ((*k).to_owned(), scaled(k).unwrap_or(Value::Null))).collect();
+    out.extend(AUDIO_KEYS.iter().filter_map(|k| scaled(k).map(|rate| ((*k).to_owned(), rate))));
+    out
 }
 
 /// `modelsDevDisplayName`: the label without marketing tails such as
@@ -372,8 +409,11 @@ fn models_dev_metadata(row: &Value) -> Obj {
     raw.insert("reasoning_options".into(), options);
     put(&mut raw, "reasoning_content_field", row.pointer("/interleaved/field").filter(|v| truthy(Some(v))).cloned());
     put(&mut raw, "supports_function_calling", capability(row.get("tool_call")));
-    let vision = row.pointer("/modalities/input").and_then(Value::as_array).map(|a| Value::Bool(a.iter().any(|m| m.as_str() == Some("image"))));
-    put(&mut raw, "supports_vision", vision);
+    let input = row.pointer("/modalities/input").and_then(Value::as_array);
+    let reads = |modality: &str| input.map(|a| Value::Bool(a.iter().any(|m| m.as_str() == Some(modality))));
+    put(&mut raw, "supports_vision", reads("image"));
+    put(&mut raw, "supports_audio_input", reads("audio"));
+    put(&mut raw, "supports_video_input", reads("video"));
     put(&mut raw, "supports_prompt_caching", nn(cost_or_empty.get("cache_read")).then_some(Value::Bool(true)));
     let mut out = normalize(&Value::Object(raw)).expect("an object");
     out.extend(models_dev_pricing(Some(cost_or_empty)));
@@ -405,6 +445,9 @@ pub fn roster_row_metadata(provider: &str, row: &Value, stated: bool) -> Obj {
     m.insert("contextWindow".into(), num(window));
     m.insert("outputTokens".into(), output);
     put(&mut m, "supportsVision", flag("supportsVision"));
+    for key in MEDIA_FLAGS {
+        put(&mut m, key, capability(row.get(key)));
+    }
     put(&mut m, "supportsFunctionCalling", flag("supportsFunctionCalling"));
     put(&mut m, "supportsWebSearch", flag("supportsWebSearch"));
     put(&mut m, "supportsPromptCaching", flag("supportsPromptCaching"));
@@ -539,6 +582,15 @@ impl Lookup<'_> {
                 m.insert("displayName".into(), models_dev_display_name(row));
                 meta = Some(m);
             }
+            let mut dated = registry::dated_pricing(mapped, id);
+            if let Some(meta) = meta.as_mut().filter(|_| !dated.is_empty()) {
+                for days in &mut dated {
+                    if let Some(rates) = normalize(&days["rates"]) {
+                        days["rates"] = Value::Object(pricing_fields(&rates));
+                    }
+                }
+                meta.insert(DATED_PRICING.into(), Value::Array(dated));
+            }
         }
         meta
     }
@@ -651,7 +703,8 @@ impl Lookup<'_> {
         } else if source.as_ref().is_some_and(|s| !s.same_endpoint) {
             guess = mapped.clone();
         }
-        if source.as_ref().is_some_and(|s| s.relay) && !has_rates(meta.as_ref()) && has_rates(guess.as_ref()) {
+        let own_price = cursor_row(source_provider_of(source.as_ref()), &id).is_some_and(rate_set_has_rates);
+        if source.as_ref().is_some_and(|s| s.relay) && !own_price && !has_rates(meta.as_ref()) && has_rates(guess.as_ref()) {
             let lent = pricing_fields(guess.as_ref().expect("has rates"));
             meta = match meta {
                 Some(mut m) => {
@@ -661,8 +714,9 @@ impl Lookup<'_> {
                 None => pricing_only(guess.as_ref()),
             };
         }
-        let source_provider = source.as_ref().map_or("", |s| s.provider.as_str());
+        let source_provider = source_provider_of(source.as_ref());
         meta = self.with_variant_rates(meta, provider, source_provider, &id);
+        meta = self.with_vendor_rates(meta, source_provider, &id);
         meta = with_cursor_pricing(meta, source_provider, &id);
         // On the Gemini wire a ladder the provider states outranks one it does not, and a saved row of the exact id outranks
         // its undated alias's; elsewhere the lookup resolves as v1.5.0 did and states no ladder.
@@ -672,7 +726,15 @@ impl Lookup<'_> {
         } else {
             let row = if gemini { self.rosters.exact_row(source_provider, original_id) } else { self.rosters.row(source_provider, original_id) };
             // A saved row states its ladder only for a listing of its own id, the one that loads it with the roster.
-            row.map(|row| roster_row_metadata(provider, &row, listed.is_some() && states_efforts_of(&row, original_id)))
+            row.map(|row| {
+                let mut saved = roster_row_metadata(provider, &row, listed.is_some() && states_efforts_of(&row, original_id));
+                // A saved row does not tell the provider's word from the catalogue's of its day. Beside a fresh row it says
+                // nothing, or an old `false` of the catalogue would be saved again for ever.
+                if listed.is_some() {
+                    MEDIA_FLAGS.iter().for_each(|key| put(&mut saved, key, None));
+                }
+                saved
+            })
         };
         let seed = source.as_ref().and_then(|s| registry::seed_row(s, original_id));
         let acp_fallback = registry::is_acp_antigravity(provider)
@@ -733,6 +795,7 @@ impl Lookup<'_> {
         let Some(base) = self.lookup(&variant.base, provider, None).filter(|base| RATE_KEYS.iter().any(|k| nn(base.get(*k)))) else { return meta };
         let multiplier = variant.row_multiplier.and_then(|k| base.get(k)).filter(|v| truthy(Some(v)));
         let factor = multiplier.map_or(variant.rate_multiplier, |v| number(Some(v)));
+        let long_factor = variant.long_rate_multiplier.unwrap_or(factor);
         let scaled = |set: &Value| {
             let mut out = scaled_rates(Some(set), factor);
             let tiers: Vec<Value> = set
@@ -743,7 +806,7 @@ impl Lookup<'_> {
                         .iter()
                         .map(|tier| {
                             let mut t = tier.as_object().cloned().unwrap_or_default();
-                            t.extend(scaled_rates(Some(tier), factor));
+                            t.extend(scaled_rates(Some(tier), long_factor));
                             Value::Object(t)
                         })
                         .collect()
@@ -759,15 +822,53 @@ impl Lookup<'_> {
                 m.insert(key.into(), Value::Object(scaled(set)));
             }
         }
+        if let Some(mut dated) = base.get(DATED_PRICING).cloned() {
+            for rates in dated.as_array_mut().into_iter().flatten().filter_map(|days| days["rates"].as_object_mut()) {
+                for key in ["fastPricing", "ultrafastPricing", "flexPricing"] {
+                    if let Some(set) = rates.get_mut(key) {
+                        *set = Value::Object(scaled(set));
+                    }
+                }
+                let standard = scaled(&Value::Object(rates.clone()));
+                rates.extend(standard);
+            }
+            m.insert(DATED_PRICING.into(), dated);
+        }
         put(&mut m, "pricingSource", base.get("pricingSource").cloned());
         put(&mut m, "supportsPromptCaching", base.get("supportsPromptCaching").cloned());
         Some(m)
     }
+
+    /// A relayed model that costs its vendor's own price ([`registry::vendor_priced`]): the vendor's row in place of the
+    /// relay's rates.
+    fn with_vendor_rates(&self, meta: Option<Obj>, source_provider: &str, id: &str) -> Option<Obj> {
+        let Some((vendor, model)) = registry::vendor_priced(source_provider, id) else { return meta };
+        let Some(row) = self.catalog_metadata(model, Some(vendor)).filter(|row| has_rates(Some(row))) else { return meta };
+        let mut m = meta.unwrap_or_else(blank);
+        m.extend(pricing_fields(&row));
+        m.insert("pricingProvider".into(), json!(vendor));
+        Some(m)
+    }
 }
 
-/// Cursor's published rates for a model its tables do not price, and its fast-mode rates.
+fn source_provider_of(source: Option<&Entry>) -> &str {
+    source.map_or("", |s| s.provider.as_str())
+}
+
+fn cursor_row(source_provider: &str, id: &str) -> Option<&'static Value> {
+    matches!(source_provider, "cursor-oauth" | "cursor-api").then(|| registry::CURSOR_PRICING.get(id)).flatten()
+}
+
+/// Cursor's published rates for a model its tables do not price, and its fast-mode rates. Cursor asks no other price for a long
+/// prompt (a long context is a mode, a row of its own), and what it reports is the sum of a turn's prompts, not one's size.
 fn with_cursor_pricing(mut meta: Option<Obj>, source_provider: &str, id: &str) -> Option<Obj> {
-    let Some(row) = matches!(source_provider, "cursor-oauth" | "cursor-api").then(|| registry::CURSOR_PRICING.get(id)).flatten() else { return meta };
+    if let Some(m) = meta.as_mut().filter(|_| matches!(source_provider, "cursor-oauth" | "cursor-api")) {
+        for key in ["fastPricing", "ultrafastPricing", "flexPricing"] {
+            m.get_mut(key).and_then(Value::as_object_mut).into_iter().for_each(|set| put(set, "pricingTiers", Some(json!([]))));
+        }
+        put(m, "pricingTiers", Some(json!([])));
+    }
+    let Some(row) = cursor_row(source_provider, id) else { return meta };
     if !has_rates(meta.as_ref()) {
         let mut m = meta.take().unwrap_or_default();
         m.extend(listed_rates(row));

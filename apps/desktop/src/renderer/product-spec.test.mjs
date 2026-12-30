@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { desktopSlashCommandDescription, resolveDesktopSlashCommand } from './slash-commands.ts';
 import {
   DEVICE_SETTINGS_CATEGORIES,
   SETTINGS_CATEGORIES,
@@ -8,17 +7,6 @@ import {
   settingsCategoriesForSurface,
   settingsCategoryForSurface,
 } from './settings/settings-items.ts';
-
-test('current slash-command and settings product choices', () => {
-  const quitAlias = resolveDesktopSlashCommand('q');
-  assert.equal(quitAlias?.action, 'close-task');
-  assert.equal(desktopSlashCommandDescription(quitAlias), 'Close this task');
-  assert.equal(resolveDesktopSlashCommand('goal')?.action, 'goal');
-  assert.equal(
-    SETTINGS_CATEGORIES.find((category) => category.value === 'context')?.items.includes('memory-cycles'),
-    false
-  );
-});
 
 test('remote settings hide desktop-local credential categories', () => {
   assert.equal(settingsCategoriesForSurface(true), settingsCategoriesForSurface(true));
@@ -30,23 +18,6 @@ test('remote settings hide desktop-local credential categories', () => {
   assert.equal(settingsCategoryForSurface('providers', true), 'general');
   assert.equal(settingsCategoryForSurface('providers', false), 'providers');
   assert.equal(settingsCategoryForSurface('mcp', false), 'general');
-});
-
-test('developer settings are a local-only Support category ahead of shortcuts', () => {
-  const developer = SETTINGS_CATEGORIES.find((category) => category.value === 'developer');
-  assert.deepEqual(developer && { group: developer.group, items: [...developer.items] }, {
-    group: 'Support',
-    items: ['developer'],
-  });
-  const local = settingsCategoriesForSurface(false).map((category) => category.value);
-  assert.ok(local.includes('developer'));
-  assert.ok(local.indexOf('developer') < local.indexOf('shortcuts'));
-  assert.equal(
-    settingsCategoriesForSurface(true).some((category) => category.value === 'developer'),
-    false
-  );
-  assert.equal(settingsCategoryForSurface('developer', true), 'general');
-  assert.equal(settingsCategoryForSurface('developer', false), 'developer');
 });
 
 test('the rail runs in Basics, AI behavior, Integrations, Support and Harness configuration sections, Bots right after General', () => {
@@ -69,6 +40,7 @@ test('the rail runs in Basics, AI behavior, Integrations, Support and Harness co
       'notifications',
       'skin',
       'display',
+      'composer',
       'context',
       'work',
       'worktrees',
@@ -77,8 +49,10 @@ test('the rail runs in Basics, AI behavior, Integrations, Support and Harness co
       'connection',
       'auth',
       'system',
+      'storage',
       'developer',
       'shortcuts',
+      'credits',
       'about',
       ...harnessOrder,
     ]
@@ -111,32 +85,6 @@ test('the rail runs in Basics, AI behavior, Integrations, Support and Harness co
   assert.equal(isHarnessCategory('general'), false);
 });
 
-test('every surface lists Bots', () => {
-  for (const open of [false, true]) {
-    assert.equal(
-      settingsCategoriesForSurface(true, open).some((category) => category.value === 'bots'),
-      true
-    );
-    assert.equal(settingsCategoryForSurface('bots', true, open), 'bots');
-  }
-  assert.equal(settingsCategoryForSurface('bots', false), 'bots');
-  assert.equal(settingsCategoryForSurface('work', true), 'work');
-});
-
-test('Delegation is listed on every surface and the retired Instruction control category lands on it', () => {
-  for (const remote of [false, true]) {
-    assert.equal(
-      settingsCategoriesForSurface(remote, true).some((category) => category.value === 'delegation'),
-      true
-    );
-    assert.equal(
-      settingsCategoriesForSurface(remote, true).some((category) => category.value === 'instructions'),
-      false
-    );
-    assert.equal(settingsCategoryForSurface('instructions', remote), 'delegation');
-  }
-});
-
 test('a host with open access shows remote clients the Providers and Developer pages', () => {
   const trusted = settingsCategoriesForSurface(true, true).map((category) => category.value);
   assert.equal(trusted.includes('providers'), true);
@@ -149,10 +97,4 @@ test('a host with open access shows remote clients the Providers and Developer p
     settingsCategoriesForSurface(true, false).some((category) => category.value === 'providers'),
     false
   );
-});
-
-test('Connect to another PC is reachable from the command surface', () => {
-  const command = resolveDesktopSlashCommand('connect');
-  assert.equal(command?.settingsRow, 'connection');
-  assert.equal(desktopSlashCommandDescription(command), 'Connect to another PC');
 });

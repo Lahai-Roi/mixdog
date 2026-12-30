@@ -47,14 +47,14 @@ async fn outside_terminal_drain_distinguishes_task_notifications_from_user_steer
         let round2_input = &turns[1].1;
         let parts = round2_input["content"].as_array().expect("mixed notification + steer must be distinct content blocks, not one joined string");
         let texts: Vec<&str> = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
-        let notif_block = texts.iter().copied().find(|t| t.contains("<task-id>bg_7</task-id>")).expect("notification block");
+        let notif_block = texts.iter().copied().find(|t| t.contains("<task id=\"bg_7\" status=\"completed\"")).expect("notification block");
         let user_block = texts.iter().copied().find(|t| t.contains("also check the logs")).expect("user steer block");
         assert_ne!(notif_block, user_block, "notification and user steer must not be concatenated into one block");
         assert!(
             notif_block.contains("[Background task notification — from the runtime, not the user]"),
             "notification must be labeled as runtime: {notif_block}"
         );
-        assert!(!notif_block.contains("kind=\"steering\""), "notification must not be labeled as user speech: {notif_block}");
+        assert!(!notif_block.contains("Sent mid-turn"), "notification must not be labeled as user speech: {notif_block}");
         assert!(user_block.starts_with(mixdog_agent::project::STEERING_NOTE), "user steer must carry the steering note: {user_block}");
         assert!(!user_block.contains("[Background task notification"), "user steer must not carry notification label: {user_block}");
     }
@@ -96,78 +96,9 @@ async fn outside_terminal_drain_distinguishes_task_notifications_from_user_steer
         let parts = round2_input["content"].as_array().expect("notification-only input carries structured block");
         let notif_block = parts[0]["text"].as_str().expect("notification text");
         assert!(notif_block.contains("[Background task notification — from the runtime, not the user]"), "{notif_block}");
-        assert!(notif_block.contains("<task-id>bg_8</task-id>"), "{notif_block}");
-        assert!(!notif_block.contains("kind=\"steering\""), "{notif_block}");
+        assert!(notif_block.contains("<task id=\"bg_8\" status=\"completed\""), "{notif_block}");
+        assert!(!notif_block.contains("Sent mid-turn"), "{notif_block}");
     }
-}
-
-/// Finding 1b / 6 regression: a Terminal-drain batch mixing a typed user steer, a background-task notification,
-/// and a runtime meta prompt (`SteerMode::Prompt` without `TYPED`, e.g. Goal deadline warning) labels each
-/// truthfully and omits `[delivery: ...]` on ordinary deliveries while preserving it on uncertain redeliveries.
-#[test]
-fn outside_terminal_drain_distinguishes_user_steers_notifications_and_meta_prompts() {
-    use mixdog_agent::env::SteerMode;
-    use mixdog_core_api::ids::QueuedId;
-    use mixdog_core_session::session::SteerInput;
-
-    let steers = vec![
-        SteerInput {
-            queued_ids: vec![QueuedId::from("q-typed-user")],
-            content: json!("also check the logs"),
-            text: None,
-            mode: SteerMode::Prompt,
-            execution: None,
-            submitted_at: None,
-            message_id: None,
-            originals_missing: 0,
-            transcript_meta: Some(json!({ mixdog_agent::message_row::TYPED: true })),
-            redelivery: false,
-        },
-        SteerInput {
-            queued_ids: vec![QueuedId::from("q-bg-notif")],
-            content: json!("<task-notification><task-id>bg_11</task-id></task-notification>"),
-            text: None,
-            mode: SteerMode::TaskNotification,
-            execution: Some(json!({ "execution_id": "bg_11" })),
-            submitted_at: None,
-            message_id: None,
-            originals_missing: 0,
-            transcript_meta: None,
-            redelivery: false,
-        },
-        SteerInput {
-            queued_ids: vec![QueuedId::from("q-goal-meta")],
-            content: json!("<goal_deadline>deadline approaching</goal_deadline>"),
-            text: None,
-            mode: SteerMode::Prompt,
-            execution: None,
-            submitted_at: None,
-            message_id: None,
-            originals_missing: 0,
-            transcript_meta: None,
-            redelivery: false,
-        },
-    ];
-    let out = super::outside::input_from_steers(&steers, &[]);
-    let parts = out["content"].as_array().expect("mixed batch emits distinct blocks");
-    assert_eq!(parts.len(), 3, "{parts:?}");
-    let user = parts[0]["text"].as_str().expect("user block");
-    let notif = parts[1]["text"].as_str().expect("notification block");
-    let meta = parts[2]["text"].as_str().expect("meta prompt block");
-
-    assert!(!user.contains("[delivery:"), "ordinary delivery must not add delivery tag: {user}");
-    assert_eq!(user, format!("{}\n\nalso check the logs", mixdog_agent::project::STEERING_NOTE));
-    assert!(!user.contains("[Runtime notice") && !user.contains("[Background task notification"), "{user}");
-
-    assert!(!notif.contains("[delivery:"), "notification must not add delivery tag: {notif}");
-    assert!(notif.contains("[Background task notification — from the runtime, not the user]"), "{notif}");
-    assert!(notif.contains("<task-id>bg_11</task-id>"), "{notif}");
-    assert!(!notif.contains("kind=\"steering\""), "{notif}");
-
-    assert!(!meta.contains("[delivery:"), "meta prompt must not add delivery tag: {meta}");
-    assert!(meta.contains("[Runtime notice — from the runtime, not the user]"), "{meta}");
-    assert!(meta.contains("<goal_deadline>deadline approaching</goal_deadline>"), "{meta}");
-    assert!(!meta.contains("kind=\"steering\""), "meta prompt must not be labeled as user speech: {meta}");
 }
 
 /// Finding 3 regression: stopping a turn after round 1 completes and Terminal drain peeks queued steers —
@@ -369,8 +300,9 @@ async fn outside_terminal_sending_steer_cannot_be_restored_or_deleted_while_in_f
 
     // Allow Round 2 to invoke `on_prompt_sent` and complete.
     r2_gate.notify_one();
-    until(&world, &handle, "turn 1 completes after round 2", || {
+    until(&world, &handle, "turn 1 completes after round 2 and leaves nothing queued or unacked", || {
         world.rig.feeds.frames(id.as_str()).iter().any(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "completed")
+            && handle.queue_durable_counts() == (0, 0)
     })
     .await;
 
@@ -405,7 +337,6 @@ async fn outside_terminal_sending_steer_cannot_be_restored_or_deleted_while_in_f
         })
         .count();
     assert_eq!(steer_rows, 1, "in-flight steer must commit to transcript exactly once");
-    assert_eq!(handle.queue_durable_counts(), (0, 0), "queue must be empty after commit");
 }
 
 /// A queued entry restored after a restart:
@@ -661,7 +592,7 @@ async fn outside_terminal_steer_preserves_long_message_and_labels_runtime_notice
     let long_text = format!("HEAD-{}TAIL", "x".repeat(32 * 1024));
     let mut typed_meta = serde_json::Map::new();
     typed_meta.insert(mixdog_agent::message_row::TYPED.to_owned(), json!(true));
-    let steers = vec![
+    let mut steers = vec![
         SteerInput {
             mode: SteerMode::Prompt,
             content: json!(long_text.clone()),
@@ -704,6 +635,10 @@ async fn outside_terminal_steer_preserves_long_message_and_labels_runtime_notice
     assert_eq!(parts.len(), 3, "{parts:?}");
     let user_part = parts[0]["text"].as_str().expect("user part");
     assert!(user_part.contains(&long_text), "32 KiB user message must never be truncated");
+    let quoted = "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<summary>Shell task \"x\"</summary>\n</task-notification>";
+    steers[1].content = json!(quoted);
+    let formatted = super::super::outside::input_from_steers(&steers, &[]);
+    assert!(formatted["content"][1]["text"].as_str().is_some_and(|text| text.ends_with(quoted)), "a notice that is no completion goes as it is: {formatted}");
 
     // End-to-end delivery through outside.rs for the 32 KiB user message.
     let r1_gate = Arc::new(tokio::sync::Notify::new());
@@ -793,7 +728,7 @@ async fn outside_delivery_tag_omitted_on_ordinary_delivery_and_kept_on_uncertain
     })
     .await;
     let first_attempt = lock(&agent.turns)[1].1.clone();
-    let words = format!("{}\n\nexact user words", mixdog_agent::project::STEERING_NOTE);
+    let words = format!("{}\nexact user words", mixdog_agent::project::STEERING_NOTE);
     assert_eq!(first_attempt["content"], json!(words), "ordinary delivery must send user's words unchanged after the steering note: {first_attempt}");
 
     let qid = world

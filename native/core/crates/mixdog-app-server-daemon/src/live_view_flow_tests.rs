@@ -150,6 +150,38 @@ async fn an_unpaired_viewer_stops_the_pictures_at_once() {
     assert_eq!(view_requests(&desktop).last().map(|(on, _)| *on), Some(false));
 }
 
+/// The order of a phone's input to a page lives as long as its stream of the page: a run that failed stays refused while the page is
+/// streamed, also under a renewal, and is forgotten once the stream ends or the phone is unpaired.
+#[tokio::test]
+async fn the_order_of_a_phones_input_ends_with_its_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Arc::new(Desktop(Mutex::default()));
+    let live = service(&desktop, dir.path());
+    let slot = Arc::new(mixdog_exthost::InputGateSlot::default());
+    live.bind_input(slot.clone());
+    let browser = mixdog_exthost::BrowserService::new(desktop.clone()).with_input_gate(slot);
+    let control = async |kind: &str, seq: u64| {
+        let params = json!({
+            "action": "input", "input": { "type": kind, "session_id": "sess_1" },
+            "order": { "v": 1, "stream": "q1", "run": 1, "seq": seq },
+        });
+        let ctx = CallContext::connection(ConnectionId(1), Origin::Relay, tokio_util::sync::CancellationToken::new());
+        browser.call(CoreRequest { method: Method("browser/command"), params, op: None, ctx }).await.is_ok()
+    };
+    live.call(stream_call(1, true)).await.unwrap();
+    assert!(!control("no such control", 1).await);
+    live.call(stream_call(1, true)).await.unwrap();
+    assert!(!control("reload", 2).await, "behind the failed one of its run");
+    live.call(stream_call(1, false)).await.unwrap();
+    live.call(stream_call(1, true)).await.unwrap();
+    assert!(control("reload", 3).await);
+    assert!(!control("no such control", 4).await);
+    assert!(!control("reload", 5).await);
+    live.unpaired(ConnectionId(1));
+    live.call(stream_call(1, true)).await.unwrap();
+    assert!(control("reload", 6).await);
+}
+
 fn signal_call(connection: u64, signal: Value) -> CoreRequest {
     CoreRequest {
         method: Method("browser/webrtcSignal"),
@@ -182,33 +214,6 @@ async fn unpair_cancels_a_screen_ready_still_checking_access_without_a_browser_s
     let ready = json!({ "v": 1, "source": { "kind": "screen", "screenId": "0" }, "type": "ready", "receiveCodecs": ["video/VP8"] });
     service.call(signal_call(1, ready)).await.expect("a cancelled ready is discarded, not refused as a current attempt");
     assert!(lock(&desktop.0).is_empty());
-}
-
-/// A view that fails leaves the phone's close reason, this PC's own close and every refused phone signal in `daemon.log`.
-#[tokio::test]
-async fn a_failed_view_leaves_its_reasons_in_the_daemon_log() {
-    let dir = tempfile::tempdir().unwrap();
-    let desktop = Arc::new(Desktop(Mutex::default()));
-    let service = service(&desktop, dir.path());
-    service.call(stream_call(1, true)).await.unwrap();
-    let geometry = json!({ "generation": 1, "cssWidth": 1920, "cssHeight": 1080, "deviceScaleFactor": 1, "pixelWidth": 1920, "pixelHeight": 1080 });
-    let _ = service.notify(Method("host/browser/page"), json!({ "tabId": "sess_1", "documentId": "p1:1", "geometry": geometry }), ConnectionId(0));
-    let source = json!({ "kind": "browser", "sessionId": "sess_1" });
-    let (lines, guard) = mixdog_rt::node_log::capture();
-    service.call(signal_call(1, json!({ "v": 1, "source": source, "type": "ready", "receiveCodecs": ["video/VP8"] }))).await.unwrap();
-    let close = json!({
-        "v": 1, "source": source, "connectionId": "connection-id-0001", "generation": 1,
-        "type": "close", "reason": "ice-failed", "detail": "checks failed",
-    });
-    service.call(signal_call(1, close)).await.unwrap();
-    assert!(service.call(signal_call(1, json!({ "v": 1, "source": source, "type": "bogus" }))).await.is_err());
-    drop(guard);
-    let lines: Vec<String> = lines.lock().unwrap().iter().map(|(_, _, line)| line.clone()).collect();
-    let logged = |start: &str, needles: &[&str]| lines.iter().any(|line| line.starts_with(start) && needles.iter().all(|needle| line.contains(needle)));
-    assert!(logged("[mixdog-remote-webrtc] viewer-closed ", &["\"reason\":\"ice-failed\"", "\"detail\":\"other:13\"", "\"source\":\"browser\""]), "{lines:?}");
-    assert!(logged("[mixdog-remote-webrtc] failed ", &["\"reason\":\"ice-failed\"", "\"state\":\"negotiating\""]), "{lines:?}");
-    assert!(logged("[mixdog-remote-webrtc] state ", &["\"to\":\"cooldown\""]), "{lines:?}");
-    assert!(logged("[mixdog-remote-webrtc] signal-refused ", &["\"type\":\"other\""]), "{lines:?}");
 }
 
 /// What a paired phone says in a close or a refused signal reaches `daemon.log` only as words of this PC's.

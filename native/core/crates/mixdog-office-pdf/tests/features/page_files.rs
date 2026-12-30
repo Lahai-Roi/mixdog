@@ -83,15 +83,25 @@ fn with_attachment(name: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
-fn an_attachment_lands_beside_the_document_whatever_its_name_says() {
-    for (name, file) in
-        [("../up.txt", "up.txt"), ("..\\..\\up.txt", "up.txt"), ("C:\\temp\\abs.txt", "abs.txt"), ("/abs.txt", "abs.txt"), ("..", "attachment-1")]
-    {
+fn an_attachment_lands_in_the_documents_folder_or_is_refused() {
+    let extract = json!({ "op": "extract_attachment", "index": 1 });
+    for (name, file) in [("up.txt", "up.txt"), ("inside/up.txt", "inside/up.txt"), (".", "attachment-1")] {
         let (root, path) = with_attachment(name);
         let folder = path.parent().expect("folder");
-        run(&path, &[json!({ "op": "extract_attachment", "index": 1 })]).unwrap_or_else(|error| panic!("{name}: {error}"));
+        run(&path, std::slice::from_ref(&extract)).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(mixdog_testkit::read(folder.join(file)), b"ATTACHED", "{name}");
         assert_eq!(names(folder).len(), 2, "{name}");
+        assert_eq!(names(root.path()), ["folder", "source.bin"], "{name}");
+    }
+    let mut outside = vec!["../up.txt", "/abs.txt", ".."];
+    if cfg!(windows) {
+        outside.extend(["..\\..\\up.txt", "C:\\temp\\abs.txt"]);
+    }
+    for name in outside {
+        let (root, path) = with_attachment(name);
+        let refused = run(&path, std::slice::from_ref(&extract)).unwrap_err();
+        assert!(refused.contains("is outside the document's folder"), "{name}: {refused}");
+        assert_eq!(names(path.parent().expect("folder")), ["doc.pdf"], "{name}");
         assert_eq!(names(root.path()), ["folder", "source.bin"], "{name}");
     }
 }
@@ -130,7 +140,7 @@ fn groups_of_a_split_with_the_same_pages_have_a_file_each() {
     let (_root, path) = placed(&three_pages());
     let rows = run(&path, &[json!({ "op": "split_pages", "pages": [1, 1] })]).expect("split");
     assert_eq!(rows[0]["count"], 2);
-    assert_eq!(names(path.parent().expect("folder")), ["doc-001.pdf", "doc-001_2.pdf", "doc.pdf"]);
+    assert_eq!(names(path.parent().expect("folder")), ["doc-001.pdf", "doc-001-2.pdf", "doc.pdf"]);
 }
 
 #[test]

@@ -16,6 +16,7 @@ use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::Exposure;
 use mixdog_core_api::domain::provider::ItemKind;
+use mixdog_core_api::domain::provider::ModelRequest;
 use mixdog_core_api::domain::provider::Phase;
 use mixdog_core_api::domain::provider::ProgressKind;
 use mixdog_core_api::domain::provider::ProviderError;
@@ -132,6 +133,18 @@ pub struct StateReport {
     pub resumed_response_id: Option<String>,
 }
 
+/// The start of every trace line about `reasoning.context`: the turn, the route and the model.
+pub(super) fn reasoning_context_trace(provider: &str, request: &ModelRequest) -> String {
+    let options = &request.options;
+    format!(
+        "[responses] session={} turn={} provider={provider} model={} kind={} phase=reasoning-context",
+        options.session_id.as_deref().unwrap_or("-"),
+        options.thread.as_ref().and_then(|thread| thread.turn.as_ref()).map_or("-", |turn| turn.as_str()),
+        request.model,
+        options.request_kind.as_deref().unwrap_or("-"),
+    )
+}
+
 pub struct ResponsesDecoder {
     state: Option<StateReport>,
     framing: Framing,
@@ -145,6 +158,10 @@ pub struct ResponsesDecoder {
     /// empty one suffices) returns it, so the outcome does not depend on how the network cut the stream.
     pending_error: Option<ProviderError>,
     failure_param: Option<String>,
+    /// `reasoning.context` as the response reports it: the mode the model really used.
+    reasoning_context: Option<String>,
+    /// The start of the trace line that names it ([`Self::traced`]).
+    trace: Option<String>,
     /// A whole protocol record was handled ([`WireDecoder::payload_seen`]).
     payload: bool,
     /// A `response.*` record was handled ([`WireDecoder::response_began`]).
@@ -168,8 +185,20 @@ pub struct ResponsesDecoder {
     reasoning_summary_seen: HashSet<(String, u64)>,
     /// Last `(item_id, summary_index)` that emitted visible reasoning summary text.
     last_reasoning_summary: Option<(String, u64)>,
+    /// `(item_id, content_index)` pairs whose reasoning text was emitted.
+    reasoning_text_seen: HashSet<(String, u64)>,
+    /// The parts (`summary` or `content`, index) emitted of the reasoning item being streamed. Its finished item is told from
+    /// these and not by its id, which some routes change between an item's events.
+    open_reasoning: HashSet<(&'static str, u64)>,
+    reasoning_emitted: bool,
+    /// The reasoning items begun and not done, by their place in the response, and the one still open as other output began: its
+    /// reasoning is held ([`StreamEvent::ReasoningHeld`]) until it is done.
+    reasoning_items: Vec<u64>,
+    held_item: Option<u64>,
     /// The stream is a compatible route's, folded by Node's compatible events collector.
     compat: bool,
+    /// The usage is xAI's ([`count_outside_reasoning`]), which bills every step of a web search.
+    xai: bool,
     /// `state.model`: the model the response named (`response.created`, a terminal frame).
     model: Option<String>,
     /// Model last emitted through [`StreamEvent::ServedModel`], so early publication is not duplicated on completion.
@@ -313,6 +342,15 @@ fn usage_from(usage: &Value, service_tier: Option<&str>, compat: bool) -> Usage 
     }
 }
 
+/// xAI reports the reasoning beside the output, and bills both as output: its own total tells whether the output already
+/// holds it (<https://docs.x.ai/developers/rest-api-reference/inference/responses>).
+pub(crate) fn count_outside_reasoning(usage: &mut Usage) {
+    let total = usage.raw.as_ref().and_then(|raw| raw.get("total_tokens")).and_then(Value::as_u64);
+    let reasoning = usage.reasoning_tokens.unwrap_or(0);
+    if total == Some(usage.input_tokens.saturating_add(usage.output_tokens).saturating_add(reasoning)) {
+        usage.output_tokens += reasoning;
+    }
+}
 /// The cost the provider reports (xAI ticks, or a USD amount); never priced
 /// locally.
 fn billed_cost(usage: &Value) -> Option<UsdTicks> {
@@ -508,6 +546,8 @@ impl ResponsesDecoder {
             terminal: false,
             pending_error: None,
             failure_param: None,
+            reasoning_context: None,
+            trace: None,
             payload: false,
             began: false,
             exposure: Exposure::default(),
@@ -522,8 +562,14 @@ impl ResponsesDecoder {
             flight: ToolFlight::default(),
             reasoning_ids: HashSet::new(),
             reasoning_summary_seen: HashSet::new(),
+            reasoning_text_seen: HashSet::new(),
+            open_reasoning: HashSet::new(),
+            reasoning_emitted: false,
+            reasoning_items: Vec::new(),
+            held_item: None,
             last_reasoning_summary: None,
             compat: false,
+            xai: false,
             model: None,
             served_emitted: None,
             label: String::new(),
@@ -610,6 +656,12 @@ impl ResponsesDecoder {
 
     pub(super) fn failure_param(&self) -> Option<&str> {
         self.failure_param.as_deref()
+    }
+
+    /// Write the `reasoning.context` the completed response names to the turn's trace; `sent` is the request's.
+    pub(crate) fn traced(mut self, provider: &str, request: &ModelRequest, sent: Option<&str>) -> Self {
+        self.trace = Some(format!("{} sent={}", reasoning_context_trace(provider, request), sent.unwrap_or("-")));
+        self
     }
 
     fn wire_error(&mut self, status_event: &Value, error: Option<&Value>, fallback: &str) -> ProviderError {
@@ -763,6 +815,9 @@ impl ResponsesDecoder {
             self.payload = true;
         }
         self.began |= str_of(event, "type").starts_with("response.");
+        if let Some(context) = event.pointer("/response/reasoning/context").and_then(Value::as_str) {
+            self.reasoning_context = Some(context.to_owned());
+        }
         match str_of(event, "type") {
             "response.created" => {
                 if let Some(id) = event.get("response").map(|r| str_of(r, "id")).filter(|i| !i.is_empty()) {
@@ -781,6 +836,7 @@ impl ResponsesDecoder {
                     self.output_started = true;
                     out.push(StreamEvent::OutputStarted);
                 }
+                self.hold_reasoning(event, item, out);
                 self.item_added(item, out);
                 self.flight.item_added(self.collector(), item);
                 // A new item is a lifecycle transition, named by what the item is: a call, else a boundary after earlier
@@ -813,8 +869,17 @@ impl ResponsesDecoder {
             "response.reasoning_text.delta" => {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
-                    self.semantic_seen = true;
-                    out.push(StreamEvent::ReasoningDelta(delta.to_owned()));
+                    let index = event.get("content_index").and_then(Value::as_u64).unwrap_or(0);
+                    self.reasoning_text_seen.insert((str_of(event, "item_id").to_owned(), index));
+                    self.emit_reasoning_text(index, delta.to_owned(), out);
+                }
+            }
+            "response.reasoning_text.done" => {
+                let text = str_of(event, "text");
+                let index = event.get("content_index").and_then(Value::as_u64).unwrap_or(0);
+                if !text.is_empty() && self.reasoning_text_seen.insert((str_of(event, "item_id").to_owned(), index)) {
+                    let text = if self.reasoning_emitted { format!("\n\n{text}") } else { text.to_owned() };
+                    self.emit_reasoning_text(index, text, out);
                 }
             }
             "response.reasoning_summary_text.delta" => {
@@ -872,6 +937,15 @@ impl ResponsesDecoder {
             }
             "response.output_item.done" => {
                 let item = event.get("item").unwrap_or(&Value::Null);
+                if str_of(item, "type") == "reasoning" {
+                    self.finished_reasoning(item, out);
+                    let index = event.get("output_index").and_then(Value::as_u64);
+                    self.reasoning_items.retain(|open| Some(*open) != index);
+                    if self.held_item.is_some() && self.held_item == index {
+                        self.held_item = None;
+                        out.push(StreamEvent::ReasoningHeld(false));
+                    }
+                }
                 self.item_done(item, out);
                 self.settle_flight(item);
                 // Any finished item is model output.
@@ -900,11 +974,57 @@ impl ResponsesDecoder {
         Ok(())
     }
 
+    /// The item `added` begins: any but reasoning holds the reasoning of an item still open, which a new reasoning item ends.
+    fn hold_reasoning(&mut self, added: &Value, item: &Value, out: &mut Vec<StreamEvent>) {
+        if str_of(item, "type") == "reasoning" {
+            if self.held_item.take().is_some() {
+                out.push(StreamEvent::ReasoningHeld(false));
+            }
+            self.reasoning_items.extend(added.get("output_index").and_then(Value::as_u64));
+        } else if self.held_item.is_none() {
+            self.held_item = self.reasoning_items.last().copied();
+            if self.held_item.is_some() {
+                out.push(StreamEvent::ReasoningHeld(true));
+            }
+        }
+    }
+
     fn emit_reasoning_summary(&mut self, key: (String, u64), text: &str, out: &mut Vec<StreamEvent>) {
         self.semantic_seen = true;
         let apart = self.last_reasoning_summary.as_ref().is_some_and(|prev| prev != &key);
+        self.open_reasoning.insert(("summary", key.1));
+        self.reasoning_emitted = true;
         self.last_reasoning_summary = Some(key);
         out.push(StreamEvent::ReasoningDelta(if apart { format!("\n\n{text}") } else { text.to_owned() }));
+    }
+
+    fn emit_reasoning_text(&mut self, index: u64, text: String, out: &mut Vec<StreamEvent>) {
+        self.semantic_seen = true;
+        self.open_reasoning.insert(("content", index));
+        self.reasoning_emitted = true;
+        out.push(StreamEvent::ReasoningDelta(text));
+    }
+
+    /// The reasoning a finished item holds and no event before it told: its summary, or its text where it has no summary.
+    fn finished_reasoning(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
+        let told = std::mem::take(&mut self.open_reasoning);
+        let id = str_of(item, "id");
+        if !id.is_empty() && self.done_items.contains(id) {
+            return;
+        }
+        for field in ["summary", "content"] {
+            let parts = item.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let mut texts = parts.iter().map(|part| str_of(part, "text")).enumerate().filter(|(_, text)| !text.is_empty()).peekable();
+            if texts.peek().is_none() {
+                continue;
+            }
+            for (_, text) in texts.filter(|(index, _)| !told.contains(&(field, *index as u64))) {
+                let text = if self.reasoning_emitted { format!("\n\n{text}") } else { text.to_owned() };
+                self.reasoning_emitted = true;
+                out.push(StreamEvent::ReasoningDelta(text));
+            }
+            return;
+        }
     }
 
     /// Which of Node's three Responses collectors this stream is.
@@ -931,6 +1051,12 @@ impl ResponsesDecoder {
     /// The stream of a compatible route over HTTP/SSE, which Node folds in `openai-compat-responses-events`.
     pub fn compat_events(mut self) -> Self {
         self.compat = true;
+        self
+    }
+
+    /// The stream of an xAI route.
+    pub fn xai_usage(mut self) -> Self {
+        self.xai = true;
         self
     }
 
@@ -1241,6 +1367,12 @@ impl ResponsesDecoder {
         // The bundle's progress is reported once; a bundle that reported nothing is a `semantic` boundary.
         let mut reported = false;
         if let Some(output) = response.get("output").and_then(Value::as_array) {
+            // As with the text, the bundle's copy is relayed only where the stream carried none.
+            if !self.reasoning_emitted {
+                for item in output.iter().filter(|item| str_of(item, "type") == "reasoning") {
+                    self.finished_reasoning(item, out);
+                }
+            }
             if report {
                 reported = self.salvage_bundle(output, out);
             } else {
@@ -1261,12 +1393,13 @@ impl ResponsesDecoder {
             err.message = "function_call salvage failed: missing call_id or name".into();
             return Err(self.fail(err));
         }
-        self.finish_turn(response, None, out);
+        // The frame says the response is complete; a call it made, or `end_turn: false`, says the turn is not.
+        let ended = self.calls_emitted.is_empty() && response.get("end_turn") != Some(&Value::Bool(false));
+        self.finish_turn(response, ended.then_some(StopReason::EndTurn), out);
         Ok(())
     }
 
-    /// `stop` is what the terminal frame named: `None` for a plain completion
-    /// (Node `stopReason: null`), `MaxTokens` for `incomplete`; a refusal
+    /// `stop` is what the terminal frame named: `EndTurn` for a plain completion, `MaxTokens` for `incomplete`; a refusal
     /// overrides either.
     fn finish_turn(&mut self, response: &Value, stop: Option<StopReason>, out: &mut Vec<StreamEvent>) {
         let tail = self.leak.flush();
@@ -1286,12 +1419,11 @@ impl ResponsesDecoder {
         }
         self.note_served_model(str_of(response, "model"), out);
         self.search_sources(response, out);
-        let service_tier = self.reported_tier(response);
         if !self.outcome.output_items.is_empty() {
             out.push(StreamEvent::ReasoningReplay(ProviderReplay { owner: self.replay_owner.clone(), items: Value::Array(self.outcome.output_items.clone()) }));
         }
-        if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
-            out.push(StreamEvent::Usage(usage_from(usage, service_tier, self.collector() == Collector::Compat)));
+        if let Some(usage) = self.response_usage(response) {
+            out.push(StreamEvent::Usage(usage));
         }
         if let Some(report) = &self.state {
             let response_id = response
@@ -1326,6 +1458,9 @@ impl ResponsesDecoder {
         } else {
             stop
         };
+        if let Some(trace) = &self.trace {
+            mixdog_rt::turn_trace!("{trace} effective={}", self.reasoning_context.as_deref().unwrap_or("-"));
+        }
         self.terminal = true;
         out.push(StreamEvent::Completed { stop, pricing_model: None, request_ms: None });
     }
@@ -1405,9 +1540,41 @@ impl ResponsesDecoder {
             .or_else(|| (self.collector() != Collector::Compat).then(|| response.get("serviceTier").and_then(Value::as_str)).flatten())
     }
 
+    /// The usage of a terminal frame, with the service tier and the web searches the response states outside it.
+    fn response_usage(&self, response: &Value) -> Option<Usage> {
+        let reported = response.get("usage").filter(|u| u.is_object())?;
+        let mut usage = usage_from(reported, self.reported_tier(response), self.collector() == Collector::Compat);
+        if self.xai {
+            count_outside_reasoning(&mut usage);
+        }
+        let searches = self.web_searches(response, reported);
+        if let Some(raw) = usage.raw.as_mut().and_then(Value::as_object_mut).filter(|_| searches > 0) {
+            raw.insert("tool_usage".into(), json!({ "web_search": { "num_requests": searches } }));
+        }
+        Some(usage)
+    }
+
+    /// The billed web searches the usage object does not count itself: the response's own count, else its finished calls.
+    /// OpenAI bills the searches only, not the pages opened or searched after one.
+    fn web_searches(&self, response: &Value, usage: &Value) -> u64 {
+        if usage.get("server_side_tool_usage_details").is_some_and(Value::is_object) {
+            return 0;
+        }
+        if let Some(count) = response.pointer("/tool_usage/web_search/num_requests").and_then(Value::as_u64) {
+            return count;
+        }
+        let billed = |item: &&Value| {
+            let action = item.pointer("/action/type").and_then(Value::as_str);
+            str_of(item, "type") == "web_search_call"
+                && str_of(item, "status") == "completed"
+                && (self.xai || !matches!(action, Some("open_page" | "find_in_page")))
+        };
+        self.outcome.output_items.iter().filter(billed).count() as u64
+    }
+
     fn billed(&self, mut err: ProviderError, response: &Value, with_model: bool) -> ProviderError {
-        if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
-            err.partial_usage = Some(Box::new(usage_from(usage, self.reported_tier(response), self.collector() == Collector::Compat)));
+        if let Some(usage) = self.response_usage(response) {
+            err.partial_usage = Some(Box::new(usage));
         }
         if with_model {
             let model = self.model.as_deref().or_else(|| Some(str_of(response, "model")).filter(|m| !m.is_empty()));
@@ -1860,5 +2027,82 @@ mod split_read_tests {
         assert!(err.is_none(), "{err:?}");
         let reasoning: String = events.iter().filter_map(|e| if let StreamEvent::ReasoningDelta(t) = e { Some(t.as_str()) } else { None }).collect();
         assert_eq!(reasoning, "First part.\n\nSecond part.\n\nNext item.");
+    }
+
+    fn reasoning_of(frames: &[Value]) -> String {
+        let wire: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+        let (events, err) = read(&[wire.as_bytes()]);
+        assert!(err.is_none(), "{err:?}");
+        events.iter().filter_map(|e| if let StreamEvent::ReasoningDelta(t) = e { Some(t.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn reasoning_told_only_by_a_finished_part_or_item_is_not_lost() {
+        let completed = |output: Value| json!({ "type": "response.completed", "response": { "id": "resp_1", "status": "completed", "output": output } });
+        let summary = |id: &str, texts: &[&str]| {
+            let parts: Vec<Value> = texts.iter().map(|text| json!({ "type": "summary_text", "text": text })).collect();
+            json!({ "type": "reasoning", "id": id, "summary": parts, "encrypted_content": "e" })
+        };
+        let done = |item: &Value| json!({ "type": "response.output_item.done", "item": item });
+        let text_done = |id: &str, text: &str| json!({ "type": "response.reasoning_text.done", "item_id": id, "content_index": 0, "text": text });
+
+        assert_eq!(reasoning_of(&[text_done("r1", "One."), text_done("r1", "One."), text_done("r2", "Two."), completed(json!([]))]), "One.\n\nTwo.");
+        let delta = json!({ "type": "response.reasoning_text.delta", "item_id": "r1", "content_index": 0, "delta": "One." });
+        let whole = json!({ "type": "reasoning", "id": "r1", "summary": [], "content": [{ "type": "reasoning_text", "text": "One." }] });
+        assert_eq!(reasoning_of(&[delta, text_done("r1", "One."), done(&whole), completed(json!([whole.clone()]))]), "One.");
+        assert_eq!(reasoning_of(&[done(&whole), done(&whole), completed(json!([whole]))]), "One.");
+
+        let item = summary("r1", &["First.", "Second."]);
+        assert_eq!(reasoning_of(&[done(&item), completed(json!([item.clone()]))]), "First.\n\nSecond.");
+        assert_eq!(reasoning_of(&[completed(json!([item.clone()]))]), "First.\n\nSecond.");
+        // The part streamed under another id than the finished item's.
+        let streamed = json!({ "type": "response.reasoning_summary_text.delta", "item_id": "other", "summary_index": 0, "delta": "First." });
+        assert_eq!(reasoning_of(&[streamed, done(&item), completed(json!([item]))]), "First.\n\nSecond.");
+    }
+
+    /// A message or a call that begins while a reasoning item is not done holds that item's reasoning until it is; one that ended first is
+    /// held by nothing.
+    #[test]
+    fn a_reasoning_item_open_as_other_output_begins_is_held_until_it_is_done() {
+        let added = |index: u64, item: Value| json!({ "type": "response.output_item.added", "output_index": index, "item": item });
+        let done = |index: u64, item: Value| json!({ "type": "response.output_item.done", "output_index": index, "item": item });
+        let reasoning = |id: &str, parts: Value| json!({ "type": "reasoning", "id": id, "summary": parts });
+        let message = |id: &str| json!({ "type": "message", "id": id, "role": "assistant", "content": [] });
+        let says = |index: u64, id: &str, text: &str| json!({ "type": "response.output_text.delta", "output_index": index, "item_id": id, "delta": text });
+        let late = json!({ "type": "response.reasoning_summary_text.delta", "output_index": 2, "item_id": "r2", "summary_index": 0, "delta": "late" });
+        let frames = [
+            added(0, reasoning("r1", json!([]))),
+            done(0, reasoning("r1", json!([{ "type": "summary_text", "text": "first" }]))),
+            added(1, message("m1")),
+            says(1, "m1", "one"),
+            added(2, reasoning("r2", json!([]))),
+            added(3, message("m2")),
+            says(3, "m2", "two"),
+            late,
+            done(2, reasoning("r2", json!([{ "type": "summary_text", "text": "late" }]))),
+            added(4, reasoning("r3", json!([]))),
+            added(5, json!({ "type": "function_call", "id": "fc1", "call_id": "c1", "name": "read", "arguments": "" })),
+            done(4, reasoning("r3", json!([{ "type": "summary_text", "text": "last" }]))),
+            json!({ "type": "response.completed", "response": { "id": "resp_1", "status": "completed", "output": [] } }),
+        ];
+        let wire: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+        let (events, err) = read(&[wire.as_bytes()]);
+        assert!(err.is_none(), "{err:?}");
+        let told: Vec<&StreamEvent> =
+            events.iter().filter(|e| matches!(e, StreamEvent::ReasoningHeld(_) | StreamEvent::ReasoningDelta(_) | StreamEvent::TextDelta(_))).collect();
+        assert_eq!(
+            told,
+            [
+                &StreamEvent::ReasoningDelta("first".into()),
+                &StreamEvent::TextDelta("one".into()),
+                &StreamEvent::ReasoningHeld(true),
+                &StreamEvent::TextDelta("two".into()),
+                &StreamEvent::ReasoningDelta("late".into()),
+                &StreamEvent::ReasoningHeld(false),
+                &StreamEvent::ReasoningHeld(true),
+                &StreamEvent::ReasoningDelta("\n\nlast".into()),
+                &StreamEvent::ReasoningHeld(false),
+            ]
+        );
     }
 }

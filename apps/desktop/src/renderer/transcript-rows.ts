@@ -1,15 +1,23 @@
 import type { TranscriptItem } from './desktop-types';
-import { CarriedFacts, carriedState, keptFrom, noteCarried } from './list-carry';
+import { toolCallsOf } from './ask-user-record';
+import { CarriedFacts, carriedLast, carriedState, keptFrom, noteCarried } from './list-carry';
 import type { TurnChangesRef } from './turn-changes-model';
 import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
 import { isVisibleTranscriptItem, showsResponseFooter } from './transcript-row';
 import { workerOpenOf } from './visualize-card-bridge';
 import { replyEndedAt, type TurnLoop, turnLoopEndOf } from './turn-loop';
 import { streamingTextPaints } from './use-transcript-text-reveal';
-import { isLiveOnlyTranscriptRow } from '../../../../packages/protocol-client/src/rows.ts';
+import {
+  historyPositionOf,
+  isLiveOnlyTranscriptRow,
+  setHistoryPositions,
+} from '../../../../packages/protocol-client/src/rows.ts';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { isProcessRestartStatusText, isTranscriptCancelledStatusText } from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
+
+/** Where a transcript's last turn's end is (-1: none), carried on from the list a frame made it from. */
+export const lastTurnEnd = carriedLast<TranscriptItem>((item) => item?.kind === 'turndone');
 
 /** Where the turn end `items` close with is (-1: they close with none): their last item, or the one before it when the
  *  last is the reply that end names (`finalAssistantId`; an end can settle before its reply does). */
@@ -33,7 +41,6 @@ export type TranscriptRowModel =
       key: string;
       turnKey: string;
       item: TranscriptItem;
-      attachedUser: boolean;
     }
   | {
       _tag: 'AssistantPart';
@@ -41,23 +48,68 @@ export type TranscriptRowModel =
       turnKey: string;
       item: TranscriptItem;
       completion?: TranscriptItem;
-      /** With `completion`: the turn's visible replies in order, what its response footer copies. */
+      /** With `completion`: the turn's visible replies in order, what its response footer copies; folded, those that stand
+       *  under the line of its work. */
       copyText?: string;
       /** With `completion`: the turn did no tool work (its ends' `toolCount`), so its end reads no "Worked for". */
       toolless?: true;
-      active?: boolean;
       live?: boolean;
+      /** The run went on past this reply: it shows its own time under its text (transcript-row.tsx). */
+      intermediate?: true;
       /** This row holds the last turndone of a checkpoint: its changed-files card follows. */
       turnChanges?: TurnChangesRef;
+      /** The row stands in the turn's work opened under its line (`TurnWork`). */
+      inside?: true;
+    }
+  | {
+      /** A stretch of a turn's work behind the one line that tells of it (turn-fold.ts). */
+      _tag: 'TurnWork';
+      key: string;
+      turnKey: string;
+      /** The rows of the stretch in order, whichever of them stand outside its line now. */
+      rows: readonly TranscriptRowModel[];
+      /** The keys of those that show whole under the closed line. */
+      shown?: readonly string[];
+      open: boolean;
+      /** The turn is still to end. */
+      runs?: true;
+      /** The turn is at work in it: the line tells what it works on. */
+      line?: true;
+      /** With `line`: the calls and thoughts it tells of, whether words came after them, and whether they still come. */
+      work?: ToolActivityRow;
+      over?: true;
+      writing?: true;
+      /** Once over: how many calls it made. */
+      tools?: number;
+      /** It held thoughts alone. */
+      thoughts?: true;
+      /** What the runtime sent that woke the turn. */
+      woke?: WokenBy;
     }
   | {
       _tag: 'ToolActivity';
       key: string;
       turnKey: string;
+      /** The group's calls. */
       items: readonly TranscriptItem[];
+      /** All the group holds in the order it happened, its calls and the model's thoughts among them; absent while it
+       *  holds calls alone (`groupSteps`). */
+      steps?: readonly TranscriptItem[];
       /** A running turn ends in this group: its next call lands here, so the
        *  group does not read finished between two calls (appendLiveTranscriptRows). */
       open?: boolean;
+      /** Reports of what failed in the background, which stand in a row of their own whatever comes around them. */
+      apart?: true;
+      /** The row stands in the turn's work opened under its line (`TurnWork`). */
+      inside?: true;
+      /** It has no header of its own: what it holds stands open. */
+      bare?: true;
+      /** With `bare`: the line over it tells of the one thought it holds alone, whose words stand open. */
+      alone?: true;
+      /** The work is folded: the row shows only what its calls made for the person. */
+      made?: true;
+      /** With `bare`: what its calls made for the person stands in a `made` row of its own. */
+      cardless?: true;
     }
   | {
       _tag: 'Thinking';
@@ -65,6 +117,11 @@ export type TranscriptRowModel =
       turnKey: string;
       /** false: nothing runs, the row only keeps the band's room (use-conversation-rows.ts `useNextTurnRoom`). */
       active: boolean;
+      /** What the turn does now: the group it ends in, or the text it is writing. */
+      work?: ToolActivityRow;
+      writing?: true;
+      /** The turn's work it stands under, which tells what goes on there: the band has the mark, the time and the tokens. */
+      fold?: TurnWorkRow;
     }
   | {
       /** The working band's room once no turn runs, at the transcript's live end alone: what the status line of the last
@@ -84,6 +141,37 @@ export type TranscriptRowModel =
       turnChanges?: TurnChangesRef;
     };
 
+export type ToolActivityRow = Extract<TranscriptRowModel, { _tag: 'ToolActivity' }>;
+export type TurnWorkRow = Extract<TranscriptRowModel, { _tag: 'TurnWork' }>;
+
+/** How many of each kind of report the runtime woke a turn with. */
+export interface WokenBy {
+  agent: number;
+  shell: number;
+  other: number;
+}
+
+/** What a tool group holds in the order it happened: its calls, and the model's thoughts among them. */
+export const groupSteps = (row: ToolActivityRow): readonly TranscriptItem[] => row.steps ?? row.items;
+
+export const isThought = (item: TranscriptItem | undefined): boolean => item?.kind === 'thought';
+
+/** A thought of which the person has no word: its provider keeps it to itself, or none has come yet. */
+export const isUnsaid = (step: TranscriptItem): boolean =>
+  isThought(step) && (step.redacted === true || !String(step.text ?? '').trim());
+
+/** What the last calls and thoughts of a stretch of work are. */
+export function stepsAtEnd({ rows }: TurnWorkRow): readonly TranscriptItem[] {
+  const work = rows.findLast((row) => row._tag === 'ToolActivity');
+  return work ? groupSteps(work) : [];
+}
+
+/** The thought that `steps` end in, where the person has words of it. */
+export function endingThought(steps: readonly TranscriptItem[]): TranscriptItem | undefined {
+  const last = steps.at(-1);
+  return last && isThought(last) && !isUnsaid(last) ? last : undefined;
+}
+
 function isCompletionTranscriptItem(item: TranscriptItem | undefined): boolean {
   return item?.kind === 'turndone';
 }
@@ -91,7 +179,7 @@ function isCompletionTranscriptItem(item: TranscriptItem | undefined): boolean {
 /** Whether a row shows only conversation a compaction took out of the model
  *  context: rendered dimmed, with no action that would act on model state. */
 export function transcriptRowArchived(row: TranscriptRowModel): boolean {
-  if (row._tag === 'ToolActivity') return row.items.length > 0 && row.items.every((item) => item?.archived === true);
+  if (row._tag === 'ToolActivity') return groupSteps(row).every((item) => item?.archived === true);
   if (row._tag === 'UserMessage' || row._tag === 'AssistantPart' || row._tag === 'Error') {
     return row.item?.archived === true;
   }
@@ -105,14 +193,35 @@ function transcriptRowKey(sessionKey: string, item: TranscriptItem | undefined, 
     : `${sessionKey}:${item?.kind || 'row'}-${index}`;
 }
 
+/** Each tool group's key by the ids of the calls it held, so a group keeps its key, and its row its element, as calls join
+ *  it at either end: a skill's call is drawn once it is loaded, before the calls drawn since. One pane's projection owns
+ *  it, and the calls drawn after a live text use it too: calls move between the two lists. */
+interface GroupKeyMemory {
+  keys: Map<string, string>;
+  /** Ids the settled items hold no more, forgotten at their next projection unless a group takes them up. */
+  leaving: Set<string>;
+}
+
+const newGroupKeyMemory = (): GroupKeyMemory => ({ keys: new Map(), leaving: new Set() });
+
+/** The ids a step of a group goes by: its own (a card's is its first call's) and each call's of a card. */
+function groupIdsOf(item: TranscriptItem | undefined): string[] {
+  if (isThought(item) && item?.id != null) return [String(item.id)];
+  if (item?.kind !== 'tool') return [];
+  const members = Array.isArray(item.toolMembers) ? (item.toolMembers as ({ rowId?: unknown } | null)[]) : [];
+  return [item.id, ...members.map((member) => member?.rowId)]
+    .filter((id) => id !== undefined && id !== null)
+    .map(String);
+}
+
 interface TranscriptRowBuilder {
   rows: TranscriptRowModel[];
   currentTurnKey: string;
-  previousRowWasUser: boolean;
   /** Tool group keys already used in this projection. */
   toolGroupKeys: Set<string>;
-  /** Each tool group's key by the ids it held, so a group keeps its key as items arrive; one pane's projection owns it. */
-  groupKeyMemory: Map<string, string>;
+  /** Whether a tool group placed before this builder started carries the key. */
+  priorGroupKey?: (key: string) => boolean;
+  groupKeyMemory: GroupKeyMemory;
   /** Message row keys this builder placed. */
   rowKeys: Set<string>;
   /** Message row keys placed before this builder started (the settled rows
@@ -171,7 +280,6 @@ function beginBuilderTurn(builder: TranscriptRowBuilder, sessionKey: string, tur
       held && held.key === key && held.turnKey === turnKey ? held : { _tag: 'TurnGap', key, turnKey };
     if (anchor && gap !== held) gapRows.set(anchor, gap);
     builder.rows.push(gap);
-    builder.previousRowWasUser = false;
   }
   builder.currentTurnKey = turnKey;
 }
@@ -185,7 +293,8 @@ function pushBuilderItem(
   completion?: TranscriptItem,
   turnChanges?: TurnChangesRef,
   copyText?: string,
-  toolless?: true
+  toolless?: true,
+  intermediate?: true
 ): void {
   const key = transcriptRowKey(sessionKey, item, index);
   // The row already placed under this key is the one copy (its turn gap too).
@@ -193,14 +302,12 @@ function pushBuilderItem(
   beginBuilderTurn(builder, sessionKey, turnKey, item);
   const held = messageRows.get(item);
   if (item.kind === 'user') {
-    const attachedUser = builder.previousRowWasUser;
     const row: TranscriptRowModel =
-      held?._tag === 'UserMessage' && held.key === key && held.turnKey === turnKey && held.attachedUser === attachedUser
+      held?._tag === 'UserMessage' && held.key === key && held.turnKey === turnKey
         ? held
-        : { _tag: 'UserMessage', key, turnKey, item, attachedUser };
+        : { _tag: 'UserMessage', key, turnKey, item };
     if (row !== held) messageRows.set(item, row);
     builder.rows.push(row);
-    builder.previousRowWasUser = true;
     return;
   }
   let row: TranscriptRowModel;
@@ -211,6 +318,7 @@ function pushBuilderItem(
     held.completion === completion &&
     held.copyText === copyText &&
     held.toolless === toolless &&
+    held.intermediate === intermediate &&
     sameTurnChanges(held.turnChanges, turnChanges)
   ) {
     row = held;
@@ -223,12 +331,12 @@ function pushBuilderItem(
       completion,
       ...(copyText !== undefined ? { copyText } : {}),
       ...(toolless ? { toolless } : {}),
+      ...(intermediate ? { intermediate } : {}),
       ...(turnChanges ? { turnChanges } : {}),
     };
   }
   if (row !== held) messageRows.set(item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 /** The names a background task's report card takes (protocol-client `taskNotificationCard`). */
@@ -248,20 +356,65 @@ export function isTaskReportCard(item: TranscriptItem): boolean {
   );
 }
 
-/** A row of the turn's own work: a visible call, not a background task's report that landed meanwhile. */
+/** A report that what ran in the background failed, not that it finished or was stopped. */
+function reportsFailure(item: TranscriptItem): boolean {
+  if (!isTaskReportCard(item)) return false;
+  const status = String((item.args as { status?: unknown }).status ?? '').toLowerCase();
+  return (
+    /^(?:failed|error|timeout|denied)$/.test(status) ||
+    (item.isError === true && !/^(?:cancell?ed|killed)$/.test(status))
+  );
+}
+
+const reportParts = new WeakMap<TranscriptItem, readonly TranscriptItem[]>();
+
+/** A card of several calls cut around the reports of a failure among them, each an item of its own; any other as it is. */
+function failuresApart(item: TranscriptItem): readonly TranscriptItem[] {
+  const calls = item.kind === 'tool' ? toolCallsOf(item) : [];
+  if (calls.length < 2 || !calls.some(reportsFailure)) return [item];
+  const held = reportParts.get(item);
+  if (held) return held;
+  const runs: TranscriptItem[][] = [];
+  for (const call of calls) {
+    const last = runs.at(-1);
+    if (last && !reportsFailure(call) && !reportsFailure(last[0] as TranscriptItem)) last.push(call);
+    else runs.push([call]);
+  }
+  const parts = runs.map((run, at): TranscriptItem => {
+    const [first] = run as [TranscriptItem];
+    const id = at === 0 ? item.id : String(first.rowId ?? first.id ?? `${String(item.id)}:${at}`);
+    const completedCount = run.reduce((done, call) => done + Number(call.completedCount ?? 0), 0);
+    const part: TranscriptItem =
+      run.length === 1
+        ? { ...first, kind: 'tool', id }
+        : { ...item, id, toolMembers: run, count: run.length, completedCount };
+    return setHistoryPositions(
+      part,
+      historyPositionOf(first) ?? historyPositionOf(item),
+      historyPositionOf(run.at(-1), 'after') ?? historyPositionOf(item, 'after')
+    );
+  });
+  reportParts.set(item, parts);
+  return parts;
+}
+
+/** A row of the turn's own work: a visible call, not a background task's report that landed meanwhile, or a thought. */
 function isTurnWork(item: TranscriptItem | undefined): boolean {
+  if (isThought(item)) return true;
   return item?.kind === 'tool' && isVisibleTranscriptItem(item) && !isTaskReportCard(item);
+}
+
+/** A row of report cards alone, or the line they are folded behind. */
+function holdsReports(row: TranscriptRowModel | undefined): boolean {
+  if (row?._tag === 'TurnWork') return row.rows.every(holdsReports);
+  return row?._tag === 'ToolActivity' && groupSteps(row).every(isTaskReportCard);
 }
 
 /** Where `rows` end before the report cards that close them, and before the gap that opens their turn when they open
  *  one: a turn's end holds what it holds by the rows before them. */
 export function endBeforeTrailingReports(rows: readonly TranscriptRowModel[]): number {
   let end = rows.length;
-  while (end > 0) {
-    const row = rows[end - 1];
-    if (row?._tag !== 'ToolActivity' || !row.items.every(isTaskReportCard)) break;
-    end -= 1;
-  }
+  while (end > 0 && holdsReports(rows[end - 1])) end -= 1;
   const gap = rows[end - 1];
   return end < rows.length && gap?._tag === 'TurnGap' && gap.turnKey === rows[end]?.turnKey ? end - 1 : end;
 }
@@ -278,27 +431,29 @@ function toolActivityRowKey(
   pending: readonly PendingToolActivityItem[]
 ): string {
   const first = pending[0] as PendingToolActivityItem;
-  const ids: string[] = [];
-  for (const { item } of pending) {
-    if (item?.id != null) ids.push(String(item.id));
-  }
+  const ids = pending.flatMap(({ item }) => groupIdsOf(item));
   const own = `${transcriptRowKey(sessionKey, first.item, first.index)}:tool-activity`;
   if (ids.length === 0) return own;
-  const memory = builder.groupKeyMemory;
+  const { keys, leaving } = builder.groupKeyMemory;
+  const placed = (candidate: string) =>
+    builder.toolGroupKeys.has(candidate) || builder.priorGroupKey?.(candidate) === true;
   let key: string | undefined;
   for (const id of ids) {
-    const remembered = memory.get(id);
+    const remembered = keys.get(id);
     // One key per row within a projection, whatever the memory says.
-    if (remembered && !builder.toolGroupKeys.has(remembered)) {
+    if (remembered && !placed(remembered)) {
       key = remembered;
       break;
     }
   }
   if (key === undefined) {
     key = own;
-    for (let copy = 2; builder.toolGroupKeys.has(key); copy += 1) key = `${own}:${copy}`;
+    for (let copy = 2; placed(key); copy += 1) key = `${own}:${copy}`;
   }
-  for (const id of ids) memory.set(id, key);
+  for (const id of ids) {
+    keys.set(id, key);
+    leaving.delete(id);
+  }
   return key;
 }
 
@@ -307,34 +462,59 @@ function pushToolActivity(
   sessionKey: string,
   pending: readonly PendingToolActivityItem[]
 ): void {
+  const parts = pending.flatMap((entry) => {
+    const items = failuresApart(entry.item);
+    return items.length === 1 ? [entry] : items.map((item) => ({ ...entry, item }));
+  });
+  for (let from = 0, to = 0; from < parts.length; from = to) {
+    const apart = reportsFailure((parts[from] as PendingToolActivityItem).item);
+    while (to < parts.length && reportsFailure((parts[to] as PendingToolActivityItem).item) === apart) to += 1;
+    pushToolGroup(builder, sessionKey, parts.slice(from, to), apart);
+  }
+}
+
+function pushToolGroup(
+  builder: TranscriptRowBuilder,
+  sessionKey: string,
+  pending: readonly PendingToolActivityItem[],
+  apart: boolean
+): void {
   const first = pending[0];
   if (!first) return;
   beginBuilderTurn(builder, sessionKey, first.turnKey, first.item);
   const key = toolActivityRowKey(builder, sessionKey, pending);
   builder.toolGroupKeys.add(key);
-  const held = groupRows.get(first.item);
-  const row: TranscriptRowModel =
-    held?._tag === 'ToolActivity' &&
-    held.key === key &&
-    held.turnKey === first.turnKey &&
-    held.items.length === pending.length &&
-    pending.every(({ item }, at) => held.items[at] === item)
-      ? held
-      : { _tag: 'ToolActivity', key, turnKey: first.turnKey, items: pending.map(({ item }) => item) };
-  if (row !== held) groupRows.set(first.item, row);
+  const steps = pending.map(({ item }) => item);
+  const row =
+    heldGroup(groupRows.get(first.item), key, first.turnKey, steps) ??
+    ({ ...groupRow(key, first.turnKey, steps), ...(apart ? { apart } : {}) } as ToolActivityRow);
+  groupRows.set(first.item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
+}
+
+/** `held` when it is the group of `steps`, item for item. */
+function heldGroup(
+  held: TranscriptRowModel | undefined,
+  key: string,
+  turnKey: string,
+  steps: readonly TranscriptItem[]
+): TranscriptRowModel | undefined {
+  if (held?._tag !== 'ToolActivity' || held.key !== key || held.turnKey !== turnKey) return undefined;
+  const own = groupSteps(held);
+  return own.length === steps.length && steps.every((item, at) => own[at] === item) ? held : undefined;
+}
+
+function groupRow(key: string, turnKey: string, steps: readonly TranscriptItem[]): ToolActivityRow {
+  const calls = steps.filter((item) => !isThought(item));
+  return calls.length === steps.length
+    ? { _tag: 'ToolActivity', key, turnKey, items: steps }
+    : { _tag: 'ToolActivity', key, turnKey, items: calls, steps };
 }
 
 interface SettledTranscriptProjection {
   rows: readonly TranscriptRowModel[];
   currentTurnKey: string;
-  previousRowWasUser: boolean;
   itemCount: number;
-  /** The settled items close with a successful completion (`closingEnd`)
-   *  folded into its assistant row: that row's footer now stands where the
-   *  live band was. */
-  endsWithFoldedCompletion: boolean;
   /** The settled items close with a successful completion (`closingEnd`),
    *  either folded into its assistant row or standing alone after a tool round. */
   endsWithCompletion: boolean;
@@ -348,6 +528,9 @@ interface SettledTranscriptProjection {
   hasSettledItem(id: unknown): boolean;
   /** Whether a settled message row carries `key`. */
   hasRowKey(key: string): boolean;
+  /** Whether a settled tool group carries `key`. */
+  hasGroupKey(key: string): boolean;
+  groupKeyMemory: GroupKeyMemory;
 }
 
 function pushFailureRow(
@@ -370,7 +553,6 @@ function pushFailureRow(
       ...(turnChanges ? { turnChanges } : {}),
     };
     builder.currentTurnKey = turnKey;
-    builder.previousRowWasUser = false;
     return;
   }
   beginBuilderTurn(builder, sessionKey, turnKey);
@@ -382,7 +564,6 @@ function pushFailureRow(
     failures: [{ turnKey, item }],
     ...(turnChanges ? { turnChanges } : {}),
   });
-  builder.previousRowWasUser = false;
 }
 
 /** A turn end that folds into the reply it closes: a finished one. A turn a message took over did not close its reply; its
@@ -422,7 +603,6 @@ function pushCancelledPromptRow(
   }
   if (row !== held) cancelledRows.set(item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 interface SettledTranscriptInput {
@@ -438,6 +618,8 @@ interface TurnFacts {
   first: number;
   /** Its last visible assistant item: a successful end folds into that row. */
   lastAssistant: number | undefined;
+  /** The run took a message after it and went on in that message's turn. */
+  steeredPast?: true;
   /** Its ends that read as complete, oldest first. */
   dones: readonly number[];
   /** Its last turndone item (any status): earlier complete ends stay folded. */
@@ -464,14 +646,13 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
   let version = 0;
   let rowKeys = new Set<string>();
   let toolGroupKeys = new Set<string>();
-  let groupKeyMemory = new Map<string, string>();
+  let groupKeyMemory = newGroupKeyMemory();
   /** How many settled items carry each id. */
   let itemIds = new Map<unknown, number>();
   /** The marks, oldest first: the item each stands before, the rows placed by then, and the builder's state there. */
   let markItems: number[] = [];
   let markRows: number[] = [];
   let markTurns: string[] = [];
-  let markAfterUser: boolean[] = [];
   let turns = new CarriedFacts<string, TurnFacts>();
   /** Per checkpoint, the last end that carries it: where its changed-files card sits. */
   let cardOwners = new CarriedFacts<string, number>();
@@ -488,12 +669,11 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     held = null;
     rowKeys = new Set();
     toolGroupKeys = new Set();
-    groupKeyMemory = new Map();
+    groupKeyMemory = newGroupKeyMemory();
     itemIds = new Map();
     markItems = [];
     markRows = [];
     markTurns = [];
-    markAfterUser = [];
     turns = new CarriedFacts();
     cardOwners = new CarriedFacts();
     promptCheckpoints = new CarriedFacts();
@@ -594,6 +774,14 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         turns.set(index, turnKey, next);
       }
       if (failedTurns.has(turnKey)) reaches(next.first);
+      if (item?.kind === 'user' && item.steered === true && index > 0) {
+        const beforeKey = keyAt(index - 1);
+        const steered = turns.get(beforeKey);
+        if (beforeKey !== turnKey && steered && !steered.steeredPast) {
+          if (kept > 0 && !turnsBefore.has(beforeKey)) turnsBefore.set(beforeKey, steered);
+          turns.set(index, beforeKey, { ...steered, steeredPast: true });
+        }
+      }
       if (item?.kind === 'user') {
         // A turndone names its checkpoint, else its turn's prompt does (`checkpointId ?? id`).
         const id = item.checkpointId ?? item.id;
@@ -617,10 +805,6 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         }
       }
     }
-    for (let index = kept; index < oldItems.length; index += 1) {
-      const item = oldItems[index];
-      if (item?.id != null && !itemIds.has(item.id)) groupKeyMemory.delete(String(item.id));
-    }
     // A turn's end folds into its last reply, and moves there when the reply or the ends change.
     for (const [turnKey, before] of turnsBefore) {
       const after = turns.get(turnKey);
@@ -628,6 +812,9 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       const now = after?.dones ?? NO_DONES;
       const sameEnds = was.length === now.length && was.every((index, at) => index === now[at]);
       const replyMoved = before?.lastAssistant !== after?.lastAssistant && (was.length > 0 || now.length > 0);
+      if (before?.lastAssistant !== after?.lastAssistant || before?.steeredPast !== after?.steeredPast) {
+        for (const reply of [before?.lastAssistant, after?.lastAssistant]) if (reply !== undefined) reaches(reply);
+      }
       const lastEndMoved = before?.lastEnd !== after?.lastEnd && (was.length > 0 || now.length > 0);
       // An end among the items read again may be another object in the same place: the reply shows it.
       const endRead = (was.at(-1) ?? -1) >= kept || (now.at(-1) ?? -1) >= kept;
@@ -695,11 +882,10 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     markItems.length = mark + 1;
     markRows.length = mark + 1;
     markTurns.length = mark + 1;
-    markAfterUser.length = mark + 1;
+    for (const id of groupKeyMemory.leaving) groupKeyMemory.keys.delete(id);
     const builder: TranscriptRowBuilder = {
       rows: priorRows.slice(0, rowsKept),
       currentTurnKey: mark >= 0 ? (markTurns[mark] as string) : '',
-      previousRowWasUser: mark >= 0 ? (markAfterUser[mark] as boolean) : false,
       toolGroupKeys,
       groupKeyMemory,
       rowKeys,
@@ -716,7 +902,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         if (isCompletionTranscriptItem(items[index])) lastCompletionByTurn.set(turnKey, index);
       }
     }
-    /** A successful turn's "Thought for …" completion belongs to the assistant row it closes, not to a row of its own;
+    /** A finished turn's end ("Worked for …") belongs to the assistant row it closes, not to a row of its own;
      *  earlier superseded completions in the same turn stay folded even when the final completion follows a tool round. */
     const folded = (item: TranscriptItem | undefined, index: number, turnKey: string): boolean => {
       if (item?.kind !== 'turndone' || failed(turnKey) || !closesReply(item)) return false;
@@ -757,21 +943,27 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       for (let at = facts.dones.length - 1; at >= 0 && !card; at -= 1) card = cardAt(facts.dones[at] as number);
       let copyText: string | undefined;
       let workShown = false;
+      let thought = false;
       for (let at = facts.first; at <= index; at += 1) {
         const reply = items[at];
         if (keyAt(at) !== turnKey) continue;
         if (reply?.kind === 'assistant' && isVisibleTranscriptItem(reply)) {
           const text = String(reply.text || '');
           copyText = copyText === undefined ? text : `${copyText}\n\n${text}`;
-        } else if (!workShown && isTurnWork(reply)) workShown = true;
+        } else if (isThought(reply)) thought = true;
+        else if (!workShown && isTurnWork(reply)) workShown = true;
       }
       // The run's own count of the cards it showed (the core's `toolCount` on its end) holds the calls before a steer and
-      // those a history page has not loaded; only an end stored without it is read from the rows shown.
+      // those a history page has not loaded, as its `thoughtShown` does the thoughts; only an end stored without it is read
+      // from the rows shown.
       const counts = facts.dones
         .map((at) => items[at]?.toolCount)
         .filter((count): count is number => typeof count === 'number' && Number.isFinite(count));
       const worked =
-        (counts.length > 0 ? counts.some((count) => count > 0) : workShown) || (card?.changes?.files.length ?? 0) > 0;
+        thought ||
+        facts.dones.some((at) => items[at]?.thoughtShown === true) ||
+        (counts.length > 0 ? counts.some((count) => count > 0) : workShown) ||
+        (card?.changes?.files.length ?? 0) > 0;
       return {
         completion: items[finalDone],
         card,
@@ -784,6 +976,8 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     const lastShownByTurn = new Map<string, TranscriptItem>();
     const pushContentItem = (item: TranscriptItem, index: number, turnKey: string) => {
       const closed = item.kind === 'assistant' ? closing(index, turnKey) : null;
+      const facts = item.kind === 'assistant' && !closed && stamp(item.at) ? turns.get(turnKey) : undefined;
+      const wentOn = facts !== undefined && (facts.lastAssistant !== index || facts.steeredPast === true);
       pushBuilderItem(
         builder,
         sessionKey,
@@ -793,7 +987,8 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         closed?.completion,
         closed ? closed.card : cardAt(index),
         closed?.copyText,
-        closed?.toolless
+        closed?.toolless,
+        wentOn || undefined
       );
       if (failed(turnKey)) lastShownByTurn.set(turnKey, item);
     };
@@ -835,7 +1030,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         return;
       }
       if (!isVisibleTranscriptItem(item)) return;
-      if (item.kind === 'tool') {
+      if (item.kind === 'tool' || isThought(item)) {
         if (pendingToolActivity.length > 0 && pendingToolActivity[0]?.turnKey !== turnKey) {
           flushToolActivity();
         }
@@ -858,7 +1053,6 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         markItems.push(index);
         markRows.push(builder.rows.length);
         markTurns.push(builder.currentTurnKey);
-        markAfterUser.push(builder.previousRowWasUser);
       }
       const item = items[index] as TranscriptItem;
       const turnKey = keyAt(index);
@@ -872,6 +1066,8 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       }
     }
     flushToolActivity();
+    groupKeyMemory.leaving = new Set(oldItems.slice(kept).flatMap(groupIdsOf));
+    for (const item of items.slice(kept)) for (const id of groupIdsOf(item)) groupKeyMemory.leaving.delete(id);
 
     // The rows placed again that are the rows held leave the list as it was.
     let unchanged = prior !== null && !workerOpens && builder.rows.length === priorRows.length;
@@ -882,15 +1078,14 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     const made = version;
     let ownIds: Set<unknown> | null = null;
     let ownKeys: Set<string> | null = null;
+    let ownGroupKeys: Set<string> | null = null;
     const last = closingEnd(items);
     const lastItem = last >= 0 ? items[last] : undefined;
     const lastTurnKey = last >= 0 ? keyAt(last) : '';
     const output: SettledTranscriptProjection = {
       rows,
       currentTurnKey: builder.currentTurnKey,
-      previousRowWasUser: builder.previousRowWasUser,
       itemCount: items.length,
-      endsWithFoldedCompletion: last >= 0 && folded(lastItem, last, lastTurnKey),
       endsWithCompletion: last >= 0 && lastItem?.kind === 'turndone' && !failed(lastTurnKey) && closesReply(lastItem),
       openTurnKey: last < 0 && items.length > 0 ? keyAt(items.length - 1) : '',
       afterEndTurnKey: afterEndKey && builder.rows.at(-1)?.turnKey === afterEndKey ? afterEndKey : '',
@@ -908,6 +1103,12 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         );
         return ownKeys.has(key);
       },
+      hasGroupKey(key) {
+        if (made === version) return toolGroupKeys.has(key);
+        ownGroupKeys ??= new Set(rows.flatMap((row) => (row._tag === 'ToolActivity' ? [row.key] : [])));
+        return ownGroupKeys.has(key);
+      },
+      groupKeyMemory,
     };
     held = { input, rows, output };
     return output;
@@ -929,12 +1130,14 @@ export function appendLiveTranscriptRows({
   pendingItems = [],
   steerItems = [],
   liveItem,
+  liveThought,
   callsAfterLive = [],
   afterLiveTurnKeys,
   thinking = false,
   room = false,
   rest = false,
   restUnderReports = false,
+  written = false,
   opening = false,
   closing = false,
   turnRunning = false,
@@ -957,6 +1160,8 @@ export function appendLiveTranscriptRows({
    *  output, where their durable rows land once the model reads them. */
   steerItems?: readonly TranscriptItem[];
   liveItem?: TranscriptItem | null;
+  /** The thought the model is at: the last step of the work so far, over the text it may already be writing. */
+  liveThought?: TranscriptItem | null;
   /** The calls the live reply announced after its text, left out of `settled`: they follow it, as they will settle. */
   callsAfterLive?: readonly TranscriptItem[];
   /** The turn key each of `callsAfterLive` settles under, by index. */
@@ -969,6 +1174,8 @@ export function appendLiveTranscriptRows({
   rest?: boolean;
   /** The band's room stays under the reports that came after the reply too (`useNextTurnRoom`). */
   restUnderReports?: boolean;
+  /** The reply over the band is written, and its last words or what closes its turn are still to be drawn. */
+  written?: boolean;
   /** The session reports a running turn: the tool group it ends in stays open. */
   turnRunning?: boolean;
   /** Whether the row the band would stand under has its place already: a band that shows nothing is no row. */
@@ -977,9 +1184,9 @@ export function appendLiveTranscriptRows({
   const builder: TranscriptRowBuilder = {
     rows: settled.rows.slice(),
     currentTurnKey: settled.currentTurnKey,
-    previousRowWasUser: settled.previousRowWasUser,
     toolGroupKeys: new Set(),
-    groupKeyMemory: new Map(),
+    priorGroupKey: (key) => settled.hasGroupKey(key),
+    groupKeyMemory: settled.groupKeyMemory,
     rowKeys: new Set(),
     priorRowKey: (key) => settled.hasRowKey(key),
   };
@@ -999,6 +1206,12 @@ export function appendLiveTranscriptRows({
   // A turn opening after reports its end passed on opens under them: they are what woke it.
   const openingKey = (pendingItems.length === 0 && settled.afterEndTurnKey) || `${sessionKey}:active`;
   const activeTurnKey = (!opening && (openTurnKey || builder.currentTurnKey)) || openingKey;
+  // The calls a text announced come before the thought that follows them; any other thought was had before the text.
+  const thoughtLast = callsAfterLive.some(isVisibleTranscriptItem);
+  const thoughtIndex = itemCount + pendingItems.length + callsAfterLive.length;
+  const thinks = liveThought && !settled.hasSettledItem(liveThought.id) ? liveThought : null;
+  const joined =
+    thinks && !thoughtLast ? pushLiveThought(builder, sessionKey, thinks, thoughtIndex, activeTurnKey) : -1;
   if (liveItem) pushLiveAssistantRow(builder, sessionKey, settled, liveItem, activeTurnKey);
   // The calls group as they will settle; anything else that came after them (a steered prompt, a notice, the turn's end)
   // keeps a row of its own, under the turn it will settle in.
@@ -1008,7 +1221,7 @@ export function appendLiveTranscriptRows({
     if (!isVisibleTranscriptItem(item)) return;
     const index = itemCount + pendingItems.length + shown;
     shown += 1;
-    if (item.kind === 'tool') {
+    if (item.kind === 'tool' || isThought(item)) {
       calls.push({ item, index, turnKey: activeTurnKey });
       return;
     }
@@ -1016,10 +1229,17 @@ export function appendLiveTranscriptRows({
     calls = [];
     pushBuilderItem(builder, sessionKey, item, index, afterLiveTurnKeys?.[at] ?? activeTurnKey);
   });
+  if (thinks && thoughtLast) calls.push({ item: thinks, index: thoughtIndex, turnKey: activeTurnKey });
   pushToolActivity(builder, sessionKey, calls);
 
+  const wentOn = joined >= 0 || builder.rows.slice(settledCount).some((row) => isOutput(row, activeTurnKey));
+  const passed = wentOn ? passSettledReply(builder.rows, settledCount - 1, activeTurnKey) : -1;
+
   // Unread prompts are not output of the running turn.
-  const opened = turnRunning && !opening ? openTailToolActivity(builder.rows) : -1;
+  const opened = turnRunning && (!opening || thinks) ? openTailToolActivity(builder.rows) : -1;
+  const work = builder.rows[opened] as ToolActivityRow | undefined;
+  const tail = builder.rows.at(-1);
+  const writing = tail?._tag === 'AssistantPart' && (tail.live === true || written);
   steerItems.forEach((item, index) => {
     pushBuilderItem(
       builder,
@@ -1034,7 +1254,12 @@ export function appendLiveTranscriptRows({
   );
   const bandTurnKey = steerItems.length ? builder.currentTurnKey : activeTurnKey;
   if ((thinking || optimisticSubmission || room) && !bandTaken?.(builder.rows.at(-1), bandTurnKey)) {
-    pushThinkingRow(builder, sessionKey, bandTurnKey, thinking || optimisticSubmission, prior?.at(-1), () =>
+    const band = {
+      active: thinking || optimisticSubmission,
+      ...(work ? { work } : {}),
+      ...(writing ? { writing } : {}),
+    };
+    pushThinkingRow(builder, sessionKey, bandTurnKey, band, prior?.at(-1), () =>
       steerItems.length && opening
         ? builder.currentTurnKey
         : runTurnKey(builder.rows, settledRuns, settledCount, activeTurnKey)
@@ -1042,28 +1267,83 @@ export function appendLiveTranscriptRows({
   } else if (rest) {
     pushBandRest(builder.rows, restUnderReports, prior?.at(-1));
   }
-  settledUnder.set(builder.rows, { rows: settled.rows, opened, waits });
+  settledUnder.set(builder.rows, { rows: settled.rows, opened, joined, waits, passed });
   const under = prior ? settledUnder.get(prior) : undefined;
   if (prior && under) {
-    // The settled rows both lists begin with, less the group either shows open in place of its settled row and the end
-    // either leaves out.
+    // The settled rows both lists begin with, less the group either shows open, or with the thought under way, and the reply
+    // it shows passed, in place of its settled row, and the end either leaves out.
     let kept = Math.min(keptFrom(settled.rows, under.rows), settled.rows.length, under.rows.length);
-    for (const at of [opened, under.opened, waits, under.waits]) {
+    for (const at of [opened, under.opened, joined, under.joined, waits, under.waits, passed, under.passed]) {
       if (at >= 0 && at < kept && builder.rows[at] !== prior[at]) kept = at;
     }
     noteCarried(builder.rows, prior, kept);
   } else {
-    noteCarried(builder.rows, settled.rows, opened < 0 ? settledCount : Math.min(opened, settledCount));
+    const kept = Math.min(settledCount, ...[opened, passed].filter((at) => at >= 0));
+    noteCarried(builder.rows, settled.rows, kept);
   }
   return builder.rows;
 }
 
-/** The settled rows a live list was appended to, the row it shows open and the end it leaves out (-1: none), by the
- *  list. */
+/** The settled rows a live list was appended to, the row it shows open, the one the thought under way joined, the end it
+ *  leaves out and the reply it shows passed (-1: none), by the list. */
 const settledUnder = new WeakMap<
   readonly TranscriptRowModel[],
-  { rows: readonly TranscriptRowModel[]; opened: number; waits: number }
+  { rows: readonly TranscriptRowModel[]; opened: number; joined: number; waits: number; passed: number }
 >();
+
+const isReply = (row: TranscriptRowModel): row is Extract<TranscriptRowModel, { _tag: 'AssistantPart' }> =>
+  row._tag === 'AssistantPart' && row.item.kind === 'assistant';
+
+/** A row the run of `turnKey` made: words, or work that is not a report alone. */
+const isOutput = (row: TranscriptRowModel, turnKey: string): boolean =>
+  row.turnKey === turnKey && (isReply(row) || (row._tag === 'ToolActivity' && !holdsReports(row)));
+
+/** A settled reply's row with live output after it, by its settled row. */
+const passedRows = new WeakMap<TranscriptRowModel, TranscriptRowModel>();
+
+/** Shows the turn's last settled reply at or above `from` as one the run went on past; its place, or -1. */
+function passSettledReply(rows: TranscriptRowModel[], from: number, turnKey: string): number {
+  for (let at = from; at >= 0 && rows[at]?.turnKey === turnKey; at -= 1) {
+    const row = rows[at] as TranscriptRowModel;
+    if (!isReply(row)) continue;
+    if (row.completion || row.intermediate || !stamp(row.item.at)) return -1;
+    let passed = passedRows.get(row);
+    if (!passed) {
+      passed = { ...row, intermediate: true };
+      passedRows.set(row, passed);
+    }
+    rows[at] = passed;
+    return at;
+  }
+  return -1;
+}
+
+/** The group a thought under way joined, by the group's row. */
+const thinkingGroupRows = new WeakMap<TranscriptRowModel, ToolActivityRow>();
+
+/** Puts the thought under way where it will settle: in the group of the turn's work it follows (returned by its place), or
+ *  in one of its own (-1). */
+function pushLiveThought(
+  builder: TranscriptRowBuilder,
+  sessionKey: string,
+  thought: TranscriptItem,
+  index: number,
+  turnKey: string
+): number {
+  const at = builder.rows.length - 1;
+  const group = builder.rows[at];
+  if (group?._tag !== 'ToolActivity' || group.turnKey !== turnKey || group.apart) {
+    pushToolActivity(builder, sessionKey, [{ item: thought, index, turnKey }]);
+    return -1;
+  }
+  const steps = [...groupSteps(group), thought];
+  const held = heldGroup(thinkingGroupRows.get(group), group.key, turnKey, steps) as ToolActivityRow | undefined;
+  const row = held ?? groupRow(group.key, turnKey, steps);
+  thinkingGroupRows.set(group, row);
+  builder.groupKeyMemory.keys.set(String(thought.id), group.key);
+  builder.rows[at] = row;
+  return at;
+}
 
 /** A turn's end in a row of its own, not folded into its reply. */
 function endsTurnAlone(row: TranscriptRowModel | undefined): boolean {
@@ -1087,10 +1367,9 @@ function pushLiveAssistantRow(
   const row: TranscriptRowModel =
     held && held.key === key && held.turnKey === activeTurnKey
       ? held
-      : { _tag: 'AssistantPart', key, turnKey: activeTurnKey, item: liveItem, active: true, live: true };
+      : { _tag: 'AssistantPart', key, turnKey: activeTurnKey, item: liveItem, live: true };
   if (row !== held) liveRows.set(liveItem, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 /** Of the settled rows: where each run of rows of one turn begins, and, per turn, the turn the run it is of began under,
@@ -1145,7 +1424,7 @@ function pushThinkingRow(
   builder: TranscriptRowBuilder,
   sessionKey: string,
   turnKey: string,
-  active: boolean,
+  shows: Pick<Extract<TranscriptRowModel, { _tag: 'Thinking' }>, 'active' | 'work' | 'writing'>,
   held?: TranscriptRowModel,
   /** The running turn the band stands for: its identity while messages queue under it and leave. Asked for a new band. */
   keyTurn = () => turnKey
@@ -1155,11 +1434,15 @@ function pushThinkingRow(
   const key = standingBand(sessionKey, held)?.key ?? thinkingRowKey(sessionKey, keyTurn());
   beginBuilderTurn(builder, sessionKey, turnKey);
   builder.rows.push(
-    held?._tag === 'Thinking' && held.key === key && held.turnKey === turnKey && held.active === active
+    held?._tag === 'Thinking' &&
+      held.key === key &&
+      held.turnKey === turnKey &&
+      held.active === shows.active &&
+      held.work === shows.work &&
+      held.writing === shows.writing
       ? held
-      : { _tag: 'Thinking', key, turnKey, active }
+      : { _tag: 'Thinking', key, turnKey, ...shows }
   );
-  builder.previousRowWasUser = false;
 }
 
 const bandRestKey = (above: string): string => `${above}:band-rest`;
@@ -1171,7 +1454,7 @@ export function restsUnderReports(sessionKey: string, last: TranscriptRowModel |
 
 /** `held`: the row that ended the list made before. The rest is keyed by the row above it: one that comes between takes its
  *  room, and it opens again under that one. */
-function pushBandRest(rows: TranscriptRowModel[], underReports: boolean, held?: TranscriptRowModel): void {
+export function pushBandRest(rows: TranscriptRowModel[], underReports: boolean, held?: TranscriptRowModel): void {
   const reply = rows[endBeforeTrailingReports(rows) - 1];
   const above = rows.at(-1);
   if (!above || reply?._tag !== 'AssistantPart' || !showsResponseFooter(reply.item, reply.completion)) return;
@@ -1195,7 +1478,7 @@ function openTailToolActivity(rows: TranscriptRowModel[]): number {
     tail -= 1;
   }
   const row = rows[tail];
-  if (row?._tag !== 'ToolActivity') return -1;
+  if (row?._tag !== 'ToolActivity' || row.apart) return -1;
   let open = openGroupRows.get(row);
   if (!open) {
     open = { ...row, open: true };
@@ -1205,7 +1488,7 @@ function openTailToolActivity(rows: TranscriptRowModel[]): number {
   return tail;
 }
 
-const TURN_CHROME_KINDS = new Set(['user', 'turndone', 'statusdone', 'notice']);
+const TURN_CHROME_KINDS = new Set(['user', 'turndone', 'statusdone', 'notice', 'thought']);
 
 /** Whether the turn produced assistant or tool output before it ended — a
  *  retry then continues from that output instead of resubmitting the prompt.
@@ -1241,7 +1524,7 @@ const stamp = (value: unknown): number =>
 /** Whether a row shows the user an item: the gap between turns and the working band show none. */
 function rowShowsItem(row: TranscriptRowModel): boolean {
   if (row._tag === 'UserMessage' || row._tag === 'AssistantPart') return isVisibleTranscriptItem(row.item);
-  if (row._tag === 'ToolActivity') return row.items.some((item) => isVisibleTranscriptItem(item));
+  if (row._tag === 'ToolActivity') return groupSteps(row).some((item) => isVisibleTranscriptItem(item));
   return row._tag === 'Error';
 }
 

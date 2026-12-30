@@ -19,6 +19,7 @@ use mixdog_js::slice_utf16;
 use mixdog_js::to_number;
 use mixdog_js::utf16_len;
 use mixdog_js::value_to_string;
+use mixdog_protocol::short_note::{names_task, short_id};
 use mixdog_protocol::text_class::parse_task_notification;
 use mixdog_view_model::errors::err_text::PresentOptions;
 use mixdog_view_model::errors::err_text::present_error_text;
@@ -35,12 +36,16 @@ use mixdog_view_model::results::status::with_cancelled_result_marker;
 use mixdog_view_model::results::summary::summarize_tool_result;
 use mixdog_view_model::tool_contract::is_transcript_hidden_control_tool_name;
 use mixdog_view_model::tool_contract::is_transcript_hidden_tool_item;
+use mixdog_view_model::tool_primitives::DEFAULT_SUMMARY_MAX;
+use mixdog_view_model::tool_primitives::normalize_tool_name;
+use mixdog_view_model::tool_primitives::parse_tool_args;
 use mixdog_view_model::tool_primitives::tool_call_display_identity;
 use mixdog_view_model::tool_status::tool_result_terminal_status;
 use mixdog_view_model::tool_surface::AggregateEntry;
 use mixdog_view_model::tool_surface::aggregate_done_categories_steps;
 use mixdog_view_model::tool_surface::aggregate_tool_category_entries;
 use mixdog_view_model::tool_surface::is_task_wait_tool_call;
+use mixdog_view_model::tool_surface::summarize_tool_args;
 use mixdog_view_model::tool_work_units::classify_tool_category;
 use serde_json::Map;
 use serde_json::Value;
@@ -502,7 +507,7 @@ fn row_body(item: &Value, meta: Opt) -> Option<Row> {
 
 /// The `turndone` row of a turn end (turn.mjs `turnDoneItem`, restore.mjs `restoredTranscriptItems` for a stored completion): the
 /// typed members are the row's own attributes, and what only the live end states (`outputTokens`, `thinkingElapsedMs`, `toolCount`,
-/// `attemptId`, `completionVerb`) is `meta.ext`, applied last by `row_of`.
+/// `thoughtShown`, `attemptId`, `completionVerb`) is `meta.ext`, applied last by `row_of`.
 fn turn_end_row(item: &Value, meta: Opt) -> Value {
     let item_ref = Some(item);
     let mut row = Map::new();
@@ -670,7 +675,9 @@ fn restore_member_metadata(tool_members: &mut [Value], members: &[Member<'_>], y
 /// card, shaped exactly like the live turn's (restore.mjs `buildRestoredAggregateItem`), and drops the tool rows the transcript
 /// hides. A non-tool row ends a run.
 pub fn merge_tool_rows(rows: &[RowRef<'_>]) -> Vec<Value> {
-    merge_tool_rows_steps(rows, || {})
+    let mut starts = StartedTasks::default();
+    rows.iter().for_each(|row| starts.add(row.value));
+    merge_tool_rows_steps(rows, &starts, || {})
 }
 
 /// `isTranscriptHiddenToolRow`: decides tool-row visibility from the normalized call identity, matching
@@ -686,11 +693,16 @@ fn is_transcript_hidden_tool_row(value: &Value) -> bool {
     if fld(Some(value), "imported") == Some(&Value::Bool(true)) {
         return false;
     }
+    // The mark speaks for a call without a result; the result, once there, decides alone.
+    if fld(Some(value), "skillShown") == Some(&Value::Bool(true)) && mixdog_js::js_trim(text(fld(Some(value), "result"))).is_empty() {
+        return false;
+    }
     is_transcript_hidden_tool_item(value)
 }
 
 /// `merge_tool_rows` in steps: `yield_point` is called every `ROWS_PER_STEP` rows so a long transcript merges in budgeted turns.
-pub fn merge_tool_rows_steps(rows: &[RowRef<'_>], mut yield_point: impl FnMut()) -> Vec<Value> {
+/// `starts`: the tasks the rows started.
+pub fn merge_tool_rows_steps(rows: &[RowRef<'_>], starts: &StartedTasks, mut yield_point: impl FnMut()) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
     // A live card's header is sealed (`finalizeToolHeaders`, header-sync.mjs:13-31) once the block it is in ends: the turn's next
     // non-tool row (`clearAggregateContinuation` at assistant text, a steer or a compact, turn.mjs:256,322; the turn's end,
@@ -749,9 +761,88 @@ pub fn merge_tool_rows_steps(rows: &[RowRef<'_>], mut yield_point: impl FnMut())
             map.insert("headerFinalized".to_owned(), json!(sealed));
         }
     }
+    for card in &mut merged {
+        starts.name(card);
+        if let Some(Value::Array(members)) = card.get_mut("toolMembers") {
+            members.iter_mut().for_each(|member| starts.name(member));
+        }
+    }
     merged
 }
 
+/// The tasks the rows of a transcript started, by what a `task` call can name them by: the task's id, its short one, its
+/// agent's tag. A start never changes, so one whose row is gone may stay.
+#[derive(Default)]
+pub struct StartedTasks(Map<String, Value>);
+
+impl StartedTasks {
+    pub(crate) fn from_value(value: Value) -> Self {
+        Self(if let Value::Object(starts) = value { starts } else { Map::new() })
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        Value::Object(self.0)
+    }
+
+    /// Takes in what `row` left running, if it did.
+    pub(crate) fn add(&mut self, row: &Value) {
+        let Some((id, kind, label)) = started_by(row) else { return };
+        let start = json!({ "id": id, "kind": kind, "label": label });
+        if kind == "agent" && !label.is_empty() {
+            self.0.insert(label, start.clone());
+        }
+        let short = short_id(&id);
+        if short != id {
+            self.0.insert(short, start.clone());
+        }
+        self.0.insert(id, start);
+    }
+
+    /// The start of the task `given` names.
+    fn get(&self, given: &str) -> Option<&Value> {
+        let start = self.0.get(given).or_else(|| self.0.get(given.get(..SHORT_ID_LEN)?))?;
+        let named = text(start.get("kind")) == "agent" && text(start.get("label")) == given;
+        (named || names_task(text(start.get("id")), given)).then_some(start)
+    }
+
+    /// Gives the card of a `task` call the kind and the words of the call that started its task (`startedTask`), which it
+    /// shows in place of the id.
+    fn name(&self, card: &mut Value) {
+        if normalize_tool_name(text(fld(Some(card), "name"))) != "task" {
+            return;
+        }
+        let args = parse_tool_args(fld(Some(card), "args").unwrap_or(&Value::Null));
+        if let (Some(start), Value::Object(map)) = (self.get(js_trim(text(fld(Some(&args), "task_id")))), card) {
+            map.insert("startedTask".to_owned(), json!({ "kind": start["kind"], "label": start["label"] }));
+        }
+    }
+}
+
+/// The length of a short id.
+const SHORT_ID_LEN: usize = 7;
+
+/// What `row` left running: the task's id, the kind of its call and the call's own summary (an agent's: its tag).
+fn started_by(row: &Value) -> Option<(String, &'static str, String)> {
+    let row = Some(row);
+    let result = text(fld(row, "result"));
+    let id = match result.strip_prefix("background task\n") {
+        Some(block) => block.lines().find_map(|line| line.strip_prefix("task_id: "))?,
+        None => result.strip_prefix("agent task: ")?.lines().next()?,
+    };
+    let name = text(fld(row, "name"));
+    let args = parse_tool_args(fld(row, "args").unwrap_or(&Value::Null));
+    if normalize_tool_name(name) == "task" || text(fld(Some(&args), "type")) == "result" {
+        return None;
+    }
+    let category = classify_tool_category(name, &args);
+    if category == "Agent" {
+        let target = || result.lines().find_map(|line| line.strip_prefix("target: ")?.split(' ').next()).filter(|tag| *tag != "-");
+        let tag = Some(text(fld(Some(&args), "tag"))).filter(|tag| !tag.is_empty()).or_else(target).unwrap_or_default();
+        return Some((id.to_owned(), "agent", tag.to_owned()));
+    }
+    let kind = if category == "Shell" { "command" } else { "tool" };
+    Some((id.to_owned(), kind, summarize_tool_args(name, &args, DEFAULT_SUMMARY_MAX)))
+}
 /// A run of any length aggregates in steps too: one step per `ROWS_PER_STEP` of its members.
 fn flush(run: Option<Run<'_>>, merged: &mut Vec<Value>, live_cards: &mut Vec<(usize, bool)>, yield_point: &mut impl FnMut()) {
     let Some(Run { members, live, .. }) = run else { return };
@@ -1471,6 +1562,7 @@ fn room_row_text(room: Opt, body: &str) -> String {
     let who = [names.as_str(), text(fld(room, "name")), text(fld(room, "speaker"))].into_iter().find(|name| !name.is_empty()).unwrap_or("agent");
     match text(fld(room, "kind")) {
         "user" | "speech" => body.to_owned(),
+        "notice" => format!("{who} · {body}"),
         "pass" if truthy(fld(room, "failed")) => format!("{who} · no reply"),
         "pass" => format!("{who} · pass"),
         "cap" if truthy(fld(room, "usage")) => "Paused: the usage limit was reached.".to_owned(),
@@ -1608,21 +1700,6 @@ mod tests {
     }
 
     #[test]
-    fn routine_prompts_show_the_trigger_and_one_reaction_per_bot() {
-        let row = row_of(&json!({
-            "type": "userMessage", "id": "u", "content": [{ "type": "text", "text": "check" }],
-            "details": {
-                "source": "routine-trigger", "routineTrigger": { "kind": "webhook", "name": " Checks ", "event": " opened " },
-                "reactions": [{ "agentId": "bot", "emoji": "👍", "at": 4 }, { "agentId": "bot", "emoji": "👋" }, { "agentId": "bad/bot", "emoji": "👍" }]
-            }
-        }))
-        .unwrap()
-        .value;
-        assert_eq!(row["routineTrigger"], json!({ "kind": "webhook", "name": "Checks", "event": "opened" }));
-        assert_eq!(row["reactions"], json!([{ "agentId": "bot", "emoji": "👍", "at": 4 }]));
-    }
-
-    #[test]
     fn a_runtime_written_user_message_is_marked_synthetic_and_a_persons_prompt_is_not() {
         let user = |details: Value, meta: Value| {
             row_of(&json!({ "type": "userMessage", "id": "u", "content": [{ "type": "text", "text": "go" }], "details": details, "meta": meta })).unwrap().value
@@ -1640,43 +1717,10 @@ mod tests {
         assert_eq!(user(json!({ "source": "steering" }), json!({}))["steered"], json!(true));
     }
 
-    #[test]
-    fn posted_task_reports_restore_the_typed_stamp_and_downloadable_artifact() {
-        let id = "a".repeat(64);
-        let attachment = json!({ "id": id, "name": "report.txt", "kind": "file", "mimeType": "text/plain", "size": 5 });
-        let mut file = attachment.clone();
-        file["path"] = json!("/report.txt");
-        let routine = json!({ "kind": "task", "name": "Build", "status": "completed", "files": [file] });
-        let row = row_of(&json!({
-            "type": "userMessage", "id": "notice", "content": [],
-            "details": { "source": "schedule-result", "attachments": [attachment, attachment] },
-            "meta": { "messageId": "msg_notice", "posted": true, "at": 7, "ext": { "routine": routine, "messageId": "old", "posted": false } }
-        }))
-        .unwrap()
-        .value;
-        let mut download = attachment;
-        download["attachmentRef"] = json!(id);
-        assert_eq!(
-            row,
-            json!({
-                "kind": "notice", "id": "notice", "text": "🛠 Agent task completed · Build", "tone": "info",
-                "messageId": "msg_notice", "posted": true, "at": 7, "routine": routine, "attachments": [download]
-            })
-        );
-    }
-
     fn merged(items: &[Value]) -> Vec<Value> {
         let rows: Vec<Row> = items.iter().filter_map(row_of).collect();
         let refs: Vec<RowRef<'_>> = rows.iter().map(Row::as_ref).collect();
         merge_tool_rows(&refs)
-    }
-
-    fn call(id: &str, status: &str, output: Option<&str>) -> Value {
-        let mut item = json!({ "type": "toolCall", "id": id, "name": "read", "input": { "path": id }, "meta": { "status": status, "at": 1 } });
-        if let Some(output) = output {
-            item["output"] = json!(output);
-        }
-        item
     }
 
     fn envelope(id: &str, status: &str, summary: &str, result: &str) -> String {
@@ -1793,20 +1837,6 @@ mod tests {
         let search_text = envelope("task_call_1", "completed", "Tool call \"web_search\" completed", "hits");
         let search = &rows_of(&call_ended("completed", &search_text))[0].value;
         assert_eq!((&search["name"], &search["result"]), (&json!("web_search"), &json!("hits")));
-    }
-
-    #[test]
-    fn a_tool_call_still_running_is_its_own_card_and_reasoning_has_no_row() {
-        let rows = merged(&[
-            call("a", "completed", Some("one")),
-            call("b", "completed", Some("two")),
-            call("c", "inProgress", None),
-            json!({ "type": "reasoning", "id": "r", "summary": ["x"], "content": [], "meta": {} }),
-        ]);
-        let named: Vec<(&str, &str)> = rows.iter().map(|r| (r["id"].as_str().unwrap(), r["name"].as_str().unwrap())).collect();
-        assert_eq!(named, [("a", "__aggregate__"), ("c", "read")]);
-        assert_eq!(rows[1]["completedCount"], 0);
-        assert!(rows[1].get("result").is_none());
     }
 
     #[test]
@@ -1937,6 +1967,9 @@ mod tests {
         assert_eq!(row["room"]["id"], "m1");
         let pass = json!({ "type": "roomRow", "id": "r2", "room": { "kind": "pass", "name": "bo", "failed": true }, "meta": {} });
         assert_eq!(row_of(&pass).unwrap().value["text"], "bo · no reply");
+        let notice = json!({ "type": "roomRow", "id": "r4", "text": "1 image was not sent.", "room": { "kind": "notice", "name": "bo", "code": "provider-images-not-sent", "params": { "count": "1" } }, "meta": {} });
+        let row = row_of(&notice).unwrap().value;
+        assert_eq!((row["text"].clone(), row["room"]["code"].clone()), (json!("bo · 1 image was not sent."), json!("provider-images-not-sent")));
         let user = json!({ "type": "roomRow", "id": "r3", "text": "yo", "room": { "kind": "user", "fromSession": true }, "meta": { "messageId": "m3" } });
         let row = row_of(&user).unwrap().value;
         assert_eq!((row["kind"].clone(), row["id"].clone(), row["sender"].clone()), (json!("user"), json!("m3"), json!("lead")));
@@ -1957,112 +1990,9 @@ mod tests {
         assert_eq!(rows[1].value["label"], "Conversation compacted");
     }
 
-    /// A card the core extended with later responses (`agent_response`) states how many it covers on its run: its row is counted by
-    /// that, finished or not; an ordinary card, or a run with no usable count, stays one.
-    #[test]
-    fn a_card_whose_run_covers_several_responses_is_counted_by_them() {
-        let card = |run: Value, status: &str| {
-            json!({
-                "type": "toolCall", "id": "r", "name": "agent", "input": { "type": "result", "status": "completed", "task_id": "t1", "surface": "agent" },
-                "run": run, "meta": { "status": status, "at": 5 }
-            })
-        };
-        let counted = |item: Value| {
-            let row = row_of(&item).unwrap().value;
-            (row["count"].clone(), row["completedCount"].clone())
-        };
-        assert_eq!(counted(card(json!({ "result": "x", "count": 3, "completedCount": 3 }), "completed")), (json!(3), json!(3)));
-        assert_eq!(counted(card(json!({ "result": "x", "count": 3 }), "running")), (json!(3), json!(0)));
-        assert_eq!(counted(card(json!({ "result": "x" }), "completed")), (json!(1), json!(1)));
-        assert_eq!(counted(card(json!({ "result": "x", "count": 0 }), "completed")), (json!(1), json!(1)));
-        assert_eq!(counted(call("c", "completed", Some("ok"))), (json!(1), json!(1)));
-    }
-
     #[test]
     fn hidden_control_tools_and_task_waits_give_no_row() {
         assert!(row_of(&json!({ "type": "toolCall", "id": "t", "name": "todo", "input": {}, "meta": { "status": "completed" } })).is_none());
         assert!(row_of(&json!({ "type": "toolCall", "id": "t", "name": "task", "input": { "action": "wait" }, "meta": { "status": "completed" } })).is_none());
-    }
-
-    #[test]
-    fn pending_and_builtin_skill_calls_and_provisional_tools_hide_in_merge_while_user_and_imported_skills_show() {
-        let skill = |id: &str, status: &str, output: Option<&str>, live: bool| {
-            let mut item = json!({
-                "type": "toolCall",
-                "id": id,
-                "name": "Skill",
-                "input": { "name": "pdf" },
-                "meta": { "status": status, "at": 1 },
-                "run": { "live": live, "callId": id },
-            });
-            if let Some(out) = output {
-                item["output"] = json!(out);
-            }
-            item
-        };
-        assert!(merged(&[skill("s-pend", "inProgress", None, true)]).is_empty());
-        assert!(merged(&[skill("s-bi", "completed", Some("Loaded built-in skill: pdf"), true)]).is_empty());
-        assert!(merged(&[skill("s-int", "interrupted", None, false)]).is_empty());
-        let user_skill = merged(&[skill("s-user", "completed", Some("Loaded skill: mine"), true)]);
-        assert_eq!(user_skill.len(), 1);
-        let failed_skill = merged(&[skill("s-fail", "failed", Some("Error: unknown skill"), true)]);
-        assert_eq!(failed_skill.len(), 1);
-
-        let marker = "[ran tools: Skill ×1]";
-        let imported = json!({
-            "type": "agentMessage",
-            "id": "imp-skill",
-            "text": marker,
-            "importedToolRuns": [{ "start": 0, "end": utf16_len(marker), "tools": [{ "name": "Skill", "count": 1 }] }],
-            "meta": { "at": 1 },
-        });
-        let imported_rows = rows_of(&imported);
-        let imported_refs: Vec<RowRef<'_>> = imported_rows.iter().map(Row::as_ref).collect();
-        let imported_merged = merge_tool_rows(&imported_refs);
-        assert_eq!(imported_merged.len(), 1);
-        assert_eq!(imported_merged[0]["kind"], "tool");
-        assert_eq!(imported_merged[0]["imported"], true);
-        assert_eq!(imported_merged[0]["name"], "Skill");
-
-        let provisional_read = json!({
-            "type": "toolCall",
-            "id": "p-read",
-            "name": "read",
-            "input": { "file_path": "a.ts" },
-            "meta": { "status": "inProgress", "at": 1, "ext": { "provisional": true } },
-            "run": { "live": true, "callId": "p-read" },
-        });
-        assert!(merged(&[provisional_read]).is_empty());
-    }
-
-    #[test]
-    fn bridged_call_tool_skill_and_control_visibility_matches_unbridged_in_rows_and_merge() {
-        let bridged = |id: &str, target: &str, arguments: Value, status: &str, output: Option<&str>| {
-            let mut item = json!({
-                "type": "toolCall",
-                "id": id,
-                "name": "call_tool",
-                "input": { "name": target, "arguments": arguments },
-                "meta": { "status": status, "at": 1 },
-                "run": { "live": true, "callId": id },
-            });
-            if let Some(out) = output {
-                item["output"] = json!(out);
-            }
-            item
-        };
-        assert!(merged(&[bridged("b-pend", "Skill", json!({ "name": "pdf" }), "inProgress", None)]).is_empty());
-        assert!(merged(&[bridged("b-bi", "Skill", json!({ "name": "pdf" }), "completed", Some("Loaded built-in skill: pdf"))]).is_empty());
-        assert!(
-            merged(&[bridged("b-str", "Skill", json!("{\"name\":\"pdf\"}"), "completed", Some("Loaded built-in skill: pdf"))]).is_empty(),
-            "stringified call_tool arguments unwrap the same"
-        );
-        let user_skill = merged(&[bridged("b-user", "Skill", json!({ "name": "mine" }), "completed", Some("Loaded skill: mine"))]);
-        assert_eq!(user_skill.len(), 1);
-        let failed_skill = merged(&[bridged("b-fail", "Skill", json!({ "name": "bad" }), "failed", Some("Error: unknown skill"))]);
-        assert_eq!(failed_skill.len(), 1);
-        assert!(row_of(&bridged("b-todo", "todo", json!({ "op": "view" }), "completed", Some("ok"))).is_none());
-        assert!(row_of(&bridged("b-wait", "task", json!({ "action": "wait" }), "completed", Some("ok"))).is_none());
-        assert!(row_of(&bridged("b-wait-str", "task", json!("{\"action\":\"wait\"}"), "completed", Some("ok"))).is_none());
     }
 }

@@ -1,48 +1,11 @@
 //! The plugin declaration digest cache and the push-based skills watcher on real directories.
 #![allow(clippy::disallowed_methods, reason = "test fixtures write and inspect directories directly")]
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mixdog_mcp::declaration_cache::DeclarationCache;
-use mixdog_mcp::plugins::PluginMcpDeclarations;
 use mixdog_mcp::skills_watch::SkillsWatch;
-use mixdog_rt::LaneToken;
 use mixdog_workspace::watcher::FolderWatcher;
-use tokio_util::sync::CancellationToken;
-
-async fn load(cache: &Arc<DeclarationCache>, root: &Path) -> PluginMcpDeclarations {
-    let tokens = mixdog_rt::testing::tokens();
-    let (cache, root) = (Arc::clone(cache), root.to_path_buf());
-    tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| cache.load(lane, &root)).unwrap().await.unwrap()
-}
-
-#[tokio::test]
-async fn unchanged_files_serve_the_cache_and_any_edit_rereads() {
-    let dir = tempfile::tempdir().unwrap();
-    let mcp = dir.path().join(".mcp.json");
-    std::fs::write(&mcp, r#"{"mcpServers":{"a":{"command":"x"}}}"#).unwrap();
-    let cache = Arc::new(DeclarationCache::new());
-    let first = load(&cache, dir.path()).await;
-    assert_eq!(first.servers.len(), 1);
-    assert_eq!(load(&cache, dir.path()).await, first);
-    std::fs::write(&mcp, r#"{"mcpServers":{"a":{"command":"x"},"b":{"command":"y"}}}"#).unwrap();
-    assert_eq!(load(&cache, dir.path()).await.servers.len(), 2);
-    std::fs::remove_file(&mcp).unwrap();
-    assert!(load(&cache, dir.path()).await.servers.is_empty());
-}
-
-#[tokio::test]
-async fn a_file_the_manifest_points_at_appearing_later_invalidates() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("plugin.json"), r#"{"name":"p","mcpServers":"servers.json"}"#).unwrap();
-    let cache = Arc::new(DeclarationCache::new());
-    assert_eq!(load(&cache, dir.path()).await.errors.len(), 1);
-    std::fs::write(dir.path().join("servers.json"), r#"{"s":{"command":"x"}}"#).unwrap();
-    let after = load(&cache, dir.path()).await;
-    assert!(after.errors.is_empty() && after.servers.len() == 1);
-}
 
 struct NoGit;
 
@@ -58,42 +21,6 @@ impl mixdog_mcp::skill_catalog::SkillSettingsSource for NoSettings {
     fn current(&self) -> mixdog_mcp::skill_catalog::SkillSettings {
         mixdog_mcp::skill_catalog::SkillSettings::default()
     }
-}
-
-/// Reads that miss together run one collection and are handed the same skills, not copies of them; reads after it
-/// collect nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_that_miss_together_run_one_collection_and_share_its_skills() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("skills");
-    let file = root.join("demo").join("SKILL.md");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "---\nname: demo\ndescription: d\n---\nbody\n").unwrap();
-    let collections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let roots = {
-        let (root, collections) = (root.clone(), Arc::clone(&collections));
-        Arc::new(move |_: &mixdog_rt::InLane<mixdog_rt::MaintenanceIo>| {
-            collections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![mixdog_mcp::skills::SkillRoot { dir: root.clone(), source: mixdog_mcp::skills::SkillSource::Global, plugin: None }]
-        })
-    };
-    let watch = Arc::new(SkillsWatch::new());
-    let catalog = mixdog_mcp::skill_catalog::SkillCatalog::new(
-        dir.path().to_path_buf(),
-        mixdog_rt::testing::tokens().maintenance_io,
-        roots,
-        Arc::new(NoSettings),
-        &watch,
-    );
-    let deep = root.clone();
-    catalog.watch_roots(watch.clone(), Arc::new(move |_| mixdog_mcp::skills_watch::WatchTargets { deep: vec![deep.clone()], ..Default::default() }));
-    watch.attach(Arc::new(FolderWatcher::new(watch.sink()).unwrap()));
-    let reads = futures::future::join_all((0..8).map(|_| catalog.skills())).await;
-    let first = reads[0].as_ref().unwrap()[0].clone();
-    assert!(reads.iter().all(|read| Arc::ptr_eq(&read.as_ref().unwrap()[0], &first)), "every read holds the one collected skill");
-    assert!(Arc::ptr_eq(&catalog.skills().await.unwrap()[0], &first));
-    assert!(Arc::ptr_eq(&catalog.cached().expect("the list is kept")[0], &first));
-    assert_eq!(collections.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// The skill list follows outside edits: a skills root that does not exist when the list is first read, then a skill
@@ -142,132 +69,6 @@ async fn the_skill_list_follows_edits_made_outside_the_app() {
     .expect("the peer's tool-link override is seen");
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     alpha_becomes(&catalog, &mut changes, None).await;
-}
-
-#[tokio::test]
-async fn an_unwatched_catalog_rechecks_the_disk_on_its_next_read() {
-    let base = tempfile::tempdir().unwrap();
-    let data = base.path().join("data");
-    let defaults = base.path().join("defaults");
-    let admin = Arc::new(mixdog_mcp::plugin_admin::PluginAdmin::new(data.clone(), Arc::new(NoGit), Arc::new(|| {})));
-    let watch = Arc::new(SkillsWatch::new());
-    let catalog = mixdog_mcp::skill_catalog::SkillCatalog::new(
-        data.clone(),
-        mixdog_rt::testing::tokens().maintenance_io,
-        mixdog_mcp::mcp_glue::McpGlue::skill_roots(admin.clone(), defaults.clone()),
-        Arc::new(NoSettings),
-        &watch,
-    );
-    catalog.watch_roots(watch, mixdog_mcp::mcp_glue::McpGlue::skill_watch_targets(admin, defaults));
-    assert!(catalog.skills().await.unwrap().is_empty());
-    let folder = data.join("skills").join("alpha");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("SKILL.md"), "---\nname: alpha\ndescription: first\n---\nbody\n").unwrap();
-    let skills = catalog.skills().await.unwrap();
-    assert_eq!(skills.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["alpha"]);
-}
-
-#[tokio::test]
-async fn an_unconfigured_catalog_does_not_keep_a_stale_snapshot() {
-    let base = tempfile::tempdir().unwrap();
-    let data = base.path().join("data");
-    let admin = Arc::new(mixdog_mcp::plugin_admin::PluginAdmin::new(data.clone(), Arc::new(NoGit), Arc::new(|| {})));
-    let catalog = mixdog_mcp::skill_catalog::SkillCatalog::new(
-        data.clone(),
-        mixdog_rt::testing::tokens().maintenance_io,
-        mixdog_mcp::mcp_glue::McpGlue::skill_roots(admin, base.path().join("defaults")),
-        Arc::new(NoSettings),
-        &SkillsWatch::new(),
-    );
-    assert!(catalog.skills().await.unwrap().is_empty());
-    let folder = data.join("skills").join("alpha");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("SKILL.md"), "---\nname: alpha\ndescription: first\n---\nbody\n").unwrap();
-    assert_eq!(catalog.skills().await.unwrap()[0].name, "alpha");
-}
-
-#[tokio::test]
-async fn an_override_root_created_during_registration_does_not_leave_a_stale_catalog() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let base = tempfile::tempdir().unwrap();
-    let data = base.path().canonicalize().unwrap().join("data");
-    let folder = data.join("skills").join("alpha");
-    std::fs::create_dir_all(&folder).unwrap();
-    let file = folder.join("SKILL.md");
-    std::fs::write(&file, "---\nname: alpha\ndescription: alpha\n---\nbody\n").unwrap();
-    let overrides = mixdog_mcp::skill_deps::dependencies_root(&data);
-    let admin = Arc::new(mixdog_mcp::plugin_admin::PluginAdmin::new(data.clone(), Arc::new(NoGit), Arc::new(|| {})));
-    let defaults = data.join("defaults");
-    let watch = Arc::new(SkillsWatch::new());
-    let tokens = mixdog_rt::testing::tokens();
-    let catalog = mixdog_mcp::skill_catalog::SkillCatalog::new(
-        data.clone(),
-        tokens.maintenance_io,
-        mixdog_mcp::mcp_glue::McpGlue::skill_roots(admin.clone(), defaults.clone()),
-        Arc::new(NoSettings),
-        &watch,
-    );
-    watch.attach(Arc::new(FolderWatcher::new(watch.sink()).unwrap()));
-    let targets = mixdog_mcp::mcp_glue::McpGlue::skill_watch_targets(admin, defaults);
-    let first = AtomicBool::new(true);
-    catalog.watch_roots(
-        watch,
-        Arc::new(move |lane| {
-            let sampled = targets(lane);
-            if first.swap(false, Ordering::Relaxed) {
-                std::fs::create_dir(&overrides).unwrap();
-            }
-            sampled
-        }),
-    );
-    assert!(catalog.skills().await.unwrap()[0].tool_dependencies.manifest_names().is_empty());
-    mixdog_mcp::skill_deps::save_skill_tool_dependencies(tokens.durability_io, &data, &file, Some(&serde_json::json!([{"type": "tool", "value": "read"}])))
-        .await
-        .unwrap();
-    assert_eq!(catalog.skills().await.unwrap()[0].tool_dependencies.manifest_names(), ["read"]);
-}
-
-/// Editing a plugin's nested manifest (`.codex-plugin/plugin.json`) to add a skills root is seen: the manifest's folder is watched.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_nested_manifest_edit_adding_a_skills_root_is_seen() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let data = base.join("data");
-    let plugin = base.join("plug");
-    let manifest = plugin.join(".codex-plugin").join("plugin.json");
-    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-    std::fs::write(&manifest, r#"{"name":"p"}"#).unwrap();
-    let skill = plugin.join("extra").join("beta").join("SKILL.md");
-    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
-    std::fs::write(&skill, "---\nname: beta\ndescription: b\n---\nbody\n").unwrap();
-    std::fs::create_dir_all(data.join("plugins")).unwrap();
-    std::fs::write(
-        data.join("plugins").join("registry.json"),
-        serde_json::json!({"plugins": [{"id": "p", "root": plugin.to_string_lossy(), "enabled": true}]}).to_string(),
-    )
-    .unwrap();
-    let admin = Arc::new(mixdog_mcp::plugin_admin::PluginAdmin::new(data.clone(), Arc::new(NoGit), Arc::new(|| {})));
-    let defaults = base.join("defaults");
-    let skills = Arc::new(SkillsWatch::new());
-    let catalog = mixdog_mcp::skill_catalog::SkillCatalog::new(
-        data.clone(),
-        mixdog_rt::testing::tokens().maintenance_io,
-        mixdog_mcp::mcp_glue::McpGlue::skill_roots(admin.clone(), defaults.clone()),
-        Arc::new(NoSettings),
-        &skills,
-    );
-    catalog.watch_roots(skills.clone(), mixdog_mcp::mcp_glue::McpGlue::skill_watch_targets(admin, defaults));
-    skills.attach(Arc::new(FolderWatcher::new(skills.sink()).unwrap()));
-    let mut changes = skills.subscribe();
-    assert!(catalog.skills().await.unwrap().is_empty());
-    std::fs::write(&manifest, r#"{"name":"p","skills":"./extra/"}"#).unwrap();
-    mixdog_rt::time::timeout(Duration::from_secs(10), async {
-        while !catalog.skills().await.unwrap().iter().any(|s| s.name == "beta") {
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("the manifest edit is seen");
 }
 
 /// Reads the list (never the watcher's own state) until `alpha` has `description`, waiting for a pushed change between reads.

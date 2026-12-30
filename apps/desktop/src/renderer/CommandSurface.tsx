@@ -21,7 +21,7 @@ import { usageRequestsSupported, useUsageSurfaceMode } from './usage-surface-mod
 import { DialogCloseGlyphs } from './ui/primitives';
 import './settings/settings.css';
 
-export function commandSurfaceTitle(surface: CommandSurfaceName): string {
+function commandSurfaceTitle(surface: CommandSurfaceName): string {
   switch (surface) {
     case 'context':
       return t('Context');
@@ -159,7 +159,6 @@ export function CommandSurface({
         role="dialog"
         aria-modal={open ? 'true' : 'false'}
         aria-labelledby="command-surface-title"
-        aria-describedby="command-surface-description"
         tabIndex={-1}
         aria-busy={loading || refreshing || Boolean(pending)}
       >
@@ -193,11 +192,13 @@ export function CommandSurface({
           <div className="mixdog-settings__body">
             <PaneSurfaceGate ready={!loading || paintsFromSnapshot} label={t('Loading {{title}}…', { title })}>
               <div className="command-surface-content">
-                <p id="command-surface-description" className="sr-only">
-                  {t('{{title}} for the active session.', { title })}
-                </p>
                 {surface === 'stats' && error && (
-                  <ErrorNotice error={error} failed={t("Couldn't load usage.")} className="stats-error" />
+                  <ErrorNotice
+                    error={error}
+                    failed={t("Couldn't load usage.")}
+                    className="stats-error"
+                    alone={showStatsErrorOnly}
+                  />
                 )}
                 {!showStatsErrorOnly && showLoadingPlaceholder && (
                   <p className="settings-loading mx-empty-state" ref={emptyStateHost} role="status">

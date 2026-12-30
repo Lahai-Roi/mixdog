@@ -308,8 +308,10 @@ impl AgentMessage {
         message.source = self.source.and_then(Source::wire);
         message.turn_reminder = self.turn_reminder.clone().filter(|text| !text.is_empty());
         message.account_routing = self.account_routing();
+        message.served_by = self.served_by();
         message.message_id = self.message_id.clone();
         message.gemini_metadata = self.provider_metadata.as_ref().and_then(|m| m.get("gemini")).cloned();
+        message.media_taken = self.provider_metadata.as_ref().and_then(|m| m.get("media")).cloned();
         message.sent_request_tail =
             self.stored.as_ref().and_then(|row| row.get("meta")).and_then(|meta| meta.get("sentRequestTail")) == Some(&mixdog_protocol::JsonValue::Bool(true));
         message.typed = self.typed && self.message.role == Role::User;
@@ -326,6 +328,35 @@ impl AgentMessage {
             account_id: text("accountId")?,
             session_account_id: text("sessionAccountId"),
         })
+    }
+
+    /// The stored `providerMetadata.servedBy` (`{ provider, model }`).
+    pub(crate) fn served_by(&self) -> Option<mixdog_core_api::domain::provider::ServedBy> {
+        let served = self.provider_metadata.as_ref()?.get("servedBy")?;
+        let text = |key: &str| served.get(key).and_then(mixdog_protocol::JsonValue::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        Some(mixdog_core_api::domain::provider::ServedBy { provider: text("provider")?, model: text("model")? })
+    }
+
+    /// What the provider reported the reasoning kept on this turn to take (`providerMetadata.reasoningTokens`); `None` where it
+    /// reported nothing and on a turn stored before the figure was.
+    pub fn reported_reasoning_tokens(&self) -> Option<u64> {
+        self.provider_metadata.as_ref()?.get("reasoningTokens")?.as_u64()
+    }
+
+    /// Whether the turn says which provider served it.
+    pub(crate) fn names_its_server(&self) -> bool {
+        self.served_by().is_some() || self.account_routing().is_some()
+    }
+
+    /// Whether a request to `provider` for `model` carries the reasoning this turn recorded.
+    pub(crate) fn sends_reasoning_to(&self, provider: &str, model: &str) -> bool {
+        if self.message.role != Role::Assistant {
+            return false;
+        }
+        let mut origin = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        origin.served_by = self.served_by();
+        origin.account_routing = self.account_routing();
+        mixdog_ai::registry::egress::replay_side::carries_encrypted(&origin, provider, model)
     }
 
     /// Ids of the tool calls an assistant message carries: its call list

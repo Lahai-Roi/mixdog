@@ -51,10 +51,10 @@ import {
   type DesktopNewTaskDraft,
   type DesktopPromptContent,
   type DesktopSubmitOptions,
-  type DesktopTextFileEncoding,
   type DesktopWorkspaceTextWrite,
   type ToolApprovalDecision,
 } from '../shared/contract';
+import { viewedAttachmentExtension } from '../shared/attachment-file-type';
 import {
   canonicalPromptFileMimeType,
   MAX_PROMPT_FILE_BASE64_LENGTH,
@@ -361,6 +361,7 @@ const BOOLEAN_FIRST_CAPABILITIES = new Set<DesktopCapability>([
   'setReactionsEnabled',
   'setWebSearchEnabled',
   'setMemoryToolsEnabled',
+  'setStatsSharing',
   'toggleVoice',
 ]);
 const BOOLEAN_SECOND_CAPABILITIES = new Set<DesktopCapability>([
@@ -482,6 +483,7 @@ export const CAPABILITY_ARITY = {
   setWebSearchEnabled: [1, 1],
   setInstructionFiles: [1, 1],
   setAutoEffortBase: [1, 1],
+  setAutoEffortJudge: [1, 2],
   setMemoryToolsEnabled: [1, 1],
   getDeveloperSettings: [0, 0],
   getNetworkProxy: [0, 1],
@@ -637,6 +639,8 @@ export const CAPABILITY_ARITY = {
   getUsageStats: [0, 1],
   getUsageRequests: [0, 1],
   getQuotaHistory: [0, 1],
+  getSharedStats: [0, 1],
+  setStatsSharing: [1, 1],
   getSessionUsage: [0, 1],
   consumeCodexRateLimitResetCredit: [1, 1],
   clearSessionChangeHistory: [0, 0],
@@ -661,16 +665,16 @@ export const CAPABILITY_ARITY = {
   saveOpenAIUsageSessionKey: [1, 1],
   authenticateProvider: [2, 2],
   forgetProviderAuth: [1, 2],
-  getChannelSetup: [0, 0],
+  getChannelSetup: [0, 1],
   setWebhookConfig: [1, 1],
-  saveSchedule: [1, 1],
+  saveSchedule: [1, 2],
   deleteSchedule: [1, 1],
   setScheduleEnabled: [2, 2],
   runScheduleNow: [1, 1],
   runWebhookNow: [1, 1],
   retryRoutineDelivery: [2, 2],
   testWebhook: [1, 1],
-  saveWebhook: [1, 1],
+  saveWebhook: [1, 2],
   deleteWebhook: [1, 1],
   setWebhookEnabled: [2, 2],
   clear: [0, 0],
@@ -1240,7 +1244,11 @@ export function requiredNewTaskDraft(value: unknown): DesktopNewTaskDraft {
   let worktree: DesktopNewTaskDraft['worktree'];
   if (input.worktree !== undefined) {
     const record = plainRecord(input.worktree, 'worktree');
-    requireAllowedKeys(record, new Set(['confirmLarge', 'branch', 'create', 'fromDefault']), 'new task worktree');
+    requireAllowedKeys(
+      record,
+      new Set(['confirmLarge', 'branch', 'create', 'newWorktree', 'fromDefault']),
+      'new task worktree'
+    );
     if (record.confirmLarge !== undefined && typeof record.confirmLarge !== 'boolean') {
       throw new TypeError('worktree.confirmLarge must be a boolean.');
     }
@@ -1255,6 +1263,12 @@ export function requiredNewTaskDraft(value: unknown): DesktopNewTaskDraft {
         throw new TypeError('worktree.create requires a branch and must be a boolean.');
       }
       worktree.create = record.create;
+    }
+    if (record.newWorktree !== undefined) {
+      if (typeof record.newWorktree !== 'boolean' || !worktree.branch) {
+        throw new TypeError('worktree.newWorktree requires a branch and must be a boolean.');
+      }
+      worktree.newWorktree = record.newWorktree;
     }
   }
   let title = '';
@@ -1412,13 +1426,16 @@ function validateContextStatusArgs(options: unknown): void {
     throw new TypeError('context inspection options must be an object.');
   }
   const inspection = options as Record<string, unknown>;
-  requireAllowedKeys(inspection, new Set(['inspect', 'entryId', 'revision']), 'context inspection');
+  requireAllowedKeys(inspection, new Set(['inspect', 'entryId', 'revision', 'whenCounted']), 'context inspection');
   if (inspection.inspect !== true) throw new TypeError('context inspection requires inspect: true.');
   if (inspection.entryId !== undefined) {
     requiredString(inspection.entryId, 'context entry id', 128);
     requiredString(inspection.revision, 'context revision', 64);
   } else if (inspection.revision !== undefined) {
     throw new TypeError('context revision requires an entry id.');
+  }
+  if (inspection.whenCounted !== undefined && (inspection.whenCounted !== true || inspection.entryId !== undefined)) {
+    throw new TypeError('context whenCounted must be true and takes no entry id.');
   }
 }
 
@@ -1543,6 +1560,12 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'setAutoEffortBase' && !['low', 'medium', 'high'].includes(args[0] as string)) {
     throw new TypeError('setAutoEffortBase requires low, medium, or high.');
+  }
+  if (capability === 'setAutoEffortJudge') {
+    const judge = optionalPlainRecord(args[0]);
+    if (!judge) throw new TypeError('judge settings must be an object.');
+    requireAllowedKeys(judge, new Set(['kind', 'source', 'route', 'address', 'model']), 'judge settings');
+    if (args[1] !== undefined) validateSecret(args[1], 'judge API key');
   }
   if (BOOLEAN_SECOND_CAPABILITIES.has(capability) && typeof args[1] !== 'boolean') {
     throw new TypeError(`${capability} requires a boolean value.`);
@@ -1939,29 +1962,6 @@ export function attachmentImageBaseName(value: unknown): string {
 }
 
 const MAX_DATA_URL_BYTES = 256 * 1024 * 1024;
-const MIME_EXTENSIONS = new Map<string, string>([
-  ['application/pdf', 'pdf'],
-  ['application/json', 'json'],
-  ['text/plain', 'txt'],
-  ['text/markdown', 'md'],
-  ['text/csv', 'csv'],
-  // The raster types a provider takes and BMP, each by its written extension.
-  ...IMAGE_TYPES.filter((type) => (type.providerTakes || type.extension === 'bmp') && type.primary).map(
-    (type): [string, string] => [type.mime, type.extension]
-  ),
-  ['audio/mpeg', 'mp3'],
-  ['video/mp4', 'mp4'],
-]);
-// Allowlist of inert document, media and plain-text types. Anything else
-// (scripts, installers, control-panel items, markup a browser would run) is
-// never handed to the OS from a file this process just wrote.
-const OPENABLE_ATTACHMENT_EXTENSIONS = new Set([
-  // Every image the table knows but markup (SVG), which an OS handler could run.
-  ...IMAGE_TYPES.filter((type) => !type.markup).map((type) => type.extension),
-  ...['pdf', 'doc', 'docx', 'dot', 'dotx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'],
-  ...['txt', 'md', 'csv', 'tsv', 'json', 'log', 'yaml', 'yml', 'toml', 'ini'],
-  ...['mp3', 'wav', 'ogg', 'flac', 'm4a', 'mp4', 'webm', 'mov', 'mkv'],
-]);
 
 /** Decodes a base64 or percent-encoded `data:` URL. */
 function decodeDataUrl(value: unknown): { mime: string; bytes: Buffer } {
@@ -2015,19 +2015,14 @@ export function sanitizedFileName(value: unknown, fallback = 'download'): string
   return name || fallback;
 }
 
-/** Any attachment → OS app: bytes plus a stem and an extension that cannot launch code. */
+/** An attachment for Mixdog's own view: bytes plus a stem and an extension that cannot launch code. */
 export function requiredAttachmentFile(
   dataUrl: unknown,
   name: unknown
 ): { bytes: Buffer; baseName: string; extension: string } {
   const { mime, bytes } = decodeDataUrl(dataUrl);
   if (bytes.length === 0) throw new TypeError('attachment data URL is empty.');
-  const named = typeof name === 'string' ? /\.([A-Za-z0-9]{1,10})$/.exec(name.trim())?.[1].toLowerCase() : undefined;
-  const textKind = mime.startsWith('text/') || /^application\/(?:json|xml|x-yaml)$|\+(?:json|xml)$/.test(mime);
-  const derived = MIME_EXTENSIONS.get(mime);
-  const extension =
-    [named, derived].find((candidate) => candidate && OPENABLE_ATTACHMENT_EXTENSIONS.has(candidate)) ||
-    (textKind ? 'txt' : undefined);
+  const extension = viewedAttachmentExtension(typeof name === 'string' ? name : '', mime);
   if (!extension) throw new TypeError('attachment type cannot be opened.');
   return { bytes, baseName: attachmentImageBaseName(name), extension };
 }
@@ -2081,15 +2076,6 @@ export function requiredTextFileContent(value: unknown, name: string): string {
     throw new TypeError(`${name} is invalid.`);
   }
   return value;
-}
-
-export function requiredTextFileEncoding(value: unknown): DesktopTextFileEncoding | undefined {
-  // The remote lane is JSON: an omitted encoding arrives as `null`.
-  if (value === undefined || value === null) return undefined;
-  if (value === 'utf8' || value === 'utf8bom' || value === 'utf16le' || value === 'utf16be') {
-    return value;
-  }
-  throw new TypeError('file encoding is invalid.');
 }
 
 export function requiredLspDocumentInput(value: unknown): DesktopLspDocumentInput {

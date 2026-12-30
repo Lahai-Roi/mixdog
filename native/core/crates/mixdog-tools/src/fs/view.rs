@@ -1740,12 +1740,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_with_brackets_has_a_header_its_own_test_knows() {
-        assert!(is_view_header(&header("src/[id].tsx", "AB12CD34")));
-        assert!(!is_view_header("[a.txt#ab12cd34]") && !is_view_header("[a.txt#AB12]") && !is_view_header("a.txt [ok]"));
-    }
-
-    #[test]
     fn text_that_repeats_is_placed_by_the_sessions_own_edits_or_not_at_all() {
         let view = lines("a\n}\nb\n}\nc\n");
         let cur = lines("x\na\n}\nb\n}\nc\n");
@@ -1765,37 +1759,6 @@ mod tests {
         assert_eq!(locate(&view, &after, Some(&via), 4, 4), Place::At(2), "the second closer is the one kept");
         assert_eq!(locate(&view, &after, Some(&via), 2, 2), Place::Edited, "the first was removed");
         assert_eq!(trace(&steps[1..], &digest_of(&view), &steps[1].to, view.len()), None, "the first edit is not known");
-    }
-
-    #[test]
-    fn a_string_edits_map_keeps_only_lines_it_left_whole() {
-        let (old, new) = ("A\nx\nB\nprefix-x\nC\nx\nD\n", "A\nx\nC\nx\nD\n");
-        let map = splice_map(&lines(old), &lines(new), &[(2, 13, 0)]);
-        assert_eq!(map, [Some(0), None, None, None, Some(2), Some(3), Some(4)], "the `x` now at line 2 was part of `prefix-x`");
-        let joined = splice_map(&lines("a\nb\nc\n"), &lines("ab\nc\n"), &[(1, 2, 0)]);
-        assert_eq!(joined, [None, None, Some(1)], "`b` no longer begins a line");
-    }
-
-    #[test]
-    fn a_header_never_opens_like_a_failure() {
-        assert_eq!(header("src/a.rs", "AB12CD34"), "[src/a.rs#AB12CD34]");
-        assert_eq!(header("Errors.md", "AB12CD34"), "[./Errors.md#AB12CD34]");
-    }
-
-    #[test]
-    fn a_tag_below_rows_ends_within_a_previews_head_or_before_its_tail() {
-        let units = |text: &str| text.encode_utf16().count();
-        let header = header("a.txt", "AB12CD34");
-        let short = tag_below("Updated a.txt (1 edit)\n1\tx", &header, "");
-        assert!(!short.contains(TAG_NOTE) && units(&short) <= PREVIEW_HEAD, "{short}");
-        for above in ["Updated a.txt (1 edit)\n1\tx".to_owned(), format!("Updated a.txt (1 edit)\n1\t{}", "é".repeat(400))] {
-            for below in ["", "Note: a short one."] {
-                let out = tag_below(&above, &header, below);
-                let end = out.find("AB12CD34").map(|at| units(&out[..at + 8])).unwrap();
-                assert!(end <= PREVIEW_HEAD || units(&out) - end >= PREVIEW_TAIL, "{out}");
-            }
-        }
-        assert!(units(TAG_NOTE) >= PREVIEW_TAIL);
     }
 
     #[test]

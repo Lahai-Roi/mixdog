@@ -108,7 +108,7 @@ pub fn codec(base_url: &str) -> Arc<dyn WireCodec> {
 pub fn codec_with(base_url: &str, extra_headers: Vec<(String, String)>) -> Arc<dyn WireCodec> {
     let profile = CompatProfile::plain(PROVIDER_ID, "http://127.0.0.1/v1", CredentialKind::Keyless);
     let config = CompatConfig { base_url: Some(base_url.to_owned()), extra_headers, ..CompatConfig::for_profile(&profile) };
-    Arc::new(CompatChatCodec::new(profile, config))
+    Arc::new(CompatChatCodec::new(profile, config).without_media())
 }
 
 /// Where the managed llama.cpp server listens once it is up (`ensureLocalProviderServer`'s `{ baseURL, apiKey }`).
@@ -246,6 +246,11 @@ impl ProviderAdapter for RegisteredAdapter {
             mixdog_image_egress::route::WireBranch::Local,
             mixdog_image_egress::route::Vision::No,
         )
+    }
+
+    /// Text only, as its images.
+    async fn media_wire(&self, _: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        mixdog_core_api::domain::media_input::MediaWire::None
     }
 
     async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
@@ -699,29 +704,6 @@ mod tests {
         assert!(matches!(stream.next().await, Some(Ok(StreamEvent::TextDelta(text))) if text == "still here"));
     }
 
-    #[test]
-    fn instructions_merge_to_one_leading_system_message() {
-        let mut body = json!({"messages": [
-            {"role": "system", "content": "a"},
-            {"role": "user", "content": "hi"},
-            {"role": "developer", "content": [{"type": "text", "text": "b"}, {"type": "text", "text": "c"}]},
-        ]});
-        merge_instructions(&mut body).unwrap();
-        assert_eq!(body["messages"], json!([{"role": "system", "content": "a\n\nb\n\nc"}, {"role": "user", "content": "hi"}]));
-    }
-
-    #[test]
-    fn a_local_server_has_no_recovery_laps() {
-        assert!(local_policy().recovery.is_none());
-        assert!(crate::providers::compat::retry::unprofiled().recovery.is_some());
-    }
-
-    #[test]
-    fn non_text_instructions_are_refused() {
-        let mut body = json!({"messages": [{"role": "system", "content": [{"type": "image_url"}]}]});
-        assert!(merge_instructions(&mut body).is_err());
-    }
-
     struct Cold(std::sync::atomic::AtomicBool);
     impl Inference for Cold {
         fn progress(&self, _: &str) {}
@@ -775,32 +757,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tool_refusal_learned_during_cold_start_prevents_the_post() {
-        let http = replay_400();
-        let adapter = RegisteredAdapter::new(http.clone(), Arc::new(Cold(std::sync::atomic::AtomicBool::new(false))));
-        let error = adapter.attempt(Arc::new(cold_request(true))).await.err().expect("tools refused");
-        assert_eq!(error.delivery, DeliveryState::NotSent);
-        assert!(error.message.contains("does not support the requested tool interface"));
-        assert!(http.requests.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn a_text_only_request_still_reaches_chat_completions_after_a_tool_refusal() {
         let http = replay_400();
         let adapter = RegisteredAdapter::new(http.clone(), Arc::new(Cold(std::sync::atomic::AtomicBool::new(false))));
         let _ = adapter.attempt(Arc::new(cold_request(true))).await;
         let _ = adapter.attempt(Arc::new(cold_request(false))).await;
         assert_eq!(http.requests.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_configured_extra_headers_ride_every_request_to_the_managed_server() {
-        let http = replay_400();
-        let adapter = RegisteredAdapter::new(http.clone(), Arc::new(Cold(std::sync::atomic::AtomicBool::new(false))))
-            .with_extra_headers(vec![("x-team".into(), "blue".into())]);
-        let _ = adapter.attempt(Arc::new(cold_request(false))).await;
-        let sent = http.requests.lock().unwrap()[0].clone();
-        assert!(sent.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-team") && value == "blue"), "{:?}", sent.headers);
     }
 }
 

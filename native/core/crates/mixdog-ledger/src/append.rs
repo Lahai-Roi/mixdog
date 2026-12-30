@@ -10,11 +10,29 @@ use crate::error::LedgerError;
 use crate::error::Result;
 use crate::measure::NO_USAGE_COST_SOURCE;
 use crate::measure::is_conversation_source;
+use crate::share::ShareTag;
 use crate::time::day_number;
 
 /// The `metadata` counter of unpriced records ever appended, imported or written, whatever their times: the insertion
-/// order `usage_events` (WITHOUT ROWID) does not keep. Only a price refresh reads it.
+/// order `usage_events` (WITHOUT ROWID) does not keep. The ids of the last [`UNPRICED_KEPT`] are kept beside it, each under
+/// its count ([`unpriced_key`]). Only a price refresh reads them.
 pub const UNPRICED_APPENDED: &str = "unpricedAppended";
+
+/// More than are appended between two refreshes; a refresh that finds fewer ids than the counter moved reads every
+/// unpriced record.
+const UNPRICED_KEPT: i64 = 4096;
+
+/// The `metadata` key of the id of the `count`th unpriced record; the keys sort as the counts do.
+pub(crate) fn unpriced_key(count: i64) -> String {
+    format!("{UNPRICED_APPENDED}:{count:020}")
+}
+
+/// `fresh(id)`: the unpriced records appended after the one of key `?3`, whatever their times, and those timed after `?2`.
+pub(crate) const UNPRICED_FRESH: &str = "WITH fresh(id) AS (
+    SELECT value FROM metadata WHERE key>?3 AND key<'unpricedAppended;'
+    UNION
+    SELECT e.id FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+    WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.ts>?2)";
 
 /// Largest append transaction (SM §10.1: event batches are ≤ 512 rows).
 pub const MAX_APPEND_ROWS: usize = 512;
@@ -64,6 +82,9 @@ pub struct UsageRecord {
     pub ttft_ms: Option<f64>,
     #[serde(default)]
     pub elapsed_ms: f64,
+    /// What the shared statistics count the record by; none for a record they leave out.
+    #[serde(default)]
+    pub share: Option<ShareTag>,
 }
 
 fn completed() -> String {
@@ -86,6 +107,14 @@ pub fn encode_usage_id(id: &str) -> Vec<u8> {
         let mut out = vec![1u8];
         out.extend(id.as_bytes());
         out
+    }
+}
+
+/// The record id [`encode_usage_id`] stored.
+pub(crate) fn decode_usage_id(id: &[u8]) -> String {
+    match id {
+        [0, digest @ ..] => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        id => String::from_utf8_lossy(id.get(1..).unwrap_or_default()).into_owned(),
     }
 }
 
@@ -296,6 +325,22 @@ fn index_event(tx: &Transaction, row: &UsageRecord, rank: i64) -> Result<()> {
     Ok(())
 }
 
+/// Counts an appended unpriced record and keeps its id under the count.
+fn note_unpriced(tx: &Transaction, id: &str) -> Result<()> {
+    let count: i64 = tx
+        .prepare_cached(
+            "INSERT INTO metadata VALUES (?1,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1
+             RETURNING CAST(value AS INTEGER)",
+        )?
+        .query_row([UNPRICED_APPENDED], |r| r.get(0))?;
+    tx.prepare_cached("INSERT OR REPLACE INTO metadata VALUES (?1,?2)")?.execute(params![unpriced_key(count), encode_usage_id(id)])?;
+    // A range: an earlier release moves the counter without deleting here.
+    if count > UNPRICED_KEPT {
+        tx.prepare_cached("DELETE FROM metadata WHERE key BETWEEN ?1 AND ?2")?.execute([unpriced_key(0), unpriced_key(count - UNPRICED_KEPT)])?;
+    }
+    Ok(())
+}
+
 /// Appends `rows` in one transaction; `true` per row that was new. A failure rolls the whole
 /// batch back.
 fn append_tx(conn: &mut Connection, rows: &[UsageRecord]) -> Result<Vec<bool>> {
@@ -306,12 +351,12 @@ fn append_tx(conn: &mut Connection, rows: &[UsageRecord]) -> Result<Vec<bool>> {
         if new {
             index_event(&tx, row, rank_of(row))?;
             if row.cost_source == "unpriced" && row.cost_usd.is_none() {
-                tx.prepare_cached("INSERT INTO metadata VALUES (?1,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")?
-                    .execute([UNPRICED_APPENDED])?;
+                note_unpriced(&tx, &row.id)?;
             }
             if row.origin == "live" && metadata(&tx, "liveSince")?.is_none() {
                 tx.prepare_cached("INSERT INTO metadata VALUES ('liveSince', ?1)")?.execute([row.ts.to_string()])?;
             }
+            crate::share::count(&tx, row)?;
         }
         inserted.push(new);
     }

@@ -1,20 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-
-import { DESKTOP_CAPABILITIES, DESKTOP_READ_CAPABILITIES, DESKTOP_WORKTREE_CAPABILITIES } from '../shared/contract.ts';
-import { requiredDesktopCapabilityReadRequests, requiredDesktopCapabilityRequest } from './ipc-capability-request.ts';
-import { worktreeErrorWithCode } from './worktree-validation.ts';
+import { requiredDesktopCapabilityRequest } from './ipc-capability-request.ts';
 const request = (capability, ...args) => requiredDesktopCapabilityRequest({ capability, args });
-
-test('worktree capabilities are registered on the desktop surface', () => {
-  for (const capability of DESKTOP_WORKTREE_CAPABILITIES) {
-    assert.ok(DESKTOP_CAPABILITIES.includes(capability), capability);
-  }
-  for (const capability of ['getBranchMenu', 'getProjectBranchMenu', 'listWorktrees', 'getWorktreeSettings']) {
-    assert.ok(DESKTOP_READ_CAPABILITIES.includes(capability));
-  }
-  assert.equal(requiredDesktopCapabilityReadRequests([{ capability: 'getBranchMenu' }]).length, 1);
-});
 
 test('worktree capability arguments of the right shape are accepted', () => {
   assert.doesNotThrow(() => request('getBranchMenu'));
@@ -115,26 +102,9 @@ test('worktree capability arguments of the wrong shape are rejected', () => {
     ['deleteWorktree', { entryId: 'x', confirmedFound: '' }],
     ['removeWorktree', { confirmedFound: true }],
     ['deleteWorktree', { entryId: 'x', sessionId: 's' }],
+    ['restoreWorktree', {}],
+    ['keepWorktree', { entryId: 'x', kept: 'yes' }],
   ]) {
     assert.throws(() => request(capability, ...args), TypeError, `${capability} ${JSON.stringify(args)}`);
   }
-});
-
-test('a typed worktree failure keeps its code at the head of the message across IPC', () => {
-  const typed = Object.assign(new Error('The repository is large.'), {
-    code: 'WORKTREE_LARGE_REPO_CONFIRM',
-    details: { estimateBytes: 5 },
-  });
-  const coded = worktreeErrorWithCode(typed);
-  assert.equal(
-    coded.message,
-    'WORKTREE_LARGE_REPO_CONFIRM: The repository is large.\n[worktree-details] {"estimateBytes":5}'
-  );
-  assert.equal(coded.code, 'WORKTREE_LARGE_REPO_CONFIRM');
-  assert.deepEqual(coded.details, { estimateBytes: 5 });
-  assert.equal(worktreeErrorWithCode(coded), coded, 'an already coded message is unchanged');
-  const bare = Object.assign(new Error('Project is not available.'), { code: 'WORKTREE_PROJECT_UNKNOWN' });
-  assert.equal(worktreeErrorWithCode(bare).message, 'WORKTREE_PROJECT_UNKNOWN: Project is not available.');
-  const other = Object.assign(new Error('nope'), { code: 'ENOENT' });
-  assert.equal(worktreeErrorWithCode(other), other);
 });

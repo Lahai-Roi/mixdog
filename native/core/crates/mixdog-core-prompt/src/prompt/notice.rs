@@ -538,12 +538,21 @@ fn add_orchestration_item(items: &mut Vec<Item>, sections: &OwnedSections, told:
 
 fn add_core_memory_item(items: &mut Vec<Item>, sections: &OwnedSections, told: &Map<String, Value>) {
     if sections.core_memory.is_empty() {
-        add(items, "coreMemory", "# Core Memory\nNo core memory is currently supplied.".to_owned(), None, None);
+        add(items, "coreMemory", "# Core Memory\nCore memory is now empty; the entries given earlier no longer apply.".to_owned(), None, None);
         return;
     }
     let later = format!("# Core Memory\nCore memory was updated; {LATER}");
-    let diff = if told.contains_key("coreMemory") { line_diff(told_text(told, "coreMemory"), &sections.core_memory, DIFF_MAX_BYTES) } else { String::new() };
-    let full = if diff.is_empty() { later.clone() } else { format!("# Core Memory\nCore memory was updated:\n{diff}") };
+    let (was, now) = (content_lines(told_text(told, "coreMemory")), content_lines(&sections.core_memory));
+    let full = if !told.contains_key("coreMemory") {
+        later.clone()
+    } else if was.iter().all(|line| now.contains(line)) {
+        let diff = line_diff(told_text(told, "coreMemory"), &sections.core_memory, DIFF_MAX_BYTES);
+        if diff.is_empty() { later.clone() } else { format!("# Core Memory\nCore memory was updated:\n{diff}") }
+    } else {
+        // What was taken out is never said again: the entries that hold are named in its place.
+        let held = capped(&now, DIFF_MAX_BYTES, "lines").join("\n");
+        format!("# Core Memory\nCore memory was updated. It now reads as follows; any other entry given earlier no longer applies:\n{held}")
+    };
     add(items, "coreMemory", full, Some(later), None);
 }
 

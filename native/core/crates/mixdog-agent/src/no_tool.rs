@@ -28,8 +28,10 @@ use crate::limits::STOP_CONTINUATION_LIMIT;
 use crate::message::AgentMessage;
 use crate::message::Source;
 use crate::message::ToolKind;
+use crate::notice_turn::NoticeTurn;
 use crate::response::ModelResponse;
 use crate::response::continuation_signal;
+use crate::response::ends_turn;
 use crate::response::intermediate_message;
 use crate::response::is_incomplete;
 use crate::response::is_output_limit;
@@ -82,6 +84,10 @@ pub struct NoToolState {
     parts_before_input: usize,
     /// The newest kept answer was followed by nothing but todo bookkeeping.
     report_stands: bool,
+    /// Set while nothing but the runtime's notices asked anything of the turn that is still to be answered.
+    pub(crate) notice_turn: Option<NoticeTurn>,
+    /// [`crate::notice_turn::owes_report`]
+    owes_report: bool,
     /// Successful reactions: the input each was left against and whether it
     /// answered that input.
     reactions: Vec<(String, bool)>,
@@ -128,6 +134,13 @@ impl Run {
     /// on from there, within the turn's one budget.
     pub fn with_stop_continuations(mut self, made: u32) -> Self {
         self.no_tool.stop_continuations = made;
+        self
+    }
+
+    /// What the turn's input says of it ([`NoticeTurn::started_by`]); `owes`: the session owes a report
+    /// ([`crate::notice_turn::owes_report`]).
+    pub fn with_notice_turn(mut self, turn: Option<NoticeTurn>, owes: bool) -> Self {
+        (self.no_tool.notice_turn, self.no_tool.owes_report) = (turn, owes);
         self
     }
 }
@@ -325,8 +338,9 @@ impl Run {
         // Hidden roles define a different output contract: a text-only or
         // empty terminal turn is the correct shape for them. Nor does a turn
         // whose kept answer only todo bookkeeping followed: that answer is its
-        // reply.
-        if !has_content && !self.config.hidden_agent && !self.reaction_answers_latest() && !self.no_tool.report_stands {
+        // reply. Nor does one that only notices started: nobody waits for it.
+        let unasked = self.no_tool.notice_turn.is_some() && ends_turn(response.stop.as_ref());
+        if !has_content && !self.config.hidden_agent && !self.reaction_answers_latest() && !self.no_tool.report_stands && !unasked {
             return self.nudge_empty_turn(response).await;
         }
         // Pending-input rule: queued user input is folded into the turn
@@ -334,6 +348,10 @@ impl Run {
         let merged = self.take_steering(DrainStage::Terminal, Priority::Next).await?;
         if !merged.is_empty() {
             self.keep_ended_answer(&response, has_content).await?;
+            // What was asked so far is answered: where only notices follow, nobody waits for more.
+            if ends_turn(response.stop.as_ref()) {
+                self.no_tool.notice_turn = Some(NoticeTurn::after_answer(self.no_tool.owes_report));
+            }
             self.inject_steering(merged, DrainStage::Terminal).await?;
             self.no_tool.empty_nudge_streak = 0;
             self.no_tool.reset_output_limit();
@@ -513,11 +531,19 @@ impl Run {
     }
 
     /// A tool batch ran with `calls`, which the model sent with the text `said`; its result
-    /// messages start at `results_from`.
-    pub(crate) async fn note_tool_batch_completed(&mut self, calls: &[ToolCall], said: &str, results_from: usize) -> Result<(), AgentError> {
+    /// messages start at `results_from`. `wraps_up`: the turn is at its end or was told to reply now, so the note about the
+    /// todo list, which says to keep working, waits for a later turn.
+    pub(crate) async fn note_tool_batch_completed(&mut self, calls: &[ToolCall], said: &str, results_from: usize, wraps_up: bool) -> Result<(), AgentError> {
         self.no_tool.continuations_since_tool_batch = 0;
         let results = self.messages[results_from..].to_vec();
-        or_cancelled(&self.cancel, self.env.guards.note_tool_batch(calls, &results)).await.ok_or(AgentError::Aborted)?;
+        let (execution, _, _) = self.execution_view(calls);
+        or_cancelled(&self.cancel, self.env.guards.note_tool_batch(&execution, &results)).await.ok_or(AgentError::Aborted)?;
+        if !wraps_up && self.tools.get(TODO_TOOL).is_some() {
+            let note = or_cancelled(&self.cancel, self.env.guards.stale_note(&execution, &results)).await.ok_or(AgentError::Aborted)?;
+            if let Some(note) = note {
+                self.push(AgentMessage::sourced(Source::Hook, note)).await?;
+            }
+        }
         let todo_only = calls.iter().all(|call| call.name == TODO_TOOL);
         if !todo_only {
             self.no_tool.end_todo_runs();
@@ -549,7 +575,6 @@ impl Run {
         // The UI sealed its streaming row at a tool boundary; earlier
         // committed parts must not re-prepend at terminal.
         self.no_tool.parts.clear();
-        let (execution, _, _) = self.execution_view(calls);
         let edited = execution.iter().any(|call| {
             self.messages[results_from..].iter().any(|m| {
                 m.tool_call_id() == Some(call.id.as_str())

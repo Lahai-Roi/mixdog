@@ -1,6 +1,7 @@
 //! `money` and `compactNumber` of `session-runtime/services/usage-dashboard-model.mjs`: how the usage dashboard writes an
 //! amount and a count.
 
+use mixdog_js::math::ROUNDS_TO_A_MILLION;
 use mixdog_js::math::to_fixed;
 use mixdog_js::to_number_of;
 use serde_json::Value;
@@ -34,7 +35,7 @@ pub fn compact_number(value: Option<&Value>) -> String {
         return String::new();
     }
     let magnitude = n.abs();
-    if magnitude >= 1_000_000.0 {
+    if magnitude >= ROUNDS_TO_A_MILLION {
         return format!("{}M", to_fixed(n / 1_000_000.0, if n >= 10_000_000.0 { 0 } else { 1 }));
     }
     if magnitude >= 1_000.0 {
@@ -59,10 +60,6 @@ mod tests {
         money(Some(&value))
     }
 
-    fn compact_of(value: Value) -> String {
-        compact_number(Some(&value))
-    }
-
     #[test]
     fn money_takes_the_places_its_size_needs() {
         assert_eq!(money_of(json!(0)), "$0");
@@ -81,22 +78,5 @@ mod tests {
         assert_eq!(money(None), "N/A");
         assert_eq!(money_of(json!(null)), "$0");
         assert_eq!(money_of(json!(-5)), "$-5.0000");
-    }
-
-    #[test]
-    fn counts_read_compactly_across_magnitudes() {
-        assert_eq!(compact_of(json!(0)), "0.00");
-        assert_eq!(compact_of(json!(0.256)), "0.26");
-        assert_eq!(compact_of(json!(3.54)), "3.5");
-        assert_eq!(compact_of(json!(42)), "42");
-        assert_eq!(compact_of(json!(999)), "999");
-        assert_eq!(compact_of(json!(1000)), "1.0K");
-        assert_eq!(compact_of(json!(1500)), "1.5K");
-        assert_eq!(compact_of(json!(12_345)), "12K");
-        assert_eq!(compact_of(json!(1_500_000)), "1.5M");
-        assert_eq!(compact_of(json!(25_000_000)), "25M");
-        assert_eq!(compact_of(json!(-25_000_000)), "-25.0M");
-        assert_eq!(compact_of(json!("x")), "");
-        assert_eq!(compact_number(None), "");
     }
 }

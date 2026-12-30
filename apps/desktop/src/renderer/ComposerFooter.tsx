@@ -8,7 +8,8 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { ComposerRouteLabel, useComposerStyle, useRouteLabelParts, type RouteLabelParts } from './composer-route-label';
+import { ComposerRouteLabel, useRouteLabelParts } from './composer-route-label';
+import type { ComposerStyle } from './composer-style-preference';
 import { useStableCallback } from './use-stable-callback';
 import type { ComposerProps } from './Composer';
 import type { ComposerAddMenu as ComposerAddMenuComponent } from './ComposerAddMenu';
@@ -132,104 +133,70 @@ export function useAgentChatRouteApplied(
   return agentMode ? applyAgentRoute : onRoutePreferenceApplied;
 }
 
-/** The model picker and the context gauge beside it. */
-export const ComposerModelControls = memo(function ComposerModelControls({
-  modelAside,
+/** The model picker with the conversation's own wiring. */
+export function ComposerModelPicker({
   agentMode = false,
   transitioning,
   commandBusy,
   paneActive,
   onRoutePreferenceApplied,
-  sheetAlign,
-  routeLabel = null,
   ...modelProps
-}: ComposerModelControlProps & {
-  /** The conversation's workflow and delegation, shown left of the model
-   *  (Display → Show workflow and delegation). */
-  routeLabel?: RouteLabelParts | null;
-}) {
+}: Omit<ComposerModelControlProps, 'modelAside'>) {
   const routeApplied = useAgentChatRouteApplied(onRoutePreferenceApplied, modelProps.sessionId, agentMode);
   return (
+    <ModelSelector
+      {...modelProps}
+      // Model writes are queued by the session API. A preceding write must
+      // not disable the next selection while its acknowledgement travels.
+      modelDisabled={transitioning}
+      answersModelPickerRequests={paneActive}
+      tuningDisabled={commandBusy || transitioning}
+      onRoutePreferenceApplied={routeApplied}
+    />
+  );
+}
+
+/** The model picker and the context gauge beside it in the card of a phone's own look. */
+export const ComposerModelControls = memo(function ComposerModelControls({
+  modelAside,
+  ...pickerProps
+}: ComposerModelControlProps) {
+  return (
     <span className="composer-model-line-controls">
-      {routeLabel && (
-        <>
-          <ComposerRouteLabel parts={routeLabel} />
-          <span className="composer-route-divider" aria-hidden="true" />
-        </>
-      )}
       <ServerAccountBadge />
-      <ModelSelector
-        {...modelProps}
-        sheetAlign={sheetAlign}
-        // Model writes are queued by the session API. A preceding write must
-        // not disable the next selection while its acknowledgement travels.
-        modelDisabled={transitioning}
-        answersModelPickerRequests={paneActive}
-        tuningDisabled={commandBusy || transitioning}
-        onRoutePreferenceApplied={routeApplied}
-      />
+      <ComposerModelPicker {...pickerProps} />
       {modelAside && <span className="composer-model-aside">{modelAside}</span>}
     </span>
   );
 });
 
-/** The slim line UNDER the composer. Under the card (`card`: the model
- *  controls and the route label sit in the card's row) it holds the session's
- *  project and branch (`sessionContext`) at the left and the usage readout at
- *  the right; the "simple" style shows neither, so its line holds only the
- *  pre-chat `pickers`. Beside a one-line bar it holds the readout at the left
- *  and the model picker and the context gauge at the right. */
+/** The slim line under the composer in a phone's own look: the usage readout alone, centred, or in the "detail" style the
+ *  readout at the left and the route label at the right end; the "simple" style shows neither, so it has no line. A
+ *  layout the user arranged has a zone there (ComposerZone). */
 export const ComposerModelLine = memo(function ComposerModelLine({
+  style,
   usageReadout,
-  pickers,
   sessionContext,
+  sessionChoices,
   room = false,
-  card = false,
-  ...controlProps
-}: ComposerModelControlProps & {
+}: Pick<ComposerModelControlProps, 'sessionChoices'> & {
+  style: ComposerStyle;
   usageReadout?: ReactNode;
-  /** Before the first message: the Project / Workflow / Delegation / Branch
-   *  pickers, in the readout's place. */
-  pickers?: ReactNode;
-  /** A session's project name and branch chip, at the left of the line under the card. */
+  /** The session's project and branch, at the line's left end. */
   sessionContext?: ReactNode;
-  /** A group room: its members each use their own model, so the line shows
-   *  neither the model picker nor the context gauge. */
+  /** A group room: its line holds the readout and no route. */
   room?: boolean;
-  card?: boolean;
 }) {
-  const style = useComposerStyle();
-  const route = useRouteLabelParts(controlProps.sessionChoices);
-  const simple = style === 'simple';
-  const readout = pickers || simple ? null : usageReadout;
-  const readoutLayoutKey = `${card ? style : 'line'}:${route ? 1 : 0}:${room ? 1 : 0}:${sessionContext ? 1 : 0}`;
-  const fitted = <ReadoutLayoutContext.Provider value={readoutLayoutKey}>{readout}</ReadoutLayoutContext.Provider>;
-  if (room) {
-    return pickers || readout ? (
-      <div className="composer-model-line">
-        {pickers}
-        {fitted}
-      </div>
-    ) : null;
-  }
-  if (card) {
-    const context = pickers ?? (simple ? null : sessionContext);
-    const gauge = simple ? null : controlProps.modelAside;
-    if (simple && !context) return null;
-    return (
-      <div className="composer-model-line" data-card={style}>
-        {context}
-        {fitted}
-        {gauge && <span className="composer-model-aside">{gauge}</span>}
-      </div>
-    );
-  }
+  const route = useRouteLabelParts(sessionChoices, style === 'detail');
+  const lead = style === 'simple' ? null : usageReadout;
+  if (room ? !lead : style === 'simple') return null;
   return (
-    <div className="composer-model-line">
-      {pickers}
-      {fitted}
-      {/* At the line's right end the pill grows leftwards: its sheet shares its right edge. */}
-      <ComposerModelControls {...controlProps} routeLabel={route} sheetAlign="end" />
+    <div className="composer-model-line" data-card={room ? undefined : style}>
+      {!room && sessionContext}
+      <ReadoutLayoutContext.Provider value={`${style}:${route ? 1 : 0}:${room ? 1 : 0}:${sessionContext ? 1 : 0}`}>
+        {lead}
+      </ReadoutLayoutContext.Provider>
+      {!room && route && <ComposerRouteLabel parts={route} choices={sessionChoices} />}
     </div>
   );
 });
@@ -237,7 +204,6 @@ export const ComposerModelLine = memo(function ComposerModelLine({
 /** The composer card's bottom row: attach/skill/goal menu, dictation and the
  *  send/stop disc. */
 export function ComposerFooter({
-  attachAccept,
   fileInput,
   onFilesChosen,
   textarea,
@@ -277,13 +243,12 @@ export function ComposerFooter({
   /** The draft can be held (not a slash command): the disc offers its menu. */
   menuOffered?: boolean;
   onSendLater?(): void;
-  /** The model picker and gauge the card's bottom row carries right after
-   *  the + (a phone's coding composer); null leaves them on the line below. */
+  /** What the card's bottom row carries right after the +: the model picker
+   *  and gauge of a phone's own look, or what the layout puts inside the field. */
   modelControls?: ReactNode;
   /** Agent mode: no model or effort controls (the agent's profile sets them);
    *  the + menu keeps attachments and, in a room, "Call an agent". */
   agentMode?: boolean;
-  attachAccept: string;
   fileInput: RefObject<HTMLInputElement | null>;
   onFilesChosen: (files: FileList) => void;
   textarea: RefObject<HTMLTextAreaElement | null>;
@@ -357,7 +322,6 @@ export function ComposerFooter({
         type="file"
         hidden
         multiple
-        accept={attachAccept}
         onChange={(event) => {
           if (event.currentTarget.files) onFilesChosen(event.currentTarget.files);
           event.currentTarget.value = '';

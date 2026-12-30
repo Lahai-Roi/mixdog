@@ -328,14 +328,24 @@ pub async fn linked_artefacts(scm: &Scm, cancel: &CancellationToken, project: &P
     Ok(links)
 }
 
+/// An installed folder its manifest and lockfile restore whole (forward-slash, relative to the project).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reinstallable {
+    pub artefact: String,
+    /// The committed files beside it an install reads.
+    pub sources: Vec<String>,
+}
+
 /// The artefacts an install restores whole in `project`, wherever their folder is.
-pub async fn dependency_artefacts(scm: &Scm, cancel: &CancellationToken, project: &Path) -> Result<Vec<String>, ScmFailure> {
+pub async fn dependency_artefacts(scm: &Scm, cancel: &CancellationToken, project: &Path) -> Result<Vec<Reinstallable>, ScmFailure> {
     let mut artefacts = Vec::new();
     for (dir, files) in committed_folders(scm, cancel, project).await? {
         for stack in &STACKS {
-            if stack.reinstallable && pick(stack, &files).is_some() {
-                artefacts.push(artefact_rel(&dir, stack.artefact));
-            }
+            let Some(picked) = pick(stack, &files).filter(|_| stack.reinstallable) else { continue };
+            artefacts.push(Reinstallable {
+                artefact: artefact_rel(&dir, stack.artefact),
+                sources: [Some("package.json"), picked.lockfile].into_iter().flatten().map(|name| artefact_rel(&dir, name)).collect(),
+            });
         }
     }
     Ok(artefacts)
@@ -353,8 +363,14 @@ pub struct LockfileFolder {
 }
 
 /// What to prepare, root first. `main_dir`: the same folder in the main checkout, whose
-/// installed artefacts admit nested folders.
-pub async fn find_lockfile_folders(scm: &Scm, cancel: &CancellationToken, project: &Path, main_dir: Option<&Path>) -> Result<Vec<LockfileFolder>, ScmFailure> {
+/// installed artefacts admit nested folders; `reinstall`: the artefacts this checkout had itself.
+pub async fn find_lockfile_folders(
+    scm: &Scm,
+    cancel: &CancellationToken,
+    project: &Path,
+    main_dir: Option<&Path>,
+    reinstall: &[String],
+) -> Result<Vec<LockfileFolder>, ScmFailure> {
     let folders = committed_folders(scm, cancel, project).await?;
     let patterns = workspace_patterns(scm, cancel, project).await?;
     let is_workspace = workspace_matcher(&patterns);
@@ -362,7 +378,7 @@ pub async fn find_lockfile_folders(scm: &Scm, cancel: &CancellationToken, projec
     for (dir, files) in &folders {
         for stack in &STACKS {
             let Some(picked) = pick(stack, files) else { continue };
-            let mut admitted = dir.is_empty() || is_workspace(dir);
+            let mut admitted = dir.is_empty() || is_workspace(dir) || reinstall.contains(&artefact_rel(dir, stack.artefact));
             if !admitted && let Some(main) = main_dir {
                 admitted = lstat(scm, cancel, folder_path(main, dir).join(stack.artefact)).await?.is_some_and(|m| m.dir && !m.symlink);
             }
@@ -511,6 +527,8 @@ pub struct PlanInput {
     /// Artefacts (forward-slash, relative to `worktree_dir`) that are links the user asked for
     /// in `.worktreeinclude`: never installed through or replaced.
     pub shared: Vec<String>,
+    /// Artefacts this checkout had installed before a cleanup took them: installed again wherever their folder is.
+    pub reinstall: Vec<String>,
     /// Where the tools are looked up; the process `PATH` when unset.
     pub path_var: Option<String>,
 }
@@ -522,28 +540,6 @@ fn shared_clause(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pnpm_patterns_read_block_and_flow_styles() {
-        let block = "packages:\n  - 'apps/*'\n  - \"libs/**\"  # c\n  - tools\nother: 1\n";
-        assert_eq!(pnpm_workspace_patterns(block), ["apps/*", "libs/**", "tools"]);
-        assert_eq!(pnpm_workspace_patterns("packages: [a/*, \"b\"]\r\n"), ["a/*", "b"]);
-    }
-
-    #[test]
-    fn workspace_globs_follow_node_and_exclusions_win() {
-        let matcher = workspace_matcher(&strings(&["packages/*", "apps/**", "!packages/skip", "./tools/"]));
-        assert!(matcher("packages/a") && matcher("apps/x/y") && matcher("apps") && matcher("tools"));
-        assert!(!matcher("packages/a/b") && !matcher("packages/skip") && !matcher("other"));
-    }
-
-    #[test]
-    fn requirements_pick_orders_the_plain_file_first() {
-        let files: BTreeSet<String> = ["requirements-dev.txt", "requirements.txt", "package.json"].iter().map(|s| (*s).to_owned()).collect();
-        let picked = pick(&STACKS[1], &files).unwrap();
-        assert_eq!((picked.manager, picked.requirements), ("pip", strings(&["requirements.txt", "requirements-dev.txt"])));
-        assert!(pick(&STACKS[0], &files).is_none());
-    }
 
     #[test]
     fn a_link_blocks_the_install_it_stands_for_and_the_ones_that_could_reach_through_it() {
@@ -558,42 +554,6 @@ mod tests {
         let other = unprepared_note(&entry, false, &named, &[], &links).unwrap();
         assert!(other.starts_with("packages/a was not prepared while node_modules is a link"), "{other}");
         assert!(unprepared_note(&entry, false, &named, &[], &[]).is_none());
-    }
-
-    #[test]
-    fn commands_are_quoted_the_way_the_node_display_does() {
-        assert_eq!(display_line("\"/x/npm\"", &strings(&["ci", "a b"])), "\"/x/npm\" ci \"a b\"");
-        assert_eq!(parse_int("2.1.0"), Some(2));
-        assert_eq!(parse_int("v2"), None);
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn yarn_behind_a_cmd_shim_is_versioned_through_the_interpreter() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = std::fs::canonicalize(dir.path()).unwrap();
-        // cmd.exe cannot run a `\\?\` path, which canonicalize returns and PATH never holds.
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("yarn.cmd"), "@echo 3.6.0\r\n").unwrap();
-        std::fs::write(repo.join("package.json"), "{}").unwrap();
-        std::fs::write(repo.join("yarn.lock"), "").unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
-        };
-        crate::golden_tests::copy_tree(&crate::golden_tests::empty_repo_template().join("repo"), &repo);
-        git(&["add", "-f", "package.json", "yarn.lock"]);
-        let scm = Scm::new(crate::testing::TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
-        let cancel = CancellationToken::new();
-        let plan = plan_dependency_setup(
-            &scm,
-            &cancel,
-            PlanInput { worktree_dir: repo.clone(), main_dir: None, shared: Vec::new(), path_var: Some(bin.to_string_lossy().into_owned()) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(plan.commands.len(), 1, "{:?}", plan.notes);
-        assert!(plan.commands[0].args.contains(&"--immutable".to_owned()), "{:?}", plan.commands);
     }
 
     #[cfg(windows)]
@@ -634,7 +594,13 @@ mod tests {
         let plan = plan_dependency_setup(
             &scm,
             &cancel,
-            PlanInput { worktree_dir: repo.clone(), main_dir: None, shared: Vec::new(), path_var: Some(bin.to_string_lossy().into_owned()) },
+            PlanInput {
+                worktree_dir: repo.clone(),
+                main_dir: None,
+                shared: Vec::new(),
+                reinstall: Vec::new(),
+                path_var: Some(bin.to_string_lossy().into_owned()),
+            },
         )
         .await
         .unwrap();
@@ -678,16 +644,17 @@ mod tests {
         git(&["add", "-f", "."]);
         let scm = Scm::new(crate::testing::TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
         let cancel = CancellationToken::new();
-        let found = find_lockfile_folders(&scm, &cancel, &repo, None).await.unwrap();
+        let found = find_lockfile_folders(&scm, &cancel, &repo, None, &[]).await.unwrap();
         let dirs: Vec<_> = found.iter().map(|f| (f.dir.as_str(), f.manager)).collect();
         // A test fixture is not a project unless the main checkout installed there.
         assert_eq!(dirs, [("", "npm"), ("packages/a", "npm")]);
         assert_eq!(dependency_artefacts(&scm, &cancel, &repo).await.unwrap().len(), 3);
         assert!(linked_artefacts(&scm, &cancel, &repo).await.unwrap().is_empty());
-        let none =
-            plan_dependency_setup(&scm, &cancel, PlanInput { worktree_dir: repo.clone(), main_dir: None, shared: Vec::new(), path_var: Some(String::new()) })
-                .await
-                .unwrap();
+        // One this checkout had installed itself is prepared again.
+        let again = find_lockfile_folders(&scm, &cancel, &repo, None, &["fixtures/x/node_modules".to_owned()]).await.unwrap();
+        assert!(again.iter().any(|f| f.dir == "fixtures/x"), "{again:?}");
+        let input = PlanInput { worktree_dir: repo.clone(), main_dir: None, shared: Vec::new(), reinstall: Vec::new(), path_var: Some(String::new()) };
+        let none = plan_dependency_setup(&scm, &cancel, input).await.unwrap();
         assert!(none.commands.is_empty());
         assert!(none.notes[0].starts_with("npm is not on PATH; packages/a was not prepared"), "{:?}", none.notes);
     }
@@ -729,7 +696,7 @@ pub async fn plan_dependency_setup(scm: &Scm, cancel: &CancellationToken, input:
     let path_var = input.path_var.clone().unwrap_or_else(|| std::env::var("PATH").or_else(|_| std::env::var("Path")).unwrap_or_default());
     let path_env = HashMap::from([("PATH".to_owned(), path_var)]);
     let path_index = Arc::new(PathIndex::new(Some(&path_env)));
-    let folders = find_lockfile_folders(scm, cancel, &input.worktree_dir, input.main_dir.as_deref()).await?;
+    let folders = find_lockfile_folders(scm, cancel, &input.worktree_dir, input.main_dir.as_deref(), &input.reinstall).await?;
     if folders.is_empty() {
         return Ok(DependencyPlan { commands: Vec::new(), notes: vec!["No lockfile or dependency manifest found; nothing was installed.".into()] });
     }

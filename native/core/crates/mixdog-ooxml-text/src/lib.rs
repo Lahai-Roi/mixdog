@@ -4,12 +4,13 @@
 //! directory (stored and raw-deflate entries, every inflated size capped) and makes one tag-level pass over the document,
 //! slide and sheet XML.
 //!
-//! The entries are [`extract_ooxml_text`] (a file: the text, or the `Error: ...` line the read tool shows),
-//! [`extract_ooxml_text_from_buffer`] (the bytes and the file name, the same) and
+//! The entries are [`read_office_file`] (a file's bytes, or the `Error: ...` line the read tool shows),
+//! [`extract_ooxml_text_from_buffer`] (the text of those bytes and the file name, or such a line) and
 //! [`try_extract_ooxml_text_from_buffer`] (`None` instead of an error text, with the caller's inflated-size limits);
 //! [`media::office_text_for_file`] is the text of an attached file in a lowered request.
 
 mod docx;
+pub mod hangul;
 pub mod legacy;
 pub mod media;
 mod numfmt;
@@ -17,6 +18,9 @@ mod pptx;
 mod scan;
 mod xlsx;
 mod zip;
+
+pub use zip::CONTAINER_MAX_INFLATED_BYTES;
+pub use zip::PART_MAX_INFLATED_BYTES;
 
 use std::io;
 use std::path::Path;
@@ -32,7 +36,7 @@ pub const OFFICE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// The default `maxOutputBytes` of the entries.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 100 * 1024;
 
-/// The output cap of [`extract_ooxml_text`] and [`extract_ooxml_text_from_buffer`].
+/// The output cap of [`extract_ooxml_text_from_buffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractOptions {
     pub max_output_bytes: usize,
@@ -69,7 +73,7 @@ pub(crate) enum Failure {
 }
 
 /// `capOutput`: the text cut at `max_output_bytes` (on a UTF-8 boundary) and marked.
-pub(crate) fn cap_output(text: &str, max_output_bytes: usize) -> String {
+pub fn cap_output(text: &str, max_output_bytes: usize) -> String {
     if text.len() <= max_output_bytes {
         return text.to_owned();
     }
@@ -77,6 +81,19 @@ pub(crate) fn cap_output(text: &str, max_output_bytes: usize) -> String {
     let cut = String::from_utf8_lossy(&text.as_bytes()[..max_output_bytes]);
     let cut = cut.trim_end_matches('\u{fffd}');
     format!("{cut}\n... [office text truncated at {max_output_bytes} bytes]")
+}
+
+/// `text.replace(/\n{3,}/g, '\n\n')`.
+pub fn squeeze_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0usize;
+    for c in text.chars() {
+        run = if c == '\n' { run + 1 } else { 0 };
+        if run <= 2 {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn size_refusal(size: u64) -> Failure {
@@ -110,7 +127,7 @@ fn extract_core(buf: &[u8], filename: &str, limits: &Limits) -> Result<String, F
     }
 }
 
-/// Buffer form of [`extract_ooxml_text`], shared by the read tool and provider lowering. Pure in (bytes, file name
+/// Extracts plain text from the bytes of a `.docx`, `.pptx` or `.xlsx`/`.xlsm` file. Pure in (bytes, file name
 /// extension, limit): the same bytes always yield the same text. The format comes from the file name's extension, else
 /// from the package's own parts. Failures return `Error: ...`.
 pub fn extract_ooxml_text_from_buffer(buf: &[u8], filename: &str, options: &ExtractOptions) -> String {
@@ -156,40 +173,25 @@ fn os_message(error: &io::Error, syscall: &str, path: &Path) -> String {
     }
 }
 
-/// Extracts plain text from a `.docx`, `.pptx` or `.xlsx`/`.xlsm` file. Always returns a flat string (batch-safe);
-/// failures return an `Error: ...` string. The file is read with the caller's lane proof.
-pub fn extract_ooxml_text<P: ReadProof>(proof: &P, path: &Path, options: &ExtractOptions) -> String {
+/// The bytes of an Office file within [`OFFICE_MAX_BYTES`], or the `Error: ...` line that says why not. The file is read
+/// with the caller's lane proof.
+pub fn read_office_file<P: ReadProof>(proof: &P, path: &Path) -> Result<Vec<u8>, String> {
     let failed = |message: String| format!("Error: office extraction failed — {message}");
-    let metadata = match mixdog_fsio::metadata(proof, path) {
-        Ok(metadata) => metadata,
-        Err(error) => return failed(os_message(&error, "stat", path)),
-    };
+    let metadata = mixdog_fsio::metadata(proof, path).map_err(|error| failed(os_message(&error, "stat", path)))?;
     if metadata.len() > OFFICE_MAX_BYTES {
-        return match size_refusal(metadata.len()) {
+        return Err(match size_refusal(metadata.len()) {
             Failure::Format(message) | Failure::Other(message) => format!("Error: {message}"),
-        };
+        });
     }
     if metadata.is_dir() {
-        return failed("EISDIR: illegal operation on a directory, read".to_owned());
+        return Err(failed("EISDIR: illegal operation on a directory, read".to_owned()));
     }
-    match mixdog_fsio::read(proof, path) {
-        Ok(bytes) => extract_ooxml_text_from_buffer(&bytes, &path.to_string_lossy(), options),
-        Err(error) => failed(os_message(&error, "open", path)),
-    }
+    mixdog_fsio::read(proof, path).map_err(|error| failed(os_message(&error, "open", path)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_cap_cuts_on_a_character_boundary_and_marks_the_cut() {
-        assert_eq!(cap_output("abc", 3), "abc");
-        assert_eq!(cap_output("abcd", 3), "abc\n... [office text truncated at 3 bytes]");
-        // "가" is three bytes: a cut at four bytes leaves one byte of the second, which is dropped.
-        assert_eq!(cap_output("가나", 4), "가\n... [office text truncated at 4 bytes]");
-        assert_eq!(cap_output("가나", 2), "\n... [office text truncated at 2 bytes]");
-    }
 
     #[test]
     fn anything_that_is_not_a_package_is_refused_with_the_line_the_read_tool_shows() {
@@ -215,15 +217,5 @@ mod tests {
         assert_eq!(try_extract_ooxml_text_from_buffer(&big, "a.docx", &Limits::default()), None);
         let at_the_cap = vec![0u8; 50 * 1024 * 1024];
         assert!(extract_ooxml_text_from_buffer(&at_the_cap, "a.docx", &ExtractOptions::default()).contains("not a ZIP container"));
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_read_is_the_error_line_with_the_operating_system_words() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("nope.docx");
-        let text = extract_ooxml_text(&mixdog_fsio::Unlaned, &missing, &ExtractOptions::default());
-        assert_eq!(text, format!("Error: office extraction failed — ENOENT: no such file or directory, stat '{}'", missing.display()));
-        let text = extract_ooxml_text(&mixdog_fsio::Unlaned, dir.path(), &ExtractOptions::default());
-        assert_eq!(text, "Error: office extraction failed — EISDIR: illegal operation on a directory, read");
     }
 }

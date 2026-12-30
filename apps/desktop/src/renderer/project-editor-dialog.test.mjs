@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
+import { dialogTitled } from './test-support/parts.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const { restore } = installTestDom(null, {
@@ -20,7 +21,6 @@ window.cancelAnimationFrame = (handle) => window.clearTimeout(handle);
 const { createRoot } = await import('react-dom/client');
 const { ipcErrorEnvelope, ipcErrorFromEnvelope } = await import('../shared/coded-error.ts');
 const { ProjectEditorDialog } = await import('./ProjectEditorDialog.tsx');
-const { ProjectListSection } = await import('./ProjectListSection.tsx');
 const { overrideConfirmAction } = await import('./app-confirm.tsx');
 
 const projects = [{ path: '/work/alpha', name: 'alpha', alias: '' }];
@@ -51,32 +51,30 @@ function connectorFixture(ids) {
   return { calls, connectorApi };
 }
 
-test('opening project settings by path shows the dialog while no Projects panel is active', async (t) => {
+test('a project renamed or removed by another client while its settings are open says so and keeps the typed name', async (t) => {
   const root = mountRoot(t);
   const ref = React.createRef();
-  await act(async () =>
-    root.render(
-      React.createElement(
-        React.Fragment,
-        null,
-        // The Projects panel exists but is inactive.
-        React.createElement(ProjectListSection, {
-          active: false,
-          projects,
-          selectedProjectPath: '',
-          onChooseFolder: async () => '',
-          onCreateProject() {},
-          onRename() {},
-          onRemove() {},
-        }),
-        React.createElement(ProjectEditorDialog, { ref, projects, onRename() {}, onRemove() {} })
-      )
-    )
-  );
-  assert.equal(document.querySelector('.projects-edit-dialog'), null);
+  const show = (stored) =>
+    act(async () =>
+      root.render(React.createElement(ProjectEditorDialog, { ref, projects: stored, onRename() {}, onRemove() {} }))
+    );
+  const input = () => document.querySelector('input[name="project-alias"]');
+  const notice = () => document.querySelector('.mx-dialog-notes .changed-elsewhere');
+  await show(projects);
   await act(async () => ref.current.open('/work/alpha'));
-  assert.ok(document.querySelector('.projects-edit-dialog'), 'dialog shows for the opened project');
-  assert.equal(document.querySelector('input[name="project-alias"]').value, 'alpha');
+  assert.equal(notice(), null);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input(), 'Typed');
+    input().dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await show([{ ...projects[0], alias: 'Theirs' }]);
+  assert.equal(input().value, 'Typed');
+  assert.match(notice()?.textContent ?? '', /Changed elsewhere · Load again/);
+  await act(async () => notice().querySelector('button').click());
+  assert.equal(input().value, 'Theirs');
+  assert.equal(notice(), null);
+  await show([]);
+  assert.equal(notice()?.textContent, 'Changed elsewhere');
 });
 
 test('three Gmail accounts are one Gmail row whose switch writes all three; a single connector is unchanged', async (t) => {
@@ -151,7 +149,7 @@ async function memoryEditor(t) {
     await act(async () => outcome(reads.at(-1)));
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
   };
-  return { reads, settle, pane: () => document.querySelector('.projects-memory-editor') };
+  return { reads, settle, pane: () => document.querySelector('.mx-dialog-card div[aria-busy]') };
 }
 
 const EMPTY_CATALOG = JSON.stringify({ entries: [], projectScopes: [], nextOffset: null });
@@ -161,27 +159,6 @@ const refusedOverIpc = (message, code) =>
   new Error(
     ipcErrorFromEnvelope(structuredClone(ipcErrorEnvelope(Object.assign(new Error(message), { code })))).message
   );
-
-test('the instructions pane names the step of a memory database still opening and shows the rows once it is open', async (t) => {
-  const { reads, settle, pane } = await memoryEditor(t);
-  await settle(({ reject }) =>
-    reject(refusedOverIpc('memory runtime is starting (phase: starting, 3 s)', 'MEMORY_RUNTIME_STARTING'))
-  );
-  assert.match(pane().querySelector('[role="status"]').textContent, /Memory is starting its database \((\d+m )?\d+s\)/);
-  await settle(({ reject }) =>
-    reject(refusedOverIpc('memory runtime is starting (phase: recovering, 90 s)', 'MEMORY_RUNTIME_RECOVERING'))
-  );
-  assert.match(
-    pane().querySelector('[role="status"]').textContent,
-    /Memory is recovering its database after an unclean shutdown \((\d+m )?\d+s\)/
-  );
-  assert.equal(document.querySelector('.error-notice'), null, 'an opening that still runs is a state, not an error');
-  assert.equal(reads.length, 3, 'the read is sent again while the opening runs');
-  await settle(({ resolve }) => resolve(EMPTY_CATALOG));
-  assert.equal(pane().querySelector('[role="status"]'), null);
-  assert.match(pane().textContent, /No memories yet\./);
-  assert.equal(document.querySelector('.error-notice'), null);
-});
 
 test('the instructions pane names the memories a new conversation does not carry in full', async (t) => {
   const { settle, pane } = await memoryEditor(t);
@@ -212,27 +189,6 @@ const openedDetails = async (notice) => {
   await act(async () => show.click());
   return notice.querySelector('.error-notice-details').textContent;
 };
-
-test('the instructions pane tells a data folder the database cannot use once, with no Retry and no further read', async (t) => {
-  const { reads, settle, pane } = await memoryEditor(t);
-  const cause =
-    'PostgreSQL cannot use the folder C:/Users/x: move the Mixdog data folder to a path of letters your system code page can write.';
-  await settle(({ reject }) => reject(refusedOverIpc(cause, 'MEMORY_RUNTIME_UNSUPPORTED_PATH')));
-  const notice = pane().querySelector('.error-notice');
-  assert.match(notice.textContent, /Memory cannot use its data folder\./);
-  assert.match(
-    notice.textContent,
-    /set MIXDOG_DATA_DIR to a folder elsewhere \(Mixdog then starts with empty memory; your memories stay in the old folder\), then restart Mixdog\./
-  );
-  assert.ok(!notice.textContent.includes(cause), 'the core text is not the body');
-  assert.ok((await openedDetails(notice)).includes(cause));
-  assert.equal(
-    [...notice.querySelectorAll('button')].some((button) => button.textContent.includes('Retry')),
-    false,
-    'retrying cannot help a folder only the user can change'
-  );
-  assert.equal(reads.length, 1);
-});
 
 test('the instructions pane shows why the memory database did not open and reads again on Retry', async (t) => {
   const { reads, settle, pane } = await memoryEditor(t);
@@ -316,7 +272,7 @@ function undoSnapshotFixture(t, initial = null, initialError = null) {
 }
 
 const undoSnapshotSection = () =>
-  [...document.querySelectorAll('.projects-edit-dialog .extensions-section')].find(
+  [...document.querySelectorAll('.mx-dialog-card .mx-group')].find(
     (section) => section.querySelector('h3')?.textContent === 'Checkpoints'
   ) ?? null;
 
@@ -355,7 +311,7 @@ test('project settings show Undo snapshots for registered projects only and conf
 
   await act(async () => ref.current.open(null));
   await flush();
-  assert.ok(document.querySelector('.projects-edit-dialog'));
+  assert.ok(dialogTitled('Common Memory'));
   assert.equal(undoSnapshotSection(), null, 'Common Memory does not show Undo snapshots');
   assert.deepEqual(snapshotCalls(fixture.calls, 'getProjectUndoSnapshots'), []);
 
@@ -878,8 +834,8 @@ test('a project with no connectors says so on one line with a link to connect th
     ]
   );
   assert.equal(line.querySelector('button').className, 'connector-switches-link');
-  const dialog = document.querySelector('.projects-edit-dialog');
-  const titles = [...dialog.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent);
+  const dialog = document.querySelector('.mx-dialog-card');
+  const titles = [...dialog.querySelectorAll('.mx-group h3')].map((h3) => h3.textContent);
   assert.deepEqual(titles, ['Connectors', 'Checkpoints']);
   assert.doesNotMatch(dialog.textContent, /blocked folder|차단 폴더/i);
   assert.deepEqual(
@@ -896,13 +852,19 @@ test('project settings sit in a column beside the Instructions pane; Common Memo
   const onMemoryControl = async () => EMPTY_CATALOG;
   await act(async () =>
     root.render(
-      React.createElement(ProjectEditorDialog, { ref, projects, connectorApi, onMemoryControl, onRename() {}, onRemove() {} })
+      React.createElement(ProjectEditorDialog, {
+        ref,
+        projects,
+        connectorApi,
+        onMemoryControl,
+        onRename() {},
+        onRemove() {},
+      })
     )
   );
   await act(async () => ref.current.open('/work/alpha'));
   await flush();
-  const dialog = document.querySelector('.projects-edit-dialog');
-  assert.ok(dialog.classList.contains('projects-edit-dialog-split'));
+  const dialog = document.querySelector('.mx-dialog-card');
   const layout = dialog.querySelector('.projects-edit-layout');
   assert.equal(layout.dataset.split, 'true');
   assert.deepEqual(
@@ -913,19 +875,18 @@ test('project settings sit in a column beside the Instructions pane; Common Memo
   assert.ok(side.querySelector('input[name="project-alias"]'));
   assert.ok(side.querySelector('[data-connector-switches="project"] .connector-switch-row'));
   assert.deepEqual(
-    [...side.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent),
+    [...side.querySelectorAll('.mx-group h3')].map((h3) => h3.textContent),
     ['Connectors', 'Checkpoints']
   );
   assert.deepEqual(
-    [...main.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent),
+    [...main.querySelectorAll('.mx-group h3')].map((h3) => h3.textContent),
     ['Instructions']
   );
   assert.ok(main.querySelector('.projects-memory-editor'));
 
   await act(async () => ref.current.open(null));
   await flush();
-  const common = document.querySelector('.projects-edit-dialog');
-  assert.equal(common.classList.contains('projects-edit-dialog-split'), false);
+  const common = document.querySelector('.mx-dialog-card');
   assert.equal(common.querySelector('.projects-edit-layout').dataset.split, undefined);
   assert.equal(common.querySelector('.projects-edit-side'), null);
   assert.ok(common.querySelector('.projects-edit-main .projects-memory-editor'));

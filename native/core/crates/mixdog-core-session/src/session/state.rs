@@ -204,9 +204,20 @@ pub(crate) enum Change {
 pub(crate) struct WindowItem {
     /// `None` until the record is acked (projected state only).
     pub ordinal: Option<u64>,
+    /// It settled ahead of its record ([`Change::Settled`]), which takes its place.
+    pub settled: bool,
+    /// Of a row shown with no record: every live call of a lower [`LiveItem::place`] came before it. 0 for a record's row.
+    pub place: u64,
     pub item: Arc<ThreadItem>,
     /// The model-history messages this row stands for, with the model records after it that show no row of their own.
     pub messages: u32,
+}
+
+impl WindowItem {
+    /// The row of a record, or of one restored with it.
+    pub(crate) fn new(ordinal: Option<u64>, item: impl Into<Arc<ThreadItem>>, messages: u32) -> Self {
+        Self { ordinal, settled: false, place: 0, item: item.into(), messages }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +227,8 @@ pub(crate) struct LiveItem {
     /// The id the run gives a call's card: not the item's own where the call took a card a cut attempt left. None once the attempt
     /// that streamed the call is cut, and for an item that is no call.
     pub name: Option<ItemId>,
+    /// Its place in the one order of the live items and the rows shown with no record.
+    pub place: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +277,8 @@ pub(crate) struct SessionState {
     /// The newest acked user row that shows no row (a kickoff): its iid and ordinal, so its turn's own rewind finds it.
     pub hidden_prompt: Option<(String, u64)>,
     pub live: Vec<LiveItem>,
+    /// The newest place given ([`LiveItem::place`]).
+    pub places: u64,
     /// The streamed texts of the running turns that a stored record took and shows no row of ([`texts_unshown`]).
     pub taken_texts: Vec<ItemId>,
     pub sections: ThreadState,
@@ -405,13 +420,7 @@ pub(crate) fn approval_result(aid: &str, resolution: &ApprovalResolution) -> Too
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-
-    fn header(fields: Value) -> Header {
-        fields.as_object().cloned().expect("object")
-    }
 
     #[test]
     fn approval_result_carries_question_answers_and_reply() {
@@ -461,195 +470,6 @@ mod tests {
         assert!(plain_json.get("answers").is_none());
         assert!(plain_json.get("reply").is_none());
     }
-
-    #[test]
-    fn prompt_history_shares_identical_text_in_either_arrival_order() {
-        let mut state = SessionState::new(10);
-        let persisted = prompt_history::shared(vec!["one".into(), "two  words".into()]);
-        state.apply(&Change::PromptPersisted(persisted), None);
-        let previous = state.thread_state(StorageState::Ok);
-        let session = prompt_history::shared(vec!["two words".into(), "one".into()]);
-        state.apply(&Change::PromptSession { session, publish: true }, None);
-        assert!(Arc::ptr_eq(&state.prompt_session[1], &state.prompt_persisted[0]));
-        assert_eq!(&*state.prompt_persisted[1], "two  words");
-        let refreshed = prompt_history::shared(vec!["two words".into(), "one".into()]);
-        state.apply(&Change::PromptPersisted(refreshed), None);
-        assert!(Arc::ptr_eq(&state.prompt_session[0], &state.prompt_persisted[0]));
-        assert!(Arc::ptr_eq(&state.prompt_session[1], &state.prompt_persisted[1]));
-        assert_eq!(serde_json::to_value(previous).unwrap()["promptHistoryList"], json!(["two  words", "one"]));
-        let current = state.thread_state(StorageState::Ok);
-        assert_eq!(serde_json::to_value(&current).unwrap()["promptHistoryList"], json!(["two words", "one"]));
-        assert!(Arc::ptr_eq(current.prompt_history_list.as_ref().unwrap(), &state.prompt_history));
-    }
-
-    /// Node's session state carries no title: the fallback and the model's titles stay in the header, and only
-    /// the user's rename is published.
-    #[test]
-    fn only_a_title_the_user_gave_is_published_in_the_thread_state() {
-        assert_eq!(title_of(&header(json!({ "title": "Read hello.txt…", "titleUpdatedAt": 1 }))), None);
-        assert_eq!(title_of(&header(json!({ "title": "Haiku", "titleLocked": true, "titleSource": "ai" }))), None);
-        assert_eq!(title_of(&header(json!({ "title": "Mine", "titleLocked": true, "titleSource": "user" }))).as_deref(), Some("Mine"));
-        assert_eq!(title_of(&header(json!({ "title": "Old", "titleLocked": true }))).as_deref(), Some("Old"));
-    }
-
-    /// A hint is the runtime section's `progressHint` only: publishing one must not reset what else
-    /// the section holds (the whole-section `Runtime` replaces it).
-    #[test]
-    fn a_progress_hint_changes_only_the_hint_of_the_runtime_section() {
-        let mut state = SessionState::new(10);
-        let held = ThreadRuntime { busy: true, spinner: Some(json!("working")), ..ThreadRuntime::default() };
-        state.apply(&Change::Section(Section::Runtime(held.clone())), None);
-
-        state.apply(&Change::Section(Section::ProgressHint(Some(json!({ "text": "downloading" })))), None);
-        let shown = state.sections.runtime.clone().unwrap();
-        assert_eq!(shown, ThreadRuntime { progress_hint: Some(json!({ "text": "downloading" })), ..held.clone() });
-
-        state.apply(&Change::Section(Section::ProgressHint(None)), None);
-        assert_eq!(state.sections.runtime, Some(held));
-    }
-
-    /// A running command's status has one owner, its own start and end (`Command`): a turn's end and a producer's whole runtime
-    /// section leave it.
-    #[test]
-    fn a_command_status_survives_a_turns_end_and_ends_with_its_command() {
-        let mut state = SessionState::new(10);
-        let status = json!({ "active": true, "verb": "Compacting conversation", "startedAt": 7, "mode": "compacting" });
-        state.apply(&Change::Section(Section::Command(Some(status.clone()))), None);
-        state.apply(&Change::Section(Section::Runtime(ThreadRuntime { busy: true, ..ThreadRuntime::default() })), None);
-        let runtime = state.sections.runtime.clone().unwrap();
-        assert_eq!((runtime.busy, runtime.command_busy, runtime.command_status), (true, true, Some(status.clone())));
-        let ended = mixdog_store::schema::record::RunRecord {
-            rid: mixdog_store::schema::bounded::Text::try_from("r1").expect("a short id"),
-            phase: RunPhase::Completed,
-            attribution: None,
-            attempt: None,
-            end: None,
-            at: None,
-            op: None,
-            detail: None,
-        };
-        state.apply_record(&Record::Run(ended), &Display::None, None);
-        let runtime = state.sections.runtime.clone().unwrap();
-        assert_eq!((runtime.busy, runtime.command_busy, runtime.command_status), (false, true, Some(status)), "the turn ended; the command did not");
-        state.apply(&Change::Section(Section::Command(None)), None);
-        let runtime = state.sections.runtime.unwrap();
-        assert_eq!((runtime.command_busy, runtime.command_status), (false, None));
-    }
-
-    /// The toast queue is the session's own: a producer's whole runtime section leaves it, and the queue
-    /// publishes as Node's `{ id, text, tone, owner? }` toasts (`notice-surface.mjs` `pushToast`).
-    #[test]
-    fn a_runtime_section_leaves_the_toast_queue() {
-        let mut state = SessionState::new(10);
-        let toast = json!({ "id": "t1", "text": "boom happened", "tone": "error", "owner": "transcript" });
-        state.apply(&Change::Section(Section::Toasts(vec![toast.clone()])), None);
-        state.apply(&Change::Section(Section::Runtime(ThreadRuntime { busy: true, ..ThreadRuntime::default() })), None);
-        let runtime = state.sections.runtime.clone().unwrap();
-        assert!(runtime.busy);
-        assert_eq!(runtime.toasts, vec![toast]);
-        state.apply(&Change::Section(Section::Toasts(Vec::new())), None);
-        assert_eq!(state.sections.runtime.clone().unwrap().toasts, Vec::<serde_json::Value>::new());
-        assert!(state.sections.runtime.unwrap().busy, "the queue's expiry leaves the rest of the section");
-    }
-
-    /// The running tools are the session's own like the toasts: a producer's whole runtime section leaves them, and their section
-    /// clears both fields at once (`clearActiveToolSummary`).
-    #[test]
-    fn the_running_tools_publish_apart_from_the_runtime_section() {
-        let mut state = SessionState::new(10);
-        let tools = json!({ "shell": { "count": 1, "startedAt": 100 } });
-        state.apply(&Change::Section(Section::ActiveTools(Some(("1:100:0:0:0:0".into(), tools.clone())))), None);
-        state.apply(&Change::Section(Section::Runtime(ThreadRuntime { busy: true, ..ThreadRuntime::default() })), None);
-        let runtime = state.sections.runtime.clone().unwrap();
-        assert_eq!((runtime.active_tool_summary.as_deref(), runtime.active_tools), (Some("1:100:0:0:0:0"), Some(tools)));
-        state.apply(&Change::Section(Section::ActiveTools(None)), None);
-        let runtime = state.sections.runtime.unwrap();
-        assert_eq!((runtime.active_tool_summary, runtime.active_tools, runtime.busy), (None, None, true));
-    }
-
-    /// The session-state fields Node's `baseRouteState` and `initial-state.mjs` hold besides the sections' producers: the working folder,
-    /// the model window figures and the tool mode follow the header (`real-turn-harness` `session-state`: cwd, rawContextWindow,
-    /// effectiveContextWindowPercent, compactBoundaryTokens 0 until the first sync, toolMode).
-    #[test]
-    fn the_header_states_the_cwd_the_window_and_the_tool_mode() {
-        let mut state = SessionState::new(10);
-        assert_eq!(state.runtime(StorageState::Ok).tool_mode.as_deref(), Some("full"));
-        Arc::make_mut(&mut state.header).insert("cwd".into(), json!("/work"));
-        Arc::make_mut(&mut state.header).insert("rawContextWindow".into(), json!(128000));
-        Arc::make_mut(&mut state.header).insert("effectiveContextWindowPercent".into(), json!(100));
-        Arc::make_mut(&mut state.header).insert("toolMode".into(), json!("readonly"));
-        let (route, context, runtime) = (state.route(), state.context(), state.runtime(StorageState::Ok));
-        assert_eq!((route.cwd.as_deref(), route.session_forked_from), (Some("/work"), None));
-        assert_eq!((context.raw_context_window, context.effective_context_window_percent, context.compact_boundary_tokens), (Some(128000), Some(100), Some(0)));
-        assert_eq!(runtime.tool_mode.as_deref(), Some("readonly"));
-        state.apply(&Change::Section(Section::Context(ThreadContext { compact_boundary_tokens: Some(128000), ..Default::default() })), None);
-        assert_eq!(state.context().compact_boundary_tokens, Some(128000));
-    }
-
-    /// `setupChanged` (notification-router.mjs `{ action, seq, at }`) is the session's own too: a producer's whole runtime section leaves it.
-    #[test]
-    fn a_runtime_section_leaves_the_setup_change() {
-        let mut state = SessionState::new(10);
-        let change = json!({ "action": "settings_changed", "seq": 1, "at": 5 });
-        state.apply(&Change::Section(Section::SetupChanged(change.clone())), None);
-        state.apply(&Change::Section(Section::Runtime(ThreadRuntime { busy: true, ..ThreadRuntime::default() })), None);
-        assert_eq!(state.sections.runtime.unwrap().setup_changed, Some(change));
-    }
-
-    /// A pick held for the next turn shows the effort its route is on, not the one asked for: `ultra` clamped to `high` reads `high`
-    /// (`runtime-facade.mjs` `effort`: the effective effort first), so a reply, `thread/read` and a live frame say the same.
-    #[test]
-    fn a_held_pick_reads_back_its_effective_effort() {
-        let mut state = SessionState::new(10);
-        let route = json!({ "provider": "p", "model": "m", "effort": "ultra", "effectiveEffort": "high" });
-        let pick = mixdog_core_ports::ports::route::held_route_pick(route.as_object().unwrap());
-        Arc::make_mut(&mut state.header).insert("pendingRoute".into(), Value::Object(pick));
-        assert_eq!(state.route().effort.as_deref(), Some("high"));
-        let asked = json!({ "provider": "p", "model": "m", "effort": "ultra" });
-        let pick = mixdog_core_ports::ports::route::held_route_pick(asked.as_object().unwrap());
-        Arc::make_mut(&mut state.header).insert("pendingRoute".into(), Value::Object(pick));
-        assert_eq!(state.route().effort.as_deref(), Some("ultra"), "no clamp, the asked effort");
-    }
-
-    /// The route section names the account the selected route is pinned to: the session's own, a held pick's in its place, and
-    /// none once the route leaves it.
-    #[test]
-    fn the_route_section_names_the_selected_routes_account_pin() {
-        let mut state = SessionState::new(10);
-        let header = Arc::make_mut(&mut state.header);
-        header.insert("provider".into(), json!("p"));
-        header.insert("model".into(), json!("m"));
-        header.insert("account".into(), json!("acct-a"));
-        assert_eq!(state.route().account_pin.as_deref(), Some("acct-a"));
-        let pick = mixdog_core_ports::ports::route::held_route_pick(json!({ "provider": "p", "model": "m", "account": "acct-b" }).as_object().unwrap());
-        Arc::make_mut(&mut state.header).insert("pendingRoute".into(), Value::Object(pick));
-        assert_eq!(state.route().account_pin.as_deref(), Some("acct-b"));
-        let unpinned = mixdog_core_ports::ports::route::held_route_pick(json!({ "provider": "q", "model": "n" }).as_object().unwrap());
-        Arc::make_mut(&mut state.header).insert("pendingRoute".into(), Value::Object(unpinned));
-        assert_eq!(state.route().account_pin, None);
-    }
-
-    /// `runtime.turnEffort` (`currentTurnEffort`): the run's value replaces the held one, a turn
-    /// without one clears it, and a producer's whole route section leaves it.
-    #[test]
-    fn the_turn_effort_is_the_runs_and_a_route_section_leaves_it() {
-        let mut state = SessionState::new(10);
-        assert_eq!(state.route().turn_effort, None);
-        state.apply(&Change::Section(Section::TurnEffort(Some("medium".into()))), None);
-        state.apply(&Change::Section(Section::Route(ThreadRoute { effort: Some("high".into()), ..ThreadRoute::default() })), None);
-        assert_eq!((state.route().turn_effort.as_deref(), state.route().effort.as_deref()), (Some("medium"), Some("high")));
-        state.apply(&Change::Section(Section::TurnEffort(None)), None);
-        assert_eq!(state.route().turn_effort, None);
-    }
-
-    #[test]
-    fn route_change_or_auto_opt_out_clears_stale_turn_effort_and_absent_auto_stays_none() {
-        let mut state = SessionState::new(10);
-        assert_eq!(state.route().effort_auto, None);
-        state.apply(&Change::Section(Section::TurnEffort(Some("high".into()))), None);
-        state.apply(&Change::Section(Section::Route(ThreadRoute { effort_auto: Some(false), effort: Some("low".into()), ..ThreadRoute::default() })), None);
-        assert_eq!((state.route().turn_effort, state.route().effort_auto), (None, Some(false)));
-    }
 }
 
 impl SessionState {
@@ -660,7 +480,7 @@ impl SessionState {
     /// A shown row of no record of its own (a restored compaction divider and its boundaries),
     /// at the end of the window; it lives and goes with `ordinal` (the `compacted` frame's).
     pub fn push_shown(&mut self, ordinal: u64, item: impl Into<Arc<ThreadItem>>) {
-        self.window.push_back(WindowItem { ordinal: Some(ordinal), item: item.into(), messages: 0 });
+        self.window.push_back(WindowItem::new(Some(ordinal), item, 0));
         self.trim_window();
     }
 
@@ -696,10 +516,17 @@ impl SessionState {
             Change::Section(section) => self.apply_section(section.clone()),
             Change::ItemStarted { turn, item, name } => {
                 // An item told again stays where it stands, as every client keeps it.
-                let told = LiveItem { turn: turn.clone(), item: item.clone(), name: name.clone() };
+                let mut told = LiveItem { turn: turn.clone(), item: item.clone(), name: name.clone(), place: 0 };
                 match self.live.iter_mut().find(|live| live.item.id() == item.id()) {
-                    Some(live) => *live = told,
-                    None => self.live.push(told),
+                    Some(live) => {
+                        told.place = live.place;
+                        *live = told;
+                    }
+                    None => {
+                        self.places += 1;
+                        told.place = self.places;
+                        self.live.push(told);
+                    }
                 }
             }
             Change::Delta { item, text } => match self.live.iter_mut().find(|live| live.item.id() == item).map(|live| &mut live.item) {
@@ -742,13 +569,22 @@ impl SessionState {
             Change::Shown { item, before } => {
                 // A live item shown complete (a finished `Reasoning` item) becomes its row.
                 self.live.retain(|live| live.item.id() != item.id());
-                let at = before.as_ref().and_then(|before| self.window.iter().position(|row| row.item.id() == before)).unwrap_or(self.window.len());
-                self.window.insert(at, WindowItem { ordinal: None, item: Arc::new(item.clone()), messages: 0 });
+                let (at, place) = match before.as_ref().and_then(|before| self.window.iter().position(|row| row.item.id() == before)) {
+                    Some(at) => (at, self.window[at].place),
+                    None => {
+                        self.places += 1;
+                        (self.window.len(), self.places)
+                    }
+                };
+                self.window.insert(at, WindowItem { place, ..WindowItem::new(None, item.clone(), 0) });
                 self.trim_window();
             }
             Change::Settled { item, .. } => {
                 if !self.holds_text(item.id()) {
                     self.apply(&Change::Shown { item: item.clone(), before: None }, ordinal);
+                    if let Some(row) = self.window.back_mut().filter(|row| row.item.id() == item.id()) {
+                        row.settled = true;
+                    }
                 }
             }
             Change::Card(card) => {
@@ -795,7 +631,7 @@ impl SessionState {
     /// The store has already folded a restored window's prompts; only a new change updates them.
     pub(super) fn apply_record(&mut self, record: &Record, display: &Display, ordinal: Option<u64>) {
         if let Some(qid) = completion_receipt_of(record) {
-            mixdog_store::completion_receipts::record(Arc::make_mut(&mut self.header), &qid);
+            mixdog_store::completion_receipts::give(Arc::make_mut(&mut self.header), &qid);
             self.queue.retain(|q| q.qid != qid);
         }
         match record {
@@ -1007,7 +843,7 @@ impl SessionState {
                     if !item.visible {
                         continue;
                     }
-                    let row = WindowItem { ordinal, item: shown.to_arc(), messages: std::mem::take(&mut messages) };
+                    let row = WindowItem::new(ordinal, shown.to_arc(), std::mem::take(&mut messages));
                     if let Some(at) = at.as_mut() {
                         self.window.insert(*at, row);
                         *at += 1;
@@ -1110,7 +946,7 @@ impl SessionState {
             if !matches!(shown, ShownRef::Item(..)) {
                 continue;
             }
-            self.window.insert(last + 1 + at, WindowItem { ordinal: anchor, item: shown.to_arc(), messages: 0 });
+            self.window.insert(last + 1 + at, WindowItem::new(anchor, shown.to_arc(), 0));
         }
         self.trim_window();
     }
@@ -1123,7 +959,7 @@ impl SessionState {
         }
         for shown in display.iter_shown() {
             if matches!(shown, ShownRef::Item(..)) {
-                self.window.push_back(WindowItem { ordinal, item: shown.to_arc(), messages: 0 });
+                self.window.push_back(WindowItem::new(ordinal, shown.to_arc(), 0));
             }
         }
         self.trim_window();

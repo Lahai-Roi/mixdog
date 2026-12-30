@@ -3,6 +3,7 @@ import type { WebContents } from 'electron';
 import type {
   DesktopBrowserPageControl,
   DesktopBrowserPageDialog,
+  DesktopBrowserPageList,
   DesktopRemoteBrowserStreamFrame,
   DesktopRemoteBrowserStreamOptions,
   DesktopRemoteBrowserViewport,
@@ -36,6 +37,8 @@ export interface BrowserRemoteControlHost {
   /** The dialog a view of this page offers, as the local pane shows it; the
    *  client answers it through the pane's own answer path. */
   dialog?(guest: WebContents): DesktopBrowserPageDialog | undefined;
+  /** The page's open list, as the local pane shows it. */
+  list?(guest: WebContents, viewport: { width: number; height: number }): DesktopBrowserPageList | undefined;
   assertResolvedUrlAllowed(url: string, pageGenerated: boolean): Promise<void>;
   /** The local pane's CDP input dispatch, under the caller's document guard. */
   dispatchPageInput(
@@ -79,7 +82,12 @@ export interface ScreencastRun {
   guest: WebContents;
   port: Electron.Debugger;
   documentId: string;
+  /** The documents the page had shown when the run began: a navigation only begun keeps the one shown under its new `documentId`. */
+  commits: number;
   size: string;
+  /** The fit the page was sent when the run began, and whether it held: only then its pictures are of the settled layout. */
+  fit: StreamFit | null;
+  fitted: boolean;
   listener(event: unknown, method: string, params: Record<string, unknown>, cdpSession?: string): void;
   /** This run's latest image: its size and the CSS viewport it depicted.
    *  Only it may be described — never an image of another page, document
@@ -101,6 +109,18 @@ export interface ScreencastRun {
   refreshed: boolean;
   /** Asks the page which field has the focus (remote-field.ts). */
   readField(): void;
+}
+
+/** A page fitted to a stream's viewport. */
+export interface StreamFit {
+  guest: WebContents;
+  documentId: string;
+  commits: number;
+  key: string;
+  /** The page answered: it is laid out that way. */
+  confirmed: boolean;
+  /** Settles, and never rejects, when the page answered. */
+  answered: Promise<void>;
 }
 
 export interface RemoteStream {
@@ -128,12 +148,10 @@ export interface RemoteStream {
   /** The fit the layout asked for could not be applied: the page keeps its
    *  own geometry, and frames say so (`fitFailed`) until the layout changes. */
   fitFailed: boolean;
-  /** The page and document that viewport was last applied to. */
-  driven: { guest: WebContents; documentId: string; key: string } | null;
+  /** The page this stream drives, from the moment the fit is sent until it is given back (remote-guest-drive.ts). */
+  fit: StreamFit | null;
   /** The locked geometry; null until the page's first frame described it. */
   geometry: RemoteLockedGeometry | null;
-  /** The page's device pixel ratio, read when a run starts; null if unreadable. */
-  pixelRatio: number | null;
   /** The focused field of document `documentId`, as the page last said; null before it did. */
   field: { documentId: string; focused: DesktopRemoteBrowserFocusedField } | null;
 }
@@ -170,9 +188,8 @@ export function createRemoteStream(
     viewport: null,
     layout: 'undecided',
     fitFailed: false,
-    driven: null,
+    fit: null,
     geometry: null,
-    pixelRatio: null,
     field: null,
   };
   created.watch.unref?.();

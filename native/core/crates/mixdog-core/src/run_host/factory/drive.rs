@@ -1,6 +1,7 @@
 //! One turn's drive: setup, the loop run and its outcome.
 
 use super::*;
+use mixdog_agent::response::Termination;
 
 pub(super) async fn flush_buffered_switches(switch_bus: Option<&Arc<RouteSwitchBus>>, port: &RunPort) {
     if let Some(bus) = switch_bus {
@@ -345,6 +346,13 @@ fn left_turn(sink: &PortSink, rows: &StoredRows, input_item: &ItemId, preloaded_
     }
 }
 
+/// How a turn a full disk stopped ends, an outside agent's as the loop's own.
+pub(super) fn disk_full_stopped(mut data: Value) -> RunOutcome {
+    let notice = mixdog_agent::env::NoticePayload::new(mixdog_agent::env::DISK_FULL_STOPPED);
+    mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, &notice);
+    failed(mixdog_agent::env::CommitError::DiskFull.to_string(), data)
+}
+
 /// What a run that failed on its own reports: its error, with the report it carried and the fallbacks it skipped.
 fn run_failed(failure: mixdog_agent::run::RunFailure) -> RunOutcome {
     let data = if failure.carried_report.is_empty() { Value::Null } else { json!({ "carriedReport": failure.carried_report }) };
@@ -365,6 +373,9 @@ fn run_failed(failure: mixdog_agent::run::RunFailure) -> RunOutcome {
         };
         fields.insert("failureReason".into(), Value::String(mixdog_agent::agent_tool::flow::worker_turns::COMPACT_FAILED_FAILURE.into()));
         return failed(failure.error.to_string(), Value::Object(fields));
+    }
+    if matches!(failure.error, AgentError::Commit(mixdog_agent::env::CommitError::DiskFull)) {
+        return disk_full_stopped(data);
     }
     failed(failure.error.to_string(), data)
 }
@@ -1265,6 +1276,10 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
     );
     let input_text = input.text();
     let preloaded_after_input = committed_after_input.clone();
+    let agent = mixdog_store::agent_mode::is_agent_owner(&header);
+    let input_rows = std::iter::once(&input_body).chain(committed_after_input.iter().map(|(_, row)| row));
+    let owes_report = mixdog_agent::notice_turn::owes_report(&header);
+    let notice_turn = mixdog_agent::notice_turn::NoticeTurn::started_by(input_rows, owes_report);
     let started = starting_messages(&sink, &header, stored_ids.into_iter().zip(prior), (input_item, input, input_body), committed_after_input);
     let messages = match started {
         Ok(messages) => messages,
@@ -1308,7 +1323,7 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
             let _ = search_tx.send(Shown::SearchUsage(delta));
         }),
     );
-    let agent_route = mixdog_store::agent_mode::is_agent_owner(&header).then(|| (liveness.clone(), thread.clone()));
+    let agent_route = agent.then(|| (liveness.clone(), thread.clone()));
     let observer = Arc::new(PortObserver {
         observed: observed.clone(),
         progress: progress_pub.clone(),
@@ -1317,6 +1332,8 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
         out: shown_tx,
         streaming,
         reasoning: Mutex::new(None),
+        output_at: clock.now_ms().into(),
+        thinks_at: Default::default(),
         last_send_tools: Mutex::new(Default::default()),
         chunked: Default::default(),
         thinking_updates: Default::default(),
@@ -1331,6 +1348,7 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
         sink: sink.clone(),
         transcript: turn_transcript.clone(),
         agent_route,
+        holds_thinking: notice_turn.is_some(),
     });
     let closing = observer.clone();
 
@@ -1383,7 +1401,8 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
     let result = run_agent_boxed(
         Run::new(env, cancel.clone(), provider, tools, tool_env, config, messages, carry)
             .with_compaction_guard(compaction_guard.clone())
-            .with_stop_continuations(stop_continuations),
+            .with_stop_continuations(stop_continuations)
+            .with_notice_turn(notice_turn, owes_report),
     )
     .await;
     progress_pub.model_loop(false);
@@ -1391,7 +1410,12 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
     drop(hears_search);
     // The model work is over: the watchdog, which judges only that, stops here.
     drop(watchdog);
-    closing.end_reasoning();
+    let quiet = matches!(&result, Ok(output) if output.termination == Some(Termination::Quiet));
+    if quiet {
+        closing.withdraw_reasoning();
+    } else {
+        closing.end_reasoning();
+    }
     // No hint is published once the run's outcome is on its way: the run owns the runtime section.
     hints.finish().await;
     quiet_watch.finish().await;
@@ -1430,10 +1454,11 @@ async fn record_run_end(
     if let Some(check) = guards.saved() {
         set.insert("todoCheck".into(), check);
     }
-    // The turn's result as its owner gets it, whether or not its last reply has text: what the stored readers return.
-    // A turn that did not finish leaves none, so they fall back to its rows.
+    // The turn's result as its owner gets it, whether or not its last reply has text: what the stored readers return. A quiet
+    // end leaves the one before it. A turn that did not finish leaves none, so they fall back to its rows.
     let mut unset = Vec::new();
     match result {
+        Ok(output) if output.termination == Some(Termination::Quiet) => {}
         Ok(output) => {
             let report = output.response.report_content.as_deref().unwrap_or(&output.response.content);
             set.insert("lastHandoff".into(), Value::String(ctx.context.redact_text(report)));
@@ -1494,7 +1519,9 @@ impl RunEnd {
             terminal.content.clone_from(segment);
         }
         let mut transcript = output.transcript.clone();
-        if let Some(mut message) = mixdog_agent::response::intermediate_message(&terminal) {
+        let quiet = output.termination == Some(Termination::Quiet);
+        // A quiet end leaves no row, whatever it reasoned.
+        if let Some(mut message) = mixdog_agent::response::intermediate_message(&terminal).filter(|_| !quiet) {
             message.message_id = Some(sink.message_id());
             message.turn_reminder.clone_from(&output.last_reminder);
             *lock(&sink.terminal) = Some((output.iterations, output.tool_calls_total));
@@ -1528,7 +1555,7 @@ impl RunEnd {
         // The `Stop` hook is not asked here: the agent loop asks it when the model ends its turn, so a block can
         // continue the turn (owner-approved difference from Node's `completeTurn`).
         sink.live.clear();
-        self.progress.done(output.response.content.trim().is_empty());
+        self.progress.done(!quiet && output.response.content.trim().is_empty());
         if let Some(state) = output.provider_state.clone() {
             let _ = self.end_port.save_provider_state(Some(state)).await;
         }
@@ -1551,7 +1578,7 @@ impl RunEnd {
         if signal.is_aborted() && is_watchdog_abort(&signal.reason()) {
             // The turn has unwound: sweep what it registered while stopping (`reapTurnShellJobs`).
             ctx.parts.reap_turn_shells(&ctx.thread, self.asked_at);
-            close_stalled(&self.end_port, &self.sink, &self.rows, &self.observed).await;
+            close_failed(&self.end_port, &self.sink, &self.rows, &self.observed, mixdog_agent::agent_tool::watchdog::WATCHDOG_STOP_ERROR).await;
             self.progress.error();
             return PhaseOutcome::Done(failed(signal.reason(), Value::Null));
         }
@@ -1596,6 +1623,11 @@ impl RunEnd {
         // (`armTurnTimeoutOnProviderError` then `reapTurnShellJobs`, `ask-session.mjs`).
         if !signal.is_aborted() && matches!(&failure.error, AgentError::Provider(error) if provider_timeout_or_stall(error)) {
             ctx.parts.reap_turn_shells(&ctx.thread, self.asked_at);
+        }
+        // The response failed with calls it streamed already started: the run cancelled those still running.
+        let call_started = !lock(&self.observed).calls.is_empty();
+        if call_started {
+            close_failed(&self.end_port, &self.sink, &self.rows, &self.observed, mixdog_agent::interrupt::INTERRUPTED_TOOL_RESULT).await;
         }
         self.progress.error();
         PhaseOutcome::Done(run_failed(failure))

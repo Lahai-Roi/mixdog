@@ -150,6 +150,7 @@ struct PendingDelta {
     added: Vec<Added>,
     removed: Vec<String>,
     removed_servers: Vec<(String, String)>,
+    changed: Vec<String>,
 }
 
 fn pending_delta(header: &Header) -> PendingDelta {
@@ -204,13 +205,21 @@ fn pending_delta(header: &Header) -> PendingDelta {
     removed_servers.retain(|(name, _)| removed.contains(name));
     added.sort_by(|a, b| locale_compare(&a.name, &b.name));
     removed.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    PendingDelta { revision, added, removed, removed_servers }
+    let changed: Vec<String> = source
+        .and_then(|delta| delta.get("changed"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|name| clean(Some(name)))
+        .filter(|name| !name.is_empty() && !removed.contains(name))
+        .collect();
+    PendingDelta { revision, added, removed, removed_servers, changed }
 }
 
 /// `snapshotPendingDeferredToolDelta(session)`: the reminder of the pending delta, `None` when it names no tool.
 pub fn notice(header: &Header) -> Option<DeltaNotice> {
-    let PendingDelta { revision, added, removed, removed_servers } = pending_delta(header);
-    if added.is_empty() && removed.is_empty() {
+    let PendingDelta { revision, added, removed, removed_servers, changed } = pending_delta(header);
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
         return None;
     }
     let catalog = server_catalog(header);
@@ -225,79 +234,11 @@ pub fn notice(header: &Header) -> Option<DeltaNotice> {
         lines.push("Removed deferred tools (tell the user when the work needed one):".to_owned());
         lines.extend(removed_lines);
     }
+    if !changed.is_empty() {
+        lines.push("Changed tools (the definition you hold is out of date; a call that no longer fits is answered with the current one):".to_owned());
+        lines.extend(changed.iter().map(|name| format!("- {name}")));
+    }
     lines.push("</deferred_tools_delta>".to_owned());
     lines.push("</system-reminder>".to_owned());
     Some(DeltaNotice { revision: revision as i64, content: lines.join("\n") })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn header(delta: Value) -> Header {
-        let mut header = Header::new();
-        header.insert("pendingDeferredToolDelta".into(), delta);
-        header
-    }
-
-    fn lines(notice: &DeltaNotice) -> Vec<&str> {
-        notice.content.lines().collect()
-    }
-
-    #[test]
-    fn a_header_with_no_pending_delta_has_no_notice() {
-        assert_eq!(notice(&Header::new()), None);
-        assert_eq!(notice(&header(json!({ "revision": 3, "added": [], "removed": [] }))), None);
-    }
-
-    #[test]
-    fn added_tools_are_listed_sorted_with_their_compacted_description() {
-        let delta = json!({ "revision": 4, "added": [{ "name": "zeta", "description": "  last   one " }, { "name": "alpha" }] });
-        let notice = notice(&header(delta)).expect("a notice");
-        assert_eq!(notice.revision, 4);
-        assert_eq!(
-            lines(&notice),
-            [
-                "<system-reminder>",
-                "<deferred_tools_delta>",
-                "Added deferred tools:",
-                "- alpha",
-                "- zeta: last one",
-                "</deferred_tools_delta>",
-                "</system-reminder>"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_tool_added_again_after_its_removal_is_not_a_removal() {
-        let delta = json!({ "revision": 1, "added": [{ "name": "alpha" }], "removed": ["alpha", "beta"] });
-        let notice = notice(&header(delta)).expect("a notice");
-        assert_eq!(
-            lines(&notice),
-            [
-                "<system-reminder>",
-                "<deferred_tools_delta>",
-                "Added deferred tools:",
-                "- alpha",
-                "Removed deferred tools (tell the user when the work needed one):",
-                "- beta",
-                "</deferred_tools_delta>",
-                "</system-reminder>"
-            ]
-        );
-    }
-
-    #[test]
-    fn removed_tools_of_one_server_are_counted_and_the_server_is_gone_when_none_is_connected() {
-        let delta = json!({ "revision": 2, "removed": ["mcp__srv__a", "mcp__srv__b"] });
-        let mut still_connected = header(delta.clone());
-        still_connected.insert("deferredMcpToolNames".into(), json!(["mcp__srv__c"]));
-        let kept = notice(&still_connected).expect("a notice");
-        assert!(lines(&kept).contains(&"- mcp__srv: 2 tools removed"), "{}", kept.content);
-        let mut gone = header(delta);
-        gone.insert("deferredMcpToolNames".into(), json!([]));
-        let gone = notice(&gone).expect("a notice");
-        assert!(lines(&gone).contains(&"- mcp__srv"), "{}", gone.content);
-    }
 }

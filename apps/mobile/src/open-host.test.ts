@@ -40,14 +40,6 @@ test('an uncancelled attempt saves the host and navigates', async () => {
   assert.ok(h.nav[0].includes('#pair=t'));
 });
 
-test('a launch open carries the offline-list mark; a redeemed pairing keeps its ticket fragment', async () => {
-  const h = harness('never');
-  await openHostFlow(h.deps, URL_, undefined, true);
-  await openHostFlow(h.deps, URL_);
-  await openHostFlow(h.deps, URL_, { name: '', ticket: 't' }, true);
-  assert.deepEqual(h.nav, [`${URL_}${OFFLINE_LIST_MARK}`, URL_, `${URL_}#pair=t`]);
-});
-
 test('a superseded attempt leaves the newer attempt’s book alone', async () => {
   const h = harness('save');
   const OTHER = `${DEFAULT_RELAY_ORIGIN}/d/fedcba9876543210fedcba9876543210/`;

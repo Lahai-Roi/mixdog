@@ -11,6 +11,7 @@
 //! by every later call.
 
 mod dir;
+mod first_start;
 #[cfg(unix)]
 mod sys_unix;
 #[cfg(windows)]
@@ -29,6 +30,7 @@ pub use dir::EntryKind;
 pub(crate) use dir::cvt;
 #[cfg(windows)]
 pub(crate) use dir::wide as dir_wide;
+pub use first_start::is_new_installation;
 use mixdog_core_api::domain::ownership::FenceReason;
 use mixdog_core_api::domain::ownership::Ownership;
 #[cfg(unix)]
@@ -39,7 +41,7 @@ use sys_windows as sys;
 use crate::barrier::CLAIM_LOCK_FILE;
 
 /// The OS lock file (LR §2.1). Never disposed.
-pub const LOCK_FILE: &str = "daemon-owner.lock";
+pub const LOCK_FILE: &str = mixdog_statefile::OWNER_LOCK;
 
 #[derive(Debug)]
 pub enum AcquireError {
@@ -71,12 +73,16 @@ pub struct CoreOwnership {
 }
 
 /// LR §3 step 1: open the data directory (Unix: an `O_DIRECTORY` handle every
-/// later data-dir access is relative to) and take the lock without waiting.
+/// later data-dir access is relative to) and take the lock without waiting. The
+/// first core to do so notes whether the folder was new ([`is_new_installation`]).
 #[allow(clippy::disallowed_methods, reason = "runs once at core startup, before any async worker exists")]
 pub fn acquire(data_dir: &Path) -> Result<CoreOwnership, AcquireError> {
     std::fs::create_dir_all(data_dir).map_err(AcquireError::Unavailable)?;
     let dir = DataDir::open(data_dir).map_err(AcquireError::Unavailable)?;
     let lock = sys::lock(&dir)?;
+    if let Err(error) = first_start::keep(&dir) {
+        tracing::warn!(%error, "whether this is a new installation could not be noted");
+    }
     Ok(CoreOwnership { instance_id: format!("{:032x}", rand::random::<u128>()), dir, lock, barrier: OnceLock::new(), fenced: OnceLock::new() })
 }
 

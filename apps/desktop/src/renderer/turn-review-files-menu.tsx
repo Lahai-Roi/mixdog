@@ -1,4 +1,3 @@
-import { X } from 'lucide-react';
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -9,18 +8,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import { createPortal } from 'react-dom';
 
-import { useComposerIslandTab } from './composer-island-state';
+import { IslandTab, pressInIsland, useComposerIslandTab } from './composer-island-state';
 import { caughtNotice, ErrorNotice, type ScreenNotice, screenNoticeProps, WordedError } from './ErrorNotice';
 import { t } from './i18n';
-import { scrimDismiss } from './scrim-dismiss';
-import { trappedTabIndex } from './list-navigation';
 import { usePaneKey } from './pane-key-context';
 import { IslandPanelHead } from './IslandPanelFoot';
 import { MxIcon } from './MxIcon';
+import { closeOnFramePress } from './menu-dismiss';
 import { useMobileBack } from './mobile-back';
-import { acquireModalLayer } from './modal-layer';
 import { RowOverflowMenu } from './RowOverflowMenu';
 import { useRowWindow, windowedRows } from './source-control-support';
 import { useSurfaceActive } from './surface-activity';
@@ -31,9 +27,9 @@ import {
   setSessionChangesSource,
   useSessionChangesSource,
 } from './session-changes-store';
-import { acquireTitleBarDim } from './titlebar-dim';
 import { bumpTurnChangesEpoch } from './turn-changes-model';
 import type { TurnReviewFileEntry } from './turn-review-model';
+import { Dialog } from './ui/dialog';
 import { emptyStateHost } from './empty-state-host';
 
 const MENU_ITEM = "[role='menuitem']:not(:disabled)";
@@ -272,8 +268,7 @@ export function TurnReviewFilesMenu({
     // Same dismissal as the island's other tabs: a press outside the island,
     // or Escape.
     const dismiss = (event: PointerEvent) => {
-      const island = panel.current?.closest('.composer-island') ?? panel.current;
-      if (island && event.target instanceof Node && island.contains(event.target)) return;
+      if (pressInIsland(event.target, panel.current?.closest('.composer-island') ?? panel.current)) return;
       if (inSourceMenu(event.target)) return;
       setOpen(false);
     };
@@ -290,9 +285,11 @@ export function TurnReviewFilesMenu({
     };
     document.addEventListener('pointerdown', dismiss, true);
     document.addEventListener('keydown', keydown, true);
+    const stopFrames = closeOnFramePress(() => setOpen(false));
     return () => {
       document.removeEventListener('pointerdown', dismiss, true);
       document.removeEventListener('keydown', keydown, true);
+      stopFrames();
     };
   }, [open, sessionId, paneKey, surfaceActive]);
 
@@ -388,76 +385,78 @@ export function TurnReviewFilesMenu({
         {children}
       </button>
       {open && (
-        <section ref={panel} className="composer-island-panel turn-review-files-panel" aria-label={label}>
-          <IslandPanelHead
-            chip={
-              <>
-                <MxIcon name="file-diff" size={14} className="composer-island-seg-icon" aria-hidden="true" />
-                {t('Changes')}
-                {(fileCount ?? files.size) > 0 && (
-                  <span className="composer-island-head-count">{fileCount ?? files.size}</span>
-                )}
-              </>
-            }
-            meta={sourcePicker ? label : undefined}
-            metaClassName="turn-review-files-source"
-            extra={sourcePicker ? <ChangesSourceMenu /> : undefined}
-            onClose={() => close(true)}
-          />
-          <div
-            className="composer-island-pbody turn-review-files-menu"
-            role="menu"
-            aria-label={t('Files menu')}
-            onKeyDown={onKeyDown}
-          >
-            {/* A source picked here with no files keeps the menu, saying so. */}
-            {files.size === 0 && (
-              <p className="turn-review-files-empty mx-empty-state" ref={emptyStateHost}>
-                {ready ? emptyText : ''}
-              </p>
-            )}
-            {/* Every changed file in one scrolling list; a row opens its diff. */}
-            <div ref={list} className="turn-review-files-list">
-              {listNodes}
+        <IslandTab>
+          <section ref={panel} className="composer-island-panel turn-review-files-panel" aria-label={label}>
+            <IslandPanelHead
+              chip={
+                <>
+                  <MxIcon name="file-diff" size={14} className="composer-island-seg-icon" aria-hidden="true" />
+                  {t('Changes')}
+                  {(fileCount ?? files.size) > 0 && (
+                    <span className="composer-island-head-count">{fileCount ?? files.size}</span>
+                  )}
+                </>
+              }
+              meta={sourcePicker ? label : undefined}
+              metaClassName="turn-review-files-source"
+              extra={sourcePicker ? <ChangesSourceMenu /> : undefined}
+              onClose={() => close(true)}
+            />
+            <div
+              className="composer-island-pbody turn-review-files-menu"
+              role="menu"
+              aria-label={t('Files menu')}
+              onKeyDown={onKeyDown}
+            >
+              {/* A source picked here with no files keeps the menu, saying so. */}
+              {files.size === 0 && (
+                <p className="turn-review-files-empty mx-empty-state" ref={emptyStateHost}>
+                  {ready ? emptyText : ''}
+                </p>
+              )}
+              {/* Every changed file in one scrolling list; a row opens its diff. */}
+              <div ref={list} className="turn-review-files-list">
+                {listNodes}
+              </div>
+              {error !== null && <ErrorNotice {...screenNoticeProps(error)} />}
+              <div className="turn-review-files-foot" role="none" hidden={files.size === 0}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="composer-island-button danger"
+                  aria-posinset={entries.length + 1}
+                  aria-setsize={menuSize}
+                  onClick={() => {
+                    // The runtime refuses deletion mid-turn: say so here instead of confirming.
+                    if (busy) {
+                      setError(runningTurnNotice().message);
+                      return;
+                    }
+                    close(false);
+                    setConfirming(true);
+                  }}
+                >
+                  {t('Delete history')}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="composer-island-button"
+                  aria-posinset={entries.length + 2}
+                  aria-setsize={menuSize}
+                  onPointerDown={() => prefetchSessionChanges(sessionId, { paneKey })}
+                  onFocus={() => prefetchSessionChanges(sessionId, { paneKey })}
+                  onClick={() => {
+                    close(false);
+                    onViewChanges();
+                  }}
+                >
+                  {t('Island: View changes')}
+                </button>
+              </div>
             </div>
-            {error !== null && <ErrorNotice {...screenNoticeProps(error)} />}
-            <div className="turn-review-files-foot" role="none" hidden={files.size === 0}>
-              <button
-                type="button"
-                role="menuitem"
-                className="composer-island-button danger"
-                aria-posinset={entries.length + 1}
-                aria-setsize={menuSize}
-                onClick={() => {
-                  // The runtime refuses deletion mid-turn: say so here instead of confirming.
-                  if (busy) {
-                    setError(runningTurnNotice().message);
-                    return;
-                  }
-                  close(false);
-                  setConfirming(true);
-                }}
-              >
-                {t('Delete history')}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="composer-island-button"
-                aria-posinset={entries.length + 2}
-                aria-setsize={menuSize}
-                onPointerDown={() => prefetchSessionChanges(sessionId, { paneKey })}
-                onFocus={() => prefetchSessionChanges(sessionId, { paneKey })}
-                onClick={() => {
-                  close(false);
-                  onViewChanges();
-                }}
-              >
-                {t('Island: View changes')}
-              </button>
-            </div>
-          </div>
-        </section>
+          </section>
+        </IslandTab>
       )}
       {confirming && (
         <DeleteHistoryDialog
@@ -474,9 +473,7 @@ export function TurnReviewFilesMenu({
   );
 }
 
-/** Delete history's confirmation: the settings-confirm skin as a real modal
- *  (DesktopUpdateDialog's pattern) — the app shell goes inert, Tab stays in
- *  the dialog, Escape and the scrim cancel, and Cancel is the default. */
+/** Delete history's confirmation. */
 export function DeleteHistoryDialog({
   turns,
   returnFocus,
@@ -489,79 +486,18 @@ export function DeleteHistoryDialog({
   onCancel(): void;
   onConfirm(): void;
 }) {
-  const surfaceRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  useMobileBack(true, () => onCancelRef.current());
-  useEffect(() => {
-    const shell = document.querySelector<HTMLElement>('.app-shell');
-    const layer = acquireModalLayer(shell ? [shell] : []);
-    layer.attachSurface(surfaceRef.current);
-    cancelRef.current?.focus({ preventScroll: true });
-    // The scrim cannot reach the native caption band; this claim dims it.
-    const captionDim = acquireTitleBarDim();
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!layer.isTop()) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onCancelRef.current();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled])') || []);
-      const next = trappedTabIndex(
-        controls.indexOf(document.activeElement as HTMLElement),
-        controls.length,
-        event.shiftKey
-      );
-      event.preventDefault();
-      controls[next]?.focus();
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown, true);
-      layer.release();
-      captionDim();
-      returnFocus.current?.focus({ preventScroll: true });
-    };
-  }, [returnFocus]);
-  return createPortal(
-    // Backdrop click-to-dismiss; keyboard dismissal is handled by the Escape listener above.
-    <div ref={surfaceRef} className="settings-confirm-layer" {...scrimDismiss(onCancel)}>
-      <section
-        ref={dialogRef}
-        className="settings-confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="delete-history-title"
-        aria-describedby="delete-history-description"
-        tabIndex={-1}
-      >
-        <header>
-          <h3 id="delete-history-title">{t("Delete this session's change history?")}</h3>
-          <button type="button" aria-label={t('Close confirmation')} onClick={onCancel}>
-            <X aria-hidden="true" size={16} />
-          </button>
-        </header>
-        <p id="delete-history-description">
-          {t(
-            'Retained changes and Undo/Reapply for {{count}} turns will be permanently removed. Current files, conversation and Git history stay unchanged.',
-            { count: turns }
-          )}
-        </p>
-        <footer>
-          <button ref={cancelRef} type="button" onClick={onCancel}>
-            {t('Cancel')}
-          </button>
-          <button type="button" className="danger" onClick={onConfirm}>
-            {t('Delete history')}
-          </button>
-        </footer>
-      </section>
-    </div>,
-    document.body
+  return (
+    <Dialog
+      size="question"
+      title={t("Delete this session's change history?")}
+      text={t(
+        'Retained changes and Undo/Reapply for {{count}} turns will be permanently removed. Current files, conversation and Git history stay unchanged.',
+        { count: turns }
+      )}
+      closeLabel={t('Close confirmation')}
+      opener={returnFocus.current}
+      onClose={onCancel}
+      main={{ label: t('Delete history'), danger: true, onClick: onConfirm }}
+    />
   );
 }

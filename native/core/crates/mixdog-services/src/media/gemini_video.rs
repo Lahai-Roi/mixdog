@@ -20,16 +20,14 @@ use super::provider_run::{ProviderRun, StatusChecks};
 use super::references::{References, Target, key_account};
 use super::upstream::{decode_base64_media, upstream_error};
 use super::usage::{interactions_usage, reported_usage};
-use super::xai::Pacer;
+use super::xai::{Pacer, next_status};
 
 const VEO_DEFAULT_SECONDS: i64 = 8;
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const OMNI_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL_MS: u64 = 8_000;
 const TOTAL_TIMEOUT_MS: i64 = 900_000;
-/// Submission and each poll need their own ceiling: an unbounded request keeps the 15-minute
-/// budget from ever starting (or ever ending).
-const REQUEST_TIMEOUT_MS: i64 = 60_000;
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a generation returns.
 #[derive(Debug, Clone, PartialEq)]
@@ -229,8 +227,7 @@ pub async fn start_veo(
     }
 
     let body = json!({ "instances": [Value::Object(instance)], "parameters": Value::Object(parameters.clone()) });
-    let timeout = Duration::from_millis(REQUEST_TIMEOUT_MS as u64);
-    let started = http.post(&endpoint, &key_headers(key), &body, timeout, cancel).await.map_err(AdapterError::from_http)?;
+    let started = http.post(&endpoint, &key_headers(key), &body, START_TIMEOUT, cancel).await.map_err(AdapterError::from_http)?;
     if !is_ok(started.status) {
         return Err(upstream_error("Veo video", started.status, &started.body).into());
     }
@@ -256,20 +253,12 @@ pub async fn collect_veo(
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeminiVideo, AdapterError> {
-    let headers = key_headers(key);
+    let (url, headers) = (format!("{BASE_URL}/{}", run.id), key_headers(key));
     let deadline = pacer.now() + TOTAL_TIMEOUT_MS;
-    let bounded = || Duration::from_millis((deadline - pacer.now()).clamp(1, REQUEST_TIMEOUT_MS) as u64);
     let ended = |error: AdapterError| AdapterError { run_ended: true, ..error };
     let mut checks = StatusChecks::default();
     loop {
-        if cancel.is_cancelled() {
-            return Err(media("canceled".to_owned(), "MEDIA_CANCELED", 499));
-        }
-        if pacer.now() > deadline {
-            return Err(checks.over("Veo"));
-        }
-        pacer.sleep(POLL_INTERVAL_MS).await;
-        let Some(poll) = checks.reply("Veo poll", http.get(&format!("{BASE_URL}/{}", run.id), &headers, bounded(), cancel).await)? else { continue };
+        let poll = next_status(http, pacer, (&url, &headers), (POLL_INTERVAL_MS, deadline), ("Veo", &run.id), &mut checks, cancel).await?;
         let data = match parse_json_body(&poll.body) {
             Ok(data) => data,
             Err(error) => {

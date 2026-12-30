@@ -170,6 +170,22 @@ async fn a_blank_prompt_registers_no_job() {
     assert!(jobs.list().is_empty());
 }
 
+/// On a critically low disk neither the studio nor the agent tool starts a generation: nothing is asked of the provider.
+#[tokio::test]
+async fn a_critically_low_disk_refuses_a_generation_before_it_starts() {
+    use mixdog_fsio::space::{GIB, Space, testing::set_space};
+    let (dir, jobs, generator, _rows) = billed_jobs(Ok(image(None)), None);
+    set_space(dir.path(), Some(Space { free: 2 * GIB, total: 1000 * GIB }));
+    for refused in [jobs.start(&request()).await.unwrap_err(), jobs.start_for_tool(&request()).await.unwrap_err()] {
+        assert_eq!((refused.code.as_deref(), refused.free_bytes.as_deref().copied()), (Some("MEDIA_DISK_CRITICAL"), Some(2 * GIB)));
+        assert_eq!(refused.message, "The disk is almost full (2.0 GB free). Free up space, then try again.");
+    }
+    assert!(jobs.list().is_empty() && generator.asked.lock().unwrap().is_empty());
+    set_space(dir.path(), Some(Space { free: 5 * GIB, total: 1000 * GIB }));
+    let id = jobs.start(&request()).await.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled(&jobs, &id).await["status"], "done");
+}
+
 /// A generator that answers as scripted at once, and what it was asked.
 struct Scripted {
     outcome: Result<GeneratedMedia, MediaFailure>,
@@ -202,8 +218,8 @@ impl MediaGenerator for Scripted {
     }
 }
 
-/// (lane, model, pricing model, usage, session, source, account) of every row billed.
-type Billed = (String, String, Option<String>, Option<Value>, String, String, String);
+/// (lane, model, usage, session, source, account) of every row billed.
+type Billed = (String, String, Option<Value>, String, String, String);
 
 #[derive(Default)]
 struct Rows(Mutex<Vec<Billed>>);
@@ -214,7 +230,6 @@ impl MediaUsageLedger for Rows {
         self.0.lock().unwrap().push((
             call.lane.into(),
             call.model.into(),
-            call.pricing_model.map(str::to_owned),
             call.usage.cloned(),
             call.session_id.into(),
             call.source_type.into(),
@@ -267,7 +282,7 @@ async fn a_generation_is_billed_once_with_who_it_was_for() {
     input["account"] = json!(" work ");
     let id = jobs.start(&input).await.unwrap()["id"].as_str().unwrap().to_owned();
     assert_eq!(settled(&jobs, &id).await["status"], "done");
-    assert_eq!(*rows.0.lock().unwrap(), vec![("gemini".into(), "m".into(), None, Some(usage), "sess-1".into(), "lead".into(), "work".into())]);
+    assert_eq!(*rows.0.lock().unwrap(), vec![("gemini".into(), "m".into(), Some(usage), "sess-1".into(), "lead".into(), "work".into())]);
     // The account the job is pinned to reaches both the catalog check and the adapter, trimmed.
     assert_eq!(
         *generator.asked.lock().unwrap(),
@@ -278,19 +293,92 @@ async fn a_generation_is_billed_once_with_who_it_was_for() {
     );
 }
 
-#[tokio::test]
-async fn the_chatgpt_lane_bills_the_model_that_ran_the_tool() {
-    let (_d, jobs, _g, rows) = billed_jobs(Ok(image(None)), Some("gpt-5.5"));
+/// The rows a ChatGPT generation by `gpt-image-2` under `gpt-5.5` makes.
+async fn chatgpt_rows(outcome: Result<GeneratedMedia, MediaFailure>) -> Vec<Billed> {
+    let (_d, jobs, _g, rows) = billed_jobs(outcome, Some("gpt-5.5"));
     let mut input = request();
     input["lane"] = json!("openai-oauth");
+    input["model"] = json!("gpt-image-2");
     let id = jobs.start(&input).await.unwrap()["id"].as_str().unwrap().to_owned();
     settled(&jobs, &id).await;
-    let rows = rows.0.lock().unwrap();
+    let rows = rows.0.lock().unwrap().clone();
+    rows
+}
+
+#[tokio::test]
+async fn the_chatgpt_lane_bills_the_picture_to_its_engine_and_the_words_to_the_chat_model() {
+    let billed = |rows: Vec<Billed>| rows.into_iter().map(|row| (row.1, row.2)).collect::<Vec<_>>();
+    assert_eq!(billed(chatgpt_rows(Ok(image(None))).await), [("gpt-image-2".into(), None)], "a result without usage still makes its row");
+    let words = json!({"inputTokens": 3000});
+    let usage = json!({"outputTokens": 9, "outputImageTokens": 9, "chat": words});
     assert_eq!(
-        (rows[0].0.as_str(), rows[0].2.as_deref(), rows[0].3.clone()),
-        ("openai-oauth", Some("gpt-5.5"), None),
-        "a result without usage still makes its row"
+        billed(chatgpt_rows(Ok(image(Some(usage)))).await),
+        [("gpt-image-2".into(), Some(json!({"outputTokens": 9, "outputImageTokens": 9}))), ("gpt-5.5".into(), Some(words.clone())),]
     );
+    let only_words = json!({"chat": words});
+    assert_eq!(
+        billed(chatgpt_rows(Ok(image(Some(only_words.clone())))).await),
+        [("gpt-image-2".into(), None), ("gpt-5.5".into(), Some(words.clone()))],
+        "a picture whose tokens were not reported keeps an unpriced row"
+    );
+    let mut failure = MediaFailure::new("no image", "MEDIA_EMPTY_RESULT");
+    failure.usage = Some(Box::new(only_words));
+    assert_eq!(billed(chatgpt_rows(Err(failure)).await), [("gpt-5.5".into(), Some(words))], "no picture was drawn");
+}
+
+mod dollars {
+    use mixdog_ai::catalog::{CatalogPricing, CatalogService, CatalogSnapshot, LITELLM_CACHE_FILE, ModelsDevSource};
+    use mixdog_ai::registry::accounting::{UsageRow, UsageSink};
+    use mixdog_ai::transport::http::{HttpResponse, HttpSend};
+    use mixdog_core_api::domain::provider::{DeliveryState, ErrorKind, ProviderError, WireRequest};
+
+    use super::*;
+    use crate::media::ledger::record_media_usage;
+
+    struct Offline;
+
+    #[async_trait]
+    impl HttpSend for Offline {
+        async fn send(&self, _: WireRequest, _: mixdog_ai::transport::Exchange) -> Result<HttpResponse, ProviderError> {
+            Err(ProviderError::new(ErrorKind::Transient, DeliveryState::NotSent))
+        }
+    }
+
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<UsageRow>>);
+
+    #[async_trait]
+    impl UsageSink for Kept {
+        async fn record_queued(&self, row: UsageRow) -> Result<(), String> {
+            self.0.lock().unwrap().push(row);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "test fixture write")]
+    async fn a_chatgpt_picture_costs_its_engines_rates_and_its_words_the_chat_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = json!({"fetchedAt": 1, "data": {"gpt-5.5": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5}}});
+        std::fs::write(dir.path().join(LITELLM_CACHE_FILE), table.to_string()).unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let io = || mixdog_ai::oauth::CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
+        let metadata = ModelsDevSource::new(Arc::new(Offline), dir.path().to_path_buf(), io());
+        let litellm = ModelsDevSource::litellm(Arc::new(Offline), dir.path().to_path_buf(), io());
+        let service = CatalogService::cold_start(CatalogSnapshot::default(), Vec::new(), metadata).await.with_litellm(litellm).await;
+        let pricing = CatalogPricing(Arc::new(service));
+
+        let usage = json!({"inputTokens": 3000, "inputImageTokens": 2000, "outputTokens": 1756, "outputImageTokens": 1756,
+            "chat": {"inputTokens": 3000, "outputTokens": 40}});
+        let sink = Kept::default();
+        for (_, model, usage, ..) in chatgpt_rows(Ok(image(Some(usage)))).await {
+            let call = MediaUsageCall { lane: "openai-oauth", model: &model, usage: usage.as_ref(), session_id: "", source_type: "", account: "" };
+            record_media_usage(&sink, &pricing, &|| "id".to_owned(), 1_800_000_000_000, call).await;
+        }
+        let costs: Vec<_> = sink.0.lock().unwrap().iter().map(|row| (row.model.clone(), row.cost_usd)).collect();
+        // Picture: 1k words * $5/M + 2k picture tokens * $8/M + 1,756 drawn * $30/M. Words: 3k * $5/M + 40 * $30/M.
+        assert_eq!(costs, [("gpt-image-2".to_owned(), Some(0.07368)), ("gpt-5.5".to_owned(), Some(0.0162))]);
+    }
 }
 
 #[tokio::test]
@@ -302,7 +390,7 @@ async fn a_failure_is_billed_only_when_the_provider_reported_usage() {
     let id = jobs.start(&request()).await.unwrap()["id"].as_str().unwrap().to_owned();
     assert_eq!(settled(&jobs, &id).await["status"], "failed");
     assert_eq!(rows.0.lock().unwrap().len(), 1);
-    assert_eq!(rows.0.lock().unwrap()[0].3, Some(usage));
+    assert_eq!(rows.0.lock().unwrap()[0].2, Some(usage));
 
     let (_d, jobs, _g, rows) = billed_jobs(Err(MediaFailure::new("boom", "UPSTREAM")), None);
     let id = jobs.start(&request()).await.unwrap()["id"].as_str().unwrap().to_owned();
@@ -1755,7 +1843,7 @@ async fn the_usage_of_a_refusal_holding_the_gate_is_billed_only_to_the_job_that_
         assert_eq!((failed["status"].as_str(), failed["errorCode"].as_str()), (Some("failed"), Some("MEDIA_RATE_LIMITED")), "{failed}");
     }
     assert_eq!(provider.calls().len(), 1, "the second job was not sent");
-    let billed: Vec<Option<Value>> = rows.0.lock().unwrap().iter().map(|row| row.3.clone()).collect();
+    let billed: Vec<Option<Value>> = rows.0.lock().unwrap().iter().map(|row| row.2.clone()).collect();
     assert_eq!(billed, [Some(json!({ "promptTokenCount": 12 }))], "usage is billed once, to the request that reported it");
 }
 
@@ -1838,7 +1926,7 @@ async fn a_waiting_job_is_sent_as_the_account_selected_when_it_was_submitted() {
     provider.select("account-b");
     assert_eq!(settled(&jobs, &id).await["status"], "done");
     assert_eq!(provider.charged(), ["account-a", "account-a"], "the retry is charged to the account it was submitted for");
-    assert_eq!(rows.0.lock().unwrap().iter().map(|row| row.6.clone()).collect::<Vec<_>>(), ["account-a"]);
+    assert_eq!(rows.0.lock().unwrap().iter().map(|row| row.5.clone()).collect::<Vec<_>>(), ["account-a"]);
 }
 
 /// [`Pooled`] whose catalog answers only after the user selected `then`: the account it was checked as is noted.
@@ -1885,7 +1973,7 @@ async fn a_selection_changed_while_the_catalog_is_read_does_not_change_the_payer
     assert_eq!(settled(&jobs, &id).await["status"], "done");
     assert_eq!(generator.checked.lock().unwrap().clone(), ["account-a"], "the catalog is checked as the payer");
     assert_eq!(pooled.charged(), ["account-a"]);
-    assert_eq!(rows.0.lock().unwrap().iter().map(|row| row.6.clone()).collect::<Vec<_>>(), ["account-a"]);
+    assert_eq!(rows.0.lock().unwrap().iter().map(|row| row.5.clone()).collect::<Vec<_>>(), ["account-a"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2070,16 +2158,21 @@ async fn a_restart_collects_every_charged_run_at_once_however_old_without_a_lane
     let lane = Deaf::new(Duration::from_secs(30), true, &store);
     let jobs = MediaJobs::new(store.clone(), lane.clone(), Some(DEFAULT_MAX_ACTIVE_JOBS));
     let all: Vec<String> = recent.iter().cloned().chain(["lapsed".to_owned()]).collect();
-    for id in &all {
+    for id in &recent {
         assert_eq!(jobs.get(id).unwrap()["status"], "running", "{id} is collected at once, never in line");
     }
+    let lapsed = jobs.get("lapsed").unwrap();
+    assert_eq!((lapsed["status"].as_str(), lapsed["errorCode"].as_str()), (Some("failed"), Some(dreamina::MEDIA_TIMEOUT)), "past its time: {lapsed}");
     let fresh = start_id(&jobs, &paid()).await;
     assert_eq!(jobs.get(&fresh).unwrap()["status"], "running", "runs collected after a restart hold none of the lane's slots");
     let stopped = recent[DEFAULT_MAX_ACTIVE_JOBS].clone();
     assert_eq!(jobs.cancel(&stopped).await, json!({ "id": stopped, "canceled": false, "alreadySubmitted": true }));
-    for id in all.iter().filter(|id| **id != stopped).chain([&fresh]) {
+    for id in recent.iter().filter(|id| **id != stopped).chain([&fresh]) {
         let done = settled(&jobs, id).await;
         assert_eq!(done["status"], "done", "{id}: {done}");
+    }
+    while jobs.get("lapsed").unwrap()["status"] != "done" {
+        mixdog_rt::time::sleep(Duration::from_secs(1)).await;
     }
     let kept = settled(&jobs, &stopped).await;
     assert_eq!((kept["status"].as_str(), kept["errorCode"].as_str()), (Some("failed"), Some(dreamina::MEDIA_ALREADY_SUBMITTED)), "{kept}");

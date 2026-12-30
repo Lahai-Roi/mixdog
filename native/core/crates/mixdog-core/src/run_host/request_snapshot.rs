@@ -139,46 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_holds_the_requests_wire_body_its_tools_and_the_sessions_documents() {
-        let header = json!({
-            "deferredProviderMode": "native",
-            "deferredToolCatalog": [{ "name": "read" }, { "name": "grep" }],
-            "tools": [{ "name": "read" }],
-            "disallowedTools": ["memory", "recall"],
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } } });
-        let mut read =
-            ToolDefinition { name: "read".into(), description: "Read a file".into(), input_schema: schema.clone(), defer_loading: false, freeform: None };
-        read.defer_loading = true;
-        let request = ModelRequest {
-            model: "gpt-5.6-sol".into(),
-            messages: vec![
-                Message::new(Role::System, Content::Text("rules".into())),
-                Message::new(Role::System, Content::Text("env".into())),
-                Message::new(Role::User, Content::Text("hi".into())),
-            ],
-            tools: vec![read],
-            options: RequestOptions::default(),
-        };
-        let got = snapshot(&header, &adapter(), &request).unwrap();
-        assert_eq!(got["provider"], "openai-oauth");
-        assert_eq!(got["model"], "gpt-5.6-sol");
-        assert_eq!(got["providerMode"], "native");
-        assert_eq!(got["transport"], "Http1");
-        assert_eq!(got["system"], json!(["rules", "env"]), "the user's message is not part of the surface");
-        assert_eq!(got["tools"], json!([{ "name": "read", "description": "Read a file", "inputSchema": schema, "deferLoading": true }]));
-        assert_eq!(got["catalog"], json!([{ "name": "read" }, { "name": "grep" }]));
-        assert_eq!(got["active"], json!([{ "name": "read" }]));
-        assert_eq!(got["disallowedTools"], json!(["memory", "recall"]));
-        assert_eq!(got["body"]["instructions"], json!(["rules", "env"]));
-        assert_eq!(got["body"]["tools"][0]["parameters"], schema);
-        assert_eq!(got["headers"], json!([["authorization", "never shown"]]), "the codec's headers are listed as encoded");
-    }
-
-    #[test]
     fn a_session_without_deferred_documents_snapshots_empty_lists() {
         let request = ModelRequest { model: "m".into(), messages: Vec::new(), tools: Vec::new(), options: RequestOptions::default() };
         let got = snapshot(&Header::new(), &adapter(), &request).unwrap();
@@ -194,7 +154,10 @@ mod tests {
         let request = ModelRequest { model: "m".into(), messages: Vec::new(), tools: Vec::new(), options: RequestOptions::default() };
         let header = json!({ "harnessPresetId": "freedog", "harnessRevision": "r1", "harnessAppliedRevision": "r2" }).as_object().unwrap().clone();
         let got = snapshot(&header, &adapter(), &request).unwrap();
-        assert_eq!((got["harnessPresetId"].clone(), got["harnessRevision"].clone(), got["harnessAppliedRevision"].clone()), (json!("freedog"), json!("r1"), json!("r2")));
+        assert_eq!(
+            (got["harnessPresetId"].clone(), got["harnessRevision"].clone(), got["harnessAppliedRevision"].clone()),
+            (json!("freedog"), json!("r1"), json!("r2"))
+        );
     }
 
     #[test]

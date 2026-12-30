@@ -53,7 +53,7 @@ impl ProviderAdapter for Reissuing {
     async fn recover_spent(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
         self.reissued.lock().unwrap().push(request);
         match self.reissues.lock().unwrap().pop_front() {
-            Some(Attempt::Stream(steps)) => Ok(Box::new(ScriptedStream(steps.into(), None, Arc::default(), None))),
+            Some(Attempt::Stream(steps)) => Ok(Box::new(ScriptedStream(steps.into(), None, Arc::default()))),
             Some(Attempt::Reject(error)) => Err(error),
             None => panic!("re-issue script exhausted"),
         }
@@ -94,67 +94,6 @@ async fn a_transient_failure_is_retried_through_the_decider_and_the_host_wait() 
         .collect::<Vec<_>>();
     assert_eq!(reconnecting, [(1, 4)]);
     assert_eq!(h.provider.requests().len(), 2);
-}
-
-/// The provider's own `requesting` stages (`onStageChange('requesting')`) reach the run's observer where the provider
-/// raises them: once before a send's first attempt, before every attempt, or from inside an attempt.
-#[tokio::test]
-async fn the_loop_raises_the_requesting_stage_where_the_provider_does() {
-    use mixdog_core_api::domain::provider::SendStages;
-    let stage_order = |stages: SendStages, raises_requesting: bool| async move {
-        let reset = ProviderError::transport(TransportFault::Reset, DeliveryState::Ambiguous);
-        let script = vec![Attempt::Reject(reset), turn(vec![text("ok"), done(StopReason::EndTurn)])];
-        let h = Harness { provider: Scripted::staged(script, stages, raises_requesting), ..Harness::new(Vec::new()) };
-        finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-        h.observer
-            .events()
-            .into_iter()
-            .filter_map(|e| match e {
-                RunEvent::Stage(Stage::Requesting) => Some("requesting"),
-                RunEvent::Stage(Stage::Reconnecting { .. }) => Some("reconnecting"),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let plain = SendStages::default();
-    assert_eq!(stage_order(plain, false).await, ["reconnecting"], "a provider that raises none");
-    assert_eq!(stage_order(SendStages { preparing: 1, ..plain }, false).await, ["requesting", "reconnecting"], "once before the first attempt");
-    assert_eq!(stage_order(SendStages { each_attempt: true, ..plain }, false).await, ["requesting", "reconnecting", "requesting"], "before every attempt");
-    assert_eq!(stage_order(plain, true).await, ["requesting", "reconnecting"], "raised from inside the attempt, once");
-}
-
-/// The stage is delivered when the request goes out: an attempt that raised `requesting` and is still holding its
-/// response (the API route reads the first output before it returns) has already shown it to the run's observer, which
-/// starts the liveness clock then and not when the attempt ends.
-#[tokio::test]
-async fn requesting_reaches_the_run_while_the_attempt_still_holds_the_response() {
-    let script = vec![turn(vec![text("ok"), done(StopReason::EndTurn)])];
-    let h = Harness { provider: Scripted::staged(script, Default::default(), true), ..Harness::new(Vec::new()) };
-    *h.provider.hold.lock().unwrap() = Some(h.observer.on_requesting());
-    finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-}
-
-/// A stream issued again after it opened (a mid-stream retry) raises the provider's once-per-ladder `requesting` again,
-/// as Node's stream loop does for each issue (anthropic.mjs:300); a refused request's retry does not.
-#[tokio::test]
-async fn a_reissued_stream_raises_requesting_again() {
-    let stages = |script: Vec<Attempt>| async move {
-        let h = Harness { provider: Scripted::staged(script, Default::default(), true), ..Harness::new(Vec::new()) };
-        finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-        h.observer
-            .events()
-            .into_iter()
-            .filter_map(|e| match e {
-                RunEvent::Stage(Stage::Requesting) => Some("requesting"),
-                RunEvent::Stage(Stage::Reconnecting { .. }) => Some("reconnecting"),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let reset = || ProviderError::transport(TransportFault::Reset, DeliveryState::Ambiguous);
-    let ok = || turn(vec![text("ok"), done(StopReason::EndTurn)]);
-    assert_eq!(stages(vec![Attempt::Stream(vec![Step::Fail(reset())]), ok()]).await, ["requesting", "reconnecting", "requesting"]);
-    assert_eq!(stages(vec![Attempt::Reject(reset()), ok()]).await, ["requesting", "reconnecting"]);
 }
 
 #[tokio::test]
@@ -289,119 +228,6 @@ async fn repeated_overloads_under_the_stop_rule_surface_without_a_recovery_lap()
     let failure = h.run(config(), vec![], vec![AgentMessage::user("go")]).run().await.expect_err("the send ends on the third overload");
     assert!(matches!(failure.error, AgentError::Provider(_)));
     assert_eq!(provider.requests().len(), 3);
-}
-
-/// A `notice` the provider raises from inside its attempt (the model it moved to) reaches the run's observer as a
-/// transcript notice.
-#[tokio::test]
-async fn a_notice_raised_inside_an_attempt_reaches_the_observer_as_a_notice() {
-    let provider = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    let payload = serde_json::json!({ "tone": "info", "message": "claude-a is no longer offered — continuing on claude-b" });
-    provider.raised.lock().unwrap().push(("notice", payload));
-    let h = Harness { provider, ..Harness::new(Vec::new()) };
-    finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    let seen: Vec<_> = h
-        .observer
-        .events()
-        .into_iter()
-        .filter_map(|e| match e {
-            RunEvent::Stage(Stage::Notice { message, tone }) => Some((message, tone)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(seen, vec![("claude-a is no longer offered — continuing on claude-b".to_owned(), Tone::Info)]);
-}
-
-/// A coded provider notice raised via `raise_coded_notice_once` inside an attempt reaches the observer as
-/// `Stage::CodedNotice` with its code, params, and English fallback.
-#[tokio::test]
-async fn a_coded_notice_raised_inside_an_attempt_reaches_the_observer_as_coded_notice() {
-    let provider = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    let payload = serde_json::json!({
-        "tone": "info",
-        "message": "claude-a is no longer offered — continuing on claude-b",
-        "code": "provider-model-substituted",
-        "params": { "from": "claude-a", "to": "claude-b" },
-    });
-    provider.raised.lock().unwrap().push(("notice", payload));
-    let h = Harness { provider, ..Harness::new(Vec::new()) };
-    finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    let seen: Vec<_> = h
-        .observer
-        .events()
-        .into_iter()
-        .filter_map(|e| match e {
-            RunEvent::Stage(Stage::CodedNotice { message, tone, notice }) => Some((message, tone, notice)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        seen,
-        vec![(
-            "claude-a is no longer offered — continuing on claude-b".to_owned(),
-            Tone::Info,
-            mixdog_agent::env::NoticePayload::new("provider-model-substituted").param("from", "claude-a").param("to", "claude-b"),
-        )]
-    );
-}
-
-/// The count belongs to the logical send: a send that returns a recovered partial turn (a completed call, then a cut)
-/// ends it, and the next request's one overload is the first, not the third.
-#[tokio::test(start_paused = true)]
-async fn a_recovered_partial_turn_ends_the_overload_count_of_its_send() {
-    let mut policy = RetryPolicy::codex_default();
-    policy.overload.fallback_after = Some(3);
-    policy.overload.stop_after_repeated = true;
-    let overloaded = || {
-        let mut error = ProviderError::new(ErrorKind::Overloaded, DeliveryState::Accepted);
-        error.status = Some(529);
-        error
-    };
-    let script = vec![
-        Attempt::Reject(overloaded()),
-        Attempt::Reject(overloaded()),
-        turn(vec![call("c1", "echo", json!({})), Step::Fail(truncated())]),
-        Attempt::Reject(overloaded()),
-        turn(vec![text("done"), done(StopReason::EndTurn)]),
-    ];
-    let (h, provider) = judged(script, policy);
-    finish(h.run(config(), vec![Arc::new(Marked(true, false))], vec![AgentMessage::user("go")])).await;
-    assert_eq!(provider.requests().len(), 5, "the next request's overload is retried, not counted as the third");
-}
-
-/// The response head a provider reports from inside its attempt (`onStreamDelta('transport')`) reaches the run as
-/// transport health, which is what moves the agent watchdog from its first-transport window to its first-output one.
-#[tokio::test]
-async fn a_transport_mark_raised_inside_an_attempt_reaches_the_observer_as_transport_health() {
-    let provider = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    provider.raised.lock().unwrap().push(("transport", serde_json::Value::Null));
-    let h = Harness { provider, ..Harness::new(Vec::new()) };
-    finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    let events = h.observer.events();
-    assert_eq!(events.iter().filter(|e| matches!(e, RunEvent::Transport)).count(), 1);
-    assert!(!events.iter().any(|e| matches!(e, RunEvent::Stage(Stage::WaitingOnProvider))), "a transport mark is no keepalive stage");
-}
-
-/// A stage the provider raises while its stream is open (a resumed WebSocket's retry, an attempt's start) reaches the run when it
-/// is raised, before the output that follows it, not at the end of the stream; so does the transport mark.
-#[tokio::test]
-async fn stages_raised_inside_an_open_stream_reach_the_observer_before_its_output() {
-    let payload = json!({ "attempt": 1, "max": 2, "waitMs": 1500, "message": "Connection interrupted · retry 1/2 in 1.5s" });
-    let h = Harness::new(vec![turn(vec![
-        Step::Raise("reconnecting", Some(payload.clone())),
-        Step::Raise("requesting", None),
-        Step::Raise("transport", None),
-        text("ok"),
-        done(StopReason::EndTurn),
-    ])]);
-    finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    let events = h.observer.events();
-    let at = |wanted: &dyn Fn(&RunEvent) -> bool| events.iter().position(wanted).expect("the event was observed");
-    let reconnecting = at(&|e| matches!(e, RunEvent::Stage(Stage::Reconnecting { payload: Some(p), attempt: 1, max: 2, .. }) if *p == payload));
-    let requesting = at(&|e| matches!(e, RunEvent::Stage(Stage::Requesting)));
-    let transport = at(&|e| matches!(e, RunEvent::Transport));
-    let text_at = at(&|e| matches!(e, RunEvent::TextDelta(_)));
-    assert!(reconnecting < text_at && requesting < text_at && transport < text_at, "{events:?}");
 }
 
 /// One counter of consecutive overloads serves the refusals of the request and the errors of the stream

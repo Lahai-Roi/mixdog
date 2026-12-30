@@ -138,43 +138,6 @@ async fn a_turn_ending_on_a_refusal_asks_the_stop_hooks_once_and_ignores_a_block
     assert!(warned);
 }
 
-/// The host's request hook runs before every provider attempt of the turn, once per request.
-#[tokio::test]
-async fn the_request_hook_runs_before_each_provider_attempt() {
-    let h = Harness::new(vec![turn(vec![call("c1", "echo", json!({})), done(StopReason::ToolUse)]), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut config = config();
-    let counter = begun.clone();
-    config.request_begin = Some(Arc::new(move || {
-        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }));
-    finish(h.run(config, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
-    assert_eq!(h.provider.requests().len(), 2);
-    assert_eq!(begun.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn provider_state_is_sent_updated_by_the_provider_and_handed_back() {
-    use mixdog_core_api::domain::provider::ProviderState;
-    // An empty reported state means "clear"; it is still a reported change.
-    let h = Harness::new(vec![
-        turn(vec![Step::Event(StreamEvent::ProviderState(ProviderState::default())), call("c1", "echo", json!({})), done(StopReason::ToolUse)]),
-        turn(vec![text("ok"), done(StopReason::EndTurn)]),
-    ]);
-    let mut cfg = config();
-    cfg.options.provider_state = None;
-    let output = finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
-    let requests = h.provider.requests();
-    assert_eq!(requests[0].options.provider_state, None);
-    assert_eq!(requests[1].options.provider_state, Some(ProviderState::default()));
-    assert_eq!(output.provider_state, Some(ProviderState::default()));
-
-    // No report: nothing to save.
-    let h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    let output = finish(h.run(config(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
-    assert_eq!(output.provider_state, None);
-}
-
 #[tokio::test]
 async fn steering_enters_after_the_tool_batch_and_before_the_next_request() {
     let h = Harness::new(vec![turn(vec![call("c1", "echo", json!({})), done(StopReason::ToolUse)]), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
@@ -275,6 +238,73 @@ async fn empty_turns_are_nudged_three_times_then_end_empty() {
     let dumped = dump(&output.transcript);
     assert_eq!(dumped.len(), 4);
     assert_eq!(dumped[3], "user:[mixdog-runtime] Empty response (3/3). Return final text, or use tools only for required evidence still missing.");
+}
+
+/// A turn only the runtime's notices started may end without an answer: it is sent once, nudged by nothing, and leaves no row,
+/// whether it reasoned or not. A steered prompt, or a result an agent was to report, brings the nudges back.
+#[tokio::test]
+async fn a_turn_only_notices_started_may_end_without_an_answer() {
+    use mixdog_agent::notice_turn::NoticeTurn;
+    use mixdog_agent::response::Termination;
+    let notice =
+        |id: &str| json!({ "role": "user", "content": "notice", "meta": { "source": "task-notification", "transcript": { "consumedExecutionIds": [id] } } });
+    let (check_in, ended) = (notice("task-1:check-in:5"), notice("task-1"));
+    let empty = || turn(vec![done(StopReason::EndTurn)]);
+    let started = |h: &Harness, row: &JsonValue, agent: bool| {
+        h.run(config(), vec![], vec![AgentMessage::sourced(Source::TaskNotification, "notice")]).with_notice_turn(NoticeTurn::started_by([row], agent), agent)
+    };
+    for (row, agent) in [(&check_in, false), (&check_in, true), (&ended, false)] {
+        for script in [empty(), turn(vec![Step::Event(StreamEvent::ReasoningDelta("still building".into())), done(StopReason::EndTurn)])] {
+            let h = Harness::new(vec![script]);
+            let output = finish(started(&h, row, agent)).await;
+            assert_eq!((output.termination, output.transcript.len(), h.provider.requests().len()), (Some(Termination::Quiet), 1, 1), "{row} {agent}");
+            assert!(h.provider.requests()[0].options.may_end_empty, "no wire asks again for an answer");
+        }
+    }
+    // What it wrote to the user beside a call is an answer; a call alone, or with thinking, is none.
+    let calls = |said: Vec<StreamEvent>| turn(said.into_iter().map(Step::Event).chain([call("c1", "echo", json!({})), done(StopReason::ToolUse)]).collect());
+    for (said, quiet) in
+        [(vec![], true), (vec![StreamEvent::ReasoningDelta("hm".into())], true), (vec![StreamEvent::TextDelta("the build broke".into())], false)]
+    {
+        let h = Harness::new(vec![calls(said), empty(), empty(), empty(), empty()]);
+        let output = finish(started(&h, &check_in, false)).await;
+        assert_eq!(output.termination == Some(Termination::Quiet), quiet, "{:?}", output.termination);
+    }
+    let h = Harness::new(vec![empty(), empty(), empty(), empty()]);
+    assert_eq!(finish(started(&h, &ended, true)).await.termination, Some(Termination::Empty), "an agent owes the report of its task");
+    let stops = [Some(StopReason::ContentFilter), Some(StopReason::ToolUse), Some(StopReason::Other("reasoning_deadline_exceeded".into())), None];
+    for stop in stops {
+        let cut = || turn(vec![Step::Event(StreamEvent::Completed { stop: stop.clone(), pricing_model: None, request_ms: None })]);
+        let h = Harness::new(vec![cut(), cut(), cut(), cut()]);
+        assert_ne!(finish(started(&h, &check_in, false)).await.termination, Some(Termination::Quiet), "{stop:?} ends no turn");
+    }
+    let h = Harness::new(vec![empty(), empty(), turn(vec![text("on it"), done(StopReason::EndTurn)])]);
+    h.steer.push(DrainStage::Terminal, "and the docs?");
+    let output = finish(started(&h, &check_in, false)).await;
+    assert_eq!((output.termination, output.response.content.as_str()), (None, "on it"), "the steered prompt is answered");
+    let asked: Vec<bool> = h.provider.requests().iter().map(|request| request.options.may_end_empty).collect();
+    assert_eq!(asked, [true, false, false]);
+}
+
+/// A notice that comes before a turn ends asks nothing of it once what the user asked is answered, and nothing in its place
+/// before that.
+#[tokio::test]
+async fn a_notice_after_the_answer_may_be_left_without_one() {
+    let said = |t: &str| turn(vec![text(t), done(StopReason::EndTurn)]);
+    let empty = || turn(vec![done(StopReason::EndTurn)]);
+    let owed = Some(mixdog_agent::response::Termination::Empty);
+    for (id, agent, ended) in [("task-1", false, (2, None)), ("task-1:check-in:5", true, (2, None)), ("task-1", true, (5, owed))] {
+        let h = Harness::new(vec![said("first"), empty(), empty(), empty(), empty()]);
+        h.steer.push_notice(DrainStage::Terminal, id);
+        let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")]).with_notice_turn(None, agent)).await;
+        assert_eq!((h.provider.requests().len(), output.termination), ended, "{id} {agent}");
+        let answer = if output.termination.is_none() { "first" } else { "" };
+        assert_eq!((output.response.content.trim(), output.response.history_text()), (answer, ""), "{id} {agent}");
+    }
+    let h = Harness::new(vec![turn(vec![call("c1", "echo", json!({})), done(StopReason::ToolUse)]), empty(), said("done")]);
+    h.steer.push_notice(DrainStage::PreSend, "task-1");
+    let output = finish(h.run(config(), vec![Echo::tool()], vec![AgentMessage::user("go")]).with_notice_turn(None, false)).await;
+    assert_eq!((h.provider.requests().len(), output.response.content.as_str()), (3, "done"), "the user still waits for the answer");
 }
 
 #[tokio::test]

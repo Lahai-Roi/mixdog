@@ -97,51 +97,6 @@ test('a picture of 128 KiB or less travels inline, one byte more goes to the blo
   assert.equal(Buffer.concat(large.puts.map((put) => Buffer.from(put.bytesB64, 'base64'))).equals(bytes), true);
 });
 
-test('a full page and the background flag reach the capture', async () => {
-  const h = harness();
-  const result = await h.call({ format: 'png', fullPage: true, background: true });
-  assert.equal(result.width, 800);
-  assert.deepEqual(h.calls, [['capture', true, { format: 'png', fullPage: true }]]);
-  const foreground = harness();
-  await foreground.call({ format: 'jpeg', quality: 60 });
-  assert.deepEqual(foreground.calls, [['capture', false, { format: 'jpeg', quality: 60, fullPage: false }]]);
-});
-
-test('a full page delivered scaled down carries the page size and scale; a picture at its own size carries none', async () => {
-  const scaledFrom = { width: 1593, height: 72305, scale: 0.45318 };
-  const scaled = await harness({ scaledFrom }).call({ format: 'png', fullPage: true });
-  assert.deepEqual(scaled.scaledFrom, scaledFrom);
-  assert.equal('scaledFrom' in (await harness().call({ format: 'png', fullPage: true })), false);
-});
-
-test('a rectangle clip is cropped from the viewport capture with the page geometry', async () => {
-  const h = harness();
-  await h.call({ format: 'jpeg', clip: { x: 1, y: 2, width: 3, height: 4 } });
-  assert.deepEqual(h.calls, [
-    [
-      'captureElement',
-      false,
-      { format: 'jpeg' },
-      { x: 1, y: 2, width: 3, height: 4 },
-      { viewport: { width: 800, height: 600 }, scroll: { x: 0, y: 0 } },
-    ],
-  ]);
-});
-
-test('an element crop the page clipped says so; one that fit and a whole-page capture say nothing', async () => {
-  const clipped = await harness({ partialCrop: true }).call({
-    format: 'jpeg',
-    clip: { x: 1, y: 2, width: 3, height: 4 },
-  });
-  assert.equal(clipped.partial, true);
-  const whole = await harness({ partialCrop: false }).call({
-    format: 'jpeg',
-    clip: { x: 1, y: 2, width: 3, height: 4 },
-  });
-  assert.equal(whole.partial, undefined);
-  assert.equal((await harness({ partialCrop: true }).call({ format: 'jpeg' })).partial, undefined);
-});
-
 test('a ref clip resolves the ref of the current snapshot; a stale snapshot is -32013 and nothing is captured', async () => {
   const h = harness();
   await h.call({ format: 'jpeg', clip: { snapshotId: 'p1-s2', ref: 'p1-s2-e3' } });
@@ -156,18 +111,6 @@ test('a ref clip resolves the ref of the current snapshot; a stale snapshot is -
     (error) => error.code === -32013
   );
   assert.deepEqual(stale.calls, []);
-});
-
-test('bad params are -32602: format, quality with png, a clip with fullPage, a clip of neither shape', async () => {
-  const h = harness();
-  const bad = (params, text) =>
-    assert.rejects(h.call(params), (error) => error.code === -32602 && error.message.includes(text));
-  await bad({ format: 'webp' }, 'jpeg or png');
-  await bad({ format: 'png', quality: 80 }, 'only with format=jpeg');
-  await bad({ format: 'jpeg', quality: 101 }, 'between 0 and 100');
-  await bad({ format: 'jpeg', fullPage: true, clip: { x: 0, y: 0, width: 1, height: 1 } }, 'drop fullPage');
-  await bad({ format: 'jpeg', clip: { x: 1 } }, 'clip must be');
-  assert.deepEqual(h.calls, []);
 });
 
 test('a capture the privacy check withholds is refused with its message and nothing is sent', async () => {

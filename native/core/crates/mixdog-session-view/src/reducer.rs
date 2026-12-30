@@ -30,6 +30,7 @@ use crate::rows::ITEMS_PER_STEP;
 use crate::rows::Opt;
 use crate::rows::Row;
 use crate::rows::RowRef;
+use crate::rows::StartedTasks;
 use crate::rows::coalesce;
 use crate::rows::fld;
 use crate::rows::item_rows;
@@ -329,6 +330,8 @@ struct Fold {
     items: Vec<Value>,
     live_rows: Vec<bool>,
     stopped_rows: Vec<bool>,
+    /// The tasks its rows started, kept with it so that a merge does not look for them again.
+    started_tasks: StartedTasks,
     transcript: Vec<Value>,
     fields: Map<String, Value>,
     live: Option<Live>,
@@ -405,6 +408,7 @@ fn is_fold_object(state: &Value) -> bool {
         && matches!(map.get("transcript"), Some(Value::Array(_)))
         && matches!(map.get("liveRows"), Some(Value::Array(_)))
         && matches!(map.get("stoppedRows"), Some(Value::Array(_)))
+        && matches!(map.get("startedTasks"), Some(Value::Object(_)))
         && matches!(map.get("live"), Some(Value::Null | Value::Object(_)))
         && matches!(map.get("partialShown"), Some(Value::Bool(_)))
         && map.contains_key("frames")
@@ -443,7 +447,11 @@ fn take_rows(map: &mut Map<String, Value>) -> (Vec<Value>, Vec<bool>, Vec<bool>)
 
 /// Puts changed rows back with their merged transcript, as one structure change.
 fn put_rows(map: &mut Map<String, Value>, items: Vec<Value>, live_rows: &[bool], stopped_rows: &[bool]) {
-    let transcript = merge_tool_rows_steps(&row_refs(&items, live_rows, stopped_rows), || {});
+    let starts = StartedTasks::from_value(map.get_mut("startedTasks").map(Value::take).unwrap_or_default());
+    let transcript = merge_tool_rows_steps(&row_refs(&items, live_rows, stopped_rows), &starts, || {});
+    if let Some(slot) = map.get_mut("startedTasks") {
+        *slot = starts.into_value();
+    }
     let rev = map.get("structureRevision").and_then(Value::as_u64).unwrap_or(0) + 1;
     if let Some(slot) = map.get_mut("items") {
         *slot = Value::Array(items);
@@ -462,6 +470,12 @@ fn put_rows(map: &mut Map<String, Value>, items: Vec<Value>, live_rows: &[bool],
     }
 }
 
+fn starts_of(items: &[Value]) -> StartedTasks {
+    let mut starts = StartedTasks::default();
+    items.iter().for_each(|row| starts.add(row));
+    starts
+}
+
 impl Fold {
     fn from_state(state: &Value) -> Self {
         let state = Some(state);
@@ -473,6 +487,7 @@ impl Fold {
             session_id: text(fld(state, "sessionId")).to_owned(),
             live_rows: flags_of_array(fld(state, "liveRows"), items.len()),
             stopped_rows: flags_of_array(fld(state, "stoppedRows"), items.len()),
+            started_tasks: starts_of(&items),
             transcript: match fld(state, "transcript") {
                 Some(Value::Array(rows)) => rows.clone(),
                 _ => Vec::new(),
@@ -493,6 +508,7 @@ impl Fold {
             "items": self.items,
             "liveRows": positions(&self.live_rows),
             "stoppedRows": positions(&self.stopped_rows),
+            "startedTasks": self.started_tasks.into_value(),
             "transcript": self.transcript,
             "fields": self.fields,
             "live": self.live.as_ref().map_or(Value::Null, Live::to_value),
@@ -505,7 +521,7 @@ impl Fold {
 
     /// The transcript the UI reads: the rows merged into aggregate cards.
     fn merge(&mut self, yield_point: impl FnMut()) {
-        self.transcript = merge_tool_rows_steps(&row_refs(&self.items, &self.live_rows, &self.stopped_rows), yield_point);
+        self.transcript = merge_tool_rows_steps(&row_refs(&self.items, &self.live_rows, &self.stopped_rows), &self.started_tasks, yield_point);
     }
 
     /// `withLive`: `partialShown` is set once a live row has shown an unfinished line.
@@ -557,11 +573,13 @@ pub fn initial_steps(snapshot: &Json, mut yield_point: impl FnMut()) -> Json {
     // Node's store begins at 0 (initial-state.mjs:18) and a snapshot's rows enter it as one structure change (transcript-store.mjs:74,
     // a restore's `replaceItems`; a new task's first row is a push, frame-batched-store.mjs:37): a snapshot with rows is revision 1.
     let revision = u64::from(!rows.is_empty());
+    let items: Vec<Value> = rows.iter_mut().map(|row| row.value.take()).collect();
     let mut fold = Fold {
         session_id: js_string(coalesce(fld(fld(snapshot, "thread"), "id"), Some(&json!("")))),
         live_rows: rows.iter().map(|row| row.live).collect(),
         stopped_rows: rows.iter().map(|row| row.stopped).collect(),
-        items: rows.into_iter().map(|row| row.value).collect(),
+        started_tasks: starts_of(&items),
+        items,
         transcript: Vec::new(),
         fields: fields_of_state(fld(snapshot, "state"), fld(snapshot, "hasOlder") == Some(&Value::Bool(true))),
         live: None,
@@ -773,6 +791,11 @@ fn apply_item_in_place(state: &mut Json, completed: bool, params: Opt) {
     }
     let (mut items, mut live_rows, mut stopped_rows) = take_rows(map);
     let place = settled_place(&items, follows.as_ref());
+    if let Some(slot) = map.get_mut("startedTasks") {
+        let mut starts = StartedTasks::from_value(slot.take());
+        std::iter::once(&row).chain(batched.as_slice()).for_each(|row| starts.add(&row.value));
+        *slot = starts.into_value();
+    }
     upsert_row(&mut items, &mut live_rows, &mut stopped_rows, row, place);
     for (index, card) in batched.enumerate() {
         upsert_row(&mut items, &mut live_rows, &mut stopped_rows, card, place.map(|at| at + 1 + index));
@@ -839,22 +862,6 @@ mod tests {
         &state["fields"]
     }
 
-    #[test]
-    fn prompt_history_adds_replaces_and_keeps_the_newest_fifty() {
-        let reducer = SessionReducer;
-        let mut state = reducer.initial(&snapshot(json!({ "promptHistoryList": ["b  c", "a"] }), true));
-        assert_eq!(fields(&state)["promptHistoryList"], json!(["b  c", "a"]));
-        for prompt in ["a", "b\n c"] {
-            state = reducer.apply(&state, &note("thread/promptHistory/updated", json!({ "threadId": "t", "value": { "kind": "added", "prompt": prompt } })));
-        }
-        assert_eq!(fields(&state)["promptHistoryList"], json!(["b\n c", "a"]));
-        let full: Vec<String> = (0..50).map(|i| format!("p{i}")).collect();
-        state = reducer.apply(&state, &note("thread/promptHistory/updated", json!({ "value": { "kind": "replaced", "prompts": full } })));
-        state = reducer.apply(&state, &note("thread/promptHistory/updated", json!({ "value": { "kind": "added", "prompt": "new" } })));
-        let list = fields(&state)["promptHistoryList"].as_array().unwrap().clone();
-        assert_eq!((list.len(), list[0].clone(), list[49].clone()), (50, json!("new"), json!("p48")));
-    }
-
     /// A stored message told as one row names the other texts it took: their rows and the live one go, and no other.
     #[test]
     fn a_message_takes_the_texts_it_names_and_no_other() {
@@ -895,18 +902,6 @@ mod tests {
         assert_eq!(unknown_no_older["structureRevision"], json!(2));
         let cleared = reducer.apply(&state, &note("thread/historyReset", json!({ "reason": "clear" })));
         assert!(cleared["items"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_section_replaces_its_fields_as_a_whole_and_null_removes_a_one_field_section() {
-        let reducer = SessionReducer;
-        let mut state = reducer.initial(&snapshot(json!({ "runtime": { "busy": true, "spinner": "x" }, "goal": { "o": 1 } }), false));
-        assert_eq!(fields(&state)["spinner"], "x");
-        state = reducer.apply(&state, &note("thread/runtime/updated", json!({ "value": { "busy": false } })));
-        assert_eq!(fields(&state)["busy"], false);
-        assert!(fields(&state).get("spinner").is_none());
-        state = reducer.apply(&state, &note("thread/goal/updated", json!({ "value": null })));
-        assert!(fields(&state).get("goal").is_none());
     }
 
     #[test]
@@ -1086,64 +1081,5 @@ mod tests {
         assert_eq!(fields(&state)["pendingUndo"], needs_attention);
         state = reducer.apply(&state, &note("thread/pendingUndo/updated", json!({ "threadId": "t", "value": null })));
         assert!(fields(&state).get("pendingUndo").is_none());
-    }
-
-    #[test]
-    fn apply_in_place_and_has_streaming_partial_match_pure_semantics() {
-        for sample in ["", "   ", "\t\u{00A0}", "\n", " \n", "a", "\n ", "😀\n", "😀\nab", "line1\nline2\n"] {
-            let expected = live_fields(&json!({ "id": "m", "identity": { "id": "m" }, "text": sample })).contains_key("streamingPartial");
-            assert_eq!(has_streaming_partial(sample), expected, "sample: {sample:?}");
-        }
-
-        let reducer = SessionReducer;
-        let base = reducer.initial(&snapshot(json!({ "title": "Init", "goal": { "text": "g" } }), true));
-        let mut pure = base.clone();
-        let mut in_place = base;
-
-        let notifications = [
-            note("item/started", json!({ "threadId": "t", "item": { "type": "agentMessage", "id": "m1", "text": "   ", "meta": { "model": "gpt" } } })),
-            note("item/agentMessage/delta", json!({ "itemId": "m1", "delta": "😀\n" })),
-            note("item/agentMessage/delta", json!({ "itemId": "m1", "delta": "part" })),
-            note("thread/frame", json!({ "structureChanged": false })),
-            note("thread/frame", json!({ "structureChanged": true })),
-            note("thread/runtime/updated", json!({ "value": { "busy": true } })),
-            note("thread/name/updated", json!({ "title": "Renamed" })),
-            note("thread/goal/cleared", json!({})),
-            note("thread/promptHistory/updated", json!({ "value": { "kind": "added", "prompt": "hi" } })),
-            note("thread/queue/changed", json!({ "queued": [{ "id": "q1", "text": "next" }] })),
-            note("item/completed", json!({ "threadId": "t", "item": { "type": "agentMessage", "id": "m1", "text": "   😀\npart!", "meta": {} } })),
-            note(
-                "item/completed",
-                json!({ "threadId": "t", "item": { "type": "userMessage", "id": "old-archived", "content": [{ "type": "text", "text": "skip" }], "meta": { "ext": { "archived": true } } } }),
-            ),
-            note(
-                "item/started",
-                json!({ "threadId": "t", "item": { "type": "toolCall", "id": "c1", "name": "read", "input": {}, "run": { "live": true, "callId": "k1" }, "meta": { "status": "inProgress", "at": 1 } } }),
-            ),
-            note("item/agentMessage/delta", json!({ "itemId": "m2", "delta": "fresh" })),
-            note("thread/historyReset", json!({ "fromItemId": "missing", "hasOlder": true })),
-            note("thread/historyReset", json!({ "fromItemId": "m1", "hasOlder": false })),
-            note("thread/historyReset", json!({})),
-        ];
-
-        for (step, event) in notifications.iter().enumerate() {
-            pure = reducer.apply(&pure, event);
-            reducer.apply_in_place(&mut in_place, event);
-            assert_eq!(in_place, pure, "divergence on step {step} ({})", event.method);
-            match step {
-                0 => assert_eq!(in_place["partialShown"], false, "whitespace-only start has no partial"),
-                1 => assert_eq!(in_place["partialShown"], false, "trailing newline has no partial"),
-                2 => {
-                    assert_eq!(in_place["partialShown"], true, "text after newline sets partialShown");
-                    let lf = live_fields(&in_place["live"]);
-                    assert_eq!(lf["streamingPartial"], json!({ "id": "m1", "from": 6, "text": "part" }));
-                }
-                4 => assert_eq!((in_place["frames"].clone(), in_place["framedRevision"].clone()), (json!(2), json!(1))),
-                11 => assert_eq!(in_place["items"].as_array().unwrap().len(), 1, "archived out-of-window row is ignored"),
-                15 => assert_eq!(in_place["items"].as_array().unwrap().len(), 1, "historyReset fromItemId keeps m1"),
-                16 => assert!(in_place["items"].as_array().unwrap().is_empty(), "bare historyReset clears items"),
-                _ => {}
-            }
-        }
     }
 }

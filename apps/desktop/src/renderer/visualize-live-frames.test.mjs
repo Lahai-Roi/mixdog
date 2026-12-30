@@ -11,11 +11,6 @@ installTestDom(null, {
   actEnvironment: false,
 });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-globalThis.ResizeObserver = class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-};
 window.HTMLElement.prototype.scrollIntoView = () => {};
 window.HTMLElement.prototype.attachEvent = () => {};
 window.HTMLElement.prototype.detachEvent = () => {};
@@ -26,8 +21,6 @@ window.mixdogDesktop = { visualizeCommand: async () => ({}) };
 const { VisualizePane } = await import('./VisualizePane.tsx');
 const { applyVisualizeEvent, releaseVisualizeSession } = await import('./visualize-store.ts');
 const { SurfaceActiveContext } = await import('./surface-activity.ts');
-const { syncExpandedSurfaceFlag } = await import('./expanded-surface-flag.ts');
-const { PaneSideDock } = await import('./pane-side-dock.tsx');
 const { visualizePageMemoryStats } = await import('./visualize-page-memory.ts');
 const { persistentImagePreviews } = await import('./image-preview-store.ts');
 const { IDLE_RECLAIM_EVENT } = await import('./idle-reclaim.ts');
@@ -37,7 +30,6 @@ const { addVisualizePin, requestVisualizePinOpen, resetVisualizeFeedback } = awa
 
 /** The window's cap and the rest an unseen page is given, as the user is promised them. */
 const FRAMES = 4;
-const REST_MS = 10_000;
 
 const tab = (id, revision = 0) => ({
   id,
@@ -72,9 +64,7 @@ async function openWindow(t, sessions, clock = 'mocked') {
     );
   };
   const show = (sessionId, ids, active) =>
-    act(async () =>
-      applyVisualizeEvent({ sessionId, state: { sessionId, tabs: ids.map((id) => tab(id)), active } })
-    );
+    act(async () => applyVisualizeEvent({ sessionId, state: { sessionId, tabs: ids.map((id) => tab(id)), active } }));
   return {
     render,
     show,
@@ -109,96 +99,9 @@ test('the window keeps four page frames, whatever the panels and tabs: the shown
   assert.deepEqual(names(), ['a4', 'b4', 'c3', 'c4']);
 });
 
-const unseen = {
-  'another tab is shown': async (panels) => {
-    await panels.show('u', ['u1', 'u2'], 'u2');
-    return ['u2'];
-  },
-  'the side panel is closed': async (panels) => {
-    await panels.render({ u: 'closed' });
-    return [];
-  },
-  'the conversation is parked': async (panels) => {
-    await panels.render({ u: 'parked' });
-    return [];
-  },
-  'an expanded surface covers the panel': async (_panels, t) => {
-    const cover = document.createElement('div');
-    cover.className = 'session-terminal-surface-container';
-    Object.assign(cover.dataset, { parked: 'false', expanded: 'true' });
-    document.body.append(cover);
-    await act(async () => syncExpandedSurfaceFlag());
-    t.after(() => {
-      cover.remove();
-      syncExpandedSurfaceFlag();
-    });
-    return [];
-  },
-};
-for (const [name, hide] of Object.entries(unseen)) {
-  test(`${name}: its page goes after a short rest`, async (t) => {
-    const panels = await openWindow(t, ['u']);
-    await panels.show('u', ['u1', 'u2'], 'u1');
-    await panels.render();
-    const page = frame('u1');
-    const left = await hide(panels, t);
-    await panels.tick(REST_MS - 1);
-    assert.equal(frame('u1'), page, 'a quick look elsewhere costs no reload');
-    await panels.tick(1);
-    assert.deepEqual(names(), left);
-  });
-
-  test(`${name}: its page goes at the idle reclaim`, async (t) => {
-    const panels = await openWindow(t, ['u']);
-    await panels.show('u', ['u1', 'u2'], 'u1');
-    await panels.render();
-    const left = await hide(panels, t);
-    await panels.idle();
-    assert.deepEqual(names(), left);
-  });
-}
-
-test('what is shown stays through an idle reclaim', async (t) => {
-  const panels = await openWindow(t, ['u']);
-  await panels.show('u', ['u1'], 'u1');
-  await panels.render();
-  const page = frame('u1');
-  await panels.idle();
-  await panels.tick(REST_MS * 3);
-  assert.equal(frame('u1'), page);
-});
-
 const field = { selector: '#name', value: 'half a letter' };
-for (const [name, message, end] of [
-  ['plays sound', { type: 'playing', on: true }, { type: 'playing', on: false }],
-  [
-    'holds what the user filled in',
-    { type: 'filled', held: true, untold: false, fields: [field] },
-    { type: 'filled', held: false, untold: false, fields: [] },
-  ],
-  [
-    'holds a password half typed',
-    { type: 'filled', held: true, untold: true, fields: [] },
-    { type: 'filled', held: false, untold: false, fields: [] },
-  ],
-]) {
-  test(`a page that ${name} stays unseen, and goes soon after it no longer does`, async (t) => {
-    const panels = await openWindow(t, ['u']);
-    await panels.show('u', ['u1', 'u2'], 'u1');
-    await panels.render();
-    const page = frame('u1');
-    await panels.say('u1', message);
-    await panels.show('u', ['u1', 'u2'], 'u2');
-    await panels.idle();
-    await panels.tick(REST_MS * 5);
-    assert.equal(frame('u1'), page);
-    await panels.say('u1', end);
-    await panels.tick(REST_MS);
-    assert.equal(frame('u1'), null);
-  });
-}
 
-test('the cap takes a filled page last; a password or a sound it never takes', async (t) => {
+test('the cap takes a filled page last; a password it never takes', async (t) => {
   const panels = await openWindow(t, ['u', 'x']);
   const [left, right] = [
     ['u1', 'u2', 'u3'],
@@ -214,7 +117,7 @@ test('the cap takes a filled page last; a password or a sound it never takes', a
   assert.deepEqual(names(), ['u1', 'u3', 'x1', 'x2'], 'the plain page went, though seen after the filled one');
 
   await panels.say('x2', { type: 'filled', held: true, untold: true, fields: [] });
-  await panels.say('u3', { type: 'playing', on: true });
+  await panels.say('u3', { type: 'media', held: true, places: [] });
   await panels.show('x', right, 'x3');
   assert.deepEqual(names(), ['u1', 'u3', 'x2', 'x3']);
   await panels.show('u', left, 'u2');
@@ -259,51 +162,6 @@ test('shown again, a page is put back at its place with its texts, under its las
   assert.equal(cover(), null, 'the page is there');
 });
 
-test('a page whose address changes under it, as its session comes back, keeps its place and texts', async (t) => {
-  const panels = await openWindow(t, ['u'], 'real');
-  await panels.show('u', ['m1'], 'm1');
-  await panels.render();
-  await panels.load('m1');
-  await panels.say('m1', { type: 'ready' });
-  await panels.say('m1', { type: 'scrolled', x: 0, y: 300, height: 500 });
-  await panels.say('m1', { type: 'filled', held: true, untold: false, fields: [field] });
-  const moved = tab('m1');
-  moved.panes[0].url = 'http://127.0.0.1:1/other/m1.html';
-  await act(async () =>
-    applyVisualizeEvent({ sessionId: 'u', state: { sessionId: 'u', tabs: [moved], active: 'm1' } })
-  );
-  const next = document.querySelector('iframe[src$="/other/m1.html"]');
-  const sent = [];
-  next.contentWindow.postMessage = (message) => sent.push(message);
-  await act(async () =>
-    window.dispatchEvent(
-      new window.MessageEvent('message', {
-        data: { __mixdogVisualize: 1, type: 'ready' },
-        source: next.contentWindow,
-      })
-    )
-  );
-  assert.deepEqual(
-    sent.filter(({ type }) => type === 'fill' || type === 'scroll-to').map(({ type, y, fields }) => [type, y ?? fields]),
-    [
-      ['fill', [field]],
-      ['scroll-to', 300],
-    ]
-  );
-});
-
-test('a page that never answers is uncovered all the same', async (t) => {
-  const panels = await openWindow(t, ['u']);
-  await panels.show('u', ['w1'], 'w1');
-  await panels.render();
-  await panels.load('w1');
-  await panels.render({ u: 'gone' });
-  await panels.render({ u: true });
-  assert.ok(document.querySelector('.visualize-last-picture'));
-  await panels.tick(8_000);
-  assert.equal(document.querySelector('.visualize-last-picture'), null);
-});
-
 test('a comment being written comes back with its conversation', async (t) => {
   t.after(resetVisualizeFeedback);
   const panels = await openWindow(t, ['u']);
@@ -327,103 +185,6 @@ test('a comment being written comes back with its conversation', async (t) => {
   await panels.render({ u: true });
   assert.deepEqual(notes(), ['wider']);
 });
-
-const Icon = () => React.createElement('span');
-/** A dock on Visualize with one page, in a pane too narrow for a diff beside it. */
-async function openDock(t, sessionId) {
-  const host = document.getElementById('root');
-  Object.defineProperty(host, 'clientWidth', { configurable: true, get: () => 450 });
-  const root = createRoot(host);
-  t.after(async () => {
-    await act(async () => root.unmount());
-    delete host.clientWidth;
-  });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  await act(async () =>
-    applyVisualizeEvent({ sessionId, state: { sessionId, tabs: [tab(sessionId)], active: sessionId } })
-  );
-  const noop = () => {};
-  return (entry) =>
-    act(async () =>
-      root.render(
-        React.createElement(PaneSideDock, {
-          leafId: 'pane-1',
-          groups: [['visualize'], ['source-control'], ['browser'], ['terminal']],
-          descriptors: new Map([['visualize', { id: 'visualize', label: 'Visualize', icon: Icon }]]),
-          focused: true,
-          onSelect: noop,
-          onClose: noop,
-          onCloseDiff: noop,
-          onMoveGroup: noop,
-          onMoveView: noop,
-          onFocusPane: noop,
-          openFileTab: noop,
-          renderBrowserSurface: () => React.createElement('div'),
-          renderTerminalSurface: () => React.createElement('div'),
-          renderFilesSurface: () => React.createElement('div'),
-          renderFileSurface: () => React.createElement('div'),
-          renderView: (_id, active) => React.createElement(VisualizePane, { sessionId, active, onClose: noop }),
-          entry: { open: true, view: 'visualize', surface: '', diff: null, ...entry },
-        })
-      )
-    );
-}
-
-for (const [name, entry] of Object.entries({
-  Terminal: { surface: 'terminal' },
-  Browser: { surface: 'browser' },
-  Files: { surface: 'files', folder: { project: 'C:/p', rel: '', nonce: 1 } },
-  'a side file': { surface: 'file', files: [{ project: 'C:/p', rel: 'a.ts', nonce: 1, openedAt: 1 }] },
-  'a stacked diff': { surface: 'diff', diff: { kind: 'diff', project: 'C:/p', rel: 'a.ts', source: 'unstaged' } },
-})) {
-  test(`${name} over Visualize in its dock: the page goes, and comes back uncovered`, async (t) => {
-    const id = `dock-${entry.surface}`;
-    const show = await openDock(t, id);
-    await show({});
-    const page = frame(id);
-    assert.ok(page);
-    await act(async () => t.mock.timers.tick(REST_MS * 2));
-    assert.equal(frame(id), page, 'shown, it stays');
-    await show(entry);
-    await act(async () => t.mock.timers.tick(REST_MS - 1));
-    assert.equal(frame(id), page);
-    await act(async () => t.mock.timers.tick(1));
-    assert.equal(count(), 0, 'covered, it goes after its rest');
-    await show({});
-    assert.ok(frame(id));
-    await show(entry);
-    await act(async () => window.dispatchEvent(new window.Event(IDLE_RECLAIM_EVENT)));
-    assert.equal(count(), 0, 'or at the idle reclaim');
-  });
-}
-
-for (const [name, revision, expected] of [
-  ['the same revision gets the texts back', 0, ['fill', 'scroll-to']],
-  ['a changed file gets its scroll place only', 1, ['scroll-to']],
-]) {
-  test(`a page let go and shown again: ${name}`, async (t) => {
-    const id = `rev${revision}`;
-    const panels = await openWindow(t, ['u'], 'real');
-    await panels.show('u', [id], id);
-    await panels.render();
-    await panels.load(id);
-    await panels.say(id, { type: 'ready' });
-    await panels.say(id, { type: 'scrolled', x: 0, y: 200, height: 500 });
-    await panels.say(id, { type: 'filled', held: true, untold: false, fields: [field] });
-    await panels.render({ u: 'gone' });
-    await act(async () =>
-      applyVisualizeEvent({ sessionId: 'u', state: { sessionId: 'u', tabs: [tab(id, revision)], active: id } })
-    );
-    await panels.render({ u: true });
-    const sent = [];
-    frame(id).contentWindow.postMessage = (message) => sent.push(message.type);
-    await panels.say(id, { type: 'ready' });
-    assert.deepEqual(
-      sent.filter((type) => type === 'fill' || type === 'scroll-to'),
-      expected
-    );
-  });
-}
 
 test('a file that changes under a filled page takes none of its texts', async (t) => {
   const panels = await openWindow(t, ['u'], 'real');

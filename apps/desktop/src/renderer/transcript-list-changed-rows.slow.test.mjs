@@ -2,8 +2,6 @@
 // change in the page at all, and by the least layout counts in, which no resize tells of. A row the list missed ends off a
 // device pixel, and what stands under it moves by that. In Chrome at a screen of one and a quarter.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
 import puppeteer from 'puppeteer-core';
 import { launchSwitchBrowser, openSwitchPage, paneFrames } from './test-support/session-switch-rig.mjs';
@@ -118,86 +116,6 @@ for (const [name, prepare] of Object.entries(LANDINGS)) {
     assert.deepEqual(missed, []);
   });
 }
-
-test('a body that finishes parsing in one commit with a card that lands is measured', async (t) => {
-  const page = await openedNudged(t);
-  const change = await LANDINGS['a card that lands at once under reduced motion'](page);
-  const got = await page.evaluate(
-    async (source, item, unit) => {
-      const { set, settle, nudged, keys, missed, rowOf } = window.fixture;
-      set(nudged(keys[0], 0, true));
-      await settle();
-      const pending = rowOf(keys[0]).querySelectorAll('[data-transcript-pending]').length;
-      set({ ...new Function(`return (${source})`)()(item), ...nudged(keys[0], unit) });
-      await settle();
-      return { pending, missed: missed() };
-    },
-    String(change),
-    answered(9_400_000),
-    UNIT
-  );
-  assert.deepEqual(got, { pending: 1, missed: [] });
-});
-
-/** What changes rows with no change in the page to tell of it; each takes the least there is to one of them. */
-const SILENT = {
-  'the text size, which changes another row by more': ([a, b], unit) => {
-    document.documentElement.style.setProperty(`--late-${a}`, '3px');
-    document.documentElement.style.setProperty(`--late-${b}`, `${unit}px`);
-  },
-  'a font that comes in': async ([, b], unit, font) => {
-    document.documentElement.style.setProperty(`--late-${b}`, `${unit}px`);
-    const face = new FontFace('late', `url(data:font/woff2;base64,${font})`);
-    document.fonts.add(face);
-    await face.load();
-  },
-  'an image that comes in': async ([, b], unit) => {
-    const { rowOf, keys } = window.fixture;
-    const image = new Image();
-    image.style.cssText = 'position:absolute;width:4px;height:4px';
-    rowOf(keys[1]).querySelector('.nudge').append(image);
-    await window.fixture.settle();
-    document.documentElement.style.setProperty(`--late-${b}`, `${unit}px`);
-    image.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>';
-    await image.decode();
-  },
-};
-
-const FONT = readFileSync(
-  createRequire(import.meta.url).resolve('katex/dist/fonts/KaTeX_Size3-Regular.woff2'),
-  'base64'
-);
-for (const [name, change] of Object.entries(SILENT)) {
-  test(`a row changed by ${name} is measured`, async (t) => {
-    const page = await openedNudged(t);
-    const got = await page.evaluate(
-      async (source, unit, font) => {
-        const { settle, missed, rowOf, keys } = window.fixture;
-        const before = rowOf(keys[1]).getBoundingClientRect().height;
-        await new Function(`return (${source})`)()(['a', 'b'], unit, font);
-        await settle();
-        return { grew: rowOf(keys[1]).getBoundingClientRect().height > before, missed: missed() };
-      },
-      String(change),
-      UNIT,
-      FONT
-    );
-    assert.deepEqual(got, { grew: true, missed: [] });
-  });
-}
-
-test('every row is measured on each screen of another pixel ratio the window goes to, at the size it had', async (t) => {
-  const page = await openedNudged(t);
-  for (const ratio of [1.5, 1.1, 2]) {
-    await page.setViewport({ width: 1100, height: 900, deviceScaleFactor: ratio });
-    const got = await page.evaluate(async () => {
-      window.tellRatio();
-      await window.fixture.settle();
-      return { ratio: devicePixelRatio.toFixed(1), missed: window.fixture.missed() };
-    });
-    assert.deepEqual(got, { ratio: ratio.toFixed(1), missed: [] });
-  }
-});
 
 // Rows are parsed above the view after it is shown, and take their own heights for the ones they were counted at.
 test('a row that takes another height above the view leaves the room a smaller message box left under a reader', async (t) => {

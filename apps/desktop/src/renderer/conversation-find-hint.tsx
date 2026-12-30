@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 
 /** The query of the conversation's open find bar; '' while it is closed. */
@@ -15,6 +16,11 @@ export function foldCase(text: string): string {
   }
   return out;
 }
+
+/** Tool rows are not searched: a folded round holds no match. */
+export const toolItemsFindText = (_items: readonly TranscriptItem[]): string => '';
+
+/** A folded part of a row holds a match of the open find bar: the row says so instead of opening. */
 export function FoldedFindHint({
   folded,
   text,

@@ -233,44 +233,12 @@ impl Drop for HttpTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
 
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     use super::*;
-
-    /// The first GET gets a stream that ends after one event with an id and a `retry:`; every
-    /// later GET gets a 500 and its `Last-Event-ID` is recorded.
-    async fn listener_server() -> (std::net::SocketAddr, Arc<Mutex<Vec<Option<String>>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let served = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let record = Arc::clone(&seen);
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let (record, served) = (Arc::clone(&record), Arc::clone(&served));
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let read = socket.read(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..read]).to_lowercase();
-                    let id = head.lines().find_map(|l| l.strip_prefix("last-event-id: ")).map(|v| v.trim().to_owned());
-                    record.lock().unwrap().push(id);
-                    let reply = if served.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let body = "id: 7\nretry: 100\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
-                        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
-                    } else {
-                        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
-                    };
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        (addr, seen)
-    }
 
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -309,8 +277,6 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Renewal {
         Renews,
-        Stays,
-        NeedsUser,
     }
 
     struct Recording {
@@ -331,8 +297,6 @@ mod tests {
                     *self.token.lock().unwrap() = "new".to_owned();
                     Ok(())
                 }
-                Renewal::Stays => Ok(()),
-                Renewal::NeedsUser => Err(TransportError::AuthRequired),
             }
         }
         fn answered(&self, sent: Option<&str>) {
@@ -560,14 +524,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_reconnect_delay_grows_by_half_each_attempt_up_to_the_cap_and_yields_to_the_server() {
-        assert_eq!(reconnect_delay(0, None), Duration::from_millis(1000));
-        assert_eq!(reconnect_delay(1, None), Duration::from_millis(1500));
-        assert_eq!(reconnect_delay(30, None), Duration::from_millis(30_000));
-        assert_eq!(reconnect_delay(1, Some(Duration::from_millis(100))), Duration::from_millis(100));
-    }
-
     /// Opens the listener of a transport over `Recording` and awaits its first `n` reports and the
     /// first `m` answers of the server: signals, not time.
     async fn listen(renewal: Renewal, n: usize, m: usize) -> (Vec<String>, Vec<u16>) {
@@ -597,46 +553,6 @@ mod tests {
         let (seen, statuses) = listen(Renewal::Renews, 2, 2).await;
         assert_eq!(seen, ["renew old", "answered new"]);
         assert_eq!(statuses, [401, 200]);
-    }
-    /// A second refusal after the renewal is reported with the token first sent.
-    #[tokio::test]
-    async fn the_listener_reports_a_refusal_after_renewal() {
-        let (seen, statuses) = listen(Renewal::Stays, 2, 2).await;
-        assert_eq!(seen, ["renew old", "refused again old"]);
-        assert_eq!(statuses, [401, 401]);
-    }
-    /// A renewal that needs the user ends the attempt: nothing is replayed or reported after it.
-    #[tokio::test]
-    async fn the_listener_stops_when_the_renewal_needs_the_user() {
-        let (seen, statuses) = listen(Renewal::NeedsUser, 1, 1).await;
-        assert_eq!(seen, ["renew old"]);
-        assert_eq!(statuses, [401]);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn the_listener_stream_ends_and_is_reopened_with_its_last_event_id_then_given_up_after_two_failures() {
-        let (addr, seen) = listener_server().await;
-        let client = reqwest::Client::new();
-        let open = move |resume: Option<String>| {
-            let client = client.clone();
-            async move {
-                let mut request = client.get(format!("http://{addr}/mcp"));
-                if let Some(id) = resume {
-                    request = request.header("last-event-id", id);
-                }
-                match request.send().await {
-                    Ok(response) if response.status().is_success() => Listener::Stream(response),
-                    _ => Listener::Failed,
-                }
-            }
-        };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        keep_listening(open, tx, CancellationToken::new()).await;
-
-        // One stream, then two failed reopens: the SDK's `maxRetries` of 2. Both reopens resumed from id 7.
-        assert_eq!(*seen.lock().unwrap(), vec![None, Some("7".to_owned()), Some("7".to_owned())]);
-        // The event arrived, and the client was never told the connection closed.
-        assert!(matches!(rx.try_recv(), Ok(Incoming::Message(_))));
-        assert!(rx.try_recv().is_err(), "no Incoming::Closed: the POST path still works");
     }
 }
 

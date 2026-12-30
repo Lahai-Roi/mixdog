@@ -25,7 +25,6 @@ import { useRoomContacts } from './agent-room-parts';
 import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
 import { NoticeDetailDisclosure } from './ErrorNotice';
 import { localizeSessionNotice } from './session-notice';
-import MarkdownBody from './MarkdownBody';
 import { MarkdownResponse } from './MarkdownResponse';
 import type { MarkdownAstRoot } from './markdown-ast';
 import {
@@ -46,9 +45,8 @@ import {
 } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
 import { useTranscriptTextReveal } from './use-transcript-text-reveal';
-import { CompletionStatus, ModelSwitchDivider, useTurnEndWaiting } from './transcript-status';
+import { CompletionStatus, ModelSwitchDivider, TurnEndLine, useTurnEndWaiting } from './transcript-status';
 import { replyEndedAt, useTurnLoopEnd } from './turn-loop';
-import { ToolCard } from './transcript-tool-ui';
 import { SteerStatus } from './transcript-steer-status';
 import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-skill-mentions';
 // biome-ignore format: @ts-expect-error must precede the specifier
@@ -66,11 +64,11 @@ import { LazyAgentTaskLine as AgentTaskLine } from './agent-chat-lazy';
 import { MessageReactions, messageReactionsOf } from './message-reactions';
 import { asRecord } from './text-format';
 import { draftWithReplyQuotes, splitLeadingQuotes } from './reply-quotes';
-import { isUndoTarget, useMessageUndo } from './message-undo-context';
+import { isForkTarget, isUndoTarget, useMessageUndo } from './message-undo-context';
 import { FoldedFindHint } from './conversation-find-hint';
+import { PromptMoreMenu, ReplyMoreMenu } from './message-more-menu';
 
-export { routineNoticeText };
-export { loadAttachmentThumbnail, ReturnedAttachments } from './transcript-attachments';
+export { loadAttachmentThumbnail } from './transcript-attachments';
 import {
   extractEscapedFileMarkers,
   extractImageMarkers,
@@ -83,11 +81,6 @@ import {
   stripImageTokens,
   useSentPastedTexts,
 } from './transcript-attachments';
-
-// StreamingMarkdownBody already loads the same renderer in this module.
-// Wrapping history in React.lazy suspended even after preloading completed,
-// holding the first transcript behind React's fallback reveal throttle.
-export { MarkdownBody };
 
 export const SENT_PASTE_PREVIEW_LINES = 20;
 
@@ -103,7 +96,7 @@ export function sentPastePreview(text: string): { head: string; rest: string | n
 }
 
 /** A sent paste inline; past 20 lines only the first 20 are rendered until expanded. */
-export function SentPasteBlock({ text }: { text?: string }) {
+function SentPasteBlock({ text }: { text?: string }) {
   const id = useId();
   const [expanded, setExpanded] = useState(false);
   const keepReadingPoint = useKeepReadingPoint();
@@ -188,16 +181,10 @@ function useStreamFade(
   return { timeline: live ? timeline : null, live };
 }
 
-export function transcriptItemsEqual(previous: TranscriptItem | undefined, next: TranscriptItem | undefined): boolean {
-  // Snapshot deltas preserve identity, avoiding retained value copies of large
-  // tool outputs while still making every replacement a render boundary.
-  return previous === next;
-}
-
 /** The note under a sent message that lost the full-size original of some images (`originalImagesMissing`, the count the core
  *  recorded on the message itself): the same sentence on every reload and device, in the reader's language. Null when the
  *  message lost none. */
-export function originalImagesMissingText(count: unknown): string | null {
+function originalImagesMissingText(count: unknown): string | null {
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1) return null;
   return count === 1
     ? t('The full-size original of an image could not be found, so it was sent at its smaller size.')
@@ -254,8 +241,10 @@ function readsVisible(item: TranscriptItem): boolean {
     return !isTranscriptUndrawnToolRow(item) && !hiddenAggregate;
   }
   if (item.kind === 'statusdone' || item.kind === 'turndone' || item.kind === 'notice') return true;
+  // A thought whose words its provider keeps to itself still says how long it took.
+  if (item.kind === 'thought' && item.redacted === true) return true;
   // A reply of only whitespace has no row after a reload either.
-  if (item.kind === 'assistant') return Boolean(String(item.text ?? '').trim());
+  if (item.kind === 'assistant' || item.kind === 'thought') return Boolean(String(item.text ?? '').trim());
   if (item.kind !== 'user') return false;
   const metadataRecord =
     item.metadata && typeof item.metadata === 'object' ? (item.metadata as Record<string, unknown>) : null;
@@ -263,7 +252,7 @@ function readsVisible(item: TranscriptItem): boolean {
   const text = userTranscriptDisplayText(item);
   return !(
     (Boolean(sourceText.trim()) && !text && !(Array.isArray(item.images) && item.images.length > 0)) ||
-    /^(?:system|developer|synthetic|internal|hidden)$/i.test(String(item.role || item.kind || '')) ||
+    /^(?:system|developer|synthetic|internal|hidden)$/i.test(String(item.role || '')) ||
     item.internal === true ||
     item.hidden === true ||
     item.synthetic === true ||
@@ -276,12 +265,12 @@ function readsVisible(item: TranscriptItem): boolean {
   );
 }
 
-export function transcriptSourceLabel(item: TranscriptItem): string {
+function transcriptSourceLabel(item: TranscriptItem): string {
   if (item.kind !== 'user' || item.fromAgent) return '';
   return String(item.sender || '').toLowerCase() === 'lead' ? 'LEAD' : '';
 }
 
-/** The name of the bot that sent a user-kind row (trusted romAgent metadata), where a
+/** The name of the bot that sent a user-kind row (`fromAgent`), where a
  *  lead's brief would read LEAD. */
 function BotSourceLabel({ agentId }: { agentId: string }) {
   const { label } = useRoomContacts(true);
@@ -326,7 +315,6 @@ export function showsResponseFooter(item: TranscriptItem, completion?: Transcrip
 export function TranscriptResponseFooter({
   item,
   completion,
-  completionActivityKey,
   trailing = false,
   revealKey = '',
   trailingAction,
@@ -340,9 +328,8 @@ export function TranscriptResponseFooter({
   showTime?: boolean;
   /** The turn did no tool work: its end reads no "Worked for". */
   toolless?: boolean;
-  /** What Copy response writes: the whole turn's replies (default: this item's text). */
+  /** What Copy response writes: the replies of the turn that stand with this one (default: this item's text). */
   copyText?: string;
-  completionActivityKey?: string;
   /** Rendered after the turn's cards rather than inside the message. */
   trailing?: boolean;
   /** Row reveal key of the closing assistant part so a trailing footer waits
@@ -388,10 +375,11 @@ export function TranscriptResponseFooter({
       role="group"
       aria-label={t('Response details')}
     >
-      <CompletionStatus item={completion} completionActivityKey={completionActivityKey} toolless={toolless} />
+      <CompletionStatus item={completion} toolless={toolless} />
       {trailingAction}
       {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
+      <ReplyMoreMenu text={text} forkPosition={historyPositionOf(item) ?? historyPositionOf(completion)} />
     </footer>
   );
 }
@@ -558,7 +546,15 @@ function useRowStreaming(
   useEffect(() => {
     previousStreaming.current = streaming;
   }, [streaming]);
-  return { streaming, revealed, finalRoot, finishLive: canFinishLive && revealed.text === rawText, fade, live, announceSettled };
+  return {
+    streaming,
+    revealed,
+    finalRoot,
+    finishLive: canFinishLive && revealed.text === rawText,
+    fade,
+    live,
+    announceSettled,
+  };
 }
 
 function foldUserContent(item: TranscriptItem, text: string, pastedTexts: readonly (string | undefined)[]) {
@@ -590,7 +586,11 @@ function userCopyText(
 function UserMessageActions({ item, copyText }: { item?: TranscriptItem; copyText: string }) {
   const undo = useMessageUndo();
   const position = item && undo?.available && isUndoTarget(item) ? historyPositionOf(item) : undefined;
-  if (!copyText && !position) return null;
+  const fork = item && undo?.fork && isForkTarget(item) ? undo.fork : undefined;
+  const forkFrom = fork && item ? historyPositionOf(item) : undefined;
+  // Only the reader's own words go back to the composer.
+  const restore = Boolean(item && isUndoTarget(item));
+  if (!copyText && !position && !forkFrom) return null;
   const openUndo = (anchor: HTMLElement | null) => {
     if (position) undo?.open({ position, text: copyText }, anchor);
   };
@@ -610,6 +610,7 @@ function UserMessageActions({ item, copyText }: { item?: TranscriptItem; copyTex
           <Undo2 size={14} aria-hidden="true" />
         </button>
       )}
+      {fork && forkFrom && <PromptMoreMenu onFork={() => fork({ beforePosition: forkFrom }, restore)} />}
     </div>
   );
 }
@@ -626,9 +627,6 @@ export const TranscriptRow = memo(
   function TranscriptRow({
     item,
     completion,
-    completionActivityKey = '',
-    attachedUser = false,
-    disclosureScope = '',
     revealKey = '',
     paced = false,
     followed = false,
@@ -637,7 +635,10 @@ export const TranscriptRow = memo(
     dayDividerAt,
     showTime = false,
     toolless = false,
+    intermediate = false,
   }: {
+    /** The run went on past this reply: with `showTime` it shows when it was written, under its text. */
+    intermediate?: boolean;
     /** The message opens a local day: its date shown above it (transcriptDayDividerAt). */
     dayDividerAt?: number;
     /** A prompt shows when it was sent in its foot line, a reply when its turn ended in its footer (the coding
@@ -659,9 +660,6 @@ export const TranscriptRow = memo(
     followed?: boolean;
     item: TranscriptItem;
     completion?: TranscriptItem;
-    completionActivityKey?: string;
-    attachedUser?: boolean;
-    disclosureScope?: string;
   }) {
     const chatSentAt = useContext(ChatSentAtContext);
     const sessionScope = useContext(MarkdownSessionContext);
@@ -674,15 +672,14 @@ export const TranscriptRow = memo(
       followed,
       rowRef
     );
-    const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
+    const { menuProps, menuElement, pressOf } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
     const itemId = String(item.id ?? '');
     const widgets = useMemo(
       () => ({ enabled: item.kind === 'assistant', streaming, sessionId: sessionScope, itemId }),
       [item.kind, streaming, sessionScope, itemId]
     );
-    if (item.kind === 'tool') return <ToolCard item={item} disclosureScope={disclosureScope} />;
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
-      return <CompletionStatus item={item} />;
+      return item.kind === 'turndone' && showTime ? <TurnEndLine item={item} /> : <CompletionStatus item={item} />;
     }
     if (item.kind === 'notice') return <NoticeRow item={item} sessionId={sessionScope} />;
     if (item.kind !== 'user' && item.kind !== 'assistant') return null;
@@ -697,8 +694,7 @@ export const TranscriptRow = memo(
     }
     if (!isVisibleTranscriptItem(item)) return null;
     const gitRequest = user ? parseIslandGitRequestText(text) : null;
-    // A message still waiting to be sent, or not sent, is not in the conversation yet: it has no time.
-    const ownSentAt = user && showTime && !item.steer ? stampedAt(item.at) : 0;
+    const ownSentAt = user && showTime ? stampedAt(item.at) || stampedAt(item.submittedAt) : 0;
     const sentAt = chatSentAt ?? ownSentAt;
     const sentTime = sentAt ? <MessageTime at={sentAt} className="message-time" /> : null;
     if (gitRequest) {
@@ -721,6 +717,7 @@ export const TranscriptRow = memo(
       );
     }
     const showFooter = !user && !streaming && Boolean(completion);
+    const writtenAt = !user && intermediate && showTime && !streaming && !completion ? stampedAt(item.at) : 0;
     const { attachedImages, markerChips, pastedFold, fileFold, tweaksFold } = user
       ? foldUserContent(item, text, pastedTexts)
       : NO_USER_FOLD;
@@ -734,7 +731,7 @@ export const TranscriptRow = memo(
         {dayDividerAt ? <TranscriptDayDivider at={dayDividerAt} /> : null}
         <article
           ref={rowRef}
-          className={`message ${user ? 'user' : 'assistant'} ${sourceLabel || (user && item.fromAgent) ? 'sourced-message' : ''} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''} ${user && attachedUser ? 'attached-user' : ''}`}
+          className={`message ${user ? 'user' : 'assistant'} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''}`}
           aria-live={streaming || announceSettled ? 'off' : undefined}
           aria-busy={item.pending === true ? 'true' : undefined}
         >
@@ -755,6 +752,7 @@ export const TranscriptRow = memo(
                 pastedRecords={pastedTokenRecords.filter((_, index) => pastedTexts[index] === undefined)}
                 fileChips={fileFold.chips}
                 menuProps={menuProps}
+                pressOf={pressOf}
               />
             )}
           {menuElement}
@@ -820,11 +818,11 @@ export const TranscriptRow = memo(
               {chatSentAt === null ? null : sentTime}
             </div>
           )}
+          {writtenAt ? <MessageTime at={writtenAt} className="reply-time" /> : null}
           {showFooter && completion && !footerAfterCards && (
             <TranscriptResponseFooter
               item={item}
               completion={completion}
-              completionActivityKey={completionActivityKey}
               copyText={responseCopyText}
               showTime={showTime}
               toolless={toolless}
@@ -840,17 +838,15 @@ export const TranscriptRow = memo(
     );
   },
   (previous, next) =>
-    transcriptItemsEqual(previous.item, next.item) &&
-    transcriptItemsEqual(previous.completion, next.completion) &&
-    previous.completionActivityKey === next.completionActivityKey &&
-    previous.attachedUser === next.attachedUser &&
+    previous.item === next.item &&
+    previous.completion === next.completion &&
     previous.footerAfterCards === next.footerAfterCards &&
     previous.responseCopyText === next.responseCopyText &&
     previous.dayDividerAt === next.dayDividerAt &&
     previous.showTime === next.showTime &&
     previous.toolless === next.toolless &&
+    previous.intermediate === next.intermediate &&
     previous.revealKey === next.revealKey &&
     previous.paced === next.paced &&
-    previous.followed === next.followed &&
-    previous.disclosureScope === next.disclosureScope
+    previous.followed === next.followed
 );

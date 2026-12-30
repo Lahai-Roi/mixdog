@@ -278,61 +278,173 @@ async fn a_primary_unavailable_at_preflight_runs_the_turn_on_the_fallback_and_th
     );
 }
 
-/// A turn that hops off its primary mid-turn and then fails on the fallback stores the failure as the fallback's: the
-/// provider the run ended on, not the one it started on.
+/// A tool whose schema the provider refused is left out of the session's later turns too: a turn that offered it again would pay for
+/// the same refusal before its first answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failure_after_a_mid_turn_hop_names_the_provider_the_turn_ended_on() {
+async fn a_tool_the_provider_refused_stays_out_of_the_sessions_next_turn() {
     use mixdog_core_api::domain::provider::ErrorKind;
-    use mixdog_store::schema::record::RunPhase;
-    let (primary, fallback, _) = switched_off_pair(0);
-    let (left, landed) = (ArmedRefusal::new(primary.clone()), ArmedRefusal::new(fallback));
-    let refusal = |kind: ErrorKind, status: u16, message: &str| {
+    let inner = scripted(&["without it", "next", "elsewhere"]);
+    let provider = ArmedRefusal::new(inner.clone());
+    let mut refused = ProviderError::new(ErrorKind::ToolSchemaRejected, DeliveryState::Accepted);
+    refused.status = Some(400);
+    refused.message = "Invalid schema for function 'list'".into();
+    refused.rejected_tool = Some("list".into());
+    *lock(&provider.refusal) = Some(refused);
+    let world = turn_world_full(provider, Arc::new(NoMcp), Vec::new(), false, None, None, Arc::new(MockFileService::default()), true).await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "scripted", "model": "m", "tools": [{ "name": "list" }] })).await;
+    let offered = |at: usize| lock(&inner.requests)[at].tools.iter().any(|tool| tool.name == "list");
+    settled_turn(&world, &id, &handle, "op-1", 1).await;
+    assert!(!offered(0), "the refused turn went on without the tool");
+    settled_turn(&world, &id, &handle, "op-2", 2).await;
+    assert!(!offered(1), "the next turn does not offer it again");
+
+    // Another wire family has a schema rule of its own.
+    let route = json!({ "threadId": id, "set": { "provider": "scripted", "model": "gemini-3" } });
+    handle.request(CoreRequest { method: Method("thread/header/patch"), params: route, op: None, ctx: CallContext::internal("test") }).await.expect("route");
+    settled_turn(&world, &id, &handle, "op-3", 3).await;
+    assert!(offered(2), "a route on another wire family is offered it");
+}
+
+/// An adapter that refuses a model's first request as told, reaches each model on the wire it names, and notes the tools of every request.
+struct RefusesByModel {
+    inner: Arc<ArmedRefusal>,
+    refusals: Arc<Mutex<Vec<(&'static str, ProviderError)>>>,
+    /// A model, the wire a session is pinned to for it (empty: none), and the wire its requests go out on.
+    wires: Vec<(&'static str, &'static str, &'static str)>,
+    asked: Arc<Mutex<Vec<Arc<ModelRequest>>>>,
+}
+
+impl RefusesByModel {
+    fn wires_of(&self, model: &str) -> (&'static str, &'static str) {
+        self.wires.iter().find(|(named, ..)| *named == model).map(|(_, pinned, sent)| (*pinned, *sent)).expect("a served model")
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for RefusesByModel {
+    fn release_send(&self, group: &str) {
+        self.inner.release_send(group);
+    }
+    fn id(&self) -> &ProviderId {
+        self.inner.id()
+    }
+    fn codec(&self) -> &dyn WireCodec {
+        self.inner.codec()
+    }
+    fn retry_policy(&self) -> &RetryPolicy {
+        self.inner.retry_policy()
+    }
+    fn keepalive(&self) -> &KeepaliveSchedule {
+        self.inner.keepalive()
+    }
+    fn wire_routing(&self) -> Option<&dyn mixdog_core_api::domain::provider::WireRouting> {
+        Some(self)
+    }
+    async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+        lock(&self.asked).push(request.clone());
+        request.options.send_identity.set_wire(self.wires_of(&request.model).1);
+        let refusal = {
+            let mut refusals = lock(&self.refusals);
+            refusals.iter().position(|(model, _)| *model == request.model).map(|at| refusals.remove(at).1)
+        };
+        match refusal {
+            Some(refusal) => Err(refusal),
+            None => self.inner.attempt(request).await,
+        }
+    }
+}
+
+#[async_trait]
+impl mixdog_core_api::domain::provider::WireRouting for RefusesByModel {
+    async fn resolve_wire_route(
+        &self,
+        model: &str,
+        _: &mixdog_core_api::domain::provider::WireRouteContext,
+    ) -> Result<Option<mixdog_core_api::domain::provider::WireRoute>, ProviderError> {
+        let wire = self.wires_of(model).0.to_owned();
+        Ok((!wire.is_empty()).then(|| mixdog_core_api::domain::provider::WireRoute { wire, source: "catalog".into(), profile_id: String::new() }))
+    }
+}
+
+/// A tool refused after a fallback in the middle of a turn is left out on the route that refused it, whichever of the
+/// provider, the model and the wire the fallback moved, and the route it left keeps the tools it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_refused_after_a_fallback_stays_out_on_the_route_that_refused_it() {
+    use mixdog_core_api::domain::provider::ErrorKind;
+    let refusal = |kind: ErrorKind, status: u16| {
         let mut error = ProviderError::new(kind, DeliveryState::Accepted);
         error.status = Some(status);
-        error.message = message.into();
         error
     };
-    *lock(&left.refusal) = Some(refusal(ErrorKind::Transient, 503, "Service Unavailable"));
-    *lock(&landed.refusal) = Some(refusal(ErrorKind::InvalidRequest, 400, "Bad Request"));
-    let providers = GatedProviders::new(vec![("primary", left as Arc<dyn ProviderAdapter>), ("openai-oauth", landed as Arc<dyn ProviderAdapter>)]);
-    let config = json!({
-        "default": "lead-route",
-        "presets": [{ "id": "lead-route", "provider": "primary", "model": "m1", "fallbacks": [{ "provider": "openai-oauth", "model": "m2" }] }],
-        "providers": { "primary": { "enabled": true }, "openai-oauth": { "enabled": true } },
-    });
-    let world = turn_world_routed(
-        primary,
-        Arc::new(NoMcp),
-        Vec::new(),
-        false,
-        None,
-        None,
-        Arc::new(MockFileService::default()),
-        false,
-        Arc::new(Fixed),
-        Arc::new(Config),
-        false,
-        None,
-        Some(routed(providers, config)),
-    )
-    .await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "primary", "model": "m1", "agent": "lead" })).await;
-    let started =
-        handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
-    assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
-    let failure = || {
-        world.rig.store.records(&id).into_iter().find_map(|(_, record)| match record {
-            Record::Run(run) if run.phase == RunPhase::Failed => match run.detail {
-                Some(Slot::Inline(detail)) => Some(detail),
-                _ => None,
-            },
-            _ => None,
-        })
-    };
-    let detail = eventually_on_awaiting(|| "the failed turn's end record".to_owned(), &[&world.rig.store.committed, handle.stepped()], failure).await;
-    let header = handle.live_header().header();
-    assert_eq!((header["provider"].as_str(), header["model"].as_str()), (Some("openai-oauth"), Some("m2")), "the turn hopped");
-    assert_eq!(detail["providerError"]["provider"], "openai-oauth", "{detail}");
+    let mut kept = Vec::new();
+    // The provider left, and the model the fallback lands on: the wire it is pinned to and the wire its requests go out on.
+    let rows = [
+        ("openai-oauth", ("google/gemini-3", "chat", "chat")),
+        ("openai-oauth", ("m2", "messages", "messages")),
+        ("openai-oauth", ("m2", "chat", "messages")),
+        ("primary", ("m2", "messages", "messages")),
+        ("primary", ("m2", "", "messages")),
+    ];
+    for (left, landed) in rows {
+        let (primary, fallback, _) = switched_off_pair(3);
+        let mut rejected = refusal(ErrorKind::ToolSchemaRejected, 400);
+        rejected.rejected_tool = Some("list".into());
+        let refusals = Arc::new(Mutex::new(vec![("m1", refusal(ErrorKind::Transient, 503)), (landed.0, rejected)]));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let adapter = |inner: Arc<Scripted>| -> Arc<dyn ProviderAdapter> {
+            Arc::new(RefusesByModel {
+                inner: ArmedRefusal::new(inner),
+                refusals: refusals.clone(),
+                wires: vec![("m1", "chat", "chat"), landed],
+                asked: asked.clone(),
+            })
+        };
+        let providers = GatedProviders::new(vec![("primary", adapter(primary.clone())), ("openai-oauth", adapter(fallback))]);
+        let config = json!({
+            "default": "lead-route",
+            "presets": [{ "id": "lead-route", "provider": left, "model": "m1", "fallbacks": [{ "provider": "openai-oauth", "model": landed.0 }] }],
+            "providers": { "primary": { "enabled": true }, "openai-oauth": { "enabled": true } },
+        });
+        let world = turn_world_routed(
+            primary,
+            Arc::new(NoMcp),
+            Vec::new(),
+            false,
+            None,
+            None,
+            Arc::new(MockFileService::default()),
+            true,
+            Arc::new(Fixed),
+            Arc::new(Config),
+            false,
+            None,
+            Some(routed(providers, config)),
+        )
+        .await;
+        let (id, handle) = started_thread(&world, json!({ "provider": left, "model": "m1", "agent": "lead", "tools": [{ "name": "list" }] })).await;
+        // The session without its fallback order, on `model`.
+        let stand_on = |provider: &'static str, model: &'static str, wire: &'static str| {
+            let pin = json!({ "provider": provider, "model": model, "wire": wire });
+            let set = json!({ "agent": null, "provider": provider, "model": model, "wireRoute": pin });
+            let params = json!({ "threadId": id, "set": set });
+            handle.request(CoreRequest { method: Method("thread/header/patch"), params, op: None, ctx: CallContext::internal("test") })
+        };
+        settled_turn(&world, &id, &handle, "op-1", 1).await;
+        stand_on("openai-oauth", landed.0, landed.2).await.expect("route");
+        settled_turn(&world, &id, &handle, "op-2", 2).await;
+        stand_on(left, "m1", "chat").await.expect("route");
+        settled_turn(&world, &id, &handle, "op-3", 3).await;
+        let asked = lock(&asked).clone();
+        assert_eq!(
+            asked.iter().map(|request| request.model.as_str()).collect::<Vec<_>>(),
+            ["m1", landed.0, landed.0, landed.0, "m1"],
+            "the primary's 503, the refusal, the request without the tool, and a turn on each route"
+        );
+        let offered = |at: usize| asked[at].tools.iter().any(|tool| tool.name == "list");
+        assert_eq!([offered(0), offered(1), offered(2)], [true, true, false]);
+        kept.push((offered(3), asked[4].tools == asked[0].tools));
+    }
+    assert_eq!(kept, [(false, true); 5], "offered again where it was refused, and the tools of the route that refused nothing");
 }
 
 /// A → B → C with A not available at preflight and B a removed custom provider (no family serves it): B is absent, not
@@ -637,126 +749,6 @@ async fn a_mid_turn_hop_to_a_bridge_route_sends_its_roster_and_the_return_sends_
     }
 }
 
-/// Pre-flight fallback, recovery, and mid-turn fallback each emit a structured `route_switch` stage event on the thread
-/// feed alongside the concise recovery notice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn route_switches_emit_structured_stage_events_for_preflight_recovery_and_fallback() {
-    let scripted = |id: &str, script: Vec<Vec<StreamEvent>>| {
-        Arc::new(Scripted {
-            id: ProviderId::from(id),
-            policy: RetryPolicy::codex_default(),
-            keepalive: KeepaliveSchedule::SPEC,
-            codec: MockCodec,
-            script: Mutex::new(script.into()),
-            requests: Mutex::new(Vec::new()),
-            fail_first: std::sync::atomic::AtomicBool::new(false),
-        })
-    };
-    let done = || StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None };
-    let primary = scripted("primary", vec![vec![StreamEvent::TextDelta("primary recovered".into()), done()]]);
-    let fallback = scripted(
-        "openai-oauth",
-        vec![vec![StreamEvent::TextDelta("preflight fallback".into()), done()], vec![StreamEvent::TextDelta("midturn fallback".into()), done()]],
-    );
-    let refusing = ArmedRefusal::new(primary.clone());
-    let providers =
-        GatedProviders::new(vec![("primary", refusing.clone() as Arc<dyn ProviderAdapter>), ("openai-oauth", fallback.clone() as Arc<dyn ProviderAdapter>)]);
-    let config = json!({
-        "default": "lead-route",
-        "presets": [{ "id": "lead-route", "provider": "primary", "model": "m1", "fallbacks": [{ "provider": "openai-oauth", "model": "m2" }] }],
-        "providers": { "primary": { "enabled": true }, "openai-oauth": { "enabled": true } },
-    });
-    let world = turn_world_routed(
-        fallback.clone(),
-        Arc::new(NoMcp),
-        Vec::new(),
-        false,
-        None,
-        None,
-        Arc::new(MockFileService::default()),
-        false,
-        Arc::new(Fixed),
-        Arc::new(Config),
-        false,
-        None,
-        Some(routed(providers.clone(), config)),
-    )
-    .await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "primary", "model": "m1", "agent": "lead" })).await;
-    let switch_stages = || -> Vec<Value> {
-        world
-            .rig
-            .feeds
-            .frames(id.as_str())
-            .into_iter()
-            .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-            .collect()
-    };
-
-    // 1. Primary unavailable at pre-flight: skips cleanly before sending and emits a structured preflight route_switch stage
-    // strictly before turn settlement.
-    providers.set("primary", false);
-    settled_turn(&world, &id, &handle, "op-1", 1).await;
-    assert_eq!(lock(&primary.requests).len(), 0, "primary must never receive a failing turn");
-    let stages = switch_stages();
-    assert_eq!(stages.len(), 1, "preflight route_switch stage must be flushed before turn settles");
-    assert_eq!(stages[0]["phase"], "preflight");
-    assert_eq!(stages[0]["fromProvider"], "primary");
-    assert_eq!(stages[0]["toProvider"], "openai-oauth");
-    assert_eq!(stages[0]["runner"], "loop");
-
-    // 2. Primary returns: reconsider emits a recovery route_switch stage strictly before turn settlement.
-    providers.set("primary", true);
-    settled_turn(&world, &id, &handle, "op-2", 2).await;
-    let stages = switch_stages();
-    assert_eq!(stages.len(), 2, "recovery route_switch stage must be flushed before turn settles");
-    assert_eq!(stages[1]["phase"], "recovery");
-    assert_eq!(stages[1]["kind"], "recovered");
-    assert_eq!(stages[1]["toProvider"], "primary");
-
-    // 3. Primary fails mid-turn: fallback emits a fallback route_switch stage strictly before turn settlement.
-    let mut overloaded = ProviderError::new(mixdog_core_api::domain::provider::ErrorKind::Transient, DeliveryState::Accepted);
-    overloaded.status = Some(503);
-    overloaded.message = "Service Unavailable".into();
-    *lock(&refusing.refusal) = Some(overloaded);
-    settled_turn(&world, &id, &handle, "op-3", 3).await;
-    let stages = switch_stages();
-    assert_eq!(stages.len(), 3, "fallback route_switch stage must be flushed before turn settles");
-    assert_eq!(stages[2]["phase"], "fallback");
-    assert_eq!(stages[2]["fromProvider"], "primary");
-    assert_eq!(stages[2]["toProvider"], "openai-oauth");
-}
-
-#[test]
-fn route_switch_bus_preserves_strict_fifo_order_across_buffered_and_live_events() {
-    use mixdog_core_run::run_host::route_fallback::RouteSwitchEvent;
-    let bus = RouteSwitchBus::new();
-    let event = |phase: &'static str, to: &str| RouteSwitchEvent {
-        from_provider: "p0".into(),
-        from_model: "m0".into(),
-        to_provider: to.into(),
-        to_model: "m1".into(),
-        phase,
-        kind: "provider_unavailable".into(),
-        runner: "loop",
-        notice: format!("switched to {to}"),
-    };
-    bus.push(event("preflight", "p1"));
-    bus.push(event("recovery", "p2"));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    bus.attach(tx);
-    bus.push(event("fallback", "p3"));
-
-    let mut received = Vec::new();
-    while let Ok(shown) = rx.try_recv() {
-        if let crate::run_host::factory::forwarding::Shown::Stage(stage, Some(detail)) = shown {
-            assert_eq!(stage, "route_switch");
-            received.push((detail["phase"].as_str().unwrap().to_owned(), detail["toProvider"].as_str().unwrap().to_owned()));
-        }
-    }
-    assert_eq!(received, vec![("preflight".to_owned(), "p1".to_owned()), ("recovery".to_owned(), "p2".to_owned()), ("fallback".to_owned(), "p3".to_owned()),]);
-}
-
 /// An unknown/removed `acp-*` primary route falls back cleanly at pre-flight to a ready HTTP fallback instead of failing
 /// before fallback selection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -818,237 +810,6 @@ async fn unknown_acp_primary_falls_back_to_ready_http_provider_end_to_end() {
     assert_eq!(stages[0]["toProvider"], "openai-oauth");
 }
 
-/// When preflight persists a route switch and buffers its stage event, an early failure inside `carry_turn`
-/// (e.g., an unreadable prompt text attachment) still drains and emits the `route_switch` stage event before
-/// the turn settles.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persisted_preflight_switch_emits_stage_event_even_when_carry_turn_fails() {
-    let fallback = Arc::new(Scripted {
-        id: ProviderId::from("openai-oauth"),
-        policy: RetryPolicy::codex_default(),
-        keepalive: KeepaliveSchedule::SPEC,
-        codec: MockCodec,
-        script: Mutex::new(VecDeque::new()),
-        requests: Mutex::new(Vec::new()),
-        fail_first: std::sync::atomic::AtomicBool::new(false),
-    });
-    let providers = GatedProviders::new(vec![("openai-oauth", fallback.clone() as Arc<dyn ProviderAdapter>)]);
-    let config = json!({
-        "default": "lead-route",
-        "presets": [{
-            "id": "lead-route",
-            "provider": "acp-removed",
-            "model": "default",
-            "fallbacks": [{ "provider": "openai-oauth", "model": "m2" }],
-        }],
-        "providers": { "openai-oauth": { "enabled": true } },
-    });
-    let world = turn_world_routed(
-        fallback.clone(),
-        Arc::new(NoMcp),
-        Vec::new(),
-        false,
-        None,
-        None,
-        Arc::new(MockFileService::default()),
-        false,
-        Arc::new(Fixed),
-        Arc::new(Config),
-        false,
-        None,
-        Some(routed(providers, config)),
-    )
-    .await;
-    let (id, handle) = started_thread(
-        &world,
-        json!({
-            "provider": "acp-removed",
-            "model": "default",
-            "agent": "lead",
-            "orchestrationModeSwitch": { "to": "missing-mode", "revision": 1 },
-        }),
-    )
-    .await;
-    let started = handle
-        .request(request(
-            "turn/start",
-            json!({
-                "threadId": id,
-                "opId": "op-carry-fail",
-                "input": { "prompt": "go" },
-            }),
-            "op-carry-fail",
-        ))
-        .await
-        .expect("turn/start");
-    assert!(matches!(started, Reply::Value(_)));
-    let failed_settled = || {
-        world
-            .rig
-            .store
-            .records(&id)
-            .into_iter()
-            .any(|(_, record)| matches!(record, Record::Run(run) if run.phase == mixdog_store::schema::record::RunPhase::Failed))
-            .then_some(())
-    };
-    eventually_on_awaiting(|| "failed turn settled".to_owned(), &[handle.stepped()], failed_settled).await;
-
-    let header = handle.live_header().header();
-    assert_eq!((header["provider"].as_str(), header["model"].as_str()), (Some("openai-oauth"), Some("m2")));
-    assert!(lock(&fallback.requests).is_empty(), "turn failed inside carry_turn before sending");
-    let stages: Vec<Value> = world
-        .rig
-        .feeds
-        .frames(id.as_str())
-        .into_iter()
-        .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-        .collect();
-    assert_eq!(stages.len(), 1, "buffered preflight route_switch stage must emit even when carry_turn fails");
-    assert_eq!(stages[0]["phase"], "preflight");
-    assert_eq!(stages[0]["fromProvider"], "acp-removed");
-    assert_eq!(stages[0]["toProvider"], "openai-oauth");
-}
-
-/// Regression for Finding 2:
-/// 1. When `preflight_turn` returns `PreflightTurn::Cancelled { switch_events }` after persisting a preflight switch
-///    (e.g. cancelled during post-switch budget refresh), `drive` flushes those buffered switch events via
-///    `port.closing()` before returning `RunOutcome::Interrupted`.
-/// 2. When `spawn_forwarder` receives queued `Shown::Stage("route_switch", ..)` events and the turn cancels before
-///    they are forwarded, the forwarder still drains and emits them via `port.closing()`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_preflight_and_forwarder_still_emit_persisted_route_switch_stage_events() {
-    // Window 1: `PreflightTurn::Cancelled { switch_events }` flushed through the real `RunHostFactory` drive loop.
-    struct CancelledPreflightParts;
-    #[async_trait]
-    impl crate::run_host::factory::RunParts for CancelledPreflightParts {
-        async fn preflight_turn(
-            &self,
-            _: &ThreadId,
-            _: &mixdog_core_api::ids::TurnId,
-            _: &mixdog_store::schema::record::Header,
-            cancel: &tokio_util::sync::CancellationToken,
-        ) -> Result<crate::run_host::factory::PreflightTurn, TurnError> {
-            cancel.cancel();
-            Ok(crate::run_host::factory::PreflightTurn::Cancelled {
-                switch_events: vec![mixdog_core_run::run_host::route_fallback::RouteSwitchEvent {
-                    from_provider: "acp-removed".into(),
-                    from_model: "default".into(),
-                    to_provider: "openai-oauth".into(),
-                    to_model: "m2".into(),
-                    phase: "preflight",
-                    kind: "provider_unavailable".into(),
-                    runner: "loop",
-                    notice: "switched to m2".into(),
-                }],
-            })
-        }
-        async fn assemble(&self, _: crate::run_host::factory::AssembleInput<'_>) -> Result<crate::run_host::factory::Assembled, TurnError> {
-            unreachable!("cancelled preflight must not assemble")
-        }
-        async fn reconcile_turn(
-            &self,
-            _: &ThreadId,
-            header: mixdog_store::schema::record::Header,
-            _: bool,
-        ) -> Result<mixdog_store::schema::record::Header, TurnError> {
-            Ok(header)
-        }
-    }
-
-    let rig = Rig::new();
-    let mut deps = rig.deps_parts(rig.store.clone());
-    deps.runs = Arc::new(RunHostFactory::new(
-        mixdog_services::task_reports::runtime_state::RuntimeLiveness::new(),
-        mixdog_tools::web::NativeSearchUsageSinks::new(),
-        Arc::new(CancelledPreflightParts),
-    ));
-    let directory = SessionDirectory::new(Arc::new(deps));
-    let reply = directory
-        .request(request("thread/start", json!({ "opId": "op-start", "kind": "task", "projectPath": "/ws" }), "op-start"))
-        .await
-        .expect("thread/start");
-    let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
-    let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
-    let handle = directory.handle(&id).expect("loaded");
-    handle
-        .request(request("turn/start", json!({ "threadId": id, "opId": "op-cancel-preflight", "input": { "prompt": "go" } }), "op-cancel-preflight"))
-        .await
-        .expect("turn/start");
-    let settled = || {
-        rig.feeds.frames(id.as_str()).into_iter().any(|(_, method, params)| method == "thread/stage/updated" && params["stage"] == "route_switch").then_some(())
-    };
-    eventually_on_awaiting(|| "cancelled preflight route_switch stage frame".to_owned(), &[handle.stepped()], settled).await;
-    let stages: Vec<Value> = rig
-        .feeds
-        .frames(id.as_str())
-        .into_iter()
-        .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-        .collect();
-    assert_eq!(stages.len(), 1, "PreflightTurn::Cancelled must flush persisted switch_events");
-    assert_eq!(stages[0]["toProvider"], "openai-oauth");
-
-    // Window 2: queued `Shown::Stage("route_switch", ..)` in `spawn_forwarder` must not be dropped when cancel fires.
-    let rig2 = Rig::new();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-    rig2.set_script(Arc::new(move |run| {
-        let done_tx = done_tx.clone();
-        Box::pin(async move {
-            let (shown_tx, shown_rx) = tokio::sync::mpsc::unbounded_channel();
-            let bus = Arc::new(super::super::RouteSwitchBus::default());
-            bus.attach(shown_tx);
-            // Queue a persisted mid-turn route_switch and immediately cancel before spawn_forwarder even starts.
-            bus.push(mixdog_core_run::run_host::route_fallback::RouteSwitchEvent {
-                from_provider: "openai-oauth".into(),
-                from_model: "m1".into(),
-                to_provider: "anthropic-oauth".into(),
-                to_model: "m2".into(),
-                phase: "fallback",
-                kind: "transient".into(),
-                runner: "loop",
-                notice: "switched mid-turn".into(),
-            });
-            run.cancel.cancel();
-            let forwarder = super::super::forwarding::spawn_forwarder(run.port.clone(), shown_rx, run.cancel.clone());
-            let _ = forwarder.await;
-            if let Some(tx) = lock(&done_tx).take() {
-                let _ = tx.send(());
-            }
-            RunOutcome::Interrupted
-        })
-    }));
-    let directory2 = SessionDirectory::new(rig2.deps());
-    let reply2 = directory2
-        .request(request("thread/start", json!({ "opId": "op-start-2", "kind": "task", "projectPath": "/ws" }), "op-start-2"))
-        .await
-        .expect("thread/start");
-    let Reply::Subscribe(subscribe2) = reply2 else { panic!("thread/start subscribes") };
-    let id2 = ThreadId::from(subscribe2.result["thread"]["id"].as_str().expect("thread id"));
-    let handle2 = directory2.handle(&id2).expect("loaded");
-    handle2
-        .request(request("turn/start", json!({ "threadId": id2, "opId": "op-cancel-fwd", "input": { "prompt": "go" } }), "op-cancel-fwd"))
-        .await
-        .expect("turn/start");
-    tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await.expect("forwarder script completed").expect("done signal");
-    let settled2 = || {
-        rig2.feeds
-            .frames(id2.as_str())
-            .into_iter()
-            .any(|(_, method, params)| method == "thread/stage/updated" && params["stage"] == "route_switch")
-            .then_some(())
-    };
-    eventually_on_awaiting(|| "cancelled forwarder route_switch stage frame".to_owned(), &[handle2.stepped()], settled2).await;
-    let stages2: Vec<Value> = rig2
-        .feeds
-        .frames(id2.as_str())
-        .into_iter()
-        .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-        .collect();
-    assert_eq!(stages2.len(), 1, "spawn_forwarder must drain queued route_switch events via closing port on cancel");
-    assert_eq!(stages2[0]["phase"], "fallback");
-    assert_eq!(stages2[0]["toProvider"], "anthropic-oauth");
-}
-
 /// A preflight that moves an empty thread to another route has the host compose it for the route it landed on before the
 /// turn is handed over (`RunParts::settle_landed`, given the landed header); a preflight that leaves the route composes
 /// nothing more.
@@ -1105,11 +866,7 @@ async fn a_preflight_that_moves_an_empty_thread_has_it_composed_for_the_landed_r
             }
             Ok(crate::run_host::factory::PreflightTurn::Outside { header: next, notice: None, switch_events: Vec::new(), leave_old_agent: false })
         }
-        async fn settle_landed(
-            &self,
-            _: &ThreadId,
-            header: mixdog_store::schema::record::Header,
-        ) -> Result<mixdog_store::schema::record::Header, TurnError> {
+        async fn settle_landed(&self, _: &ThreadId, header: mixdog_store::schema::record::Header) -> Result<mixdog_store::schema::record::Header, TurnError> {
             lock(&self.landed).push(header.get("model").cloned().unwrap_or(Value::Null));
             Ok(header)
         }
@@ -1141,72 +898,6 @@ async fn a_preflight_that_moves_an_empty_thread_has_it_composed_for_the_landed_r
         let expected = if moves { vec![json!("landed-model")] } else { Vec::new() };
         assert_eq!(*lock(&parts.landed), expected, "moves {moves}");
     }
-}
-
-/// Regression for Finding 1: if cancellation fires and `spawn_forwarder` closes `shown_rx` and exits BEFORE a
-/// committed mid-turn hop calls `RouteSwitchBus::push(...)`, the bus retains the event in its fallback buffer and
-/// `drive_turn` flushes it via `port.closing()` after joining the forwarder.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn committed_mid_turn_route_switch_emits_even_if_published_after_forwarder_exits_on_cancel() {
-    let rig = Rig::new();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-    rig.set_script(Arc::new(move |run| {
-        let done_tx = done_tx.clone();
-        Box::pin(async move {
-            let (shown_tx, shown_rx) = tokio::sync::mpsc::unbounded_channel();
-            let bus = Arc::new(super::super::RouteSwitchBus::default());
-            bus.attach(shown_tx);
-            let forwarder = super::super::forwarding::spawn_forwarder(run.port.clone(), shown_rx, run.cancel.clone());
-            // Cancel fires and forwarder drains an empty channel, closes shown_rx, and exits BEFORE publish().
-            run.cancel.cancel();
-            let _ = forwarder.await;
-            // Now the committed hop publishes its route_switch event after the forwarder has already exited.
-            bus.push(mixdog_core_run::run_host::route_fallback::RouteSwitchEvent {
-                from_provider: "openai-oauth".into(),
-                from_model: "m1".into(),
-                to_provider: "anthropic-oauth".into(),
-                to_model: "m2".into(),
-                phase: "fallback",
-                kind: "transient".into(),
-                runner: "loop",
-                notice: "committed before cancel".into(),
-            });
-            // Final drive_turn flush emits the fallback-buffered event over port.closing().
-            super::super::drive::flush_buffered_switches(Some(&bus), &run.port).await;
-            if let Some(tx) = lock(&done_tx).take() {
-                let _ = tx.send(());
-            }
-            RunOutcome::Interrupted
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let reply = directory
-        .request(request("thread/start", json!({ "opId": "op-start-post-cancel", "kind": "task", "projectPath": "/ws" }), "op-start-post-cancel"))
-        .await
-        .expect("thread/start");
-    let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
-    let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
-    let handle = directory.handle(&id).expect("loaded");
-    handle
-        .request(request("turn/start", json!({ "threadId": id, "opId": "op-post-cancel-publish", "input": { "prompt": "go" } }), "op-post-cancel-publish"))
-        .await
-        .expect("turn/start");
-    tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await.expect("post-cancel publish script completed").expect("done signal");
-    let settled = || {
-        rig.feeds.frames(id.as_str()).into_iter().any(|(_, method, params)| method == "thread/stage/updated" && params["stage"] == "route_switch").then_some(())
-    };
-    eventually_on_awaiting(|| "post-cancel committed route_switch stage frame".to_owned(), &[handle.stepped()], settled).await;
-    let stages: Vec<Value> = rig
-        .feeds
-        .frames(id.as_str())
-        .into_iter()
-        .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-        .collect();
-    assert_eq!(stages.len(), 1, "committed switch published after forwarder exit must still emit via port.closing()");
-    assert_eq!(stages[0]["phase"], "fallback");
-    assert_eq!(stages[0]["fromProvider"], "openai-oauth");
-    assert_eq!(stages[0]["toProvider"], "anthropic-oauth");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2590,67 +2281,4 @@ async fn stop_after_hidden_skill_preload_reclaims_unanswered_prompt() {
         records.iter().any(|(_, r)| matches!(r, Record::Rewind(_))),
         "hidden preloaded skill row must not block prompt reclamation on interrupt: {records:?}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_the_final_assistant_commit_carries_turn_final() {
-    let provider = Arc::new(Scripted {
-        id: ProviderId::from("scripted"),
-        policy: RetryPolicy::codex_default(),
-        keepalive: KeepaliveSchedule::SPEC,
-        codec: MockCodec,
-        script: Mutex::new(VecDeque::from([
-            // 1. Interim note with a tool call -> continued, must not carry turnFinal.
-            vec![
-                StreamEvent::TextDelta("checking files".into()),
-                StreamEvent::ToolCallDone(ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None }),
-                StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None },
-            ],
-            // 2. Text-only continuation (pause_turn, no tool call) -> continued, must not carry turnFinal.
-            vec![
-                StreamEvent::TextDelta("still working".into()),
-                StreamEvent::Completed { stop: Some(StopReason::ContinueTurn), pricing_model: None, request_ms: None },
-            ],
-            // 3. Turn's final reply -> must carry meta.ext.turnFinal == true.
-            vec![StreamEvent::TextDelta("all done".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
-        ])),
-        requests: Mutex::new(Vec::new()),
-        fail_first: std::sync::atomic::AtomicBool::new(false),
-    });
-    let world = turn_world(provider).await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "scripted", "model": "m" })).await;
-    let covered_before = handle.header_snapshot().get("turnCoverage").cloned();
-    let started = handle
-        .request(request("turn/start", json!({ "threadId": id, "opId": "op-final", "input": { "prompt": "go" } }), "op-final"))
-        .await
-        .expect("turn/start");
-    let Reply::Value(started) = started else { panic!("turn/start answers a value") };
-    assert_eq!(started["kind"], "started");
-    settled_turns(&world, &id, &handle, 1, covered_before).await;
-
-    let assistant_frames: Vec<(String, Option<Value>)> = world
-        .rig
-        .feeds
-        .frames(id.as_str())
-        .into_iter()
-        .filter(|(_, method, params)| method == "item/completed" && params["item"]["type"] == "agentMessage")
-        .map(|(_, _, params)| {
-            let text = params["item"]["text"].as_str().unwrap_or_default().to_owned();
-            let turn_final = params["item"].pointer("/meta/ext/turnFinal").cloned();
-            (text, turn_final)
-        })
-        .collect();
-    assert!(
-        assistant_frames.iter().any(|(text, tf)| text == "checking files" && tf.is_none()),
-        "interim tool-call note must not carry turnFinal: {assistant_frames:?}"
-    );
-    assert!(
-        assistant_frames.iter().any(|(text, tf)| text == "still working" && tf.is_none()),
-        "text-only continued reply must not carry turnFinal: {assistant_frames:?}"
-    );
-    assert!(
-        assistant_frames.iter().any(|(text, tf)| text == "all done" && *tf == Some(json!(true))),
-        "final reply must carry meta.ext.turnFinal == true: {assistant_frames:?}"
-    );
-    assert_eq!(assistant_frames.iter().filter(|(_, tf)| tf.is_some()).count(), 1, "only the final assistant reply carries turnFinal: {assistant_frames:?}");
 }

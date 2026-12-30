@@ -29,13 +29,7 @@ test('a settings read that failed while disconnected is repeated when the remote
   let state;
   function Probe() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    state = useUsageRailPin(
-      { dashboard: {}, status: 'ready', loading: false, refreshedAt: 1 },
-      { rail, nav, settings },
-      true
-    );
+    state = useUsageRailPin({ dashboard: {}, status: 'ready', loading: false, refreshedAt: 1 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');
@@ -67,13 +61,7 @@ test('one usage pin toggle writes the setting once, even under StrictMode', asyn
   let state;
   function Probe() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    state = useUsageRailPin(
-      { dashboard: {}, status: 'ready', loading: false, refreshedAt: 1 },
-      { rail, nav, settings },
-      true
-    );
+    state = useUsageRailPin({ dashboard: {}, status: 'ready', loading: false, refreshedAt: 1 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');
@@ -125,9 +113,7 @@ test('on a phone layout, never-settling usage settings or provider setup cannot 
   const barrier = createBootSurfaceBarrier();
   function Rail() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, { rail, nav, settings }, true);
+    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');
@@ -186,9 +172,7 @@ test('on a wide remote host, usage pin holds the cover instead of flashing a pla
   const barrier = createBootSurfaceBarrier();
   function Rail() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, { rail, nav, settings }, true);
+    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');
@@ -265,9 +249,7 @@ test('on a wide remote host, a lost relay leg pauses the 4 s usage-pin bound and
   const barrier = createBootSurfaceBarrier();
   function Rail() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, { rail, nav, settings }, true);
+    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');
@@ -329,9 +311,7 @@ test('on native desktop, usage pin holds the boot cover while loading and releas
   const barrier = createBootSurfaceBarrier();
   function Rail() {
     const rail = useRef(null);
-    const nav = useRef(null);
-    const settings = useRef(null);
-    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, { rail, nav, settings }, true);
+    useUsageRailPin({ dashboard: {}, status: 'idle', loading: false, refreshedAt: 0 }, true);
     return React.createElement('aside', { ref: rail });
   }
   const host = document.createElement('main');

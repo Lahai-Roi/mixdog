@@ -445,7 +445,7 @@ const GRAMMAR_DEPENDENCIES: Record<string, readonly string[]> = {
 const loadingLanguages = new Map<string, Promise<boolean>>();
 
 /** Loads and registers a single non-`common` highlight.js grammar onto the shared lowlight instance on demand. */
-export function ensureSharedLowlightLanguage(lang?: string | null, fileName?: string | null): Promise<boolean> {
+function ensureSharedLowlightLanguage(lang?: string | null, fileName?: string | null): Promise<boolean> {
   const canonical = resolveDiffHighlightLanguage(lang, fileName);
   if (!canonical) return Promise.resolve(false);
   const lowlight = getSharedLowlight();

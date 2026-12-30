@@ -71,7 +71,31 @@ fn todo_start(header: &Header, hidden_agent: bool) -> Option<String> {
     mixdog_core_run::run_host::guards::todo_start_reminder(delegated, hidden_agent, has_todo_tool, open)
 }
 
+/// What a conversation whose prompt was built before the Scratch line named the kept folder's variable is told once: the prompt
+/// itself stays as it is, so nothing of its cached prefix moves. A compaction that drops the message builds the prompt anew.
+pub(crate) fn scratch_notice(header: &Header, prior: &[Value]) -> Option<String> {
+    use mixdog_tools::exec::SCRATCH_VAR;
+    let blocks = mixdog_core_prompt::prompt::blocks::SystemBlocks::from_header(header);
+    let texts = [blocks.env.as_deref(), blocks.core.as_deref()];
+    let presents = |needle: &str| texts.iter().flatten().any(|text| text.contains(needle));
+    if !presents("- Scratch: ") || presents(SCRATCH_VAR) {
+        return None;
+    }
+    let told = |row: &Value| row.pointer("/meta/runtimeUserContext/suffix").and_then(Value::as_str).is_some_and(|suffix| suffix.contains(SCRATCH_VAR));
+    (!prior.iter().any(told)).then(|| {
+        format!("<system-reminder>\nShell commands have the Scratch folder as {SCRATCH_VAR}: put what is to be kept or reported there, as their TEMP, TMP and TMPDIR are thrown away.\n</system-reminder>")
+    })
+}
+
 impl Reminders {
+    /// Adds `content` after the reminders there are.
+    pub(crate) fn push(&mut self, content: &str) {
+        if !self.block.is_empty() {
+            self.block.push_str("\n\n");
+        }
+        self.block.push_str(content);
+    }
+
     /// `withRuntimeUserContext(message, { suffix: suffixUserTurnReminders('', block) })` over the reminders' meta;
     /// `None` for content that is neither text nor blocks.
     pub fn carry(&self, message: &Value) -> Option<Value> {

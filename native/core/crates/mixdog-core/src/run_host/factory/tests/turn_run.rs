@@ -170,50 +170,49 @@ async fn a_stop_before_the_model_is_asked_ends_the_turn_stopped_and_takes_the_pr
     assert!(!stored.contains("could not be saved"), "no setup step's failure is recorded: {stored}");
 }
 
-/// A tool's progress reaches the thread's clients: the run's sink writes the cell's progress,
-/// the hint is published as the runtime section while the tool runs, and it is withdrawn when
-/// the turn moves on.
+/// A disk that fills during a turn stops the turn before its next tool call and says why: that call never runs, and what the
+/// turn said is on disk, whole and in order, once it takes writes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_running_tools_output_is_published_to_the_threads_clients_and_withdrawn_after() {
+async fn a_disk_that_fills_stops_the_turn_before_its_next_tool_call_and_nothing_said_is_lost() {
+    let ask = |id: &str| {
+        vec![
+            StreamEvent::ToolCallDone(ToolCall { id: id.into(), name: "fill".into(), arguments: json!({ "id": id }), native_type: None }),
+            StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None },
+        ]
+    };
+    let answer = vec![StreamEvent::TextDelta("ok".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }];
     let provider = Arc::new(Scripted {
         id: ProviderId::from("scripted"),
         policy: RetryPolicy::codex_default(),
         keepalive: KeepaliveSchedule::SPEC,
         codec: MockCodec,
-        script: Mutex::new(VecDeque::from([
-            vec![
-                StreamEvent::ToolCallDone(ToolCall { id: "c1".into(), name: "report".into(), arguments: json!({}), native_type: None }),
-                StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None },
-            ],
-            vec![StreamEvent::TextDelta("ok".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
-        ])),
+        script: Mutex::new(VecDeque::from([ask("c1"), ask("c2"), answer])),
         requests: Mutex::new(Vec::new()),
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
-    let (reported, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
-    let reporter = Reporter {
+    let rig = Rig::new();
+    let filler = Arc::new(Filler {
         spec: ToolSpec {
-            name: "report".into(),
+            name: "fill".into(),
             title: None,
             trigger: None,
             public: true,
             aliases: Vec::new(),
-            description: "report".into(),
+            description: "fill".into(),
             input_schema: json!({ "type": "object" }),
             annotations: ToolAnnotations { read_only_hint: Some(true), idempotent_hint: Some(true), ..ToolAnnotations::default() },
             parallel_safe: true,
             exclusive_with: Vec::new(),
         },
-        reported: reported.clone(),
-        release: release.clone(),
-    };
+        failing: rig.store.failing.clone(),
+        calls: Default::default(),
+    });
     let workspace = tempfile::tempdir().unwrap();
-    let rig = Rig::new();
     let mut deps = rig.deps_parts(rig.store.clone());
     deps.runs = Arc::new(RunHostFactory::new(
         mixdog_services::task_reports::runtime_state::RuntimeLiveness::new(),
         mixdog_tools::web::NativeSearchUsageSinks::new(),
-        Arc::new(Parts { provider, workspace: workspace.path().to_path_buf(), more: vec![Arc::new(reporter)], settle: None, effort: None }),
+        Arc::new(Parts { provider, workspace: workspace.path().to_path_buf(), more: vec![filler.clone()], settle: None, effort: None }),
     ));
     let directory = SessionDirectory::new(Arc::new(deps));
     let reply = directory
@@ -223,30 +222,24 @@ async fn a_running_tools_output_is_published_to_the_threads_clients_and_withdraw
     let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
     let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
     let handle = directory.handle(&id).expect("loaded");
-    handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
+    let start = |op: &'static str| request("turn/start", json!({ "threadId": id, "opId": op, "input": { "prompt": op } }), op);
+    handle.request(start("op-1")).await.expect("turn/start");
+    eventually_on_awaiting(|| "the stopped turn to settle".to_owned(), &[handle.stepped()], || (!handle.turn_busy()).then_some(())).await;
+    assert_eq!(filler.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the second call did not run");
 
-    let hints = || -> Vec<Value> {
-        rig.feeds
-            .frames(id.as_str())
-            .into_iter()
-            .filter(|(_, method, _)| method == "thread/runtime/updated")
-            .map(|(_, _, params)| params["value"]["progressHint"].clone())
-            .collect()
+    *lock(&rig.store.failing) = None;
+    handle.request(start("op-2")).await.expect("the held rows are saved, so the next turn starts");
+    let answered = || {
+        rig.store.records(&id).iter().any(|(_, record)| match record {
+            Record::Item(item) if item.model => matches!(&item.body, Slot::Inline(body) if body["role"] == "assistant" && body["content"] == "ok"),
+            _ => false,
+        })
     };
-    mixdog_core_session::session::testing::awaiting(|| "the report tool to be called".to_owned(), reported.notified()).await;
-    eventually_on_awaiting(
-        || "the tool-output hint with outputTail \"compiling\" published to the thread's clients".to_owned(),
-        &[&rig.feeds.published],
-        || hints().contains(&json!({ "outputTail": "compiling" })).then_some(()),
-    )
-    .await;
-    release.notify_one();
-    eventually_on_awaiting(
-        || "the tool-output hint withdrawn (a null hint published last) after the tool ends".to_owned(),
-        &[&rig.feeds.published],
-        || (hints().last() == Some(&Value::Null)).then_some(()),
-    )
-    .await;
+    eventually_on_awaiting(|| "the next turn's answer on disk".to_owned(), &[handle.stepped()], || answered().then_some(())).await;
+    let stored = format!("{:?}", rig.store.records(&id));
+    let at = |text: &str| stored.find(text).unwrap_or_else(|| panic!("{text} is not stored: {stored}"));
+    assert!(at("filled") < at("this call was not run") && at("this call was not run") < at("disk-full-stopped") && at("disk-full-stopped") < at("op-2"));
+    directory.shutdown().await;
 }
 
 /// One real turn: the session actor starts it, the factory builds the run, the loop asks the
@@ -658,21 +651,27 @@ async fn an_automatic_compaction_sends_a_full_request_without_the_retired_contin
 
 /// [`CompactsOnce`] on the turn whose prompt is `turn-two`: the turns before it are sent their whole history.
 #[derive(Default)]
-struct CompactsTurnTwo(AtomicBool);
+struct CompactsTurnTwo {
+    done: AtomicBool,
+    /// Reads the turn's progress stage, which `during` keeps as it stood while the summary was made.
+    stage: std::sync::OnceLock<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+    during: Mutex<Option<String>>,
+}
 
 #[async_trait]
 impl Compactor for CompactsTurnTwo {
     fn estimate_tokens(&self, messages: &[AgentMessage]) -> u64 {
-        let due = !self.0.load(Ordering::SeqCst) && messages.iter().any(|m| m.role() == Role::User && m.text().contains("turn-two"));
+        let due = !self.done.load(Ordering::SeqCst) && messages.iter().any(|m| m.role() == Role::User && m.text().contains("turn-two"));
         if due { 1_000_000 } else { 10 }
     }
 
     async fn reduces(&self, _: &CompactRequest<'_>) -> bool {
-        !self.0.load(Ordering::SeqCst)
+        !self.done.load(Ordering::SeqCst)
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
-        self.0.store(true, Ordering::SeqCst);
+        self.done.store(true, Ordering::SeqCst);
+        *lock(&self.during) = self.stage.get().and_then(|stage| stage());
         if let Some(spent) = request.spent {
             spent.push(isolated_summary_spend());
         }
@@ -740,6 +739,7 @@ async fn a_turn_stopped_after_its_compaction_leaves_the_compacted_context() {
     let rig = Rig::new();
     let mut deps = rig.deps_parts(rig.store.clone());
     let gateway = deps.gateway_usage.clone();
+    let compactor = Arc::new(CompactsTurnTwo::default());
     let parts = Compacting {
         inner: Parts {
             provider: provider.clone(),
@@ -748,7 +748,7 @@ async fn a_turn_stopped_after_its_compaction_leaves_the_compacted_context() {
             settle: None,
             effort: None,
         },
-        compactor: Arc::new(CompactsTurnTwo::default()),
+        compactor: compactor.clone(),
         settings: mixdog_agent::boundary::CompactSettings { auto: true, context_window: Some(1_000), token_calibration: 1.0, ..Default::default() },
     };
     deps.runs = Arc::new(RunHostFactory::new(
@@ -764,6 +764,8 @@ async fn a_turn_stopped_after_its_compaction_leaves_the_compacted_context() {
     let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
     let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
     let handle = directory.handle(&id).expect("loaded");
+    let watched = handle.clone();
+    assert!(compactor.stage.set(Box::new(move || watched.runtime_stage())).is_ok());
     let completed = || rig.store.records(&id).into_iter().filter(|(_, record)| matches!(record, Record::Run(run) if run.phase == RunPhase::Completed)).count();
 
     handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "turn-one" } }), "op-1")).await.expect("turn/start");
@@ -789,6 +791,7 @@ async fn a_turn_stopped_after_its_compaction_leaves_the_compacted_context() {
     let requests = lock(&provider.requests).clone();
     assert_eq!(requests.len(), 3, "each turn asked the model once");
     assert!(format!("{:?}", requests[1].messages).contains("[summary]"), "the second turn compacted before its request");
+    assert_eq!(lock(&compactor.during).as_deref(), Some("preparing"), "a stage the progress watchdog leaves to the summary's own limit");
     let after = format!("{:?}", requests[2].messages);
     assert!(after.contains("[summary]"), "the stop kept the compaction's summary: {after}");
     assert!(!after.contains("turn-one") && !after.contains("first answer"), "the stop brought back what the compaction dropped: {after}");
@@ -1063,7 +1066,7 @@ async fn native_terminal_steer_commits_answer_before_atomic_dequeue_and_row() {
             .into_iter()
             .rev()
             .collect();
-        let steer = format!("{}\n\nfollow-up steer", mixdog_agent::project::STEERING_NOTE);
+        let steer = format!("{}\nfollow-up steer", mixdog_agent::project::STEERING_NOTE);
         assert_eq!(tail, vec![(Role::Assistant, "first answer".to_owned()), (Role::User, steer)]);
     }
     directory.shutdown().await;

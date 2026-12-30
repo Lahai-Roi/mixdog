@@ -346,79 +346,6 @@ impl Liveness {
     }
 }
 
-/// The session actor's single source of truth for pre-wait notification wakes of the running turn.
-/// `WakeHub` queries this through [`mixdog_tools::exec::QueuedWake`] rather than keeping a second copy of the queue.
-#[derive(Default)]
-pub(crate) struct SessionWake {
-    pub user_pending: bool,
-    /// Deliverable, durable completion notifications that the running turn will receive at its next
-    /// `PreSend` boundary (in queue order), as `(qid, task_id)`.
-    pub notifications: Vec<(String, Option<String>)>,
-    /// Queue ids of notifications that already released a wait (or whose task was acknowledged) during this turn.
-    pub consumed: HashSet<String>,
-    /// Queue ids of notifications the actor has already broadcast to active waits during this turn, tracked
-    /// separately from `consumed` so a sibling claiming a wake at wait entry cannot suppress broadcasting to
-    /// siblings that were already waiting.
-    pub broadcasted: HashSet<String>,
-    /// Task ids acknowledged via `task read`/`task wait` during this turn so their completion notice does not wake
-    /// another wait even if it lands slightly after acknowledgement.
-    pub acknowledged_tasks: HashSet<String>,
-}
-
-impl SessionWake {
-    pub fn reset(&mut self) {
-        self.user_pending = false;
-        self.notifications.clear();
-        self.consumed.clear();
-        self.broadcasted.clear();
-        self.acknowledged_tasks.clear();
-    }
-
-    pub fn take_queued(&mut self, waited_task_id: Option<&str>) -> Option<mixdog_tools::exec::WakeReason> {
-        if self.user_pending {
-            return Some(mixdog_tools::exec::WakeReason::UserInput);
-        }
-        self.take_queued_notification(waited_task_id).map(mixdog_tools::exec::WakeReason::Notification)
-    }
-
-    pub fn take_queued_notification(&mut self, waited_task_id: Option<&str>) -> Option<Option<String>> {
-        let waited = waited_task_id.map(str::trim).filter(|id| !id.is_empty());
-        let found = self
-            .notifications
-            .iter()
-            .find(|(qid, task_id)| {
-                !self.consumed.contains(qid)
-                    && !task_id.as_deref().is_some_and(|id| self.acknowledged_tasks.contains(id))
-                    && (waited.is_none() || task_id.as_deref() != waited)
-            })
-            .cloned();
-        let (qid, task_id) = found?;
-        self.consumed.insert(qid);
-        Some(task_id)
-    }
-    pub fn has_notification(&self) -> bool {
-        !self.user_pending
-            && self
-                .notifications
-                .iter()
-                .any(|(qid, task_id)| !self.consumed.contains(qid) && !task_id.as_deref().is_some_and(|id| self.acknowledged_tasks.contains(id)))
-    }
-
-    pub fn acknowledge(&mut self, task_id: &str) {
-        let id = task_id.trim();
-        if id.is_empty() {
-            return;
-        }
-        self.acknowledged_tasks.insert(id.to_owned());
-        for (qid, tid) in &self.notifications {
-            if tid.as_deref() == Some(id) {
-                self.consumed.insert(qid.clone());
-                self.broadcasted.insert(qid.clone());
-            }
-        }
-    }
-}
-
 pub(crate) struct ControlCell {
     pub thread: ThreadId,
     /// The thread's [`Liveness`]: a control start's own when the thread was created from it. Every close below ends it.
@@ -429,8 +356,6 @@ pub(crate) struct ControlCell {
     pub detached_tools: Mutex<Vec<(TurnId, mixdog_agent::cancel::InFlightTools)>>,
     /// Parent `InFlightTools` trackers attached by active hidden-role dispatches on this session.
     pub parent_tools: Mutex<(u64, Vec<(u64, mixdog_agent::cancel::InFlightTools)>)>,
-    /// Pre-wait wake state owned by this session's actor and queried by `WakeHub`.
-    pub wake: Mutex<SessionWake>,
     /// Queue entries that exist (projected).
     pub queued: ArcSwap<HashSet<String>>,
     /// The same entries in queue order with their stored form (projected): what the pending
@@ -519,6 +444,8 @@ pub(crate) struct ControlCell {
     /// Active `SessionHandle::turn_start` calls awaiting pre-admission gates (`image-check`, `resume-tools`, `session-seat`, etc.):
     /// keeps idle eviction and cold-record releases from unloading the thread underneath an in-flight start.
     pub starting_turns: std::sync::atomic::AtomicUsize,
+    /// Reports on their way to the actor, which has not taken them yet ([`NoticeHold`]): the thread does not unload under them.
+    pub notices: std::sync::atomic::AtomicUsize,
     /// True once this loaded thread was created or opened with `for_use = true` (or promoted via `ensure_resumed_for_use`):
     /// cold record operations and refused delete checks never release a promoted handle early.
     pub opened_for_use: std::sync::atomic::AtomicBool,
@@ -598,6 +525,23 @@ pub(crate) struct ControlCell {
     pub _lifetime: super::residency::CellLifetimeGuard,
 }
 
+/// Keeps a thread loaded for a report handed to it, until its actor took the report. Taken under the directory's shard lock,
+/// which the unload reads the count and closes the cell under: a report either holds the thread or finds it gone.
+pub(crate) struct NoticeHold(Arc<ControlCell>);
+
+impl NoticeHold {
+    pub fn enter(cell: &Arc<ControlCell>) -> Self {
+        cell.notices.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(cell.clone())
+    }
+}
+
+impl Drop for NoticeHold {
+    fn drop(&mut self) {
+        self.0.notices.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The directory's binding of [`super::thread_edges::LiveRows`], shared by every cell.
 pub(crate) type LiveRowsCell = Arc<std::sync::OnceLock<Arc<super::thread_edges::LiveRows>>>;
 
@@ -642,10 +586,36 @@ impl Gate {
 /// A latched identity is released ([`Self::release`]) only once the thread's durable `work_stop` for it is acknowledged and
 /// folded into the session's `stoppedWork` (which the actor and every later load read), or the thread is deleted
 /// ([`Self::forget`]): it is never unprotected in between, and no timer or cap removes it.
+///
+/// The core's own stop ([`Self::stop_core`]) latches every thread under the same lock, for good: no run begins behind it, and
+/// each one running saw it.
 #[derive(Default)]
-pub(crate) struct StopLatches(Mutex<std::collections::HashMap<String, Gate>>);
+pub(crate) struct StopLatches(Mutex<std::collections::HashMap<String, Gate>>, tokio::sync::watch::Sender<bool>);
 
 impl StopLatches {
+    /// The core stops: every run is ended as the core's stop ends it, and none begins from here on.
+    pub fn stop_core(&self) {
+        let gates = lock(&self.0);
+        if self.1.send_replace(true) {
+            return;
+        }
+        for (thread, gate) in gates.iter() {
+            for (_, _, cancel) in &gate.running {
+                cancel.abort_with(&mixdog_agent::cancel::Abort::core_stop(thread));
+            }
+        }
+    }
+
+    /// Whether the core stops ([`Self::stop_core`]).
+    pub fn core_stops(&self) -> bool {
+        *self.1.borrow()
+    }
+
+    /// Moves once the core stops.
+    pub fn core_stop(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.1.subscribe()
+    }
+
     /// Latches `identities` in `thread` (a Stop's linearization point). A run already running any of them is aborted now with the
     /// user's cancel; true when one was.
     pub fn latch(&self, thread: &ThreadId, identities: impl IntoIterator<Item = String>, abort: &mixdog_agent::cancel::Abort) -> bool {
@@ -668,9 +638,12 @@ impl StopLatches {
     }
 
     /// Run `turn` is about to start the work `identities` under `cancel`: registered as running, or refused (false) when any of
-    /// them is latched, in which case it never runs.
+    /// them is latched or the core stops, in which case it never runs.
     pub fn begin(&self, thread: &ThreadId, turn: &TurnId, identities: &[String], cancel: &Cancel) -> bool {
         let mut gates = lock(&self.0);
+        if self.core_stops() {
+            return false;
+        }
         let gate = gates.entry(thread.as_str().to_owned()).or_default();
         if gate.latches_any(identities) {
             return false;

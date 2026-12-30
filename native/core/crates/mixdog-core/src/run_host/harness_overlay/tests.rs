@@ -64,7 +64,7 @@ fn mixdog_preset_stored_golden_rules_hash() {
     let texts = rule_texts(&LiveFiles, &plugin_root());
     let digest = Sha256::digest(texts.join("\0").as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(hex, "056e11dea5319ed4e5936a084cd6a753bda66eb840afa9e1da099e04d0b02ee3", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
+    assert_eq!(hex, "ae68b8b94516bd966a98ba0e06c93d7ec4659401fa20ba4a2e32f7f804d23bed", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
 }
 
 /// Freedog replaces `shared` and `lead`: the shipped shared rules are gone, its own are read, and its Lead block gives its

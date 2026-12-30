@@ -302,6 +302,8 @@ export interface DesktopBrowserPageResample {
 }
 
 export interface DesktopBrowserPageFrame extends DesktopRemoteBrowserFrame {
+  /** The host shows no page natively any more, this one included: it is a picture from now on. */
+  nativeOff?: boolean;
   /** Local-only GPU frame, received separately by the trusted preload. */
   textureId?: string;
   webContentsId: number;
@@ -322,6 +324,7 @@ export interface DesktopBrowserPageFrame extends DesktopRemoteBrowserFrame {
   fileChooser?: { id: string; multiple: boolean };
   /** What the person's own browsing in this session downloads, newest first. */
   downloads?: DesktopBrowserDownload[];
+  list?: DesktopBrowserPageList;
 }
 
 export interface DesktopBrowserDownload {
@@ -365,7 +368,33 @@ export interface DesktopBrowserPageDialog {
   signIn?: { host: string; refused?: boolean; plain?: boolean; proxy?: boolean };
 }
 
+/** The choices of an open `<select>`, or of a text field with a `<datalist>`: Chromium draws them outside the page's
+ *  picture, so the viewer shows them. A `choose-option` names the list by `id`. */
+export interface DesktopBrowserPageList {
+  id: string;
+  kind: 'select' | 'suggestions';
+  /** What is in sight of the element, in CSS pixels of the viewport shown. */
+  box: { x: number; y: number; width: number; height: number };
+  /** That viewport: the page's whole picture, which the list never leaves. */
+  viewport: { width: number; height: number };
+  /** The element is written from right to left. */
+  rtl?: true;
+  options: Array<{
+    label: string;
+    /** A suggestion's own label, beside the value it gives. */
+    detail?: string;
+    /** The group that starts with this option. */
+    group?: string;
+    separator?: true;
+    disabled?: true;
+  }>;
+  /** Index of the selected option, -1 for none. */
+  selected: number;
+}
+
 export type DesktopBrowserPageAction =
+  /** `index` null closes the list without a choice. */
+  | { type: 'choose-option'; requestId: string; index: number | null }
   | {
       type: 'answer-dialog';
       requestId: string;
@@ -444,6 +473,8 @@ export interface DesktopRemoteBrowserStreamFrame extends DesktopRemoteBrowserFra
   /** The page dialog the local pane offers; the client answers it with an
    *  `answer-dialog` control for this frame's document. */
   dialog?: DesktopBrowserPageDialog;
+  /** The page's open list; the client answers it with a `choose-option` control. */
+  list?: DesktopBrowserPageList;
   /** The picture described is of the stream's settled layout: its fit was
    *  decided (a take-over's fit applied, or an explicit resize) and the
    *  capture already runs at it. The service shows a take-over subscriber no
@@ -483,7 +514,7 @@ export interface DesktopRemoteBrowserFocusedField {
  * another field has the focus. */
 export type DesktopRemoteBrowserPageInput = Extract<
   DesktopBrowserPageAction,
-  { type: 'pointer' | 'wheel' | 'text' | 'key' | 'composition' | 'composition-end' | 'answer-dialog' }
+  { type: 'pointer' | 'wheel' | 'text' | 'key' | 'composition' | 'composition-end' | 'answer-dialog' | 'choose-option' }
 > & { documentId: string; secretField?: string };
 
 /** The phone pane's content box in CSS pixels and its device pixel ratio: the

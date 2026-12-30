@@ -179,6 +179,8 @@ fn transport_type(kind: &Value) -> Value {
     if kind.as_str() == Some("streamable-http") { json!("http") } else { kind.clone() }
 }
 
+/// Set by the setup tool on its input: omitted keys are kept, as for the setup caller.
+pub(crate) const PATCH: &str = "patch";
 /// `mergedServerInput(input, existing, originalName)`: a field `input` leaves out keeps its stored value unless the
 /// transport itself changed. An environment or header map it gives is the whole map, so an entry the user removed in an
 /// editor is gone; from the setup tool (`partial`), which is never shown the values, it is a patch and an omitted entry stays.
@@ -197,7 +199,7 @@ pub fn merged_server_input(input: &Value, existing: &Value, original_name: &str,
         || (truthy(field(input, "command")) && truthy(field(existing, "url")))
         || (truthy(field(input, "url")) && !truthy(field(existing, "url")));
     let mut maps = Map::new();
-    if !transport_changed {
+    if !transport_changed && !names_whole_transport(input) {
         for key in ["env", "headers", "env_http_headers"] {
             if let Some(patch) = input.get(key) {
                 let current = field(existing, key);

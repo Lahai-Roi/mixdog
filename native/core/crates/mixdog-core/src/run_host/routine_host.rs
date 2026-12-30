@@ -249,23 +249,25 @@ fn inline_payload(object: &serde_json::Map<String, Value>) -> Option<(String, se
     })
 }
 
-async fn reference_part(part: &Value, files: &dyn AttachmentFiles) -> Option<Value> {
-    let object = part.as_object()?;
+/// `part` as a stored reference part; `Err` is why it cannot be one.
+async fn reference_part(part: &Value, files: &dyn AttachmentFiles) -> Result<Value, &'static str> {
+    const UNREADABLE: &str = "is not a file with readable data";
+    let object = part.as_object().ok_or(UNREADABLE)?;
     if object.get("attachmentRef").and_then(Value::as_str).is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     {
-        return None;
+        return Ok(part.clone());
     }
-    let (data, mut metadata) = inline_payload(object)?;
-    let bytes = STANDARD.decode(&data).ok().filter(|bytes| !bytes.is_empty() && STANDARD.encode(bytes) == data)?;
+    let (data, mut metadata) = inline_payload(object).ok_or(UNREADABLE)?;
+    let bytes = STANDARD.decode(&data).ok().filter(|bytes| !bytes.is_empty() && STANDARD.encode(bytes) == data).ok_or(UNREADABLE)?;
     if metadata.get("type").and_then(Value::as_str) == Some("file") && bytes.starts_with(b"%PDF-") {
         metadata.insert("mimeType".into(), Value::String("application/pdf".into()));
     }
     let mime = text(metadata.get("mimeType")).unwrap_or_default();
     let filename = text(metadata.get("filename")).unwrap_or_default();
-    let stored = files.store_inline(&data, &mime, &filename).await?;
+    let stored = files.store_inline(&data, &mime, &filename).await.ok_or("could not be stored")?;
     metadata.insert("attachmentRef".into(), Value::String(stored.reference));
     metadata.insert("sizeBytes".into(), Value::from(stored.size_bytes));
-    Some(Value::Object(metadata))
+    Ok(Value::Object(metadata))
 }
 
 /// `RoutineSessions` over the session directory, the unattended-run registry, the agent
@@ -333,8 +335,12 @@ impl RoutineSessions for CoreRoutineSessions {
             args["cwd"] = Value::String(cwd.to_owned());
         }
         let mut references: Vec<Value> = Vec::new();
-        for part in &run.attachment_parts {
-            references.extend(reference_part(part, &*self.files).await);
+        for (at, part) in run.attachment_parts.iter().enumerate() {
+            let reference = reference_part(part, &*self.files).await.map_err(|why| {
+                let name = text(part.get("filename")).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("attachment-{}", at + 1));
+                format!("{} \"{}\": attachment \"{name}\" {why}", run.kind.word(), run.name)
+            })?;
+            references.push(reference);
         }
         if !references.is_empty() {
             args["attachmentParts"] = Value::Array(references);
@@ -438,17 +444,6 @@ mod tests {
         assert_eq!(host.owner_problem("fine", true).await, Ok(None));
     }
 
-    #[tokio::test]
-    async fn a_thread_is_a_heartbeat_session_exactly_while_it_is_marked() {
-        let (host, _, marks) = host(Agents::default());
-        assert!(!host.is_heartbeat_session("sess_hb"));
-        marks.mark("sess_hb");
-        assert!(host.is_heartbeat_session("sess_hb"));
-        marks.unmark("sess_hb");
-        assert!(!host.is_heartbeat_session("sess_hb"));
-        assert!(host.home_thread_open("sess_home_open").await.unwrap());
-    }
-
     use mixdog_core_ports::ports::run_stamps::RunStamps;
     use mixdog_core_session::session::testing::Rig;
     use mixdog_services::bots::{RoutineTrigger, TurnSettle as Settle};
@@ -535,47 +530,6 @@ mod tests {
             Ok(reference.to_owned())
         }
     }
-    /// Node's `storeInlineImagePart`/`storeInlineDocumentPart` (real module, recorded): a removed
-    /// key leaves the others in place and the keys they add come last, in Node's order.
-    #[tokio::test]
-    async fn a_stored_reference_part_keeps_nodes_key_order() {
-        struct Ref;
-        #[async_trait]
-        impl AttachmentFiles for Ref {
-            async fn store_inline(&self, _: &str, _: &str, _: &str) -> Option<super::super::attachment_reference::StoredFile> {
-                Some(super::super::attachment_reference::StoredFile { reference: "ref".into(), size_bytes: 4 })
-            }
-            async fn named_file(&self, _: &str, _: &str, _: &str, _: Option<&super::super::attachment_reference::OriginalFile>) -> Result<String, ()> {
-                Err(())
-            }
-            fn blob_path(&self, _: &str) -> Result<String, super::super::attachment_reference::InvalidReference> {
-                Ok(String::new())
-            }
-        }
-        let png = STANDARD.encode([1u8, 2, 3, 4]);
-        let pdf = STANDARD.encode(b"%PDF-1.4 hello");
-        let cases = [
-            (
-                json!({ "type": "image", "alt": "a", "data": png, "mimeType": "image/png", "z": 1 }),
-                r#"{"type":"image","alt":"a","mimeType":"image/png","z":1,"attachmentRef":"ref","sizeBytes":4}"#,
-            ),
-            (
-                json!({ "type": "image", "alt": "a", "source": { "type": "base64", "data": png, "media_type": "image/jpeg" }, "mimeType": "x", "mediaType": "y", "z": 1 }),
-                r#"{"type":"image","alt":"a","z":1,"mimeType":"image/jpeg","attachmentRef":"ref","sizeBytes":4}"#,
-            ),
-            (
-                json!({ "type": "document", "title": "T", "source": { "type": "base64", "data": pdf, "media_type": "text/plain" }, "extra": 1 }),
-                r#"{"title":"T","extra":1,"type":"file","mimeType":"application/pdf","filename":"T","attachmentRef":"ref","sizeBytes":4}"#,
-            ),
-            (
-                json!({ "type": "file", "name": "n", "data": png, "mimeType": "application/octet-stream", "extra": 1 }),
-                r#"{"type":"file","name":"n","mimeType":"application/octet-stream","extra":1,"attachmentRef":"ref","sizeBytes":4}"#,
-            ),
-        ];
-        for (part, want) in cases {
-            assert_eq!(reference_part(&part, &Ref).await.expect("stored").to_string(), want);
-        }
-    }
 
     struct Setup {
         sessions: Arc<CoreRoutineSessions>,
@@ -651,7 +605,6 @@ mod tests {
         let png = STANDARD.encode(b"abc");
         let parts = vec![
             json!({ "type": "image", "data": png, "mimeType": "image/png", "filename": "a.png" }),
-            json!({ "type": "image", "data": "not base64!" }),
             json!({ "type": "image", "attachmentRef": "a".repeat(64) }),
         ];
         *s.agent.answer.lock().unwrap() = Some(Ok("  report \n".into()));
@@ -664,7 +617,7 @@ mod tests {
         assert_eq!(args["cwd"], "/work");
         assert_eq!(
             args["attachmentParts"],
-            json!([{ "type": "image", "mimeType": "image/png", "filename": "a.png", "attachmentRef": "4:image/png:a.png", "sizeBytes": 3 }])
+            json!([{ "type": "image", "mimeType": "image/png", "filename": "a.png", "attachmentRef": "4:image/png:a.png", "sizeBytes": 3 }, { "type": "image", "attachmentRef": "a".repeat(64) }])
         );
         assert_eq!(*s.agent.marked_during.lock().unwrap(), [true]);
         assert!(s.registry.run_of(&ThreadId::from(caller.as_str())).await.is_none(), "unmarked when it ends");
@@ -677,6 +630,20 @@ mod tests {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert_eq!(s.sessions.run_executor(executor_run(Vec::new()), cancelled).await, Err("boom".into()));
+    }
+    /// An attachment that cannot be handed over fails the run with its reason before the agent is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_executor_run_with_an_unusable_attachment_fails_with_the_reason() {
+        let s = setup();
+        let parts = vec![
+            json!({ "type": "file", "data": STANDARD.encode(b"abc"), "mimeType": "audio/wav", "filename": "a.wav" }),
+            json!({ "type": "file", "data": "not base64!", "mimeType": "audio/wav", "filename": "memo.wav" }),
+        ];
+        assert_eq!(
+            s.sessions.run_executor(executor_run(parts), CancellationToken::new()).await,
+            Err("webhook \"hook\": attachment \"memo.wav\" is not a file with readable data".into())
+        );
+        assert!(s.agent.calls.lock().unwrap().is_empty());
     }
     /// Results and run rows go to the one home delivery.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

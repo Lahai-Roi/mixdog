@@ -11,7 +11,8 @@ import { ErrorNotice } from './ErrorNotice';
 import { HeightSeat } from './transcript-height-motion';
 import { t } from './i18n';
 import { usePhoneSurfaceMarked } from './mobile-surface';
-import { bindCardKeys, focusCardWhenIdle, isImeKey, isTypingTarget } from './question-card-keys';
+import { bindQuestionKeys } from './approval-focus';
+import { focusCardWhenIdle, isImeKey, isTypingTarget } from './question-card-keys';
 import { getQuestionConfirm } from './question-confirm-preference';
 import { readerKeyFocus } from './own-scroll-writes';
 import { useSurfaceActive } from './surface-activity';
@@ -47,6 +48,8 @@ interface CardKeyContext {
   apply(action: QuestionAction): void;
 }
 
+const NUMBER_PICK = /^[1-9]$/;
+
 /** The card's keyboard shortcuts: Esc, Enter, number picks, arrows and Space. */
 function routeCardKey(event: globalThis.KeyboardEvent, context: CardKeyContext) {
   const { live, stateRef, rowRefs, inputRef, shownAt, apply } = context;
@@ -75,7 +78,7 @@ function routeCardKey(event: globalThis.KeyboardEvent, context: CardKeyContext) 
     if (onButton) return;
     handled();
     advanceCard();
-  } else if (/^[1-9]$/.test(event.key)) {
+  } else if (NUMBER_PICK.test(event.key)) {
     const number = Number(event.key);
     if (number <= optionCount) {
       handled();
@@ -228,7 +231,9 @@ export function QuestionCard({
   useEffect(() => {
     const card = cardRef.current;
     if (!card || !surfaceActive) return;
-    return bindCardKeys(card, (event) => routeCardKey(event, { live, stateRef, rowRefs, inputRef, shownAt, apply }));
+    return bindQuestionKeys(card, NUMBER_PICK, (event) =>
+      routeCardKey(event, { live, stateRef, rowRefs, inputRef, shownAt, apply })
+    );
   }, [apply, surfaceActive]);
 
   const moveFromInput = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -277,6 +282,7 @@ export function QuestionCard({
       aria-label={t('Agent question')}
       data-multi={multi || undefined}
       data-agent-mode={agentMode || undefined}
+      data-asking={!resolving || undefined}
     >
       <div className="question-head">
         <span className="question-icon" aria-hidden="true">

@@ -138,6 +138,54 @@ pub struct AutoEffortModule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum AutoEffortJudgeKind {
+    /// The built-in model.
+    Local,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum AutoEffortJudgeSource {
+    /// A connected model.
+    Model,
+    /// A System One API.
+    Api,
+}
+
+/// Machine-readable reason why the external judge gives no judgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum AutoEffortJudgeFailedCode {
+    /// No API key is stored for the judge's address, so it is not called.
+    KeyMissing,
+}
+
+/// Who judges a message's difficulty. The API key is never here, only whether one is stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AutoEffortJudge {
+    pub kind: AutoEffortJudgeKind,
+    pub source: AutoEffortJudgeSource,
+    /// The connected model's route; `null` until one is chosen.
+    pub route: Option<serde_json::Value>,
+    pub address: String,
+    pub model: String,
+    pub key_saved: bool,
+    /// The last external judgment failed and its message ran at the base effort.
+    pub failed: bool,
+    /// Set with `failed` where the cause is known and still stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub failed_code: Option<AutoEffortJudgeFailedCode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 pub enum GpuVendor {
     #[serde(rename = "NVIDIA")]
     Nvidia,
@@ -450,6 +498,15 @@ pub enum LocalInstallState {
     Complete,
 }
 
+/// Why an installation failed, where a surface words it itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LocalInstallErrorCode {
+    /// The disk has too little room to start; `freeBytes` is what it has.
+    LocalProviderDiskCritical,
+}
+
 /// A live installation job, or a paused partial download found on disk (no `jobId`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -474,6 +531,11 @@ pub struct LocalInstallation {
     pub updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "null_or_value")]
     pub error: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<LocalInstallErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub free_bytes: Option<u64>,
     /// Paused partial downloads only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
@@ -555,6 +617,9 @@ pub struct ToolModuleSettings {
     pub media: InstallableModule,
     pub local_provider: LocalProviderModule,
     pub auto_effort: AutoEffortModule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub auto_effort_judge: Option<AutoEffortJudge>,
 }
 
 impl Section for ToolModuleSettings {

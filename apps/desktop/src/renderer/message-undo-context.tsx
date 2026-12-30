@@ -20,6 +20,7 @@ import type {
   DesktopUndoPreview,
   DesktopUndoRefusal,
 } from '../shared/contract';
+import { useAgentChatSession } from './agent-chat-mode';
 import { deferredModule, useDeferredModule } from './deferred-module';
 import { showErrorToast } from './desktop-toast-emit';
 import type { RecordValue, Snapshot, TranscriptItem } from './desktop-types';
@@ -156,6 +157,21 @@ export function isUndoTarget(item: TranscriptItem): boolean {
   return isTurnPromptItem(item) && Boolean(historyPositionOf(item));
 }
 
+/** Where a fork ends: before a prompt, or through a reply. */
+export type ForkPoint = { beforePosition: string } | { throughPosition: string };
+
+/** A prompt a fork can stop ahead of: any that opened a turn, whoever sent it. */
+export function isForkTarget(item: TranscriptItem): boolean {
+  return (
+    item.kind === 'user' &&
+    item.pending !== true &&
+    !item.steer &&
+    item.steered !== true &&
+    !item.room &&
+    Boolean(historyPositionOf(item))
+  );
+}
+
 /** Where a committed undo cut the conversation, from the thread's durable receipt: every device sees it, after a
  *  reload too, until the next turn starts and the core clears it. */
 export function undoCutOf(pending: DesktopPendingUndoState | null | undefined): DesktopUndoCutPosition | undefined {
@@ -187,6 +203,11 @@ export type MessageUndo = {
   locked: boolean;
   pending: DesktopPendingUndoState | null;
   open(target: UndoTarget, anchor: HTMLElement | null): void;
+  /** Fork a new session: before a prompt (`restore`: it goes to the new session's composer), or through a reply. Absent
+   *  where the host cannot. */
+  fork?(at: ForkPoint, restore?: boolean): void;
+  /** Quote a reply into this pane's composer, as its selection menu quotes a passage. Absent where the pane has none. */
+  quote?(text: string): void;
   retry(): void;
   /** Give up the pending undo before the conversation is cut (`thread/undo/abandon`). */
   abandon(): void;
@@ -251,6 +272,17 @@ export function MessageUndoProvider({
   const locked = useUndoLocked(sessionId, pending);
   const host = window.mixdogDesktop;
   const available = enabled && Boolean(sessionId && host?.previewUndo && host.undoToPoint) && !locked;
+
+  // A fork only reads this session, so neither a running turn nor a pending undo holds it back.
+  // A bot has one chat: none of it continues in another.
+  const botChat = useAgentChatSession(sessionId);
+  const forkable = enabled && !botChat && Boolean(sessionId && host?.inheritSession);
+  const fork = useCallback(
+    (at: ForkPoint, restore = false) => withUndoOps((ops) => void ops.forkConversation(sessionId, at, restore)),
+    [sessionId]
+  );
+  const quotable = enabled && Boolean(sessionId);
+  const quote = useCallback((text: string) => withUndoOps((ops) => void ops.quoteReply(sessionId, text)), [sessionId]);
 
   /** A fresh preview for the open dialog; it replaces what the dialog shows only when no later one was asked. */
   const askPreview = useCallback((session: string, target: UndoTarget) => {
@@ -395,10 +427,12 @@ export function MessageUndoProvider({
       locked,
       pending,
       open: (target, anchor) => open(target, { anchor, pane: anchor?.closest<HTMLElement>('.pane-cell') ?? null }),
+      fork: forkable ? fork : undefined,
+      quote: quotable ? quote : undefined,
       retry,
       abandon,
     }),
-    [sessionId, available, locked, pending, open, retry, abandon]
+    [sessionId, available, locked, pending, open, forkable, fork, quotable, quote, retry, abandon]
   );
   return (
     <SteerContext.Provider value={steer}>

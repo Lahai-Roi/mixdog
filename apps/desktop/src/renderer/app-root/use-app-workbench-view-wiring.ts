@@ -1,3 +1,5 @@
+import { focusTabWindow, openSurfaceOfOut } from '../separate/out-parts';
+import { navigationKey } from '../text-format';
 import { useStableEvent } from '../use-stable-event';
 import { useAppWorkbenchViews } from './use-app-workbench-views';
 import { useProjectEntryMove, useProjectEntryRename } from './use-project-entry-rename';
@@ -13,18 +15,24 @@ import type { AppWorkbenchHubs } from './use-app-workbench-hubs';
 export function useSidebarEntryEvents(
   shell: Pick<AppWorkspaceShell, 'paneWorkspace' | 'shellPanels'>,
   nav: Pick<AppNavigationShell, 'closeSidebarForNavigation' | 'stageNewTaskProject'>,
+  startTask: AppSessionLifecycle['taskLifecycle']['startTask'],
   commands: Pick<AppSessionCommands, 'openSession' | 'renameProject' | 'openProjectInExplorer'>,
-  hubs: Pick<AppWorkbenchHubs, 'sidebarNewTask' | 'openProjectSettings' | 'activatePaneSurface'>
+  tabWorkflow: Pick<AppTabWorkflow, 'openOverShownView'>,
+  hubs: Pick<AppWorkbenchHubs, 'openProjectSettings' | 'activatePaneSurface'>
 ) {
   const { paneWorkspace, shellPanels } = shell;
   const { closeSidebarForNavigation, stageNewTaskProject } = nav;
   const { openSession, renameProject, openProjectInExplorer } = commands;
-  const { sidebarNewTask, openProjectSettings, activatePaneSurface } = hubs;
+  const { openOverShownView } = tabWorkflow;
+  const { openProjectSettings, activatePaneSurface } = hubs;
 
   // + on a sidebar project section: a fresh task staged in that project.
   const sidebarNewProjectTask = useStableEvent((projectPath: string) => {
-    sidebarNewTask();
-    stageNewTaskProject(projectPath);
+    closeSidebarForNavigation();
+    openOverShownView('', () => {
+      startTask();
+      stageNewTaskProject(projectPath);
+    });
   });
   // Sidebar right-click menus. "Open to the Side" is the drag-to-split result
   // (a new pane right of the focused one, the selection following it); the
@@ -33,12 +41,20 @@ export function useSidebarEntryEvents(
   const sidebarOpenSessionInSplit = useStableEvent((sessionId: string) => {
     closeSidebarForNavigation();
     const selection = { kind: 'session', id: sessionId } as const;
-    paneWorkspace.splitLeafAt(paneWorkspace.focusedLeafId, 'right', selection);
-    activatePaneSurface(selection);
+    if (focusTabWindow(selection)) return;
+    const split = () => paneWorkspace.splitLeafAt(paneWorkspace.focusedLeafId, 'right', selection);
+    paneWorkspace.changePanes(split, () => {
+      split();
+      activatePaneSurface(selection);
+    });
   });
   const sidebarInheritSession = useStableEvent((sessionId: string) => {
     closeSidebarForNavigation();
-    void openSession(sessionId).then(() => shellPanels.openConversationCommandSurface('inherit', sessionId));
+    if (openSurfaceOfOut(sessionId, 'inherit')) return;
+    openOverShownView(
+      navigationKey({ kind: 'session', id: sessionId }),
+      () => void openSession(sessionId).then(() => shellPanels.openConversationCommandSurface('inherit', sessionId))
+    );
   });
   const sidebarRenameProject = useStableEvent((projectPath: string, alias: string) => {
     void renameProject(projectPath, alias);
@@ -79,7 +95,7 @@ export function useAppWorkbenchViewWiring(
     shell;
   const { dirtyFileKeys, handleFileDirty, registerEditorSaveHandle } = editorState;
   const { projects, registeredProjectPath } = projectCatalog;
-  const { paneSideDocks, setSidebarDiff, workbenchSideLayout, closePaneRightRegion } = sideDocks;
+  const { paneSideDocks, setSidebarDiff, workbenchSideLayout, sideViewPlaces, closePaneRightRegion } = sideDocks;
   const { bottomPanel, problemsFilter, setProblemsFilter, problemsCollapseNonce, setProblemsCollapseNonce } =
     shellPanels;
   const {
@@ -110,6 +126,8 @@ export function useAppWorkbenchViewWiring(
     dockPeekAgentSession,
     openAgentSessionPanelAsTab,
     openFileTab,
+    openSessionInPlace,
+    closeSessions,
     sideFileGuard,
     openProblemQuickFix,
   } = tabWorkflow;
@@ -124,8 +142,6 @@ export function useAppWorkbenchViewWiring(
     renderSidebarPanel,
     quickAccessProjectPath,
     selectWorkbenchSideView,
-    moveWorkbenchSideGroup,
-    moveWorkbenchSideView,
   } = hubs;
 
   const entryTabSync = {
@@ -144,7 +160,7 @@ export function useAppWorkbenchViewWiring(
     sidebarRenameProject,
     sidebarRevealProject,
     sidebarOpenProjectSettings,
-  } = useSidebarEntryEvents(shell, nav, commands, hubs);
+  } = useSidebarEntryEvents(shell, nav, lifecycle.taskLifecycle.startTask, commands, tabWorkflow, hubs);
 
   return useAppWorkbenchViews({
     sessions,
@@ -172,6 +188,8 @@ export function useAppWorkbenchViewWiring(
     moveSessionToProject,
     deleteSession,
     deleteArchivedSessions,
+    closeSessions,
+    openSessionInPlace,
     sideViewDescriptors,
     renderSidebarPanel,
     mountedSidebarPanels: shellPanels.mountedSidebarPanels,
@@ -198,10 +216,9 @@ export function useAppWorkbenchViewWiring(
     paneWorkspace,
     sessionPaneSurfaces,
     workbenchSideLayout,
+    sideViewPlaces,
     closePaneRightRegion,
     selectWorkbenchSideView,
-    moveWorkbenchSideGroup,
-    moveWorkbenchSideView,
     openFileTab,
     sideFileGuard,
     handleFileDirty,

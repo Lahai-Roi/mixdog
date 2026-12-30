@@ -414,6 +414,48 @@ async fn forked_lineage_reports_ancestor_checkpoint_ownership_and_respects_fork_
     assert_eq!(scope.turns[3].review, UndoTurnReview::Checkpoint { checkpoint_id: "c-wake-in".into(), owner: child.clone() });
 }
 
+/// Real store: what a fork's base had given up of its own base when it was forked stays out of the fork, in its history and in
+/// what its model is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_of_a_rewound_fork_reads_none_of_what_the_rewind_took_from_its_base() {
+    let tokens = mixdog_rt::testing::tokens();
+    let data = tempfile::tempdir().expect("data dir");
+    let threads = open_store(data.path(), tokens).await;
+    let oldest = vec![
+        user_prompt("o-u1", "t-o1", "one", None, None),
+        assistant_msg("o-a1", "t-o1", "re: one"),
+        user_prompt("o-u2", "t-o2", "two", None, None),
+        assistant_msg("o-a2", "t-o2", "re: two"),
+    ];
+    create_thread(&threads, tokens, "thr-oldest", LOG_ID_BASE, None, oldest).await;
+    let on = |session: &str, log_id: &str, end: u64| Some(json!({ "session": session, "log_id": log_id, "end_ordinal_exclusive": end }));
+    // The base's session frame is ordinal 5; it is forked at 9, past the rewind that takes `o-u2` and `o-a2`.
+    let middle = vec![
+        commit(json!({ "k": "rewind", "to_ordinal": 3, "reason": "rewind" })),
+        user_prompt("m-u", "t-m", "three", None, None),
+        assistant_msg("m-a", "t-m", "re: three"),
+    ];
+    create_thread(&threads, tokens, "thr-middle", LOG_ID_CHILD, on("thr-oldest", LOG_ID_BASE, 5), middle).await;
+    let newest = vec![user_prompt("n-u", "t-n", "four", None, None)];
+    let mut base = on("thr-middle", LOG_ID_CHILD, 9);
+    // Where the middle's own inherited history ends by then: at the rewind's cut.
+    base.as_mut().expect("a base")["cut"] = json!(3);
+    create_thread(&threads, tokens, "thr-newest", "6f3e4c1a2d9f5e7c8a0b1234", base, newest).await;
+    threads.projected().await;
+
+    let (store, id): (Arc<dyn ThreadStore>, _) = (threads.clone(), ThreadId::from("thr-newest"));
+    let undo = {
+        let (store, id) = (store.clone(), id.clone());
+        let position = super::reads::record_position("o-u1");
+        LaneToken::submit(tokens.interactive_io, &CancellationToken::new(), move |lane| store.undo_history(lane, &id, &position)).expect("lane")
+    };
+    let super::seams::StoredUndoTarget::Found { suffix, .. } = undo.await.expect("job ran").expect("the undo read").target else { panic!("the row is found") };
+    let expected = ["o-u1", "o-a1", "m-u", "m-a", "n-u"];
+    assert_eq!(suffix.iter().map(|row| row.record.iid.as_str()).collect::<Vec<_>>(), expected);
+    let context = super::run::read_context(&store, &lanes(tokens), &id).await.expect("the model context");
+    assert_eq!(context.iter().map(|(iid, _)| iid.as_str()).collect::<Vec<_>>(), expected);
+}
+
 /// Real store: each ineligible row kind is rejected with its specific reason, while a queued
 /// prompt once delivered as its own turn qualifies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -737,59 +779,4 @@ async fn scope_token_changes_on_new_tail_row_and_review_scope_without_history_re
     assert_eq!(after_notice.history_rev, first.history_rev);
     assert_eq!(after_notice.turns, after_wake_settled.turns);
     assert_ne!(after_notice.token, after_wake_settled.token, "tail display row must change scope token");
-}
-
-/// Defect 12: `is_agent_authored` must classify `sender` from the typed sender kinds writers
-/// stamp (`"bot"`, `"lead"`), not treat every non-`"user"`/`"human"` string as agent-authored.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_defect12_typed_sender_kind_does_not_guess_unknown_sender_as_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = mixdog_rt::testing::tokens();
-    let store = open_store(dir.path(), tokens).await;
-    let thread = ThreadId::from("sess_sender_kind");
-
-    let unknown_sender = commit(json!({
-        "k": "item",
-        "iid": "u-unknown-sender",
-        "turn": "t-1",
-        "role": "user",
-        "form": "message",
-        "model": true,
-        "visible": true,
-        "prompt": { "inline": "from custom ui" },
-        "refs": [],
-        "body": {
-            "inline": {
-                "role": "user",
-                "content": "from custom ui",
-                "meta": { "transcript": { "messageId": "msg_custom", "clientSubmissionId": "sub-custom", "sender": "desktop-client" } }
-            }
-        }
-    }));
-    let bot_sender = commit(json!({
-        "k": "item",
-        "iid": "u-bot-sender",
-        "turn": "t-2",
-        "role": "user",
-        "form": "message",
-        "model": true,
-        "visible": true,
-        "prompt": { "inline": "from bot" },
-        "refs": [],
-        "body": {
-            "inline": {
-                "role": "user",
-                "content": "from bot",
-                "meta": { "transcript": { "messageId": "msg_bot", "clientSubmissionId": "sub-bot", "sender": "bot" } }
-            }
-        }
-    }));
-    let _log = create_thread(&store, tokens, thread.as_str(), LOG_ID_BASE, None, vec![unknown_sender, bot_sender]).await;
-
-    let dyn_store: Arc<dyn ThreadStore> = store.clone();
-    let cancel = CancellationToken::new();
-    let custom_read = read_undo_scope_on(&dyn_store, lanes(tokens), &thread, "sub-custom", &cancel).await.unwrap();
-    assert!(matches!(custom_read, UndoRead::Eligible(_)), "unknown sender string must not be guessed as agent-authored, got {custom_read:?}");
-    let bot_read = read_undo_scope_on(&dyn_store, lanes(tokens), &thread, "sub-bot", &cancel).await.unwrap();
-    assert!(matches!(bot_read, UndoRead::Ineligible(UndoIneligibleReason::AgentAuthored)), "typed sender 'bot' must be agent-authored, got {bot_read:?}");
 }

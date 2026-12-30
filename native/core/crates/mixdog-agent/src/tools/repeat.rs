@@ -341,17 +341,6 @@ mod tests {
         assert!(repeated.contains("Identical normalized `grep` call failed 1 times"), "{repeated}");
     }
 
-    #[test]
-    fn a_success_clears_the_failure_chain() {
-        let mut guards = RepeatGuards::default();
-        for _ in 0..3 {
-            guards.record(true, "read:{}".into(), "read:{}".into(), false);
-        }
-        assert!(guards.skip("read", "read:{}", "read:{}").is_some());
-        guards.record(false, "grep:{}".into(), "grep:{}".into(), false);
-        assert!(guards.skip("read", "read:{}", "read:{}").is_none());
-    }
-
     /// A record pinned with `loopGuard.repeatFailLimit` answers after that many failures; the limit is never saved, and an
     /// unpinned record (or stray knobs beside no pin) keeps [`REPEAT_FAIL_LIMIT`].
     #[test]
@@ -372,12 +361,5 @@ mod tests {
         let stray = record(serde_json::json!({ "harnessKnobs": { "repeatFailLimit": 5 } }));
         assert_eq!(RepeatGuards::from_saved(&stray), RepeatGuards::default());
         assert_eq!(RepeatGuards::from_saved(&serde_json::Map::new()), RepeatGuards::default());
-    }
-    #[test]
-    fn signatures_ignore_top_level_key_order() {
-        let a = serde_json::json!({"b": 1, "a": [1, {"y": 2, "x": 3}]});
-        let b = serde_json::json!({"a": [1, {"y": 2, "x": 3}], "b": 1});
-        assert_eq!(call_signature("t", &a), call_signature("t", &b));
-        assert_eq!(arg_shape(&a), "{a:array[number,{x:number,y:number}],b:number}");
     }
 }

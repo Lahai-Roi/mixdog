@@ -1,7 +1,16 @@
 // Session catalog freshness: the sidebar list state,
 // the optimistic rename/archive/delete overlay, and the three ways a fresh catalog
 // arrives (initial/manual refresh, push on the app feed).
-import { startTransition, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 
 import type { DesktopSessionRecord, DesktopSessionSummary } from '../shared/contract';
 import {
@@ -13,6 +22,7 @@ import {
 } from '../shared/session-catalog';
 import { publishAgentRooms, seedAgentRooms } from './agent-room-store';
 import { publishAgentModeSessions, seedAgentModeSessions } from './agent-chat-mode';
+import { publishConversationRuns } from './conversation-run-store';
 import { publishCatalogApprovalSessions } from './session-catalog-approvals';
 import { publishSessionGlances, seedSessionGlances } from './session-glance-store';
 import { readCachedSessionCatalog, scheduleCachedSessionCatalogWrite } from './session-catalog-cache';
@@ -37,6 +47,7 @@ const unlistedSessions = new Map<string, DesktopSessionRecord>();
 let openSessionViews: ReadonlySet<string> = new Set();
 /** The rows the catalog last published: what `publishSessionStores` lays the held ones beside outside a catalog commit. */
 let listedSessions: readonly DesktopSessionSummary[] = [];
+const listedListeners = new Set<() => void>();
 /** Writes the startup cache from the catalog now held; the mounted catalog owner's. */
 let persistHeldCatalog: (() => void) | null = null;
 
@@ -52,7 +63,21 @@ function publishSessionStores(rows: readonly DesktopSessionSummary[]): void {
   publishAgentRooms(kept);
   publishAgentModeSessions(kept);
   publishSessionGlances(kept);
+  publishConversationRuns(rows);
   pruneHostListedSessions(listed);
+  for (const listener of [...listedListeners]) listener();
+}
+
+function subscribeListed(listener: () => void): () => void {
+  listedListeners.add(listener);
+  return () => listedListeners.delete(listener);
+}
+
+/** What `select` finds in the rows the catalog holds now, whichever window or device holds it. `select` answers a plain
+ *  value or one kept in the rows: the reader renders again only when that answer changes, not on every catalog. */
+export function useListedSessions<T>(select: (rows: readonly DesktopSessionSummary[]) => T): T {
+  const read = () => select(listedSessions);
+  return useSyncExternalStore(subscribeListed, read, read);
 }
 
 /** A host-listed mark is read only of a session a view shows or a row is held of: a session no list, view or held row
@@ -130,7 +155,9 @@ export function useSessionCatalog(
   promoteUnreadSessions?: () => void,
   forgetUnreadSession?: (sessionId: string) => void,
   /** A whole list was committed; `sessions` carries it with whatever state this sets. Stable. */
-  onListed?: () => void
+  onListed?: () => void,
+  /** The window of one conversation leaves the startup cache to the main window, whose tabs decide what is in it. */
+  startupCache = true
 ): SessionCatalog {
   // Paint the durable presentation cache on the first render. It never makes
   // a session addressable: pane/session reads still validate the exact record,
@@ -154,16 +181,20 @@ export function useSessionCatalog(
   const removalListeners = useRef(new Set<(sessionIds: string[]) => void>());
   /** The rows the next startup can paint: an agent's worker session only where a tab shows it (its title) or the sidebar
    *  lists agents, and never a renderer-staged create, which is presentation state until a host catalog confirms the id. */
-  const persistCatalog = useCallback((rows: readonly DesktopSessionSummary[]) => {
-    const showAgents = readShowAgents();
-    scheduleCachedSessionCatalogWrite(
-      rows.filter(
-        (session) =>
-          !pendingCreates.current.has(session.id) &&
-          (!session.agentSession || showAgents || openSessionViews.has(session.id))
-      )
-    );
-  }, []);
+  const persistCatalog = useCallback(
+    (rows: readonly DesktopSessionSummary[]) => {
+      if (!startupCache) return;
+      const showAgents = readShowAgents();
+      scheduleCachedSessionCatalogWrite(
+        rows.filter(
+          (session) =>
+            !pendingCreates.current.has(session.id) &&
+            (!session.agentSession || showAgents || openSessionViews.has(session.id))
+        )
+      );
+    },
+    [startupCache]
+  );
   useEffect(() => {
     const persistHeld = () => persistCatalog(sessionsRef.current);
     persistHeldCatalog = persistHeld;
@@ -374,11 +405,16 @@ export function useSessionCatalog(
     const host = window.mixdogDesktop;
     if (typeof host?.subscribeSessions !== 'function') return;
     return host.subscribeSessions((next) => {
+      // What a phone stored of the list (remote-stored-view.ts): painted, and never taken for the host's word on anything.
+      if (isPartialCatalog(next)) {
+        setSessions((current) => withPartialCatalogRows(current, projectSessionRows(next)));
+        return;
+      }
       refreshVersion.current += 1; // in-flight polls must not overwrite
       commitProjectedRows(projectSessionRows(next), true);
-      if (!isPartialCatalog(next)) noteListed();
+      noteListed();
     });
-  }, [commitProjectedRows, noteListed, projectSessionRows]);
+  }, [commitProjectedRows, noteListed, projectSessionRows, setSessions]);
 
   useEffect(() => {
     const host = window.mixdogDesktop;

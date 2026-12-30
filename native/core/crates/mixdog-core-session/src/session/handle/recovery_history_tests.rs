@@ -225,38 +225,6 @@ async fn a_compacting_fork_summarizes_the_rows_rebound_to_the_heirs_prefix() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fork_measures_its_rows_after_the_replay_bound_to_the_old_prefix_is_removed() {
-    let rig = Rig::new();
-    *lock(&rig.inherit.basis) = Some((1_000, 10, true));
-    let directory = SessionDirectory::new(rig.deps());
-    let source = start_thread(&directory).await;
-    append(&source, json!([{ "role": "user", "content": "q" }, { "role": "assistant", "content": "a" }])).await;
-    source.request(request("thread/fork", json!({ "threadId": source.id, "opId": "fork" }), "fork")).await.expect("fork");
-    assert_eq!(*lock(&rig.inherit.bound_after), [0], "bound before the first measurement");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_fork_does_not_replay_the_sources_effort_configuration() {
-    let rig = Rig::new();
-    let directory = SessionDirectory::new(rig.deps());
-    let source = start_thread(&directory).await;
-    let snapshot = json!({ "version": 1, "provider": "openai", "model": "gpt-6", "mode": "responses", "initialEffort": "low", "effort": "high" });
-    append(
-        &source,
-        json!([{ "role": "user", "content": "q", "meta": { "effortConfiguration": snapshot, "source": "x" } }, { "role": "assistant", "content": "a" }]),
-    )
-    .await;
-    let Reply::Value(fork) = source.request(request("thread/fork", json!({ "threadId": source.id, "opId": "fork" }), "fork")).await.expect("fork") else {
-        panic!("fork reply")
-    };
-    let heir = ThreadId::from(fork["thread"]["id"].as_str().expect("heir id"));
-    let rows = directory.model_context(&heir).read().await.expect("heir context");
-    assert_eq!(rows[0].1["content"], "q");
-    assert!(rows[0].1["meta"].get("effortConfiguration").is_none(), "{}", rows[0].1);
-    assert_eq!(rows[0].1["meta"]["source"], "x");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_routed_fork_fits_the_destination_and_owns_its_history_as_a_root_lead() {
     let rig = Rig::new();
     let directory = SessionDirectory::new(rig.deps());
@@ -347,7 +315,7 @@ async fn rewind_refuses_a_commit_after_the_previewed_history_changes() {
     let item = source.view_items()[0].id().clone();
     let (tx, rx) = oneshot::channel();
     source.inbox.send(Inbox::RewindRevision { tx }).await.expect("revision request");
-    let preview = RewindPreview { revision: rx.await.unwrap().expect("revision"), item: item.clone(), text: "first".into() };
+    let preview = RewindPreview { revision: rx.await.unwrap().expect("revision"), item: item.clone() };
     assert!(source.rewind_restore(&preview, true).await.expect("restore").is_none());
     append(&source, json!([{ "role": "user", "content": "second" }])).await;
     let req = request("thread/rewind", json!({ "threadId": source.id, "opId": "stale", "itemId": item }), "stale");

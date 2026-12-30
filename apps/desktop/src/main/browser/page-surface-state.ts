@@ -2,7 +2,7 @@
  *  image, geometry revisions, in-flight viewport changes, pane sizes, and which
  *  guest a session currently presents. */
 import type { WebContents } from 'electron';
-import { browserDocumentId, type BrowserGuestStateStore } from './host-state';
+import { browserLoadId, type BrowserGuestStateStore } from './host-state';
 import type { BrowserScreenshotCapture } from './screenshot';
 
 export type Size = { width: number; height: number };
@@ -49,13 +49,18 @@ export function createPageSurfaceState(host: PageSurfaceStateHost) {
     const landed = host.resize(guest, size.width, size.height);
     if (landed) paneRequests.set(guest, { requested: size, landed });
   };
+  /** Whether this is the size the page was last given. */
+  const sizedTo = (guest: WebContents, size: Size): boolean => {
+    const requested = paneRequests.get(guest)?.requested;
+    return requested?.width === size.width && requested.height === size.height;
+  };
   const paneSurface = (guest: WebContents, content: Size): Size => {
     const request = paneRequests.get(guest);
     return request && request.landed.width === content.width && request.landed.height === content.height
       ? request.requested
       : content;
   };
-  const documentId = (guest: WebContents) => browserDocumentId(host.state, guest);
+  const documentId = (guest: WebContents) => browserLoadId(host.state, guest);
   /** Pixels and input belong to one client only while this session still shows
    *  this document on this page; anything else is a frame from the past. */
   const presenting = (sessionId: string, guest: WebContents, token: string): boolean =>
@@ -72,6 +77,7 @@ export function createPageSurfaceState(host: PageSurfaceStateHost) {
     presentedGuests,
     invalidateGeometry,
     resizeGuest,
+    sizedTo,
     bumpScale,
     paneSurface,
     documentId,

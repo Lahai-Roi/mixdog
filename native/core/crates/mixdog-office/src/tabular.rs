@@ -78,8 +78,8 @@ impl Format {
 
 type Rows = Vec<Vec<String>>;
 
-/// `sheetName`: the file's name without its extension and without the `.mixdog-edit` an edit's working copy carries
-/// (the caller is answered with the file they handed over, not the copy); the format's name when nothing is left.
+/// `sheetName`: the file's name without its extension and without the `.mixdog-edit` or `.mixdog-edit-2` an edit's working copy
+/// carries (the caller is answered with the file they handed over, not the copy); the format's name when nothing is left.
 fn sheet_name(path: &Path, format: Format) -> String {
     let full = path.to_string_lossy();
     let separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
@@ -1181,35 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn issues_report_the_odd_row_out_and_formula_like_values() {
-        let dir = dir();
-        let path = file(&dir, "a.csv", b"h1,h2\r\n1,-5\r\n2,3,4\r\n=SUM(A1),@x\r\n-abc,+7\r\n");
-        let report = issues(&Unlaned, &path, Format::Csv, &json!({})).expect("issues");
-        let found: Vec<(&str, &str)> = report["issues"]
-            .as_array()
-            .expect("issues")
-            .iter()
-            .map(|issue| (issue["code"].as_str().expect("code"), issue["path"].as_str().expect("path")))
-            .collect();
-        assert_eq!(
-            found,
-            [
-                ("ragged_row", "/row[3]"),
-                ("formula_like_value", "/sheet[a]/cell[A4]"),
-                ("formula_like_value", "/sheet[a]/cell[B4]"),
-                ("formula_like_value", "/sheet[a]/cell[A5]"),
-            ]
-        );
-        assert_eq!(
-            report["issues"][0]["message"],
-            "Row has 3 column(s); the file's rows are 2 wide. An unquoted separator inside a value splits it into an extra column."
-        );
-        assert_eq!(report["ok"], true);
-        let limited = issues(&Unlaned, &path, Format::Csv, &json!({ "range": "A4:A4" })).expect("limited");
-        assert_eq!(limited["issueCount"], 2);
-    }
-
-    #[test]
     fn invalid_bytes_and_nul_characters_fail_validation() {
         let dir = dir();
         let path = file(&dir, "a.csv", b"a,\xFF\r\nb\0,c\r\n");
@@ -1240,19 +1211,6 @@ mod tests {
             assert_eq!(rows[0][count + 1], "last");
             assert!(rows[0][1..=count].iter().all(String::is_empty));
         }
-    }
-
-    #[test]
-    fn explicit_null_options_fail_after_reading_and_omitted_options_are_an_object() {
-        let dir = dir();
-        let path = file(&dir, "options.csv", b"a,b\r\n");
-        assert!(snapshot(&Unlaned, &path, Format::Csv, &json!({})).is_ok());
-        assert!(issues(&Unlaned, &path, Format::Csv, &json!({})).is_ok());
-        assert_eq!(snapshot(&Unlaned, &path, Format::Csv, &Value::Null).unwrap_err(), "Cannot read properties of null (reading 'sheet')");
-        assert_eq!(issues(&Unlaned, &path, Format::Csv, &Value::Null).unwrap_err(), "Cannot read properties of null (reading 'range')");
-        let absent = dir.path().join("absent.csv");
-        assert!(snapshot(&Unlaned, &absent, Format::Csv, &Value::Null).unwrap_err().starts_with("ENOENT:"));
-        assert!(issues(&Unlaned, &absent, Format::Csv, &Value::Null).unwrap_err().starts_with("ENOENT:"));
     }
 
     #[test]

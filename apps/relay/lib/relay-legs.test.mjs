@@ -120,7 +120,9 @@ test('a replacement desktop starts a fresh uplink independent of old flush callb
   const entry = { socket: old, clients: new Map([['phone', phone]]), media: new Map() };
   desktopLeg(entry, old);
   let oldFlush;
-  old.send = (_, callback) => { oldFlush = callback; };
+  old.send = (_, callback) => {
+    oldFlush = callback;
+  };
   assert.ok(sendUplink(phone, old, Buffer.alloc(8 * 1024 * 1024 + 1)));
   assert.equal(phone.legPausedUplink, true);
   old.bufferedAmount = old.pendingBytes;
@@ -132,7 +134,9 @@ test('a replacement desktop starts a fresh uplink independent of old flush callb
   assert.equal(phone.uplinkBytes, 0);
   assert.equal(phone.resume.mock.callCount(), 1);
   let nextFlush;
-  next.send = (_, callback) => { nextFlush = callback; };
+  next.send = (_, callback) => {
+    nextFlush = callback;
+  };
   assert.ok(sendUplink(phone, next, Buffer.from('hello')));
   oldFlush();
   assert.equal(phone.uplinkBytes, 5);

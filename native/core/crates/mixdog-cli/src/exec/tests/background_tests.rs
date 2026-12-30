@@ -119,16 +119,21 @@ async fn body_of(socket: &mut TcpStream) -> Option<Value> {
     }
 }
 
-/// How often each background command's completion was delivered to the model by the messages of `body`: the task is the one the
-/// call's own result named.
+/// The texts of a message's content, written as one string or as parts.
+fn texts(content: &Value) -> Vec<&str> {
+    match content {
+        Value::String(text) => vec![text],
+        parts => parts.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect(),
+    }
+}
+
+/// How often each background command's completion was delivered to the model by the messages of `body`.
 fn delivered(body: &Value) -> [usize; 2] {
-    let messages = || body["messages"].as_array().into_iter().flatten();
-    let users: String = messages().filter(|message| message["role"] == "user").map(Value::to_string).collect();
+    let users: Vec<&str> =
+        body["messages"].as_array().into_iter().flatten().filter(|message| message["role"] == "user").flat_map(|message| texts(&message["content"])).collect();
     CALLS.map(|call| {
-        let result = messages().find(|message| message["role"] == "tool" && message["tool_call_id"] == call).map(Value::to_string).unwrap_or_default();
-        let Some((_, named)) = result.split_once("task_id: ") else { return 0 };
-        let task = named.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap_or_default();
-        users.matches(&format!("<task-id>{task}</task-id>")).count()
+        let note = format!("<task id=\"{}\"", mixdog_protocol::short_note::short_id(&format!("task-{call}")));
+        users.iter().map(|text| text.matches(&note).count()).sum()
     })
 }
 

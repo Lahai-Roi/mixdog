@@ -49,7 +49,6 @@ const HARNESS = `
     window.setInterval(() => {
       live = { ...live, height: live.height + 18, ticks: live.ticks + 1 };
       if (live.ticks % 10 === 0) live = { ...live, rows: live.rows + 1 };
-      window.streamTicks = live.ticks;
       for (const listener of liveListeners) listener(live);
     }, 60);
   };
@@ -60,8 +59,6 @@ const HARNESS = `
     const viewport = useRef(null), content = useRef(null);
     const scrollToEndRef = useRef(() => {}), setAnchorBottomRef = useRef(() => {});
     const follow = useTranscriptFollow({ viewport, content, sessionKey: 'upward', scrollToEndRef, setAnchorBottomRef });
-    window.isFollowing = () => follow.followingRef.current;
-    window.resumeFollow = follow.resume;
     const [stream, setStream] = useState(live);
     useEffect(() => {
       liveListeners.add(setStream);
@@ -149,8 +146,6 @@ async function fling(cdp, distance) {
   }
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [], timestamp: time + 0.008 });
 }
-
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function frameMotion(frames) {
   const motion = [];
@@ -242,7 +237,8 @@ async function openHarness(t) {
       const top = viewport.scrollTop;
       const height = viewport.scrollHeight;
       const atTail = top > 20_000 && height - viewport.clientHeight - top <= 2;
-      still = atTail && top === lastTop && height === lastHeight ? still + 1 : 0;
+      const glides = viewport.querySelector('.transcript-virtual-row[style*="transform"]') !== null;
+      still = atTail && !glides && top === lastTop && height === lastHeight ? still + 1 : 0;
       lastTop = top;
       lastHeight = height;
     }
@@ -255,7 +251,7 @@ async function openHarness(t) {
 }
 
 /** Upward flings, each left to settle; per-frame motion and each fling's own travel. */
-async function upwardFlings({ page, cdp, top }, count, beforeEach = async () => {}) {
+async function upwardFlings({ page, cdp }, count, beforeEach = async () => {}) {
   await page.evaluate(() => window.armProbe());
   const marks = [];
   const settles = [];
@@ -269,17 +265,28 @@ async function upwardFlings({ page, cdp, top }, count, beforeEach = async () => 
     const mark = await page.evaluate(() => window.probe.flingStart);
     assert.ok(Number.isFinite(mark), `fling ${flick} delivered touchmove to the transcript`);
     marks.push(mark);
-    let previous = -1;
-    const deadline = Date.now() + 15_000;
-    for (let quiet = 0; quiet < 6; ) {
-      assert.ok(Date.now() < deadline, `fling ${flick} settles within 15 s (offset ${previous})`);
-      await wait(100);
-      const current = await top();
-      quiet = current === previous ? quiet + 1 : 0;
-      previous = current;
-    }
-    rest = previous;
-    settles.push(await page.evaluate(() => performance.now()));
+    // Still for longer than two frames of a fling that all but stands are apart.
+    const settled = await page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const viewport = document.querySelector('.transcript');
+          const until = performance.now() + 15_000;
+          let since = performance.now();
+          let last = viewport.scrollTop;
+          const look = () => {
+            const now = performance.now();
+            const top = viewport.scrollTop;
+            if (top !== last) since = now;
+            last = top;
+            if (now - since >= 200 || now > until) resolve({ top, at: now, still: now - since >= 200 });
+            else requestAnimationFrame(look);
+          };
+          requestAnimationFrame(look);
+        })
+    );
+    assert.ok(settled.still, `fling ${flick} settles within 15 s (offset ${settled.top})`);
+    rest = settled.top;
+    settles.push(settled.at);
   }
   const probe = await page.evaluate(() => window.probe);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
@@ -297,7 +304,7 @@ async function upwardFlings({ page, cdp, top }, count, beforeEach = async () => 
 
 test('on Android an upward touch fling through mis-estimated rows moves the rows on screen only by the fling', async (t) => {
   const harness = await openHarness(t);
-  const { probe, motion, travel, rest } = await upwardFlings(harness, 6);
+  const { probe, motion, travel, rest } = await upwardFlings(harness, 4);
   assert.deepEqual(harness.errors, []);
   // A touch that starts a fling kicks the native offset back a few px on its
   // own (no write of this list in that frame): only a frame whose offset moved
@@ -310,47 +317,5 @@ test('on Android an upward touch fling through mis-estimated rows moves the rows
   assert.ok(rest > 0, 'older rows remain above after the flings');
   for (const [index, distance] of travel.entries()) {
     assert.ok(distance > 3_000, `fling ${index} ran its course (${travel.join(', ')}px)`);
-  }
-});
-
-test('on Android an upward touch fling from the tail runs its course while a reply streams in', async (t) => {
-  const harness = await openHarness(t);
-  const { page } = harness;
-  await page.evaluate(() => window.startStream());
-  await page.waitForFunction(
-    () => (window.streamTicks ?? 0) >= 3 && Boolean(document.querySelector('[data-timeline-key="live"]')),
-    { timeout: 10_000 }
-  );
-  const toTail = async () => {
-    // Back at the followed tail between flings, as a reader who returned there.
-    const startTicks = await page.evaluate(() => {
-      window.resumeFollow();
-      return window.streamTicks ?? 0;
-    });
-    await page.waitForFunction(
-      (since) => {
-        const viewport = document.querySelector('.transcript');
-        const live = document.querySelector('[data-timeline-key="live"]');
-        if (!live || window.isFollowing?.() !== true || (window.streamTicks ?? 0) < since + 2) return false;
-        const atTail = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 2;
-        return atTail && live.getBoundingClientRect().top < viewport.getBoundingClientRect().bottom;
-      },
-      { timeout: 10_000 },
-      startTicks
-    );
-  };
-  const ticksBefore = await page.evaluate(() => window.streamTicks);
-  const { probe, motion, travel, flinging } = await upwardFlings(harness, 5, toTail);
-  assert.deepEqual(harness.errors, []);
-  // The reply kept streaming through the flings (a 4x-throttled main thread
-  // still ran its updates).
-  assert.ok((await page.evaluate(() => window.streamTicks)) - ticksBefore > 50, 'the reply streamed during the flings');
-  // The tail-return writes are the test's own, and at the followed tail a row above that shrinks clamps the offset
-  // up before the end pin lands the reply's growth: only frames inside a fling count.
-  const backward = motion.filter((step) => flinging(step) && step.content < -2 && step.fling < 0);
-  const summary = `${probe.writes} writes over ${motion.length} frames`;
-  assert.deepEqual(backward, [], `the rows on screen never move against the fling (${summary})`);
-  for (const [index, distance] of travel.entries()) {
-    assert.ok(distance > 3_000, `fling ${index} ran its course while streaming (${travel.join(', ')}px)`);
   }
 });

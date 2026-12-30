@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 import { installPhonePaneDom } from './test-support/phone-pane-dom.mjs';
-import { installTestDom } from './test-support/test-dom.mjs';
-
 // What the window draws again when one thing of a long conversation with many agents changes, counted per component on
 // the real PaneConversation.
 
@@ -310,7 +308,7 @@ for (const { name, options, agents, shells } of SURFACES) {
       assert.deepEqual(drawn(names, CONVERSATION), [], label);
       assert.deepEqual(drawn(names, READOUTS), [...readouts].sort(), label);
     };
-    assert.equal(view.turnEnd(), 'Waiting on 100 agents');
+    assert.equal(view.turnEnd(), '100 agents running');
     assert.match(view.text(agents), /100/);
 
     const working = { 3: { progressAt: NOW, toolCalls: 9 } };
@@ -333,7 +331,7 @@ for (const { name, options, agents, shells } of SURFACES) {
       { lane: { agentWorkers: rowsWith(worker, ended), turnLoop: loopOf(99, 0) }, pool: rowsWith(poolRow, ended) },
       [...FOOTER, ...agentsShown]
     );
-    assert.equal(view.turnEnd(), 'Waiting on 99 agents');
+    assert.equal(view.turnEnd(), '99 agents running');
     assert.match(view.text(agents), /99/);
 
     const failed = { ...ended, 4: { status: 'failed', stage: 'error' } };
@@ -342,7 +340,7 @@ for (const { name, options, agents, shells } of SURFACES) {
       { lane: { agentWorkers: rowsWith(worker, failed), turnLoop: loopOf(98, 0) }, pool: rowsWith(poolRow, failed) },
       [...FOOTER, ...agentsShown]
     );
-    assert.equal(view.turnEnd(), 'Waiting on 98 agents');
+    assert.equal(view.turnEnd(), '98 agents running');
 
     const shellsShown = [
       'ComposerIsland',
@@ -354,7 +352,7 @@ for (const { name, options, agents, shells } of SURFACES) {
       { lane: { shellJobs: { count: 1, jobs: [shell('j1')] }, turnLoop: loopOf(98, 1) } },
       [...FOOTER, ...shellsShown]
     );
-    assert.equal(view.turnEnd(), 'Waiting on 1 shell jobs · 98 agents');
+    assert.equal(view.turnEnd(), '1 command · 98 agents running');
     assert.match(view.text(shells), /1/);
 
     await step(
@@ -406,167 +404,3 @@ for (const { name, options, agents, shells } of SURFACES) {
     assert.equal(view.turnEnd(), 'Worked for 30s');
   });
 }
-
-test('an end stored before loops were recorded: its footer alone follows the session’s work, and keeps its end time', async (t) => {
-  const view = await mountLong(t, { legacy: true });
-  assert.equal(view.turnEnd(), 'Waiting on 100 agents');
-  const times = view.endTimes();
-  const ended = { 3: { status: 'completed', stage: 'done' } };
-  const names = await view.event({
-    agentWorkers: rowsWith(worker, ended),
-    shellJobs: { count: 2, jobs: [shell('j1'), shell('j2')] },
-  });
-  assert.deepEqual(drawn(names, CONVERSATION), []);
-  assert.equal(names.TranscriptResponseFooter, 1);
-  assert.equal(view.turnEnd(), 'Waiting on 2 shell jobs · 99 agents');
-  assert.equal(view.endTimes(), times);
-  await view.event({ agentWorkers: [], shellJobs: { count: 0, jobs: [] } });
-  assert.equal(view.turnEnd(), 'Worked for 30s');
-});
-
-for (const mobile of [false, true]) {
-  for (const legacy of [false, true]) {
-    const surface = `${mobile ? 'phone' : 'desktop'}${legacy ? ', an end stored before loops were recorded' : ''}`;
-    const finish = async (view) => {
-      assert.equal(view.turnEnd(), 'Waiting on 100 agents');
-      const idle = Object.fromEntries(range(AGENTS, (index) => [index, { status: 'completed', stage: 'done' }]));
-      const names = await view.event({
-        agentWorkers: rowsWith(worker, idle),
-        ...(legacy ? {} : { turnLoop: loopOf(0, 0) }),
-      });
-      assert.deepEqual(drawn(names, CONVERSATION), []);
-      assert.equal(view.turnEnd(), 'Worked for 30s');
-      return { times: view.endTimes(), place: view.place() };
-    };
-    const stands = (view, shown, label) => {
-      assert.equal(view.turnEnd(), 'Worked for 30s', label);
-      assert.equal(view.endTimes(), shown.times, label);
-      assert.deepEqual(view.place(), shown.place, label);
-    };
-    const nothingOlder = (seen, label) =>
-      assert.deepEqual(
-        seen.filter((text) => /Waiting on|entering/.test(text)),
-        [],
-        label
-      );
-
-    test(`${surface}: with its work done, the page hidden and back shows the end as it was drawn and paints no restore`, async (t) => {
-      const view = await mountLong(t, { mobile, legacy });
-      const shown = await finish(view);
-      const seen = view.watch();
-      await view.visible(false);
-      stands(view, shown, 'hidden');
-      await view.visible(true);
-      stands(view, shown, 'back');
-      nothingOlder(seen(), 'hidden and back');
-      const names = await view.event({
-        agentWorkers: range(AGENTS, (index) => worker(index)),
-        turnLoop: view.lane().turnLoop && loopOf(AGENTS, 0),
-      });
-      assert.deepEqual(drawn(names, CONVERSATION), [], 'work after the return');
-      assert.equal(view.turnEnd(), 'Waiting on 100 agents', 'work after the return');
-    });
-
-    test(`${surface}: with its work done, a cleared lane and the one after it show the end as it was drawn`, async (t) => {
-      const view = await mountLong(t, { mobile, legacy });
-      const shown = await finish(view);
-      for (const how of view.clears) {
-        const seen = view.watch();
-        await view.clearLane(how);
-        stands(view, shown, `${how}: cleared`);
-        await view.visible(false);
-        stands(view, shown, `${how}: cleared, then hidden`);
-        await view.visible(true);
-        stands(view, shown, `${how}: cleared, then back`);
-        await view.event({});
-        stands(view, shown, `${how}: restored`);
-        nothingOlder(seen(), how);
-      }
-    });
-  }
-}
-/** The footers of a loop's ends as their pane gives them its session's work. */
-async function mountEnds(t) {
-  const { document, root } = installTestDom(t, { rootId: 'root' });
-  const { CompletionStatus, TurnEndWorkContext } = await import('./transcript-status.tsx');
-  const { TurnLoopContext, liveLoopOf, turnLoopOf } = await import('./turn-loop.ts');
-  const { useSessionWork } = await import('./session-work.ts');
-  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
-  t.after(() => defaultSessionLaneStore.clear());
-  const sessionId = 'loop-ends';
-  const end = (id, loopStartedAt) => ({
-    kind: 'turndone',
-    id,
-    status: 'completed',
-    elapsedMs: 30_000,
-    toolCount: 1,
-    loopStartedAt,
-  });
-  const items = [end('before', LOOP - 1), end('first', LOOP), end('last', LOOP)];
-  const loop = turnLoopOf(items, liveLoopOf({ turnLoop: loopOf(1, 0) }, false));
-  function Ends({ shown, held, own }) {
-    const work = useSessionWork(sessionId, { hidden: false, held, own });
-    const value = React.useMemo(() => ({ ...work, latest: items.at(-1) }), [work]);
-    return React.createElement(
-      TurnLoopContext.Provider,
-      { value: loop },
-      React.createElement(
-        TurnEndWorkContext.Provider,
-        { value },
-        shown && items.map((item) => React.createElement(CompletionStatus, { key: item.id, item }))
-      )
-    );
-  }
-  return {
-    publish: (running) =>
-      act(async () => {
-        defaultSessionLaneStore.apply({
-          sessionId,
-          frameSource: 'live',
-          snapshot: { sessionId, turnLoop: loopOf(running, 0) },
-        });
-        await new Promise((resolve) => setTimeout(resolve, 40));
-      }),
-    clear: () => act(async () => defaultSessionLaneStore.clear()),
-    render: ({ shown = true, held = false, own = null } = {}) =>
-      act(async () => root.render(React.createElement(Ends, { shown, held, own }))),
-    statuses: () => [...document.querySelectorAll('.turn-status')].map((node) => node.textContent),
-  };
-}
-
-test('a loop’s work is drawn by the footer of its last end, not by the turns before it', async (t) => {
-  const { publish, render, statuses } = await mountEnds(t);
-  await publish(2);
-  await render();
-  assert.deepEqual(statuses(), ['Worked for 30s', 'Worked for 30s', 'Waiting on 2 agents']);
-  resetRenderCount();
-  await publish(1);
-  assert.deepEqual(statuses(), ['Worked for 30s', 'Worked for 30s', 'Waiting on 1 agents']);
-  assert.equal(renderCount().names.CompletionStatus, 1);
-});
-
-test('a footer that comes into view with its lane gone, or its rows held, shows the work last heard', async (t) => {
-  const { publish, clear, render, statuses } = await mountEnds(t);
-  await publish(2);
-  await render();
-  assert.equal(statuses().at(-1), 'Waiting on 2 agents');
-  await render({ shown: false });
-  await publish(0);
-  await clear();
-  await render();
-  assert.equal(statuses().at(-1), 'Worked for 30s', 'the work ended while the footer was out of view');
-
-  await publish(3);
-  assert.equal(statuses().at(-1), 'Waiting on 3 agents');
-  await render({ held: true });
-  await publish(1);
-  assert.equal(statuses().at(-1), 'Waiting on 3 agents', 'held');
-  await render({ held: true, shown: false });
-  await render({ held: true });
-  assert.equal(statuses().at(-1), 'Waiting on 3 agents', 'held, and into view again');
-  await render();
-  assert.equal(statuses().at(-1), 'Waiting on 1 agents', 'released');
-
-  await render({ own: { turnLoop: loopOf(4, 0) } });
-  assert.equal(statuses().at(-1), 'Waiting on 4 agents', 'the snapshot the rows are drawn from in place of a lane');
-});

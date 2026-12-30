@@ -860,13 +860,13 @@ const core = {
       ['thread/runtime/updated', { value: t.runtime }]
     );
   },
-  /** `count` background shell jobs run in the session: the island's Shell segment. */
-  shells(id, count) {
+  /** `count` background shell jobs run in the session: the island's Shell segment, once they have run for five seconds. */
+  shells(id, count, { startedAt = Date.now() } = {}) {
     const jobs = Array.from({ length: count }, (_, at) => ({
       taskId: `${id}-shell${at}`,
       command: 'npm run dev',
       cwd: 'C:/repo',
-      startedAt: Date.now(),
+      startedAt,
     }));
     tell(thread(id), ['thread/shellJobs/updated', { value: { count, elapsedLabel: '', jobs, finished: [] } }]);
   },
@@ -1265,8 +1265,6 @@ function sideDock(leaf, focused, presentedLeaf) {
       onSelect={noop}
       onClose={noop}
       onCloseDiff={noop}
-      onMoveGroup={noop}
-      onMoveView={noop}
       onFocusPane={noop}
       openFileTab={noop}
       renderView={(_id, active) => (active ? dockView() : null)}
@@ -1397,6 +1395,8 @@ let watched = null;
 /** One pane as painted now: the conversation surface its pane presents (not one kept mounted unseen, nor one being
  *  prepared behind it; a tree without the handover has neither attribute on the one it shows). */
 const SLOT = 'pane-conversation-slot-';
+/** The working band, not the line of a turn's folded work, which is drawn as one. */
+const WORKING_BAND = '[data-tag="Thinking"] .live-activity-slot[data-busy="true"]';
 const paneIdOf = (cell) => cell.querySelector('.pane-conversation-slot')?.id.slice(SLOT.length) ?? '';
 const hostsOf = (leafId) => [...document.querySelectorAll(`#${SLOT}${leafId} > .persistent-pane-surface`)];
 const paintedOpacity = (element) => {
@@ -1445,7 +1445,7 @@ function drawnOf(leafId) {
 }
 
 /** A conversation surface as painted now: a pane's (`cell`: its cell), or the side dock's agent session panel's. */
-function surfaceView(pane, surface, cell) {
+export function surfaceView(pane, surface, cell) {
   const view = surface?.querySelector('.transcript');
   if (!view) return { pane, session: null };
   const box = view.getBoundingClientRect();
@@ -1527,7 +1527,7 @@ function surfaceView(pane, surface, cell) {
     busy: view.getAttribute('aria-busy') === 'true',
     question: Boolean(surface.querySelector('.question-option')),
     approval: Boolean(surface.querySelector('.approval-card, .approval-prompt')),
-    liveBand: Boolean(view.querySelector('.live-activity-slot[data-busy="true"]')),
+    liveBand: Boolean(view.querySelector(WORKING_BAND)),
     ...(watchingCalls ? callsOf(view, box) : {}),
     ...(watched ? { watched: rows.find(({ key }) => key === watched)?.row.textContent ?? null } : {}),
   };
@@ -1538,7 +1538,7 @@ function surfaceView(pane, surface, cell) {
 let watchingCalls = false;
 function callsOf(view, box) {
   const calls = [...view.querySelectorAll('.tool-activity-item')];
-  const band = view.querySelector('.live-activity-slot[data-busy="true"]')?.getBoundingClientRect();
+  const band = view.querySelector(WORKING_BAND)?.getBoundingClientRect();
   return {
     calls: calls.length,
     callText: calls.map((call) => call.querySelector('.tool-header, header, button')?.textContent ?? call.textContent),
@@ -1716,6 +1716,27 @@ function nudge(leafId, deltaY) {
   notch(leafId, deltaY);
 }
 
+/** `rig.watchParked()`: from now on each frame that shows a transcript notes the parked blocks in its view (`blank`, by
+ *  frame), read back with `rig.parkedSeen()`. */
+let parkedSeen = null;
+function watchParked() {
+  parkedSeen = { shown: 0, blank: [] };
+  const look = () => {
+    for (const view of document.querySelectorAll('.conversation-persistent-surface .transcript')) {
+      if (view.closest('[data-retained], [data-preparing]') || view.style.visibility === 'hidden') continue;
+      const box = view.getBoundingClientRect();
+      parkedSeen.shown += 1;
+      const count = [...view.querySelectorAll('[data-md-parked]')].filter((block) => {
+        const at = block.getBoundingClientRect();
+        return at.bottom > box.top && at.top < box.bottom;
+      }).length;
+      if (count > 0) parkedSeen.blank.push(`frame ${parkedSeen.shown}: ${count}`);
+    }
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}
+
 /** Opens the session at a stored record, as choosing a search hit does (SessionSearchDialog.tsx `openRow`). */
 function openAt(id, record, leafId = focusedNow) {
   requestTranscriptJump(id, pos(record));
@@ -1779,6 +1800,8 @@ window.rig = {
   wheel,
   nudge,
   jump,
+  watchParked,
+  parkedSeen: () => parkedSeen,
   openAt,
   agentPanel,
   memory,

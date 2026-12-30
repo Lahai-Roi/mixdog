@@ -28,7 +28,7 @@ export interface TurnHold {
   /** Each open the turn made (its tool call id) and the tab it landed on:
    *  what the turn-end record of tabs with nothing left to show names. */
   opens: Array<{ tab: string; call: string }>;
-  /** Open tabs whose files changed during the turn: reloaded once at its end. */
+  /** Open tabs whose files changed during the turn: at its end each is reloaded once, unless loaded since the change. */
   reloads: Set<TabState>;
   /** A consumer was told of the hold (a publish kept back, a snapshot read):
    *  its end is published. */
@@ -438,7 +438,8 @@ async function recordGoneOpens(
 export async function offscreenTabPng(
   ctx: Pick<VisualizeServiceContext, 'deps'>,
   sessionId: string,
-  tab: TabState
+  tab: TabState,
+  signal: AbortSignal
 ): Promise<Buffer> {
   if (!ctx.deps.exportBytes) throw new Error('drawing a tab off screen is unavailable here');
   if (displayedPanes(tab).some((pane) => pane.kind === 'audio' || pane.kind === 'video')) {
@@ -447,7 +448,7 @@ export async function offscreenTabPng(
     );
   }
   const files = shownFilePaths(tab);
-  return ctx.deps.exportBytes(sessionId, view(tab), 'png', 0, files);
+  return ctx.deps.exportBytes(sessionId, view(tab), 'png', 0, files, undefined, signal);
 }
 
 export function createTurnHolds(
@@ -497,6 +498,11 @@ export function createTurnHolds(
     let failure: unknown = null;
     let opened: TabState[] = [];
     try {
+      // A write whose change event has not come yet belongs to this end too (a kept version on screen waits for its event).
+      for (const tab of [...(ctx.sessions.get(sessionId)?.tabs ?? [])]) {
+        if (tab.url || tab.inline || tab.verify || tab.missing || tab.shown || hold.reloads.has(tab)) continue;
+        if (await ctx.reloads.writtenSinceLoad(tab)) hold.reloads.add(tab);
+      }
       // The version each tab the turn opened ends it on is the turn's own: its
       // card reads it from the state, on any device, after any reload. (A tab
       // with a held reload gets it once that reload made its version.)
@@ -506,7 +512,7 @@ export function createTurnHolds(
       }
       // Each publish of these reloads is kept back for the one below.
       for (const tab of hold.reloads) {
-        await ctx.reloads.reload(sessionId, tab);
+        if (await ctx.reloads.writtenSinceLoad(tab)) await ctx.reloads.reload(sessionId, tab);
         keep(tab);
       }
       // Then each opened tab's card picture of its final version, so its

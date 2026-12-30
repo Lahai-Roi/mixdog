@@ -5,7 +5,7 @@ import { dayKey, pad2, type DayRange } from './DateRangePicker';
 import { t, uiFormatLocale } from './i18n';
 import { rows } from './record-utils';
 import { timeFormatOptions } from './time-format-preference';
-import { usageCompact, usageMoney, usageNumber } from './usage-format';
+import { formatHitPercent, usageCompact, usageMoney, usageNumber } from './usage-format';
 
 export type Row = Record<string, unknown>;
 export type StatsRequest = (capability: DesktopCapability, args?: unknown[]) => Promise<unknown>;
@@ -34,12 +34,7 @@ export function usageFloor(row: Row): boolean {
   return (unmeasured === null || unmeasured < 0 ? statsNumber(row.turns) : unmeasured) > 0;
 }
 
-/** A known figure that counts only the requests whose usage was reported, marked as the lower bound it is. */
-export function floorFigure(text: string, floor: boolean): string {
-  return floor ? `≥ ${text}` : text;
-}
-
-/** The tooltip of a figure `floorFigure` marked. */
+/** The tooltip of a figure that counts only the requests whose usage was reported, marked `≥` as the lower bound it is. */
 export function floorNote(): string {
   return t('Some usage was not reported by its provider or has no known price; figures marked ≥ are a lower bound.');
 }
@@ -54,9 +49,22 @@ export function hitRateNote(): string {
   return t('The rate covers only the calls whose usage was reported.');
 }
 
+/** The tooltip of a conversation's hit rate where the tokens beside it, its compactions' among them, tell another. */
+export function conversationHitNote(row: Row): string | undefined {
+  const read = statsNumber(row.cacheRead);
+  const prompt = statsNumber(row.input) + read + statsNumber(row.cacheWrite);
+  if (usageNumber(row.cacheHitRate) === null || !(prompt > 0)) return undefined;
+  return statsPercent(read / prompt) === statsPercent(row.cacheHitRate)
+    ? undefined
+    : t('The rate is that of the conversation itself: requests that summarize it are left out.');
+}
+
 export function statsCount(value: unknown): string {
   const count = usageNumber(value);
-  return count === null ? '—' : count.toLocaleString(uiFormatLocale());
+  if (count === null) return '—';
+  // A request a window's edge cuts counts by its part there: whole ones are shown, and a part alone as one.
+  const whole = count > 0 ? Math.max(1, Math.round(count)) : count;
+  return whole.toLocaleString(uiFormatLocale());
 }
 
 /** Output tokens per second of request wall time, the bare figure (the unit
@@ -67,9 +75,14 @@ export function statsSpeed(value: unknown): string {
   return speed.toLocaleString(uiFormatLocale(), { maximumFractionDigits: speed < 10 ? 1 : 0 });
 }
 
+/** The note under a cache hit rate that leaves part of the row's requests out; none on a rate of all of them. */
+export function partialHitNote(row: Row): string | undefined {
+  return usageNumber(row.cacheHitRate) !== null && statsNumber(row.unmeasuredTurns) > 0 ? hitRateNote() : undefined;
+}
+
 export function statsPercent(value: unknown): string {
-  if (usageNumber(value) === null) return '—';
-  return `${(statsNumber(value) * 100).toFixed(1)}%`;
+  const share = usageNumber(value);
+  return share === null ? '—' : formatHitPercent(share);
 }
 
 export function unpricedTurns(row: Row): number {
@@ -271,13 +284,13 @@ export function metricValue(bucket: TrendTotals, metric: Metric): number {
 
 export function trendMetricTitle(metric: Metric, bucket: { costUnpricedTurns: number }): string | undefined {
   if (metric === 'tokens') return t('Cache excluded');
-  if (metric === 'costUsd' && bucket.costUnpricedTurns > 0) return t('Partial cost');
+  if (metric === 'costUsd' && bucket.costUnpricedTurns > 0) return t('Partial API value');
   return undefined;
 }
 
 export function trendEmptyText(metric: Metric, series: TrendBucket[]): string {
   if (metric === 'costUsd' && series.some((entry) => entry.costUnpricedTurns > 0)) return t('Price unavailable');
-  if (metric === 'costUsd' && series.some((entry) => entry.turns > 0)) return `${t('Cost')} ${usageMoney(0)}`;
+  if (metric === 'costUsd' && series.some((entry) => entry.turns > 0)) return `${t('API value')} ${usageMoney(0)}`;
   if (series.some((entry) => entry.unmeasuredTurns > 0)) return t('Unknown usage');
   return t('No usage in this period.');
 }
@@ -313,13 +326,40 @@ export function trendPeriodLabel(
   }).formatRange(new Date(`${bucket.startDay}T00:00:00`), new Date(`${bucket.endDay}T00:00:00`));
 }
 
-export function periodLabel(view: StatsView | 'window', period: Row, firstDay?: string): string {
+/** A span between two instants with its dates in numbers and no leading zero on the hour, so a narrow place holds both ends. */
+export function compactRangeLabel(fromMs: number, toMs: number, withYear = false): string {
+  const format = new Intl.DateTimeFormat(uiFormatLocale(), {
+    ...(withYear ? { year: 'numeric' as const } : {}),
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    ...timeFormatOptions(),
+  });
+  const from = new Date(fromMs);
+  const to = new Date(toMs);
+  if (withYear || from.getFullYear() === to.getFullYear()) return format.formatRange(from, to);
+  // A span across New Year makes formatRange spell both years; a window lasts
+  // days, so its dates alone are unambiguous.
+  const separator = format.formatRangeToParts(from, to).find((part) => part.source === 'shared')?.value;
+  return `${format.format(from)}${separator}${format.format(to)}`;
+}
+
+/** The served period; without known bounds the last 24 hours and all history read as their name, any other view as empty.
+ *  `compact` spells a clocked span's dates in numbers. */
+export function periodLabel(view: StatsView | 'window', period: Row, firstDay?: string, compact = false): string {
   // A range cut by the clock reads like the rolling window: only the exact
   // instants tell the reader where a partial day was cut. So does one limit
   // window of a subscription, from its opening to its reset.
   const clocked = view === 'custom' && Boolean(period.startTime || period.endTime);
   if (view === 'hour' || view === 'window' || clocked) {
-    if (!period.fromMs || !period.toMs) return view === 'hour' ? t('Last 24 hours') : '—';
+    if (!period.fromMs || !period.toMs) return view === 'hour' ? t('Last 24 hours') : '';
+    const from = new Date(Number(period.fromMs));
+    const to = new Date(Number(period.toMs));
+    if (compact) {
+      const past = clocked && from.getFullYear() !== new Date().getFullYear();
+      return compactRangeLabel(from.getTime(), to.getTime(), past);
+    }
     const options: Intl.DateTimeFormatOptions = {
       month: 'short',
       day: 'numeric',
@@ -328,13 +368,10 @@ export function periodLabel(view: StatsView | 'window', period: Row, firstDay?: 
       ...timeFormatOptions(),
     };
     if (clocked) options.year = 'numeric';
-    return new Intl.DateTimeFormat(uiFormatLocale(), options).formatRange(
-      new Date(Number(period.fromMs)),
-      new Date(Number(period.toMs))
-    );
+    return new Intl.DateTimeFormat(uiFormatLocale(), options).formatRange(from, to);
   }
   const startDay = view === 'year' ? firstDay : period.startDay;
-  if (!startDay || !period.endDay) return view === 'year' ? t('All') : '—';
+  if (!startDay || !period.endDay) return view === 'year' ? t('All') : '';
   return new Intl.DateTimeFormat(uiFormatLocale(), {
     year: 'numeric',
     month: 'short',

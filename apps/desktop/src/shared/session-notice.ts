@@ -28,6 +28,7 @@ export const SESSION_NOTICE_CODES = [
   'provider-model-substituted',
   'provider-model-redirected',
   'provider-images-not-sent',
+  'attachment-not-read',
   'route-switched',
   'route-recovered',
   'child-route-switched',
@@ -56,6 +57,8 @@ export const SESSION_NOTICE_CODES = [
   'history-row-unreadable',
   'history-tail-unreadable',
   'recovery-left-out',
+  'disk-full-stopped',
+  'worktree-setup',
 ] as const;
 export type SessionNoticeCode = (typeof SESSION_NOTICE_CODES)[number];
 

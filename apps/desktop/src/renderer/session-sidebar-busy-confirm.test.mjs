@@ -17,7 +17,7 @@ const row = (id, extra = {}) => ({
   ...extra,
 });
 
-async function mount(t) {
+async function mount(t, props = {}) {
   const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const calls = [];
@@ -42,6 +42,7 @@ async function mount(t) {
         async onDeleteArchivedSessions(ids) {
           calls.push(`delete-archived:${ids}`);
         },
+        ...props,
       })
     )
   );
@@ -178,14 +179,20 @@ test('an untouched rename field renames nothing when the title changed under it'
   assert.deepEqual(renames, []);
 });
 
-test('an idle session archives at once and keeps the inline delete confirm', async (t) => {
-  const { document, calls } = await mount(t);
+test('archiving or deleting waits for the save question of the session, after its own confirmation', async (t) => {
+  const held = [];
+  const { document, calls } = await mount(t, { onCloseSessions: (ids, run) => held.push([ids, run]) });
   await act(async () => sessionRow(document, 'idle-session').querySelector('.session-row-archive').click());
-  assert.equal(dialog(document), null);
-  assert.deepEqual(calls, ['archive:idle-session:true']);
-
+  await contextMenuItem(document, 'busy', 'Delete');
+  assert.equal(held.length, 1, 'the busy session is confirmed first');
+  await act(async () => button(dialog(document), 'Delete').click());
   await contextMenuItem(document, 'idle-session', 'Delete');
-  assert.equal(dialog(document), null);
-  assert.ok(sessionRow(document, 'idle-session').classList.contains('confirming-delete'));
-  assert.deepEqual(calls, ['archive:idle-session:true']);
+  await act(async () => document.querySelector('.session-row-delete-confirm').click());
+  assert.deepEqual(
+    held.map(([ids]) => ids),
+    [['idle-session'], ['busy'], ['idle-session']]
+  );
+  assert.deepEqual(calls, [], 'cancelled: nothing is archived or deleted');
+  for (const [, run] of held) await act(async () => run());
+  assert.deepEqual(calls, ['archive:idle-session:true', 'delete:busy', 'delete:idle-session']);
 });

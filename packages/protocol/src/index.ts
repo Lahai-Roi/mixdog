@@ -343,6 +343,32 @@ export type AttachmentOriginal = { attachmentRef: string, mimeType: string, };
 
 export type AutoEffortBase = "low" | "medium" | "high";
 
+/**
+ * Who judges a message's difficulty. The API key is never here, only whether one is stored.
+ */
+export type AutoEffortJudge = { kind: AutoEffortJudgeKind, source: AutoEffortJudgeSource,
+/**
+ * The connected model's route; `null` until one is chosen.
+ */
+route: JsonValue | null, address: string, model: string, keySaved: boolean,
+/**
+ * The last external judgment failed and its message ran at the base effort.
+ */
+failed: boolean,
+/**
+ * Set with `failed` where the cause is known and still stands.
+ */
+failedCode?: AutoEffortJudgeFailedCode, };
+
+/**
+ * Machine-readable reason why the external judge gives no judgment.
+ */
+export type AutoEffortJudgeFailedCode = "keyMissing";
+
+export type AutoEffortJudgeKind = "local" | "external";
+
+export type AutoEffortJudgeSource = "model" | "api";
+
 export type AutoEffortModule = { supported: boolean, enabled: boolean,
 /**
  * The judge model is on disk.
@@ -508,7 +534,12 @@ export type BrowserClipRef = { snapshotId: string, ref: string, };
 /**
  * Params of `browser/command`.
  */
-export type BrowserCommandParams = { action: string, input?: JsonValue, };
+export type BrowserCommandParams = { action: string, input?: JsonValue,
+/**
+ * The place of an `input` action in its sender's queue: `{v: 1, stream, run, seq}` (`RemoteWebrtcRelayInputOrder`). Once one of a
+ * run fails, the rest of that run is refused.
+ */
+order?: JsonValue, };
 
 export type BrowserCookiesOp = "get" | "set" | "delete" | "clear";
 
@@ -742,7 +773,7 @@ export type ChannelGetChannelSettingsParams = { threadId?: ThreadId, options?: J
 /**
  * Params of `channel/getChannelSetup`.
  */
-export type ChannelGetChannelSetupParams = { threadId?: ThreadId, };
+export type ChannelGetChannelSetupParams = { threadId?: ThreadId, options?: JsonValue, };
 
 /**
  * Params of `channel/getChannelWorkerStatus`.
@@ -767,12 +798,12 @@ export type ChannelRunWebhookNowParams = { opId: OpId, threadId?: ThreadId, name
 /**
  * Params of `channel/saveSchedule`.
  */
-export type ChannelSaveScheduleParams = { opId: OpId, threadId?: ThreadId, entry: JsonValue, };
+export type ChannelSaveScheduleParams = { opId: OpId, threadId?: ThreadId, entry: JsonValue, options?: JsonValue, };
 
 /**
  * Params of `channel/saveWebhook`.
  */
-export type ChannelSaveWebhookParams = { opId: OpId, threadId?: ThreadId, entry: JsonValue, };
+export type ChannelSaveWebhookParams = { opId: OpId, threadId?: ThreadId, entry: JsonValue, options?: JsonValue, };
 
 /**
  * Params of `channel/setScheduleEnabled`.
@@ -820,7 +851,7 @@ export type ClientPerfLogParams = { line: string, };
 /**
  * Request from a client to the core.
  */
-export type ClientRequest = { "method": "initialize", id: RequestId, params: InitializeParams, } | { "method": "app/subscribe", id: RequestId, params: AppSubscribeParams, } | { "method": "feed/subscribe", id: RequestId, params: FeedSubscribeParams, } | { "method": "feed/unsubscribe", id: RequestId, params: FeedUnsubscribeParams, } | { "method": "feed/heads", id: RequestId, params: FeedHeadsParams, } | { "method": "op/status", id: RequestId, params: OpStatusParams, } | { "method": "blob/read", id: RequestId, params: BlobReadParams, } | { "method": "blob/put", id: RequestId, params: BlobPutParams, } | { "method": "model/list", id: RequestId, params: ModelListParams, } | { "method": "feedback/upload", id: RequestId, params: FeedbackUploadParams, } | { "method": "approval/provideSecret", id: RequestId, params: ApprovalProvideSecretParams, } | { "method": "channel/call", id: RequestId, params: ChannelCallParams, } | { "method": "route/set", id: RequestId, params: RouteSetParams, } | { "method": "fast/set", id: RequestId, params: FastSetParams, } | { "method": "thread/start", id: RequestId, params: ThreadStartParams, } | { "method": "thread/resume", id: RequestId, params: ThreadResumeParams, } | { "method": "thread/unsubscribe", id: RequestId, params: ThreadIdParams, } | { "method": "thread/list", id: RequestId, params: ThreadListParams, } | { "method": "thread/read", id: RequestId, params: ThreadReadParams, } | { "method": "thread/turns/list", id: RequestId, params: ThreadTurnsListParams, } | { "method": "thread/items/list", id: RequestId, params: ThreadItemsListParams, } | { "method": "thread/items/read", id: RequestId, params: ThreadItemsReadParams, } | { "method": "thread/attachment/list", id: RequestId, params: ThreadPageParams, } | { "method": "thread/modelMessages/list", id: RequestId, params: ThreadModelMessagesListParams, } | { "method": "thread/finalAnswer/read", id: RequestId, params: ThreadFinalAnswerReadParams, } | { "method": "thread/readState/update", id: RequestId, params: ThreadReadStateUpdateParams, } | { "method": "thread/search", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/name/set", id: RequestId, params: ThreadNameSetParams, } | { "method": "thread/metadata/update", id: RequestId, params: ThreadMetadataUpdateParams, } | { "method": "thread/archive", id: RequestId, params: ThreadOpParams, } | { "method": "thread/unarchive", id: RequestId, params: ThreadOpParams, } | { "method": "thread/delete", id: RequestId, params: ThreadDeleteParams, } | { "method": "thread/fork", id: RequestId, params: ThreadForkParams, } | { "method": "thread/continueInModel", id: RequestId, params: ThreadContinueInModelParams, } | { "method": "thread/window/set", id: RequestId, params: ThreadWindowSetParams, } | { "method": "thread/rewindTargets/list", id: RequestId, params: ThreadRewindTargetsListParams, } | { "method": "thread/rewind", id: RequestId, params: ThreadRewindParams, } | { "method": "thread/undo/preview", id: RequestId, params: ThreadUndoPreviewParams, } | { "method": "thread/undo", id: RequestId, params: ThreadUndoParams, } | { "method": "thread/undo/abandon", id: RequestId, params: ThreadUndoAbandonParams, } | { "method": "thread/clear", id: RequestId, params: ThreadClearParams, } | { "method": "thread/compact/start", id: RequestId, params: ThreadCompactStartParams, } | { "method": "thread/queue/delete", id: RequestId, params: ThreadQueueDeleteParams, } | { "method": "thread/approval/answerNotification", id: RequestId, params: ThreadApprovalAnswerNotificationParams, } | { "method": "thread/approval/answer", id: RequestId, params: ThreadApprovalAnswerParams, } | { "method": "thread/goal/set", id: RequestId, params: ThreadGoalSetParams, } | { "method": "thread/goal/clear", id: RequestId, params: ThreadOpParams, } | { "method": "thread/goal/control", id: RequestId, params: ThreadGoalControlParams, } | { "method": "thread/quotaResume/schedule", id: RequestId, params: ThreadOpParams, } | { "method": "thread/quotaResume/cancel", id: RequestId, params: ThreadOpParams, } | { "method": "thread/backgroundTerminals/terminate", id: RequestId, params: ThreadBackgroundTerminalParams, } | { "method": "thread/backgroundTerminals/release", id: RequestId, params: ThreadBackgroundTerminalParams, } | { "method": "thread/backgroundTerminals/clean", id: RequestId, params: ThreadOpParams, } | { "method": "thread/backgroundTerminals/output", id: RequestId, params: ThreadBackgroundTerminalOutputParams, } | { "method": "turn/start", id: RequestId, params: TurnStartParams, } | { "method": "turn/interrupt", id: RequestId, params: TurnInterruptParams, } | { "method": "turn/steer", id: RequestId, params: TurnSteerParams, } | { "method": "turn/takeover", id: RequestId, params: TurnTakeoverParams, } | { "method": "turn/retryFailed", id: RequestId, params: TurnRetryFailedParams, } | { "method": "thread/contextStatus", id: RequestId, params: ThreadContextStatusParams, } | { "method": "statusline/read", id: RequestId, params: StatuslineReadParams, } | { "method": "thread/getSessionUsage", id: RequestId, params: ThreadGetSessionUsageParams, } | { "method": "thread/getSessionWorktreeWork", id: RequestId, params: ThreadGetSessionWorktreeWorkParams, } | { "method": "thread/inheritancePreflight", id: RequestId, params: ThreadInheritancePreflightParams, } | { "method": "thread/listShellJobs", id: RequestId, params: ThreadListShellJobsParams, } | { "method": "thread/listStoppableShellJobs", id: RequestId, params: ThreadListStoppableShellJobsParams, } | { "method": "thread/getBranchMenu", id: RequestId, params: ThreadGetBranchMenuParams, } | { "method": "thread/askSide", id: RequestId, params: ThreadAskSideParams, } | { "method": "thread/cancelSide", id: RequestId, params: ThreadCancelSideParams, } | { "method": "thread/agentControl", id: RequestId, params: ThreadAgentControlParams, } | { "method": "thread/switchContext", id: RequestId, params: ThreadSwitchContextParams, } | { "method": "thread/setCwd", id: RequestId, params: ThreadSetCwdParams, } | { "method": "thread/setEffort", id: RequestId, params: ThreadSetEffortParams, } | { "method": "thread/setToolMode", id: RequestId, params: ThreadSetToolModeParams, } | { "method": "thread/setWorkflow", id: RequestId, params: ThreadSetWorkflowParams, } | { "method": "thread/setOrchestrationMode", id: RequestId, params: ThreadSetOrchestrationModeParams, } | { "method": "thread/setOutputStyle", id: RequestId, params: ThreadSetOutputStyleParams, } | { "method": "thread/revertTurnReview", id: RequestId, params: ThreadRevertTurnReviewParams, } | { "method": "thread/revertTurnReviewFile", id: RequestId, params: ThreadRevertTurnReviewFileParams, } | { "method": "thread/revertTurnChanges", id: RequestId, params: ThreadRevertTurnChangesParams, } | { "method": "thread/reapplyTurnChanges", id: RequestId, params: ThreadReapplyTurnChangesParams, } | { "method": "thread/clearSessionChangeHistory", id: RequestId, params: ThreadClearSessionChangeHistoryParams, } | { "method": "thread/stageAttachmentOriginal", id: RequestId, params: ThreadStageAttachmentOriginalParams, } | { "method": "thread/resizeImage", id: RequestId, params: ThreadResizeImageParams, } | { "method": "thread/imageRecovery", id: RequestId, params: ThreadImageRecoveryParams, } | { "method": "thread/pushNotice", id: RequestId, params: ThreadPushNoticeParams, } | { "method": "thread/setProgressHint", id: RequestId, params: ThreadSetProgressHintParams, } | { "method": "thread/rememberPromptHistory", id: RequestId, params: ThreadRememberPromptHistoryParams, } | { "method": "thread/restoreOlderTranscript", id: RequestId, params: ThreadRestoreTranscriptParams, } | { "method": "thread/restoreNewerTranscript", id: RequestId, params: ThreadRestoreTranscriptParams, } | { "method": "config/getSettingsSnapshot", id: RequestId, params: ConfigGetSettingsSnapshotParams, } | { "method": "thread/requestWorktree", id: RequestId, params: ThreadRequestWorktreeParams, } | { "method": "thread/mergeWorkspace", id: RequestId, params: ThreadMergeWorkspaceParams, } | { "method": "thread/selectBranch", id: RequestId, params: ThreadSelectBranchParams, } | { "method": "project/inspectProjectBranch", id: RequestId, params: ProjectInspectProjectBranchParams, } | { "method": "project/getProjectBranchMenu", id: RequestId, params: ProjectGetProjectBranchMenuParams, } | { "method": "project/getProjectConnectors", id: RequestId, params: ProjectGetProjectConnectorsParams, } | { "method": "project/getProjectUndoSnapshots", id: RequestId, params: ProjectGetProjectUndoSnapshotsParams, } | { "method": "project/listWorktrees", id: RequestId, params: ProjectListWorktreesParams, } | { "method": "project/previewWorktreeCleanup", id: RequestId, params: ProjectPreviewWorktreeCleanupParams, } | { "method": "project/selectProjectBranch", id: RequestId, params: ProjectSelectProjectBranchParams, } | { "method": "project/mergeProjectBranch", id: RequestId, params: ProjectMergeProjectBranchParams, } | { "method": "project/manageProjectBranch", id: RequestId, params: ProjectManageProjectBranchParams, } | { "method": "project/removeWorktree", id: RequestId, params: ProjectRemoveWorktreeParams, } | { "method": "project/pruneWorktrees", id: RequestId, params: ProjectPruneWorktreesParams, } | { "method": "project/deleteWorktree", id: RequestId, params: ProjectDeleteWorktreeParams, } | { "method": "project/setArchivedSessionWorktrees", id: RequestId, params: ProjectSetArchivedSessionWorktreesParams, } | { "method": "project/setProjectConnectorEnabled", id: RequestId, params: ProjectSetProjectConnectorEnabledParams, } | { "method": "project/clearProjectUndoSnapshots", id: RequestId, params: ProjectClearProjectUndoSnapshotsParams, } | { "method": "agent/agentDefinitionPresence", id: RequestId, params: AgentAgentDefinitionPresenceParams, } | { "method": "agent/archivedAgentIdentities", id: RequestId, params: AgentArchivedAgentIdentitiesParams, } | { "method": "agent/getAgentDefinition", id: RequestId, params: AgentGetAgentDefinitionParams, } | { "method": "agent/getAgentAvatarImage", id: RequestId, params: AgentGetAgentAvatarImageParams, } | { "method": "agent/getAgentConnectors", id: RequestId, params: AgentGetAgentConnectorsParams, } | { "method": "agent/getAgentAlwaysAllowedTools", id: RequestId, params: AgentGetAgentAlwaysAllowedToolsParams, } | { "method": "agent/getAgentConnectorTools", id: RequestId, params: AgentGetAgentConnectorToolsParams, } | { "method": "agent/getAgentPermissions", id: RequestId, params: AgentGetAgentPermissionsParams, } | { "method": "agent/getLeadPersona", id: RequestId, params: AgentGetLeadPersonaParams, } | { "method": "agent/getLeadAgentBody", id: RequestId, params: AgentGetLeadAgentBodyParams, } | { "method": "agent/getLeadStatus", id: RequestId, params: AgentGetLeadStatusParams, } | { "method": "agent/getLeadHomeRoute", id: RequestId, params: AgentGetLeadHomeRouteParams, } | { "method": "agent/getLeadAppearance", id: RequestId, params: AgentGetLeadAppearanceParams, } | { "method": "agent/saveAgentDefinition", id: RequestId, params: AgentSaveAgentDefinitionParams, } | { "method": "agent/deleteAgentDefinition", id: RequestId, params: AgentDeleteAgentDefinitionParams, } | { "method": "agent/restoreAgentDefinition", id: RequestId, params: AgentRestoreAgentDefinitionParams, } | { "method": "agent/resetAgentDefinition", id: RequestId, params: AgentResetAgentDefinitionParams, } | { "method": "agent/purgeAgentDefinition", id: RequestId, params: AgentPurgeAgentDefinitionParams, } | { "method": "agent/setAgentConnectors", id: RequestId, params: AgentSetAgentConnectorsParams, } | { "method": "agent/setAgentConnectorEnabled", id: RequestId, params: AgentSetAgentConnectorEnabledParams, } | { "method": "agent/setAgentConnectorToolPermission", id: RequestId, params: AgentSetAgentConnectorToolPermissionParams, } | { "method": "agent/setAgentPermission", id: RequestId, params: AgentSetAgentPermissionParams, } | { "method": "agent/recordAgentApprovalAudit", id: RequestId, params: AgentRecordAgentApprovalAuditParams, } | { "method": "agent/saveLeadPersona", id: RequestId, params: AgentSaveLeadPersonaParams, } | { "method": "agent/saveLeadAgentBody", id: RequestId, params: AgentSaveLeadAgentBodyParams, } | { "method": "agent/setLeadCreated", id: RequestId, params: AgentSetLeadCreatedParams, } | { "method": "agent/saveLeadIdentity", id: RequestId, params: AgentSaveLeadIdentityParams, } | { "method": "agent/setLeadAppearance", id: RequestId, params: AgentSetLeadAppearanceParams, } | { "method": "config/getBotOrder", id: RequestId, params: ConfigGetBotOrderParams, } | { "method": "config/setBotOrder", id: RequestId, params: ConfigSetBotOrderParams, } | { "method": "agent/home/open", id: RequestId, params: AgentHomeOpenParams, } | { "method": "agent/home/reset", id: RequestId, params: AgentHomeResetParams, } | { "method": "agent/memory/list", id: RequestId, params: AgentMemoryListParams, } | { "method": "agent/memory/delete", id: RequestId, params: AgentMemoryDeleteParams, } | { "method": "agent/pool/list", id: RequestId, params: AgentPoolListParams, } | { "method": "room/create", id: RequestId, params: RoomCreateParams, } | { "method": "room/update", id: RequestId, params: RoomUpdateParams, } | { "method": "room/continue", id: RequestId, params: RoomContinueParams, } | { "method": "room/leave", id: RequestId, params: RoomLeaveParams, } | { "method": "room/send", id: RequestId, params: RoomSendParams, } | { "method": "room/reset", id: RequestId, params: RoomResetParams, } | { "method": "room/remove", id: RequestId, params: RoomRemoveParams, } | { "method": "instructions/listInstructionFiles", id: RequestId, params: InstructionsListInstructionFilesParams, } | { "method": "instructions/getInstructionFile", id: RequestId, params: InstructionsGetInstructionFileParams, } | { "method": "instructions/saveInstructionFile", id: RequestId, params: InstructionsSaveInstructionFileParams, } | { "method": "instructions/resetInstructionFile", id: RequestId, params: InstructionsResetInstructionFileParams, } | { "method": "instructions/setInstructionFiles", id: RequestId, params: InstructionsSetInstructionFilesParams, } | { "method": "instructions/getHarnessMeta", id: RequestId, params: InstructionsGetHarnessMetaParams, } | { "method": "instructions/saveHarnessMeta", id: RequestId, params: InstructionsSaveHarnessMetaParams, } | { "method": "instructions/resetHarnessCategory", id: RequestId, params: InstructionsResetHarnessCategoryParams, } | { "method": "instructions/saveModelRule", id: RequestId, params: InstructionsSaveModelRuleParams, } | { "method": "instructions/deleteModelRule", id: RequestId, params: InstructionsDeleteModelRuleParams, } | { "method": "instructions/saveSystemRule", id: RequestId, params: InstructionsSaveSystemRuleParams, } | { "method": "instructions/deleteSystemRule", id: RequestId, params: InstructionsDeleteSystemRuleParams, } | { "method": "instructions/previewHarness", id: RequestId, params: InstructionsPreviewHarnessParams, } | { "method": "instructions/previewModelRuleMatches", id: RequestId, params: InstructionsPreviewModelRuleMatchesParams, } | { "method": "instructions/listHarnessTools", id: RequestId, params: InstructionsListHarnessToolsParams, } | { "method": "instructions/saveProjectInstruction", id: RequestId, params: InstructionsSaveProjectInstructionParams, } | { "method": "instructions/deleteProjectInstruction", id: RequestId, params: InstructionsDeleteProjectInstructionParams, } | { "method": "connector/listConnectorTools", id: RequestId, params: ConnectorListConnectorToolsParams, } | { "method": "connector/addConnectorAccount", id: RequestId, params: ConnectorAddConnectorAccountParams, } | { "method": "config/getAutoClear", id: RequestId, params: ConfigGetAutoClearParams, } | { "method": "config/getCacheWarmingSettings", id: RequestId, params: ConfigGetCacheWarmingSettingsParams, } | { "method": "config/getCompactionSettings", id: RequestId, params: ConfigGetCompactionSettingsParams, } | { "method": "config/getDeveloperSettings", id: RequestId, params: ConfigGetDeveloperSettingsParams, } | { "method": "config/getOutputStyle", id: RequestId, params: ConfigGetOutputStyleParams, } | { "method": "config/getOrchestrationMode", id: RequestId, params: ConfigGetOrchestrationModeParams, } | { "method": "config/getConfiguredOrchestrationMode", id: RequestId, params: ConfigGetConfiguredOrchestrationModeParams, } | { "method": "config/getProfile", id: RequestId, params: ConfigGetProfileParams, } | { "method": "config/getRecapSettings", id: RequestId, params: ConfigGetRecapSettingsParams, } | { "method": "config/getSessionTitleSettings", id: RequestId, params: ConfigGetSessionTitleSettingsParams, } | { "method": "config/getHeartbeatSettings", id: RequestId, params: ConfigGetHeartbeatSettingsParams, } | { "method": "config/getReactionSettings", id: RequestId, params: ConfigGetReactionSettingsParams, } | { "method": "config/getSystemShell", id: RequestId, params: ConfigGetSystemShellParams, } | { "method": "config/getTheme", id: RequestId, params: ConfigGetThemeParams, } | { "method": "config/getToolModuleSettings", id: RequestId, params: ConfigGetToolModuleSettingsParams, } | { "method": "config/getUpdateSettings", id: RequestId, params: ConfigGetUpdateSettingsParams, } | { "method": "config/getWorktreeSettings", id: RequestId, params: ConfigGetWorktreeSettingsParams, } | { "method": "config/listOutputStyles", id: RequestId, params: ConfigListOutputStylesParams, } | { "method": "config/getNetworkProxy", id: RequestId, params: ConfigGetNetworkProxyParams, } | { "method": "config/testNetworkProxy", id: RequestId, params: ConfigTestNetworkProxyParams, } | { "method": "config/getWorkflowPack", id: RequestId, params: ConfigGetWorkflowPackParams, } | { "method": "config/isSetupRequestActive", id: RequestId, params: ConfigIsSetupRequestActiveParams, } | { "method": "config/setAutoUpdate", id: RequestId, params: ConfigSetAutoUpdateParams, } | { "method": "config/setCacheWarmingEnabled", id: RequestId, params: ConfigSetCacheWarmingEnabledParams, } | { "method": "config/setRecapEnabled", id: RequestId, params: ConfigSetRecapEnabledParams, } | { "method": "config/setAiSessionTitles", id: RequestId, params: ConfigSetAiSessionTitlesParams, } | { "method": "config/setHeartbeatEnabled", id: RequestId, params: ConfigSetHeartbeatEnabledParams, } | { "method": "config/setReactionsEnabled", id: RequestId, params: ConfigSetReactionsEnabledParams, } | { "method": "config/setWebSearchEnabled", id: RequestId, params: ConfigSetWebSearchEnabledParams, } | { "method": "config/setMemoryToolsEnabled", id: RequestId, params: ConfigSetMemoryToolsEnabledParams, } | { "method": "config/setAutoClear", id: RequestId, params: ConfigSetAutoClearParams, } | { "method": "config/setCompactionSettings", id: RequestId, params: ConfigSetCompactionSettingsParams, } | { "method": "config/setDeveloperOption", id: RequestId, params: ConfigSetDeveloperOptionParams, } | { "method": "config/setProfile", id: RequestId, params: ConfigSetProfileParams, } | { "method": "config/setHeartbeatInterval", id: RequestId, params: ConfigSetHeartbeatIntervalParams, } | { "method": "config/setSystemShell", id: RequestId, params: ConfigSetSystemShellParams, } | { "method": "config/setTheme", id: RequestId, params: ConfigSetThemeParams, } | { "method": "config/setWebSearchRoute", id: RequestId, params: ConfigSetWebSearchRouteParams, } | { "method": "config/setAutoEffortBase", id: RequestId, params: ConfigSetAutoEffortBaseParams, } | { "method": "config/setBuiltinToolEnabled", id: RequestId, params: ConfigSetBuiltinToolEnabledParams, } | { "method": "config/installBuiltinFeature", id: RequestId, params: ConfigInstallBuiltinFeatureParams, } | { "method": "config/setWorktreeSettings", id: RequestId, params: ConfigSetWorktreeSettingsParams, } | { "method": "config/setNetworkProxy", id: RequestId, params: ConfigSetNetworkProxyParams, } | { "method": "config/saveWorkflowPack", id: RequestId, params: ConfigSaveWorkflowPackParams, } | { "method": "config/createWorkflow", id: RequestId, params: ConfigCreateWorkflowParams, } | { "method": "config/deleteWorkflow", id: RequestId, params: ConfigDeleteWorkflowParams, } | { "method": "config/setModelPreferences", id: RequestId, params: ConfigSetModelPreferencesParams, } | { "method": "config/skipOnboarding", id: RequestId, params: ConfigSkipOnboardingParams, } | { "method": "config/completeOnboarding", id: RequestId, params: ConfigCompleteOnboardingParams, } | { "method": "config/saveStarterGuideState", id: RequestId, params: ConfigSaveStarterGuideStateParams, } | { "method": "config/claimSetupRequest", id: RequestId, params: ConfigClaimSetupRequestParams, } | { "method": "config/completeSetupRequest", id: RequestId, params: ConfigCompleteSetupRequestParams, } | { "method": "config/setExtensionScope", id: RequestId, params: ConfigSetExtensionScopeParams, } | { "method": "config/read", id: RequestId, params: ConfigReadParams, } | { "method": "config/value/write", id: RequestId, params: ConfigValueWriteParams, } | { "method": "config/batchWrite", id: RequestId, params: ConfigBatchWriteParams, } | { "method": "channel/getChannelSettings", id: RequestId, params: ChannelGetChannelSettingsParams, } | { "method": "channel/getChannelSetup", id: RequestId, params: ChannelGetChannelSetupParams, } | { "method": "channel/getChannelWorkerStatus", id: RequestId, params: ChannelGetChannelWorkerStatusParams, } | { "method": "channel/setWebhookConfig", id: RequestId, params: ChannelSetWebhookConfigParams, } | { "method": "channel/saveSchedule", id: RequestId, params: ChannelSaveScheduleParams, } | { "method": "channel/deleteSchedule", id: RequestId, params: ChannelDeleteScheduleParams, } | { "method": "channel/setScheduleEnabled", id: RequestId, params: ChannelSetScheduleEnabledParams, } | { "method": "channel/runScheduleNow", id: RequestId, params: ChannelRunScheduleNowParams, } | { "method": "channel/runWebhookNow", id: RequestId, params: ChannelRunWebhookNowParams, } | { "method": "channel/retryRoutineDelivery", id: RequestId, params: ChannelRetryRoutineDeliveryParams, } | { "method": "channel/testWebhook", id: RequestId, params: ChannelTestWebhookParams, } | { "method": "channel/saveWebhook", id: RequestId, params: ChannelSaveWebhookParams, } | { "method": "channel/deleteWebhook", id: RequestId, params: ChannelDeleteWebhookParams, } | { "method": "channel/setWebhookEnabled", id: RequestId, params: ChannelSetWebhookEnabledParams, } | { "method": "import/getConversationImportJobs", id: RequestId, params: ImportGetConversationImportJobsParams, } | { "method": "import/listImportableConversations", id: RequestId, params: ImportListImportableConversationsParams, } | { "method": "import/startConversationImport", id: RequestId, params: ImportStartConversationImportParams, } | { "method": "import/cancelConversationImport", id: RequestId, params: ImportCancelConversationImportParams, } | { "method": "import/registerConversationImportFile", id: RequestId, params: ImportRegisterConversationImportFileParams, } | { "method": "media/getMediaDefault", id: RequestId, params: MediaGetMediaDefaultParams, } | { "method": "media/getMediaJob", id: RequestId, params: MediaGetMediaJobParams, } | { "method": "media/getMediaPins", id: RequestId, params: MediaGetMediaPinsParams, } | { "method": "media/listMediaAssets", id: RequestId, params: MediaListMediaAssetsParams, } | { "method": "media/listMediaBoards", id: RequestId, params: MediaListMediaBoardsParams, } | { "method": "media/listMediaLanes", id: RequestId, params: MediaListMediaLanesParams, } | { "method": "media/readMediaAsset", id: RequestId, params: MediaReadMediaAssetParams, } | { "method": "media/resolveMediaFile", id: RequestId, params: MediaResolveMediaFileParams, } | { "method": "media/startMediaJob", id: RequestId, params: MediaStartMediaJobParams, } | { "method": "media/cancelMediaJob", id: RequestId, params: MediaCancelMediaJobParams, } | { "method": "media/deleteMediaAsset", id: RequestId, params: MediaDeleteMediaAssetParams, } | { "method": "media/deleteMediaAssets", id: RequestId, params: MediaDeleteMediaAssetsParams, } | { "method": "media/createMediaBoard", id: RequestId, params: MediaCreateMediaBoardParams, } | { "method": "media/renameMediaBoard", id: RequestId, params: MediaRenameMediaBoardParams, } | { "method": "media/deleteMediaBoard", id: RequestId, params: MediaDeleteMediaBoardParams, } | { "method": "media/setMediaAssetBoard", id: RequestId, params: MediaSetMediaAssetBoardParams, } | { "method": "media/setMediaDefault", id: RequestId, params: MediaSetMediaDefaultParams, } | { "method": "media/setMediaPin", id: RequestId, params: MediaSetMediaPinParams, } | { "method": "media/cacheMediaThumbnail", id: RequestId, params: MediaCacheMediaThumbnailParams, } | { "method": "media/openMediaAsset", id: RequestId, params: MediaOpenMediaAssetParams, } | { "method": "media/openMediaFolder", id: RequestId, params: MediaOpenMediaFolderParams, } | { "method": "media/getMediaPrice", id: RequestId, params: MediaGetMediaPriceParams, } | { "method": "media/getDreaminaConnector", id: RequestId, params: MediaGetDreaminaConnectorParams, } | { "method": "media/setDreaminaConnector", id: RequestId, params: MediaSetDreaminaConnectorParams, } | { "method": "mcp/getMcpServerConfig", id: RequestId, params: McpGetMcpServerConfigParams, } | { "method": "mcp/getMcpOAuthLoginStatus", id: RequestId, params: McpGetMcpOAuthLoginStatusParams, } | { "method": "mcp/mcpStatus", id: RequestId, params: McpMcpStatusParams, } | { "method": "mcp/addMcpServer", id: RequestId, params: McpAddMcpServerParams, } | { "method": "mcp/saveMcpServer", id: RequestId, params: McpSaveMcpServerParams, } | { "method": "mcp/removeMcpServer", id: RequestId, params: McpRemoveMcpServerParams, } | { "method": "mcp/setMcpServerEnabled", id: RequestId, params: McpSetMcpServerEnabledParams, } | { "method": "mcp/reconnectMcp", id: RequestId, params: McpReconnectMcpParams, } | { "method": "mcp/beginMcpOAuthLogin", id: RequestId, params: McpBeginMcpOAuthLoginParams, } | { "method": "mcp/cancelMcpOAuthLogin", id: RequestId, params: McpCancelMcpOAuthLoginParams, } | { "method": "mcp/completeMcpOAuthLogin", id: RequestId, params: McpCompleteMcpOAuthLoginParams, } | { "method": "mcp/signOutMcpServer", id: RequestId, params: McpSignOutMcpServerParams, } | { "method": "mcp/probeMcpServerAuth", id: RequestId, params: McpProbeMcpServerAuthParams, } | { "method": "mcp/enablePluginMcp", id: RequestId, params: McpEnablePluginMcpParams, } | { "method": "account/getOAuthProviderLoginStatus", id: RequestId, params: AccountGetOAuthProviderLoginStatusParams, } | { "method": "account/listWebSearchModels", id: RequestId, params: AccountListWebSearchModelsParams, } | { "method": "account/getQuotaHistory", id: RequestId, params: AccountGetQuotaHistoryParams, } | { "method": "account/authenticateProvider", id: RequestId, params: AccountAuthenticateProviderParams, } | { "method": "account/beginOAuthProviderLogin", id: RequestId, params: AccountBeginOAuthProviderLoginParams, } | { "method": "account/completeOAuthProviderLogin", id: RequestId, params: AccountCompleteOAuthProviderLoginParams, } | { "method": "account/cancelOAuthProviderLogin", id: RequestId, params: AccountCancelOAuthProviderLoginParams, } | { "method": "account/loginOAuthProvider", id: RequestId, params: AccountLoginOAuthProviderParams, } | { "method": "account/forgetProviderAuth", id: RequestId, params: AccountForgetProviderAuthParams, } | { "method": "account/updateProviderAccounts", id: RequestId, params: AccountUpdateProviderAccountsParams, } | { "method": "account/saveProviderApiKey", id: RequestId, params: AccountSaveProviderApiKeyParams, } | { "method": "account/saveCustomProvider", id: RequestId, params: AccountSaveCustomProviderParams, } | { "method": "account/saveCustomProviderKey", id: RequestId, params: AccountSaveCustomProviderKeyParams, } | { "method": "account/removeCustomProvider", id: RequestId, params: AccountRemoveCustomProviderParams, } | { "method": "account/updateCustomProviderModel", id: RequestId, params: AccountUpdateCustomProviderModelParams, } | { "method": "account/testCustomProvider", id: RequestId, params: AccountTestCustomProviderParams, } | { "method": "account/checkCustomProviderKeyEnv", id: RequestId, params: AccountCheckCustomProviderKeyEnvParams, } | { "method": "account/discoverCustomProviderModels", id: RequestId, params: AccountDiscoverCustomProviderModelsParams, } | { "method": "account/saveOpenAIUsageSessionKey", id: RequestId, params: AccountSaveOpenAIUsageSessionKeyParams, } | { "method": "account/consumeCodexRateLimitResetCredit", id: RequestId, params: AccountConsumeCodexRateLimitResetCreditParams, } | { "method": "account/refreshProviderSetup", id: RequestId, params: AccountRefreshProviderSetupParams, } | { "method": "localProvider/searchLocalProviderModels", id: RequestId, params: LocalProviderSearchLocalProviderModelsParams, } | { "method": "localProvider/inspectHuggingFaceModel", id: RequestId, params: LocalProviderInspectHuggingFaceModelParams, } | { "method": "localProvider/getLocalProviderModelDetails", id: RequestId, params: LocalProviderGetLocalProviderModelDetailsParams, } | { "method": "localProvider/installLocalProviderModel", id: RequestId, params: LocalProviderInstallLocalProviderModelParams, } | { "method": "localProvider/startLocalProviderInstallation", id: RequestId, params: LocalProviderStartLocalProviderInstallationParams, } | { "method": "localProvider/cancelLocalProviderInstallation", id: RequestId, params: LocalProviderCancelLocalProviderInstallationParams, } | { "method": "localProvider/discardLocalProviderInstallation", id: RequestId, params: LocalProviderDiscardLocalProviderInstallationParams, } | { "method": "localProvider/setLocalProviderIdleTtl", id: RequestId, params: LocalProviderSetLocalProviderIdleTtlParams, } | { "method": "localProvider/setLocalProviderContext", id: RequestId, params: LocalProviderSetLocalProviderContextParams, } | { "method": "localProvider/registerHuggingFaceModel", id: RequestId, params: LocalProviderRegisterHuggingFaceModelParams, } | { "method": "localProvider/startLocalProviderModelMaintenance", id: RequestId, params: LocalProviderStartLocalProviderModelMaintenanceParams, } | { "method": "localProvider/deleteLocalProviderModel", id: RequestId, params: LocalProviderDeleteLocalProviderModelParams, } | { "method": "localProvider/checkLocalProviderRuntimeUpdate", id: RequestId, params: LocalProviderCheckLocalProviderRuntimeUpdateParams, } | { "method": "localProvider/installLocalProviderRuntimeUpdate", id: RequestId, params: LocalProviderInstallLocalProviderRuntimeUpdateParams, } | { "method": "localProvider/revertLocalProviderRuntime", id: RequestId, params: LocalProviderRevertLocalProviderRuntimeParams, } | { "method": "usage/getUsageDashboard", id: RequestId, params: UsageGetUsageDashboardParams, } | { "method": "usage/getUsageStats", id: RequestId, params: UsageGetUsageStatsParams, } | { "method": "usage/getUsageRequests", id: RequestId, params: UsageGetUsageRequestsParams, } | { "method": "update/getUpdateStatus", id: RequestId, params: UpdateGetUpdateStatusParams, } | { "method": "update/checkForUpdate", id: RequestId, params: UpdateCheckForUpdateParams, } | { "method": "update/runUpdateNow", id: RequestId, params: UpdateRunUpdateNowParams, } | { "method": "update/desktop/command", id: RequestId, params: UpdateDesktopCommandParams, } | { "method": "voice/getVoiceStatus", id: RequestId, params: VoiceGetVoiceStatusParams, } | { "method": "voice/toggleVoice", id: RequestId, params: VoiceToggleVoiceParams, } | { "method": "voice/setVoiceVocabulary", id: RequestId, params: VoiceSetVoiceVocabularyParams, } | { "method": "voice/transcribeAudio", id: RequestId, params: VoiceTranscribeAudioParams, } | { "method": "voice/prepareTranscription", id: RequestId, params: VoicePrepareTranscriptionParams, } | { "method": "tidy/getTidyEngineStatus", id: RequestId, params: TidyGetTidyEngineStatusParams, } | { "method": "tidy/getTidyInstallStatus", id: RequestId, params: TidyGetTidyInstallStatusParams, } | { "method": "skills/skillsStatus", id: RequestId, params: SkillsSkillsStatusParams, } | { "method": "skills/skillContent", id: RequestId, params: SkillsSkillContentParams, } | { "method": "skills/getDisabledSkills", id: RequestId, params: SkillsGetDisabledSkillsParams, } | { "method": "skills/addSkill", id: RequestId, params: SkillsAddSkillParams, } | { "method": "skills/saveSkill", id: RequestId, params: SkillsSaveSkillParams, } | { "method": "skills/removeSkill", id: RequestId, params: SkillsRemoveSkillParams, } | { "method": "skills/reloadSkills", id: RequestId, params: SkillsReloadSkillsParams, } | { "method": "skills/setDisabledSkills", id: RequestId, params: SkillsSetDisabledSkillsParams, } | { "method": "skills/setSkillEnabled", id: RequestId, params: SkillsSetSkillEnabledParams, } | { "method": "plugins/pluginsStatus", id: RequestId, params: PluginsPluginsStatusParams, } | { "method": "plugins/addPlugin", id: RequestId, params: PluginsAddPluginParams, } | { "method": "plugins/updatePlugin", id: RequestId, params: PluginsUpdatePluginParams, } | { "method": "plugins/setPluginEnabled", id: RequestId, params: PluginsSetPluginEnabledParams, } | { "method": "plugins/removePlugin", id: RequestId, params: PluginsRemovePluginParams, } | { "method": "plugins/reloadPlugins", id: RequestId, params: PluginsReloadPluginsParams, } | { "method": "tools/toolsStatus", id: RequestId, params: ToolsToolsStatusParams, } | { "method": "memory/memoryControl", id: RequestId, params: MemoryMemoryControlParams, } | { "method": "memory/recall", id: RequestId, params: MemoryRecallParams, } | { "method": "diagnostics/runDoctor", id: RequestId, params: DiagnosticsRunDoctorParams, } | { "method": "project/list", id: RequestId, params: ProjectListParams, } | { "method": "project/read", id: RequestId, params: ProjectReadParams, } | { "method": "project/create", id: RequestId, params: ProjectCreateParams, } | { "method": "project/touch", id: RequestId, params: ProjectTouchParams, } | { "method": "project/update", id: RequestId, params: ProjectUpdateParams, } | { "method": "project/delete", id: RequestId, params: ProjectDeleteParams, } | { "method": "project/ensureDirectory", id: RequestId, params: ProjectEnsureDirectoryParams, } | { "method": "project/directory", id: RequestId, params: ProjectDirectoryParams, } | { "method": "project/recoveryDirectory", id: RequestId, params: ProjectRecoveryDirectoryParams, } | { "method": "project/taskWorkspace", id: RequestId, params: ProjectTaskWorkspaceParams, } | { "method": "project/codeGraph", id: RequestId, params: ProjectCodeGraphParams, } | { "method": "projectFs/listDir", id: RequestId, params: ProjectFsListDirParams, } | { "method": "projectFs/readText", id: RequestId, params: ProjectFsReadTextParams, } | { "method": "projectFs/writeText", id: RequestId, params: ProjectFsWriteTextParams, } | { "method": "projectFs/writeTextBatch", id: RequestId, params: ProjectFsWriteTextBatchParams, } | { "method": "projectFs/stat", id: RequestId, params: ProjectFsStatParams, } | { "method": "projectFs/create", id: RequestId, params: ProjectFsCreateParams, } | { "method": "projectFs/rename", id: RequestId, params: ProjectFsRenameParams, } | { "method": "projectFs/move", id: RequestId, params: ProjectFsMoveParams, } | { "method": "projectFs/copy", id: RequestId, params: ProjectFsCopyParams, } | { "method": "projectFs/trash", id: RequestId, params: ProjectFsTrashParams, } | { "method": "projectFs/entryPath", id: RequestId, params: ProjectFsEntryPathParams, } | { "method": "projectFs/readLocal", id: RequestId, params: ProjectFsReadLocalParams, } | { "method": "projectFs/statLocal", id: RequestId, params: ProjectFsStatLocalParams, } | { "method": "projectFs/browseDirs", id: RequestId, params: ProjectFsBrowseDirsParams, } | { "method": "projectFs/searchText", id: RequestId, params: ProjectFsSearchTextParams, } | { "method": "projectFs/replaceText", id: RequestId, params: ProjectFsReplaceTextParams, } | { "method": "projectFs/recovery", id: RequestId, params: ProjectFsRecoveryParams, } | { "method": "projectFs/backup/read", id: RequestId, params: ProjectFsBackupReadParams, } | { "method": "projectFs/backup/write", id: RequestId, params: ProjectFsBackupWriteParams, } | { "method": "projectFs/backup/delete", id: RequestId, params: ProjectFsBackupDeleteParams, } | { "method": "projectFs/workspaceFile/read", id: RequestId, params: ProjectFsWorkspaceFileReadParams, } | { "method": "projectFs/workspaceFile/write", id: RequestId, params: ProjectFsWorkspaceFileWriteParams, } | { "method": "projectFs/readEditorSettings", id: RequestId, params: ProjectFsReadEditorSettingsParams, } | { "method": "projectFs/captureSnapshot", id: RequestId, params: ProjectFsCaptureSnapshotParams, } | { "method": "projectFs/localPageUrl", id: RequestId, params: ProjectFsLocalPageUrlParams, } | { "method": "projectFs/localPage/virtual", id: RequestId, params: ProjectFsLocalPageVirtualParams, } | { "method": "projectFs/grant/describe", id: RequestId, params: ProjectFsGrantDescribeParams, } | { "method": "projectFs/grant/redeem", id: RequestId, params: ProjectFsGrantRedeemParams, } | { "method": "projectFs/localPage/revokeOwner", id: RequestId, params: ProjectFsLocalPageRevokeOwnerParams, } | { "method": "projectFs/localPage/origin", id: RequestId, params: ProjectFsLocalPageOriginParams, } | { "method": "projectFs/localPage/assetType", id: RequestId, params: ProjectFsLocalPageAssetTypeParams, } | { "method": "projectFs/previewFile", id: RequestId, params: ProjectFsPreviewFileParams, } | { "method": "projectFs/previewRange", id: RequestId, params: ProjectFsPreviewRangeParams, } | { "method": "fs/watch", id: RequestId, params: FsWatchParams, } | { "method": "fs/unwatch", id: RequestId, params: FsUnwatchParams, } | { "method": "search/start", id: RequestId, params: SearchStartParams, } | { "method": "search/update", id: RequestId, params: SearchUpdateParams, } | { "method": "search/stop", id: RequestId, params: SearchStopParams, } | { "method": "transfer/beginRead", id: RequestId, params: TransferBeginReadParams, } | { "method": "transfer/beginZip", id: RequestId, params: TransferBeginZipParams, } | { "method": "transfer/serverDownload/begin", id: RequestId, params: TransferServerDownloadBeginParams, } | { "method": "transfer/serverDownload/step", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/finish", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/abort", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/check", id: RequestId, params: TransferServerDownloadCheckParams, } | { "method": "transfer/readRange", id: RequestId, params: TransferReadRangeParams, } | { "method": "transfer/authorizeRead", id: RequestId, params: TransferAuthorizeReadParams, } | { "method": "transfer/redeemGrant", id: RequestId, params: TransferRedeemGrantParams, } | { "method": "transfer/finishRead", id: RequestId, params: TransferFinishReadParams, } | { "method": "transfer/endRead", id: RequestId, params: TransferEndReadParams, } | { "method": "transfer/beginWrite", id: RequestId, params: TransferBeginWriteParams, } | { "method": "transfer/writeChunk", id: RequestId, params: TransferWriteChunkParams, } | { "method": "transfer/commit", id: RequestId, params: TransferCommitParams, } | { "method": "transfer/abort", id: RequestId, params: TransferAbortParams, } | { "method": "transfer/trash/info", id: RequestId, params: TransferTrashInfoParams, } | { "method": "transfer/trash/entry", id: RequestId, params: TransferTrashEntryParams, } | { "method": "transfer/grant/mint", id: RequestId, params: TransferGrantMintParams, } | { "method": "lsp/subscribe", id: RequestId, params: LspSubscribeParams, } | { "method": "lsp/unsubscribe", id: RequestId, params: LspSubscribeParams, } | { "method": "lsp/document", id: RequestId, params: LspDocumentParams, } | { "method": "lsp/request", id: RequestId, params: LspRequestParams, } | { "method": "document/preview", id: RequestId, params: DocumentPreviewParams, } | { "method": "document/previewPages", id: RequestId, params: DocumentPreviewPagesParams, } | { "method": "document/libreOfficeStatus", id: RequestId, params: DocumentLibreOfficeStatusParams, } | { "method": "document/installLibreOffice", id: RequestId, params: DocumentInstallLibreOfficeParams, } | { "method": "git/status", id: RequestId, params: GitStatusParams, } | { "method": "git/branches", id: RequestId, params: GitBranchesParams, } | { "method": "git/log", id: RequestId, params: GitLogParams, } | { "method": "git/show", id: RequestId, params: GitShowParams, } | { "method": "git/showDiff", id: RequestId, params: GitShowDiffParams, } | { "method": "git/showFile", id: RequestId, params: GitShowFileParams, } | { "method": "git/diff", id: RequestId, params: GitDiffParams, } | { "method": "git/stashList", id: RequestId, params: GitStashListParams, } | { "method": "git/requestContext", id: RequestId, params: GitRequestContextParams, } | { "method": "git/cliStatus", id: RequestId, params: GitCliStatusParams, } | { "method": "git/globalConfig/read", id: RequestId, params: GitGlobalConfigReadParams, } | { "method": "git/watch", id: RequestId, params: GitWatchParams, } | { "method": "git/unwatch", id: RequestId, params: GitUnwatchParams, } | { "method": "git/stage", id: RequestId, params: GitStageParams, } | { "method": "git/unstage", id: RequestId, params: GitUnstageParams, } | { "method": "git/commit", id: RequestId, params: GitCommitParams, } | { "method": "git/commitPaths", id: RequestId, params: GitCommitPathsParams, } | { "method": "git/amend", id: RequestId, params: GitAmendParams, } | { "method": "git/undoLastCommit", id: RequestId, params: GitUndoLastCommitParams, } | { "method": "git/push", id: RequestId, params: GitPushParams, } | { "method": "git/pull", id: RequestId, params: GitPullParams, } | { "method": "git/fetch", id: RequestId, params: GitFetchParams, } | { "method": "git/sync", id: RequestId, params: GitSyncParams, } | { "method": "git/stash", id: RequestId, params: GitStashParams, } | { "method": "git/stashPop", id: RequestId, params: GitStashPopParams, } | { "method": "git/stashApply", id: RequestId, params: GitStashApplyParams, } | { "method": "git/stashDrop", id: RequestId, params: GitStashDropParams, } | { "method": "git/createTag", id: RequestId, params: GitCreateTagParams, } | { "method": "git/deleteTag", id: RequestId, params: GitDeleteTagParams, } | { "method": "git/deleteBranch", id: RequestId, params: GitDeleteBranchParams, } | { "method": "git/renameBranch", id: RequestId, params: GitRenameBranchParams, } | { "method": "git/resetToCommit", id: RequestId, params: GitResetToCommitParams, } | { "method": "git/revertCommit", id: RequestId, params: GitRevertCommitParams, } | { "method": "git/revertFile", id: RequestId, params: GitRevertFileParams, } | { "method": "git/cherryPickCommit", id: RequestId, params: GitCherryPickCommitParams, } | { "method": "git/applyPatch", id: RequestId, params: GitApplyPatchParams, } | { "method": "git/ignore", id: RequestId, params: GitIgnoreParams, } | { "method": "git/continue", id: RequestId, params: GitContinueParams, } | { "method": "git/abortOperation", id: RequestId, params: GitAbortOperationParams, } | { "method": "git/globalConfig/write", id: RequestId, params: GitGlobalConfigWriteParams, } | { "method": "git/cli/install", id: RequestId, params: GitCliInstallParams, } | { "method": "github/status", id: RequestId, params: GithubStatusParams, } | { "method": "github/account", id: RequestId, params: GithubAccountParams, } | { "method": "github/login/start", id: RequestId, params: GithubLoginStartParams, } | { "method": "github/login/status", id: RequestId, params: GithubLoginStatusParams, } | { "method": "github/login/openBrowser", id: RequestId, params: GithubLoginOpenBrowserParams, } | { "method": "github/login/cancel", id: RequestId, params: GithubLoginCancelParams, } | { "method": "github/logout", id: RequestId, params: GithubLogoutParams, } | { "method": "github/install", id: RequestId, params: GithubInstallParams, } | { "method": "github/request", id: RequestId, params: GithubRequestParams, } | { "method": "github/starStatus", id: RequestId, params: GithubStarStatusParams, } | { "method": "github/star", id: RequestId, params: GithubStarParams, } | { "method": "github/pr/list", id: RequestId, params: GithubPrListParams, } | { "method": "github/pr/view", id: RequestId, params: GithubPrViewParams, } | { "method": "github/pr/diff", id: RequestId, params: GithubPrDiffParams, } | { "method": "github/pr/defaultBranch", id: RequestId, params: GithubPrDefaultBranchParams, } | { "method": "github/pr/create", id: RequestId, params: GithubPrCreateParams, } | { "method": "github/pr/checkout", id: RequestId, params: GithubPrCheckoutParams, } | { "method": "github/pr/merge", id: RequestId, params: GithubPrMergeParams, } | { "method": "review/diff/get", id: RequestId, params: ReviewDiffGetParams, } | { "method": "process/spawn", id: RequestId, params: ProcessSpawnParams, } | { "method": "process/kill", id: RequestId, params: ProcessKillParams, } | { "method": "process/resizePty", id: RequestId, params: ProcessResizePtyParams, } | { "method": "process/writeStdin", id: RequestId, params: ProcessWriteStdinParams, } | { "method": "terminal/ensure", id: RequestId, params: TerminalEnsureParams, } | { "method": "terminal/attach", id: RequestId, params: TerminalAttachParams, } | { "method": "terminal/profiles", id: RequestId, params: TerminalProfilesParams, } | { "method": "terminal/focus", id: RequestId, params: TerminalFocusParams, } | { "method": "terminal/pause", id: RequestId, params: TerminalPauseParams, } | { "method": "terminal/resume", id: RequestId, params: TerminalResumeParams, } | { "method": "terminal/dispose", id: RequestId, params: TerminalDisposeParams, } | { "method": "system/ports/subscribe", id: RequestId, params: SystemPortsSubscribeParams, } | { "method": "system/ports/unsubscribe", id: RequestId, params: SystemPortsUnsubscribeParams, } | { "method": "connections/subscribe", id: RequestId, params: ConnectionsSubscribeParams, } | { "method": "connections/unsubscribe", id: RequestId, params: ConnectionsUnsubscribeParams, } | { "method": "connections/ssh/list", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/ssh/rename", id: RequestId, params: ConnectionsRenameParams, } | { "method": "connections/ssh/forget", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/open", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/configHosts", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/ssh/inspect", id: RequestId, params: SshInspectParams, } | { "method": "connections/ssh/connect", id: RequestId, params: SshConnectParams, } | { "method": "connections/ssh/cancel", id: RequestId, params: SshCancelParams, } | { "method": "connections/ssh/askpassReply", id: RequestId, params: SshAskpassReplyParams, } | { "method": "connections/ssh/cleanup", id: RequestId, params: SshCleanupParams, } | { "method": "connections/ssh/updateSettings", id: RequestId, params: SshUpdateSettingsParams, } | { "method": "connections/ssh/diagnosticsLog", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/diagnosticsCopy", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/serverLog", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/serverLogins", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/serverLoginBegin", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/serverLoginStatus", id: RequestId, params: SshServerLoginFlowParams, } | { "method": "connections/ssh/serverLoginComplete", id: RequestId, params: SshServerLoginCompleteParams, } | { "method": "connections/ssh/serverLoginCancel", id: RequestId, params: SshServerLoginFlowParams, } | { "method": "connections/ssh/serverLoginSaveKey", id: RequestId, params: SshServerLoginSaveKeyParams, } | { "method": "connections/ssh/serverLoginLogout", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/serverLoginRemoveCustom", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/openEphemeral", id: RequestId, params: SshOpenEphemeralParams, } | { "method": "connections/link/get", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/retry", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/retryNow", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/requestSignIn", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/ports/list", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/ports/forward", id: RequestId, params: PortsForwardParams, } | { "method": "connections/ports/stop", id: RequestId, params: PortsStopParams, } | { "method": "connections/ports/dismiss", id: RequestId, params: PortsDismissParams, } | { "method": "connections/restore/get", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/restore/set", id: RequestId, params: ConnectionsRestoreState, } | { "method": "connections/restore/progress", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/endpoint", id: RequestId, params: ConnectionIdParams, } | { "method": "remoteHosts/list", id: RequestId, params: ConnectionsNoParams, } | { "method": "remoteHosts/redeemCode", id: RequestId, params: RemoteHostRedeemParams, } | { "method": "remoteHosts/rename", id: RequestId, params: ConnectionsRenameParams, } | { "method": "remoteHosts/forget", id: RequestId, params: ConnectionsIdParams, } | { "method": "remoteHosts/touch", id: RequestId, params: ConnectionsIdParams, } | { "method": "remoteHosts/presence", id: RequestId, params: RemoteHostPresenceParams, } | { "method": "remoteAccess/setEnabled", id: RequestId, params: RemoteAccessSetEnabledParams, } | { "method": "remoteAccess/setName", id: RequestId, params: RemoteAccessSetNameParams, } | { "method": "remoteAccess/setClientAlias", id: RequestId, params: RemoteAccessSetClientAliasParams, } | { "method": "remoteAccess/rotate", id: RequestId, params: RemoteAccessRotateParams, } | { "method": "remoteAccess/resolveClaim", id: RequestId, params: RemoteAccessResolveClaimParams, } | { "method": "remoteAccess/pairCode", id: RequestId, params: RemoteAccessPairCodeParams, } | { "method": "remoteAccess/revokeClient", id: RequestId, params: RemoteAccessRevokeClientParams, } | { "method": "remoteAccess/settleOwedControllerKeys", id: RequestId, params: RemoteAccessSettleOwedControllerKeysParams, } | { "method": "remoteAccess/deliverScreenControllerKey", id: RequestId, params: RemoteAccessDeliverScreenControllerKeyParams, } | { "method": "remoteAccess/pushPublicKey", id: RequestId, params: RemoteAccessPushPublicKeyParams, } | { "method": "remoteAccess/registerPushSubscription", id: RequestId, params: RemoteAccessRegisterPushSubscriptionParams, } | { "method": "remoteAccess/removePushSubscription", id: RequestId, params: RemoteAccessRemovePushSubscriptionParams, } | { "method": "remoteAccess/registerNativePush", id: RequestId, params: RemoteAccessRegisterNativePushParams, } | { "method": "remoteAccess/removeNativePush", id: RequestId, params: RemoteAccessRemoveNativePushParams, } | { "method": "remoteAccess/activate", id: RequestId, params: RemoteAccessActivateParams, } | { "method": "remoteAccess/state", id: RequestId, params: RemoteAccessStateParams, } | { "method": "pcAccess/readiness", id: RequestId, params: PcAccessReadinessParams, } | { "method": "pcAccess/approve", id: RequestId, params: PcAccessApproveParams, } | { "method": "migrate/profile/status", id: RequestId, params: MigrateProfileStatusParams, } | { "method": "migrate/profile/adopt", id: RequestId, params: MigrateProfileAdoptParams, } | { "method": "desktop/link/resolve", id: RequestId, params: DesktopLinkResolveParams, } | { "method": "desktop/link/resolvePath", id: RequestId, params: DesktopLinkResolvePathParams, } | { "method": "desktop/attachment/resolve", id: RequestId, params: DesktopAttachmentParams, } | { "method": "desktop/attachment/stage", id: RequestId, params: DesktopAttachmentParams, } | { "method": "desktop/workflowConfig/read", id: RequestId, params: DesktopWorkflowConfigReadParams, } | { "method": "desktop/fonts/list", id: RequestId, params: DesktopFontsListParams, } | { "method": "desktop/localLink/open", id: RequestId, params: DesktopLocalLinkOpenParams, } | { "method": "desktop/attachment/write", id: RequestId, params: DesktopAttachmentWriteParams, } | { "method": "desktop/attachment/thumbnail", id: RequestId, params: DesktopAttachmentThumbnailParams, } | { "method": "desktop/launchVersion/record", id: RequestId, params: DesktopLaunchVersionRecordParams, } | { "method": "desktop/launchVersion/acknowledge", id: RequestId, params: DesktopLaunchVersionAcknowledgeParams, } | { "method": "desktop/modelBootstrap/read", id: RequestId, params: DesktopModelBootstrapReadParams, } | { "method": "desktop/nativeToolCache/gc", id: RequestId, params: DesktopNativeToolCacheGcParams, } | { "method": "desktop/userFile/write", id: RequestId, params: DesktopUserFileWriteParams, } | { "method": "desktop/computer/inputAccess/request", id: RequestId, params: DesktopComputerInputAccessRequestParams, } | { "method": "desktopPet/state/read", id: RequestId, params: DesktopPetStateReadParams, } | { "method": "desktopPet/state/write", id: RequestId, params: DesktopPetStateWriteParams, } | { "method": "desktopPet/placement/resolve", id: RequestId, params: DesktopPetPlacementResolveParams, } | { "method": "browser/command", id: RequestId, params: BrowserCommandParams, } | { "method": "visualize/command", id: RequestId, params: VisualizeCommandParams, } | { "method": "computer/userControl", id: RequestId, params: ComputerUserControlParams, } | { "method": "computer/bridge/run", id: RequestId, params: ComputerBridgeRunParams, } | { "method": "computer/bridge/abort", id: RequestId, params: ComputerBridgeAbortParams, } | { "method": "browser/bridge/run", id: RequestId, params: BrowserBridgeRunParams, } | { "method": "browser/bridge/turn", id: RequestId, params: BrowserBridgeTurnParams, } | { "method": "browser/bridge/abort", id: RequestId, params: BrowserBridgeAbortParams, } | { "method": "dev/computer/run", id: RequestId, params: DevComputerRunParams, } | { "method": "notify/test", id: RequestId, params: NotifyTestParams, } | { "method": "notify/state", id: RequestId, params: NotifyStateParams, } | { "method": "ui/settings/announce", id: RequestId, params: UiSettingsChangedParams, } | { "method": "ui/providerModels/announce", id: RequestId, params: UiProviderModelsChangedParams, } | { "method": "host/claim", id: RequestId, params: HostClaimParams, } | { "method": "host/state/set", id: RequestId, params: HostStateSetParams, } | { "method": "host/remoteTarget/set", id: RequestId, params: HostRemoteTargetSetParams, } | { "method": "host/humanOnly/begin", id: RequestId, params: HostHumanOnlyBeginParams, } | { "method": "host/humanOnly/end", id: RequestId, params: HostHumanOnlyEndParams, } | { "method": "takeover/ready", id: RequestId, params: TakeoverReadyParams, } | { "method": "takeover/state", id: RequestId, params: TakeoverStateParams, } | { "method": "test/browserEngine/run", id: RequestId, params: BrowserEngineTestRunParams, } | { "method": "browser/webrtcSignal", id: RequestId, params: BrowserWebrtcSignalParams, } | { "method": "browser/stream", id: RequestId, params: BrowserStreamParams, } | { "method": "browser/screenDisplays", id: RequestId, params: ScreenDisplaysParams, } | { "method": "modelProxy/run", id: RequestId, params: ModelProxyRunParams, };
+export type ClientRequest = { "method": "initialize", id: RequestId, params: InitializeParams, } | { "method": "app/subscribe", id: RequestId, params: AppSubscribeParams, } | { "method": "feed/subscribe", id: RequestId, params: FeedSubscribeParams, } | { "method": "feed/unsubscribe", id: RequestId, params: FeedUnsubscribeParams, } | { "method": "feed/heads", id: RequestId, params: FeedHeadsParams, } | { "method": "op/status", id: RequestId, params: OpStatusParams, } | { "method": "blob/read", id: RequestId, params: BlobReadParams, } | { "method": "blob/put", id: RequestId, params: BlobPutParams, } | { "method": "model/list", id: RequestId, params: ModelListParams, } | { "method": "feedback/upload", id: RequestId, params: FeedbackUploadParams, } | { "method": "approval/provideSecret", id: RequestId, params: ApprovalProvideSecretParams, } | { "method": "shell/prompt/answer", id: RequestId, params: ShellPromptAnswerParams, } | { "method": "shell/prompt/provideSecret", id: RequestId, params: ShellPromptProvideSecretParams, } | { "method": "shell/prompt/act", id: RequestId, params: ShellPromptActParams, } | { "method": "channel/call", id: RequestId, params: ChannelCallParams, } | { "method": "route/set", id: RequestId, params: RouteSetParams, } | { "method": "fast/set", id: RequestId, params: FastSetParams, } | { "method": "thread/start", id: RequestId, params: ThreadStartParams, } | { "method": "thread/resume", id: RequestId, params: ThreadResumeParams, } | { "method": "thread/unsubscribe", id: RequestId, params: ThreadIdParams, } | { "method": "thread/list", id: RequestId, params: ThreadListParams, } | { "method": "thread/read", id: RequestId, params: ThreadReadParams, } | { "method": "thread/turns/list", id: RequestId, params: ThreadTurnsListParams, } | { "method": "thread/items/list", id: RequestId, params: ThreadItemsListParams, } | { "method": "thread/items/read", id: RequestId, params: ThreadItemsReadParams, } | { "method": "thread/attachment/list", id: RequestId, params: ThreadPageParams, } | { "method": "thread/modelMessages/list", id: RequestId, params: ThreadModelMessagesListParams, } | { "method": "thread/finalAnswer/read", id: RequestId, params: ThreadFinalAnswerReadParams, } | { "method": "thread/readState/update", id: RequestId, params: ThreadReadStateUpdateParams, } | { "method": "thread/search", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/name/set", id: RequestId, params: ThreadNameSetParams, } | { "method": "thread/metadata/update", id: RequestId, params: ThreadMetadataUpdateParams, } | { "method": "thread/archive", id: RequestId, params: ThreadOpParams, } | { "method": "thread/unarchive", id: RequestId, params: ThreadOpParams, } | { "method": "thread/delete", id: RequestId, params: ThreadDeleteParams, } | { "method": "thread/fork", id: RequestId, params: ThreadForkParams, } | { "method": "thread/continueInModel", id: RequestId, params: ThreadContinueInModelParams, } | { "method": "thread/window/set", id: RequestId, params: ThreadWindowSetParams, } | { "method": "thread/rewindTargets/list", id: RequestId, params: ThreadRewindTargetsListParams, } | { "method": "thread/rewind", id: RequestId, params: ThreadRewindParams, } | { "method": "thread/undo/preview", id: RequestId, params: ThreadUndoPreviewParams, } | { "method": "thread/undo", id: RequestId, params: ThreadUndoParams, } | { "method": "thread/undo/abandon", id: RequestId, params: ThreadUndoAbandonParams, } | { "method": "thread/clear", id: RequestId, params: ThreadClearParams, } | { "method": "thread/compact/start", id: RequestId, params: ThreadCompactStartParams, } | { "method": "thread/queue/delete", id: RequestId, params: ThreadQueueDeleteParams, } | { "method": "thread/approval/answerNotification", id: RequestId, params: ThreadApprovalAnswerNotificationParams, } | { "method": "thread/approval/answer", id: RequestId, params: ThreadApprovalAnswerParams, } | { "method": "thread/goal/set", id: RequestId, params: ThreadGoalSetParams, } | { "method": "thread/goal/clear", id: RequestId, params: ThreadOpParams, } | { "method": "thread/goal/control", id: RequestId, params: ThreadGoalControlParams, } | { "method": "thread/quotaResume/schedule", id: RequestId, params: ThreadOpParams, } | { "method": "thread/quotaResume/cancel", id: RequestId, params: ThreadOpParams, } | { "method": "thread/backgroundTerminals/terminate", id: RequestId, params: ThreadBackgroundTerminalParams, } | { "method": "thread/backgroundTerminals/release", id: RequestId, params: ThreadBackgroundTerminalParams, } | { "method": "thread/backgroundTerminals/clean", id: RequestId, params: ThreadOpParams, } | { "method": "thread/backgroundTerminals/output", id: RequestId, params: ThreadBackgroundTerminalOutputParams, } | { "method": "turn/start", id: RequestId, params: TurnStartParams, } | { "method": "turn/interrupt", id: RequestId, params: TurnInterruptParams, } | { "method": "turn/steer", id: RequestId, params: TurnSteerParams, } | { "method": "turn/takeover", id: RequestId, params: TurnTakeoverParams, } | { "method": "turn/retryFailed", id: RequestId, params: TurnRetryFailedParams, } | { "method": "thread/contextStatus", id: RequestId, params: ThreadContextStatusParams, } | { "method": "statusline/read", id: RequestId, params: StatuslineReadParams, } | { "method": "thread/getSessionUsage", id: RequestId, params: ThreadGetSessionUsageParams, } | { "method": "thread/getSessionWorktreeWork", id: RequestId, params: ThreadGetSessionWorktreeWorkParams, } | { "method": "thread/inheritancePreflight", id: RequestId, params: ThreadInheritancePreflightParams, } | { "method": "thread/listShellJobs", id: RequestId, params: ThreadListShellJobsParams, } | { "method": "thread/listStoppableShellJobs", id: RequestId, params: ThreadListStoppableShellJobsParams, } | { "method": "thread/getBranchMenu", id: RequestId, params: ThreadGetBranchMenuParams, } | { "method": "thread/askSide", id: RequestId, params: ThreadAskSideParams, } | { "method": "thread/cancelSide", id: RequestId, params: ThreadCancelSideParams, } | { "method": "thread/agentControl", id: RequestId, params: ThreadAgentControlParams, } | { "method": "thread/switchContext", id: RequestId, params: ThreadSwitchContextParams, } | { "method": "thread/setCwd", id: RequestId, params: ThreadSetCwdParams, } | { "method": "thread/setEffort", id: RequestId, params: ThreadSetEffortParams, } | { "method": "thread/setToolMode", id: RequestId, params: ThreadSetToolModeParams, } | { "method": "thread/setWorkflow", id: RequestId, params: ThreadSetWorkflowParams, } | { "method": "thread/setOrchestrationMode", id: RequestId, params: ThreadSetOrchestrationModeParams, } | { "method": "thread/setOutputStyle", id: RequestId, params: ThreadSetOutputStyleParams, } | { "method": "thread/revertTurnReview", id: RequestId, params: ThreadRevertTurnReviewParams, } | { "method": "thread/revertTurnReviewFile", id: RequestId, params: ThreadRevertTurnReviewFileParams, } | { "method": "thread/revertTurnChanges", id: RequestId, params: ThreadRevertTurnChangesParams, } | { "method": "thread/reapplyTurnChanges", id: RequestId, params: ThreadReapplyTurnChangesParams, } | { "method": "thread/clearSessionChangeHistory", id: RequestId, params: ThreadClearSessionChangeHistoryParams, } | { "method": "thread/stageAttachmentOriginal", id: RequestId, params: ThreadStageAttachmentOriginalParams, } | { "method": "thread/resizeImage", id: RequestId, params: ThreadResizeImageParams, } | { "method": "thread/imageRecovery", id: RequestId, params: ThreadImageRecoveryParams, } | { "method": "thread/pushNotice", id: RequestId, params: ThreadPushNoticeParams, } | { "method": "thread/setProgressHint", id: RequestId, params: ThreadSetProgressHintParams, } | { "method": "thread/rememberPromptHistory", id: RequestId, params: ThreadRememberPromptHistoryParams, } | { "method": "thread/restoreOlderTranscript", id: RequestId, params: ThreadRestoreTranscriptParams, } | { "method": "thread/restoreNewerTranscript", id: RequestId, params: ThreadRestoreTranscriptParams, } | { "method": "config/getSettingsSnapshot", id: RequestId, params: ConfigGetSettingsSnapshotParams, } | { "method": "thread/requestWorktree", id: RequestId, params: ThreadRequestWorktreeParams, } | { "method": "thread/mergeWorkspace", id: RequestId, params: ThreadMergeWorkspaceParams, } | { "method": "thread/selectBranch", id: RequestId, params: ThreadSelectBranchParams, } | { "method": "project/inspectProjectBranch", id: RequestId, params: ProjectInspectProjectBranchParams, } | { "method": "project/getProjectBranchMenu", id: RequestId, params: ProjectGetProjectBranchMenuParams, } | { "method": "project/getProjectConnectors", id: RequestId, params: ProjectGetProjectConnectorsParams, } | { "method": "project/getProjectUndoSnapshots", id: RequestId, params: ProjectGetProjectUndoSnapshotsParams, } | { "method": "project/listWorktrees", id: RequestId, params: ProjectListWorktreesParams, } | { "method": "project/previewWorktreeCleanup", id: RequestId, params: ProjectPreviewWorktreeCleanupParams, } | { "method": "project/selectProjectBranch", id: RequestId, params: ProjectSelectProjectBranchParams, } | { "method": "project/mergeProjectBranch", id: RequestId, params: ProjectMergeProjectBranchParams, } | { "method": "project/manageProjectBranch", id: RequestId, params: ProjectManageProjectBranchParams, } | { "method": "project/removeWorktree", id: RequestId, params: ProjectRemoveWorktreeParams, } | { "method": "project/pruneWorktrees", id: RequestId, params: ProjectPruneWorktreesParams, } | { "method": "project/deleteWorktree", id: RequestId, params: ProjectDeleteWorktreeParams, } | { "method": "project/restoreWorktree", id: RequestId, params: ProjectRestoreWorktreeParams, } | { "method": "project/keepWorktree", id: RequestId, params: ProjectKeepWorktreeParams, } | { "method": "project/setArchivedSessionWorktrees", id: RequestId, params: ProjectSetArchivedSessionWorktreesParams, } | { "method": "project/setProjectConnectorEnabled", id: RequestId, params: ProjectSetProjectConnectorEnabledParams, } | { "method": "project/clearProjectUndoSnapshots", id: RequestId, params: ProjectClearProjectUndoSnapshotsParams, } | { "method": "agent/agentDefinitionPresence", id: RequestId, params: AgentAgentDefinitionPresenceParams, } | { "method": "agent/archivedAgentIdentities", id: RequestId, params: AgentArchivedAgentIdentitiesParams, } | { "method": "agent/getAgentDefinition", id: RequestId, params: AgentGetAgentDefinitionParams, } | { "method": "agent/getAgentAvatarImage", id: RequestId, params: AgentGetAgentAvatarImageParams, } | { "method": "agent/getAgentConnectors", id: RequestId, params: AgentGetAgentConnectorsParams, } | { "method": "agent/getAgentAlwaysAllowedTools", id: RequestId, params: AgentGetAgentAlwaysAllowedToolsParams, } | { "method": "agent/getAgentConnectorTools", id: RequestId, params: AgentGetAgentConnectorToolsParams, } | { "method": "agent/getAgentPermissions", id: RequestId, params: AgentGetAgentPermissionsParams, } | { "method": "agent/getLeadPersona", id: RequestId, params: AgentGetLeadPersonaParams, } | { "method": "agent/getLeadAgentBody", id: RequestId, params: AgentGetLeadAgentBodyParams, } | { "method": "agent/getLeadStatus", id: RequestId, params: AgentGetLeadStatusParams, } | { "method": "agent/getLeadHomeRoute", id: RequestId, params: AgentGetLeadHomeRouteParams, } | { "method": "agent/getLeadAppearance", id: RequestId, params: AgentGetLeadAppearanceParams, } | { "method": "agent/saveAgentDefinition", id: RequestId, params: AgentSaveAgentDefinitionParams, } | { "method": "agent/deleteAgentDefinition", id: RequestId, params: AgentDeleteAgentDefinitionParams, } | { "method": "agent/restoreAgentDefinition", id: RequestId, params: AgentRestoreAgentDefinitionParams, } | { "method": "agent/resetAgentDefinition", id: RequestId, params: AgentResetAgentDefinitionParams, } | { "method": "agent/purgeAgentDefinition", id: RequestId, params: AgentPurgeAgentDefinitionParams, } | { "method": "agent/setAgentConnectors", id: RequestId, params: AgentSetAgentConnectorsParams, } | { "method": "agent/setAgentConnectorEnabled", id: RequestId, params: AgentSetAgentConnectorEnabledParams, } | { "method": "agent/setAgentConnectorToolPermission", id: RequestId, params: AgentSetAgentConnectorToolPermissionParams, } | { "method": "agent/setAgentPermission", id: RequestId, params: AgentSetAgentPermissionParams, } | { "method": "agent/recordAgentApprovalAudit", id: RequestId, params: AgentRecordAgentApprovalAuditParams, } | { "method": "agent/saveLeadPersona", id: RequestId, params: AgentSaveLeadPersonaParams, } | { "method": "agent/saveLeadAgentBody", id: RequestId, params: AgentSaveLeadAgentBodyParams, } | { "method": "agent/setLeadCreated", id: RequestId, params: AgentSetLeadCreatedParams, } | { "method": "agent/saveLeadIdentity", id: RequestId, params: AgentSaveLeadIdentityParams, } | { "method": "agent/setLeadAppearance", id: RequestId, params: AgentSetLeadAppearanceParams, } | { "method": "config/getBotOrder", id: RequestId, params: ConfigGetBotOrderParams, } | { "method": "config/setBotOrder", id: RequestId, params: ConfigSetBotOrderParams, } | { "method": "agent/home/open", id: RequestId, params: AgentHomeOpenParams, } | { "method": "agent/home/reset", id: RequestId, params: AgentHomeResetParams, } | { "method": "agent/memory/list", id: RequestId, params: AgentMemoryListParams, } | { "method": "agent/memory/delete", id: RequestId, params: AgentMemoryDeleteParams, } | { "method": "agent/pool/list", id: RequestId, params: AgentPoolListParams, } | { "method": "room/create", id: RequestId, params: RoomCreateParams, } | { "method": "room/update", id: RequestId, params: RoomUpdateParams, } | { "method": "room/continue", id: RequestId, params: RoomContinueParams, } | { "method": "room/leave", id: RequestId, params: RoomLeaveParams, } | { "method": "room/send", id: RequestId, params: RoomSendParams, } | { "method": "room/reset", id: RequestId, params: RoomResetParams, } | { "method": "room/remove", id: RequestId, params: RoomRemoveParams, } | { "method": "instructions/listInstructionFiles", id: RequestId, params: InstructionsListInstructionFilesParams, } | { "method": "instructions/getInstructionFile", id: RequestId, params: InstructionsGetInstructionFileParams, } | { "method": "instructions/saveInstructionFile", id: RequestId, params: InstructionsSaveInstructionFileParams, } | { "method": "instructions/resetInstructionFile", id: RequestId, params: InstructionsResetInstructionFileParams, } | { "method": "instructions/setInstructionFiles", id: RequestId, params: InstructionsSetInstructionFilesParams, } | { "method": "instructions/getHarnessMeta", id: RequestId, params: InstructionsGetHarnessMetaParams, } | { "method": "instructions/saveHarnessMeta", id: RequestId, params: InstructionsSaveHarnessMetaParams, } | { "method": "instructions/resetHarnessCategory", id: RequestId, params: InstructionsResetHarnessCategoryParams, } | { "method": "instructions/saveModelRule", id: RequestId, params: InstructionsSaveModelRuleParams, } | { "method": "instructions/deleteModelRule", id: RequestId, params: InstructionsDeleteModelRuleParams, } | { "method": "instructions/saveSystemRule", id: RequestId, params: InstructionsSaveSystemRuleParams, } | { "method": "instructions/deleteSystemRule", id: RequestId, params: InstructionsDeleteSystemRuleParams, } | { "method": "instructions/previewHarness", id: RequestId, params: InstructionsPreviewHarnessParams, } | { "method": "instructions/previewModelRuleMatches", id: RequestId, params: InstructionsPreviewModelRuleMatchesParams, } | { "method": "instructions/listHarnessTools", id: RequestId, params: InstructionsListHarnessToolsParams, } | { "method": "instructions/saveProjectInstruction", id: RequestId, params: InstructionsSaveProjectInstructionParams, } | { "method": "instructions/deleteProjectInstruction", id: RequestId, params: InstructionsDeleteProjectInstructionParams, } | { "method": "connector/listConnectorTools", id: RequestId, params: ConnectorListConnectorToolsParams, } | { "method": "connector/addConnectorAccount", id: RequestId, params: ConnectorAddConnectorAccountParams, } | { "method": "config/getAutoClear", id: RequestId, params: ConfigGetAutoClearParams, } | { "method": "config/getCacheWarmingSettings", id: RequestId, params: ConfigGetCacheWarmingSettingsParams, } | { "method": "config/getCompactionSettings", id: RequestId, params: ConfigGetCompactionSettingsParams, } | { "method": "config/getDeveloperSettings", id: RequestId, params: ConfigGetDeveloperSettingsParams, } | { "method": "config/getOutputStyle", id: RequestId, params: ConfigGetOutputStyleParams, } | { "method": "config/getOrchestrationMode", id: RequestId, params: ConfigGetOrchestrationModeParams, } | { "method": "config/getConfiguredOrchestrationMode", id: RequestId, params: ConfigGetConfiguredOrchestrationModeParams, } | { "method": "config/getProfile", id: RequestId, params: ConfigGetProfileParams, } | { "method": "config/getRecapSettings", id: RequestId, params: ConfigGetRecapSettingsParams, } | { "method": "config/getSessionTitleSettings", id: RequestId, params: ConfigGetSessionTitleSettingsParams, } | { "method": "config/getHeartbeatSettings", id: RequestId, params: ConfigGetHeartbeatSettingsParams, } | { "method": "config/getReactionSettings", id: RequestId, params: ConfigGetReactionSettingsParams, } | { "method": "config/getSystemShell", id: RequestId, params: ConfigGetSystemShellParams, } | { "method": "config/getTheme", id: RequestId, params: ConfigGetThemeParams, } | { "method": "config/getToolModuleSettings", id: RequestId, params: ConfigGetToolModuleSettingsParams, } | { "method": "config/getUpdateSettings", id: RequestId, params: ConfigGetUpdateSettingsParams, } | { "method": "config/getWorktreeSettings", id: RequestId, params: ConfigGetWorktreeSettingsParams, } | { "method": "config/listOutputStyles", id: RequestId, params: ConfigListOutputStylesParams, } | { "method": "config/getNetworkProxy", id: RequestId, params: ConfigGetNetworkProxyParams, } | { "method": "config/testNetworkProxy", id: RequestId, params: ConfigTestNetworkProxyParams, } | { "method": "config/getWorkflowPack", id: RequestId, params: ConfigGetWorkflowPackParams, } | { "method": "config/isSetupRequestActive", id: RequestId, params: ConfigIsSetupRequestActiveParams, } | { "method": "config/setAutoUpdate", id: RequestId, params: ConfigSetAutoUpdateParams, } | { "method": "config/setCacheWarmingEnabled", id: RequestId, params: ConfigSetCacheWarmingEnabledParams, } | { "method": "config/setRecapEnabled", id: RequestId, params: ConfigSetRecapEnabledParams, } | { "method": "config/setAiSessionTitles", id: RequestId, params: ConfigSetAiSessionTitlesParams, } | { "method": "config/setHeartbeatEnabled", id: RequestId, params: ConfigSetHeartbeatEnabledParams, } | { "method": "config/setReactionsEnabled", id: RequestId, params: ConfigSetReactionsEnabledParams, } | { "method": "config/setWebSearchEnabled", id: RequestId, params: ConfigSetWebSearchEnabledParams, } | { "method": "config/setMemoryToolsEnabled", id: RequestId, params: ConfigSetMemoryToolsEnabledParams, } | { "method": "config/setAutoClear", id: RequestId, params: ConfigSetAutoClearParams, } | { "method": "config/setCompactionSettings", id: RequestId, params: ConfigSetCompactionSettingsParams, } | { "method": "config/setDeveloperOption", id: RequestId, params: ConfigSetDeveloperOptionParams, } | { "method": "config/setProfile", id: RequestId, params: ConfigSetProfileParams, } | { "method": "config/setHeartbeatInterval", id: RequestId, params: ConfigSetHeartbeatIntervalParams, } | { "method": "config/setSystemShell", id: RequestId, params: ConfigSetSystemShellParams, } | { "method": "config/setTheme", id: RequestId, params: ConfigSetThemeParams, } | { "method": "config/setWebSearchRoute", id: RequestId, params: ConfigSetWebSearchRouteParams, } | { "method": "config/setAutoEffortBase", id: RequestId, params: ConfigSetAutoEffortBaseParams, } | { "method": "config/setAutoEffortJudge", id: RequestId, params: ConfigSetAutoEffortJudgeParams, } | { "method": "config/setBuiltinToolEnabled", id: RequestId, params: ConfigSetBuiltinToolEnabledParams, } | { "method": "config/installBuiltinFeature", id: RequestId, params: ConfigInstallBuiltinFeatureParams, } | { "method": "config/setWorktreeSettings", id: RequestId, params: ConfigSetWorktreeSettingsParams, } | { "method": "config/setNetworkProxy", id: RequestId, params: ConfigSetNetworkProxyParams, } | { "method": "config/saveWorkflowPack", id: RequestId, params: ConfigSaveWorkflowPackParams, } | { "method": "config/createWorkflow", id: RequestId, params: ConfigCreateWorkflowParams, } | { "method": "config/deleteWorkflow", id: RequestId, params: ConfigDeleteWorkflowParams, } | { "method": "config/setModelPreferences", id: RequestId, params: ConfigSetModelPreferencesParams, } | { "method": "config/skipOnboarding", id: RequestId, params: ConfigSkipOnboardingParams, } | { "method": "config/completeOnboarding", id: RequestId, params: ConfigCompleteOnboardingParams, } | { "method": "config/saveStarterGuideState", id: RequestId, params: ConfigSaveStarterGuideStateParams, } | { "method": "config/claimSetupRequest", id: RequestId, params: ConfigClaimSetupRequestParams, } | { "method": "config/completeSetupRequest", id: RequestId, params: ConfigCompleteSetupRequestParams, } | { "method": "config/setExtensionScope", id: RequestId, params: ConfigSetExtensionScopeParams, } | { "method": "config/read", id: RequestId, params: ConfigReadParams, } | { "method": "config/value/write", id: RequestId, params: ConfigValueWriteParams, } | { "method": "config/batchWrite", id: RequestId, params: ConfigBatchWriteParams, } | { "method": "channel/getChannelSettings", id: RequestId, params: ChannelGetChannelSettingsParams, } | { "method": "channel/getChannelSetup", id: RequestId, params: ChannelGetChannelSetupParams, } | { "method": "channel/getChannelWorkerStatus", id: RequestId, params: ChannelGetChannelWorkerStatusParams, } | { "method": "channel/setWebhookConfig", id: RequestId, params: ChannelSetWebhookConfigParams, } | { "method": "channel/saveSchedule", id: RequestId, params: ChannelSaveScheduleParams, } | { "method": "channel/deleteSchedule", id: RequestId, params: ChannelDeleteScheduleParams, } | { "method": "channel/setScheduleEnabled", id: RequestId, params: ChannelSetScheduleEnabledParams, } | { "method": "channel/runScheduleNow", id: RequestId, params: ChannelRunScheduleNowParams, } | { "method": "channel/runWebhookNow", id: RequestId, params: ChannelRunWebhookNowParams, } | { "method": "channel/retryRoutineDelivery", id: RequestId, params: ChannelRetryRoutineDeliveryParams, } | { "method": "channel/testWebhook", id: RequestId, params: ChannelTestWebhookParams, } | { "method": "channel/saveWebhook", id: RequestId, params: ChannelSaveWebhookParams, } | { "method": "channel/deleteWebhook", id: RequestId, params: ChannelDeleteWebhookParams, } | { "method": "channel/setWebhookEnabled", id: RequestId, params: ChannelSetWebhookEnabledParams, } | { "method": "import/getConversationImportJobs", id: RequestId, params: ImportGetConversationImportJobsParams, } | { "method": "import/listImportableConversations", id: RequestId, params: ImportListImportableConversationsParams, } | { "method": "import/startConversationImport", id: RequestId, params: ImportStartConversationImportParams, } | { "method": "import/cancelConversationImport", id: RequestId, params: ImportCancelConversationImportParams, } | { "method": "import/registerConversationImportFile", id: RequestId, params: ImportRegisterConversationImportFileParams, } | { "method": "media/getMediaDefault", id: RequestId, params: MediaGetMediaDefaultParams, } | { "method": "media/getMediaJob", id: RequestId, params: MediaGetMediaJobParams, } | { "method": "media/getMediaPins", id: RequestId, params: MediaGetMediaPinsParams, } | { "method": "media/listMediaAssets", id: RequestId, params: MediaListMediaAssetsParams, } | { "method": "media/listMediaBoards", id: RequestId, params: MediaListMediaBoardsParams, } | { "method": "media/listMediaLanes", id: RequestId, params: MediaListMediaLanesParams, } | { "method": "media/readMediaAsset", id: RequestId, params: MediaReadMediaAssetParams, } | { "method": "media/resolveMediaFile", id: RequestId, params: MediaResolveMediaFileParams, } | { "method": "media/startMediaJob", id: RequestId, params: MediaStartMediaJobParams, } | { "method": "media/cancelMediaJob", id: RequestId, params: MediaCancelMediaJobParams, } | { "method": "media/deleteMediaAsset", id: RequestId, params: MediaDeleteMediaAssetParams, } | { "method": "media/deleteMediaAssets", id: RequestId, params: MediaDeleteMediaAssetsParams, } | { "method": "media/createMediaBoard", id: RequestId, params: MediaCreateMediaBoardParams, } | { "method": "media/renameMediaBoard", id: RequestId, params: MediaRenameMediaBoardParams, } | { "method": "media/deleteMediaBoard", id: RequestId, params: MediaDeleteMediaBoardParams, } | { "method": "media/setMediaAssetBoard", id: RequestId, params: MediaSetMediaAssetBoardParams, } | { "method": "media/setMediaDefault", id: RequestId, params: MediaSetMediaDefaultParams, } | { "method": "media/setMediaPin", id: RequestId, params: MediaSetMediaPinParams, } | { "method": "media/cacheMediaThumbnail", id: RequestId, params: MediaCacheMediaThumbnailParams, } | { "method": "media/openMediaAsset", id: RequestId, params: MediaOpenMediaAssetParams, } | { "method": "media/openMediaFolder", id: RequestId, params: MediaOpenMediaFolderParams, } | { "method": "media/getMediaPrice", id: RequestId, params: MediaGetMediaPriceParams, } | { "method": "media/getDreaminaConnector", id: RequestId, params: MediaGetDreaminaConnectorParams, } | { "method": "media/setDreaminaConnector", id: RequestId, params: MediaSetDreaminaConnectorParams, } | { "method": "mcp/getMcpServerConfig", id: RequestId, params: McpGetMcpServerConfigParams, } | { "method": "mcp/getMcpOAuthLoginStatus", id: RequestId, params: McpGetMcpOAuthLoginStatusParams, } | { "method": "mcp/mcpStatus", id: RequestId, params: McpMcpStatusParams, } | { "method": "mcp/addMcpServer", id: RequestId, params: McpAddMcpServerParams, } | { "method": "mcp/saveMcpServer", id: RequestId, params: McpSaveMcpServerParams, } | { "method": "mcp/removeMcpServer", id: RequestId, params: McpRemoveMcpServerParams, } | { "method": "mcp/setMcpServerEnabled", id: RequestId, params: McpSetMcpServerEnabledParams, } | { "method": "mcp/reconnectMcp", id: RequestId, params: McpReconnectMcpParams, } | { "method": "mcp/beginMcpOAuthLogin", id: RequestId, params: McpBeginMcpOAuthLoginParams, } | { "method": "mcp/cancelMcpOAuthLogin", id: RequestId, params: McpCancelMcpOAuthLoginParams, } | { "method": "mcp/completeMcpOAuthLogin", id: RequestId, params: McpCompleteMcpOAuthLoginParams, } | { "method": "mcp/signOutMcpServer", id: RequestId, params: McpSignOutMcpServerParams, } | { "method": "mcp/probeMcpServerAuth", id: RequestId, params: McpProbeMcpServerAuthParams, } | { "method": "mcp/enablePluginMcp", id: RequestId, params: McpEnablePluginMcpParams, } | { "method": "account/getOAuthProviderLoginStatus", id: RequestId, params: AccountGetOAuthProviderLoginStatusParams, } | { "method": "account/listWebSearchModels", id: RequestId, params: AccountListWebSearchModelsParams, } | { "method": "account/getQuotaHistory", id: RequestId, params: AccountGetQuotaHistoryParams, } | { "method": "account/authenticateProvider", id: RequestId, params: AccountAuthenticateProviderParams, } | { "method": "account/beginOAuthProviderLogin", id: RequestId, params: AccountBeginOAuthProviderLoginParams, } | { "method": "account/completeOAuthProviderLogin", id: RequestId, params: AccountCompleteOAuthProviderLoginParams, } | { "method": "account/cancelOAuthProviderLogin", id: RequestId, params: AccountCancelOAuthProviderLoginParams, } | { "method": "account/loginOAuthProvider", id: RequestId, params: AccountLoginOAuthProviderParams, } | { "method": "account/forgetProviderAuth", id: RequestId, params: AccountForgetProviderAuthParams, } | { "method": "account/updateProviderAccounts", id: RequestId, params: AccountUpdateProviderAccountsParams, } | { "method": "account/saveProviderApiKey", id: RequestId, params: AccountSaveProviderApiKeyParams, } | { "method": "account/saveCustomProvider", id: RequestId, params: AccountSaveCustomProviderParams, } | { "method": "account/saveCustomProviderKey", id: RequestId, params: AccountSaveCustomProviderKeyParams, } | { "method": "account/removeCustomProvider", id: RequestId, params: AccountRemoveCustomProviderParams, } | { "method": "account/updateCustomProviderModel", id: RequestId, params: AccountUpdateCustomProviderModelParams, } | { "method": "account/testCustomProvider", id: RequestId, params: AccountTestCustomProviderParams, } | { "method": "account/checkCustomProviderKeyEnv", id: RequestId, params: AccountCheckCustomProviderKeyEnvParams, } | { "method": "account/discoverCustomProviderModels", id: RequestId, params: AccountDiscoverCustomProviderModelsParams, } | { "method": "account/saveOpenAIUsageSessionKey", id: RequestId, params: AccountSaveOpenAIUsageSessionKeyParams, } | { "method": "account/consumeCodexRateLimitResetCredit", id: RequestId, params: AccountConsumeCodexRateLimitResetCreditParams, } | { "method": "account/refreshProviderSetup", id: RequestId, params: AccountRefreshProviderSetupParams, } | { "method": "localProvider/searchLocalProviderModels", id: RequestId, params: LocalProviderSearchLocalProviderModelsParams, } | { "method": "localProvider/inspectHuggingFaceModel", id: RequestId, params: LocalProviderInspectHuggingFaceModelParams, } | { "method": "localProvider/getLocalProviderModelDetails", id: RequestId, params: LocalProviderGetLocalProviderModelDetailsParams, } | { "method": "localProvider/installLocalProviderModel", id: RequestId, params: LocalProviderInstallLocalProviderModelParams, } | { "method": "localProvider/startLocalProviderInstallation", id: RequestId, params: LocalProviderStartLocalProviderInstallationParams, } | { "method": "localProvider/cancelLocalProviderInstallation", id: RequestId, params: LocalProviderCancelLocalProviderInstallationParams, } | { "method": "localProvider/discardLocalProviderInstallation", id: RequestId, params: LocalProviderDiscardLocalProviderInstallationParams, } | { "method": "localProvider/setLocalProviderIdleTtl", id: RequestId, params: LocalProviderSetLocalProviderIdleTtlParams, } | { "method": "localProvider/setLocalProviderContext", id: RequestId, params: LocalProviderSetLocalProviderContextParams, } | { "method": "localProvider/registerHuggingFaceModel", id: RequestId, params: LocalProviderRegisterHuggingFaceModelParams, } | { "method": "localProvider/startLocalProviderModelMaintenance", id: RequestId, params: LocalProviderStartLocalProviderModelMaintenanceParams, } | { "method": "localProvider/deleteLocalProviderModel", id: RequestId, params: LocalProviderDeleteLocalProviderModelParams, } | { "method": "localProvider/checkLocalProviderRuntimeUpdate", id: RequestId, params: LocalProviderCheckLocalProviderRuntimeUpdateParams, } | { "method": "localProvider/installLocalProviderRuntimeUpdate", id: RequestId, params: LocalProviderInstallLocalProviderRuntimeUpdateParams, } | { "method": "localProvider/revertLocalProviderRuntime", id: RequestId, params: LocalProviderRevertLocalProviderRuntimeParams, } | { "method": "usage/getUsageDashboard", id: RequestId, params: UsageGetUsageDashboardParams, } | { "method": "usage/getUsageStats", id: RequestId, params: UsageGetUsageStatsParams, } | { "method": "usage/getUsageRequests", id: RequestId, params: UsageGetUsageRequestsParams, } | { "method": "update/getUpdateStatus", id: RequestId, params: UpdateGetUpdateStatusParams, } | { "method": "update/checkForUpdate", id: RequestId, params: UpdateCheckForUpdateParams, } | { "method": "update/runUpdateNow", id: RequestId, params: UpdateRunUpdateNowParams, } | { "method": "update/desktop/command", id: RequestId, params: UpdateDesktopCommandParams, } | { "method": "voice/getVoiceStatus", id: RequestId, params: VoiceGetVoiceStatusParams, } | { "method": "voice/toggleVoice", id: RequestId, params: VoiceToggleVoiceParams, } | { "method": "voice/setVoiceVocabulary", id: RequestId, params: VoiceSetVoiceVocabularyParams, } | { "method": "voice/transcribeAudio", id: RequestId, params: VoiceTranscribeAudioParams, } | { "method": "voice/prepareTranscription", id: RequestId, params: VoicePrepareTranscriptionParams, } | { "method": "tidy/getTidyEngineStatus", id: RequestId, params: TidyGetTidyEngineStatusParams, } | { "method": "tidy/getTidyInstallStatus", id: RequestId, params: TidyGetTidyInstallStatusParams, } | { "method": "storage/getStorageSummary", id: RequestId, params: StorageGetStorageSummaryParams, } | { "method": "storage/listStorageItems", id: RequestId, params: StorageListStorageItemsParams, } | { "method": "storage/previewStorageClean", id: RequestId, params: StoragePreviewStorageCleanParams, } | { "method": "storage/cleanStorage", id: RequestId, params: StorageCleanStorageParams, } | { "method": "storage/cancelStorageClean", id: RequestId, params: StorageCancelStorageCleanParams, } | { "method": "stats/getSharedStats", id: RequestId, params: StatsGetSharedStatsParams, } | { "method": "stats/lookIn", id: RequestId, params: StatsLookInParams, } | { "method": "stats/previewStatsReport", id: RequestId, params: StatsPreviewStatsReportParams, } | { "method": "stats/setStatsSharing", id: RequestId, params: StatsSetStatsSharingParams, } | { "method": "skills/skillsStatus", id: RequestId, params: SkillsSkillsStatusParams, } | { "method": "skills/skillContent", id: RequestId, params: SkillsSkillContentParams, } | { "method": "skills/getDisabledSkills", id: RequestId, params: SkillsGetDisabledSkillsParams, } | { "method": "skills/addSkill", id: RequestId, params: SkillsAddSkillParams, } | { "method": "skills/saveSkill", id: RequestId, params: SkillsSaveSkillParams, } | { "method": "skills/removeSkill", id: RequestId, params: SkillsRemoveSkillParams, } | { "method": "skills/reloadSkills", id: RequestId, params: SkillsReloadSkillsParams, } | { "method": "skills/setDisabledSkills", id: RequestId, params: SkillsSetDisabledSkillsParams, } | { "method": "skills/setSkillEnabled", id: RequestId, params: SkillsSetSkillEnabledParams, } | { "method": "plugins/pluginsStatus", id: RequestId, params: PluginsPluginsStatusParams, } | { "method": "plugins/addPlugin", id: RequestId, params: PluginsAddPluginParams, } | { "method": "plugins/updatePlugin", id: RequestId, params: PluginsUpdatePluginParams, } | { "method": "plugins/setPluginEnabled", id: RequestId, params: PluginsSetPluginEnabledParams, } | { "method": "plugins/removePlugin", id: RequestId, params: PluginsRemovePluginParams, } | { "method": "plugins/reloadPlugins", id: RequestId, params: PluginsReloadPluginsParams, } | { "method": "tools/toolsStatus", id: RequestId, params: ToolsToolsStatusParams, } | { "method": "memory/memoryControl", id: RequestId, params: MemoryMemoryControlParams, } | { "method": "memory/recall", id: RequestId, params: MemoryRecallParams, } | { "method": "diagnostics/runDoctor", id: RequestId, params: DiagnosticsRunDoctorParams, } | { "method": "project/list", id: RequestId, params: ProjectListParams, } | { "method": "project/read", id: RequestId, params: ProjectReadParams, } | { "method": "project/create", id: RequestId, params: ProjectCreateParams, } | { "method": "project/touch", id: RequestId, params: ProjectTouchParams, } | { "method": "project/update", id: RequestId, params: ProjectUpdateParams, } | { "method": "project/delete", id: RequestId, params: ProjectDeleteParams, } | { "method": "project/ensureDirectory", id: RequestId, params: ProjectEnsureDirectoryParams, } | { "method": "project/directory", id: RequestId, params: ProjectDirectoryParams, } | { "method": "project/recoveryDirectory", id: RequestId, params: ProjectRecoveryDirectoryParams, } | { "method": "project/taskWorkspace", id: RequestId, params: ProjectTaskWorkspaceParams, } | { "method": "project/codeGraph", id: RequestId, params: ProjectCodeGraphParams, } | { "method": "projectFs/listDir", id: RequestId, params: ProjectFsListDirParams, } | { "method": "projectFs/readText", id: RequestId, params: ProjectFsReadTextParams, } | { "method": "projectFs/writeText", id: RequestId, params: ProjectFsWriteTextParams, } | { "method": "projectFs/writeTextBatch", id: RequestId, params: ProjectFsWriteTextBatchParams, } | { "method": "projectFs/stat", id: RequestId, params: ProjectFsStatParams, } | { "method": "projectFs/create", id: RequestId, params: ProjectFsCreateParams, } | { "method": "projectFs/rename", id: RequestId, params: ProjectFsRenameParams, } | { "method": "projectFs/move", id: RequestId, params: ProjectFsMoveParams, } | { "method": "projectFs/copy", id: RequestId, params: ProjectFsCopyParams, } | { "method": "projectFs/trash", id: RequestId, params: ProjectFsTrashParams, } | { "method": "projectFs/entryPath", id: RequestId, params: ProjectFsEntryPathParams, } | { "method": "projectFs/readLocal", id: RequestId, params: ProjectFsReadLocalParams, } | { "method": "projectFs/statLocal", id: RequestId, params: ProjectFsStatLocalParams, } | { "method": "projectFs/browseDirs", id: RequestId, params: ProjectFsBrowseDirsParams, } | { "method": "projectFs/searchText", id: RequestId, params: ProjectFsSearchTextParams, } | { "method": "projectFs/replaceText", id: RequestId, params: ProjectFsReplaceTextParams, } | { "method": "projectFs/recovery", id: RequestId, params: ProjectFsRecoveryParams, } | { "method": "projectFs/backup/read", id: RequestId, params: ProjectFsBackupReadParams, } | { "method": "projectFs/backup/write", id: RequestId, params: ProjectFsBackupWriteParams, } | { "method": "projectFs/backup/delete", id: RequestId, params: ProjectFsBackupDeleteParams, } | { "method": "projectFs/workspaceFile/read", id: RequestId, params: ProjectFsWorkspaceFileReadParams, } | { "method": "projectFs/workspaceFile/write", id: RequestId, params: ProjectFsWorkspaceFileWriteParams, } | { "method": "projectFs/readEditorSettings", id: RequestId, params: ProjectFsReadEditorSettingsParams, } | { "method": "projectFs/captureSnapshot", id: RequestId, params: ProjectFsCaptureSnapshotParams, } | { "method": "projectFs/localPageUrl", id: RequestId, params: ProjectFsLocalPageUrlParams, } | { "method": "projectFs/localPage/virtual", id: RequestId, params: ProjectFsLocalPageVirtualParams, } | { "method": "projectFs/grant/describe", id: RequestId, params: ProjectFsGrantDescribeParams, } | { "method": "projectFs/grant/redeem", id: RequestId, params: ProjectFsGrantRedeemParams, } | { "method": "projectFs/localPage/revokeOwner", id: RequestId, params: ProjectFsLocalPageRevokeOwnerParams, } | { "method": "projectFs/localPage/origin", id: RequestId, params: ProjectFsLocalPageOriginParams, } | { "method": "projectFs/localPage/assetType", id: RequestId, params: ProjectFsLocalPageAssetTypeParams, } | { "method": "projectFs/previewFile", id: RequestId, params: ProjectFsPreviewFileParams, } | { "method": "projectFs/previewRange", id: RequestId, params: ProjectFsPreviewRangeParams, } | { "method": "fs/watch", id: RequestId, params: FsWatchParams, } | { "method": "fs/unwatch", id: RequestId, params: FsUnwatchParams, } | { "method": "search/start", id: RequestId, params: SearchStartParams, } | { "method": "search/update", id: RequestId, params: SearchUpdateParams, } | { "method": "search/stop", id: RequestId, params: SearchStopParams, } | { "method": "transfer/beginRead", id: RequestId, params: TransferBeginReadParams, } | { "method": "transfer/beginZip", id: RequestId, params: TransferBeginZipParams, } | { "method": "transfer/serverDownload/begin", id: RequestId, params: TransferServerDownloadBeginParams, } | { "method": "transfer/serverDownload/step", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/finish", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/abort", id: RequestId, params: TransferServerDownloadIdParams, } | { "method": "transfer/serverDownload/check", id: RequestId, params: TransferServerDownloadCheckParams, } | { "method": "transfer/readRange", id: RequestId, params: TransferReadRangeParams, } | { "method": "transfer/authorizeRead", id: RequestId, params: TransferAuthorizeReadParams, } | { "method": "transfer/redeemGrant", id: RequestId, params: TransferRedeemGrantParams, } | { "method": "transfer/finishRead", id: RequestId, params: TransferFinishReadParams, } | { "method": "transfer/endRead", id: RequestId, params: TransferEndReadParams, } | { "method": "transfer/beginWrite", id: RequestId, params: TransferBeginWriteParams, } | { "method": "transfer/writeChunk", id: RequestId, params: TransferWriteChunkParams, } | { "method": "transfer/commit", id: RequestId, params: TransferCommitParams, } | { "method": "transfer/abort", id: RequestId, params: TransferAbortParams, } | { "method": "transfer/trash/info", id: RequestId, params: TransferTrashInfoParams, } | { "method": "transfer/trash/entry", id: RequestId, params: TransferTrashEntryParams, } | { "method": "transfer/grant/mint", id: RequestId, params: TransferGrantMintParams, } | { "method": "lsp/subscribe", id: RequestId, params: LspSubscribeParams, } | { "method": "lsp/unsubscribe", id: RequestId, params: LspSubscribeParams, } | { "method": "lsp/document", id: RequestId, params: LspDocumentParams, } | { "method": "lsp/request", id: RequestId, params: LspRequestParams, } | { "method": "document/preview", id: RequestId, params: DocumentPreviewParams, } | { "method": "document/previewPages", id: RequestId, params: DocumentPreviewPagesParams, } | { "method": "document/libreOfficeStatus", id: RequestId, params: DocumentLibreOfficeStatusParams, } | { "method": "document/installLibreOffice", id: RequestId, params: DocumentInstallLibreOfficeParams, } | { "method": "git/status", id: RequestId, params: GitStatusParams, } | { "method": "git/branches", id: RequestId, params: GitBranchesParams, } | { "method": "git/log", id: RequestId, params: GitLogParams, } | { "method": "git/show", id: RequestId, params: GitShowParams, } | { "method": "git/showDiff", id: RequestId, params: GitShowDiffParams, } | { "method": "git/showFile", id: RequestId, params: GitShowFileParams, } | { "method": "git/diff", id: RequestId, params: GitDiffParams, } | { "method": "git/stashList", id: RequestId, params: GitStashListParams, } | { "method": "git/requestContext", id: RequestId, params: GitRequestContextParams, } | { "method": "git/cliStatus", id: RequestId, params: GitCliStatusParams, } | { "method": "git/globalConfig/read", id: RequestId, params: GitGlobalConfigReadParams, } | { "method": "git/watch", id: RequestId, params: GitWatchParams, } | { "method": "git/unwatch", id: RequestId, params: GitUnwatchParams, } | { "method": "git/stage", id: RequestId, params: GitStageParams, } | { "method": "git/unstage", id: RequestId, params: GitUnstageParams, } | { "method": "git/commit", id: RequestId, params: GitCommitParams, } | { "method": "git/commitPaths", id: RequestId, params: GitCommitPathsParams, } | { "method": "git/amend", id: RequestId, params: GitAmendParams, } | { "method": "git/undoLastCommit", id: RequestId, params: GitUndoLastCommitParams, } | { "method": "git/push", id: RequestId, params: GitPushParams, } | { "method": "git/pull", id: RequestId, params: GitPullParams, } | { "method": "git/fetch", id: RequestId, params: GitFetchParams, } | { "method": "git/sync", id: RequestId, params: GitSyncParams, } | { "method": "git/stash", id: RequestId, params: GitStashParams, } | { "method": "git/stashPop", id: RequestId, params: GitStashPopParams, } | { "method": "git/stashApply", id: RequestId, params: GitStashApplyParams, } | { "method": "git/stashDrop", id: RequestId, params: GitStashDropParams, } | { "method": "git/createTag", id: RequestId, params: GitCreateTagParams, } | { "method": "git/deleteTag", id: RequestId, params: GitDeleteTagParams, } | { "method": "git/deleteBranch", id: RequestId, params: GitDeleteBranchParams, } | { "method": "git/renameBranch", id: RequestId, params: GitRenameBranchParams, } | { "method": "git/resetToCommit", id: RequestId, params: GitResetToCommitParams, } | { "method": "git/revertCommit", id: RequestId, params: GitRevertCommitParams, } | { "method": "git/revertFile", id: RequestId, params: GitRevertFileParams, } | { "method": "git/cherryPickCommit", id: RequestId, params: GitCherryPickCommitParams, } | { "method": "git/applyPatch", id: RequestId, params: GitApplyPatchParams, } | { "method": "git/ignore", id: RequestId, params: GitIgnoreParams, } | { "method": "git/continue", id: RequestId, params: GitContinueParams, } | { "method": "git/abortOperation", id: RequestId, params: GitAbortOperationParams, } | { "method": "git/globalConfig/write", id: RequestId, params: GitGlobalConfigWriteParams, } | { "method": "git/cli/install", id: RequestId, params: GitCliInstallParams, } | { "method": "github/status", id: RequestId, params: GithubStatusParams, } | { "method": "github/account", id: RequestId, params: GithubAccountParams, } | { "method": "github/login/start", id: RequestId, params: GithubLoginStartParams, } | { "method": "github/login/status", id: RequestId, params: GithubLoginStatusParams, } | { "method": "github/login/openBrowser", id: RequestId, params: GithubLoginOpenBrowserParams, } | { "method": "github/login/cancel", id: RequestId, params: GithubLoginCancelParams, } | { "method": "github/logout", id: RequestId, params: GithubLogoutParams, } | { "method": "github/install", id: RequestId, params: GithubInstallParams, } | { "method": "github/request", id: RequestId, params: GithubRequestParams, } | { "method": "github/starStatus", id: RequestId, params: GithubStarStatusParams, } | { "method": "github/star", id: RequestId, params: GithubStarParams, } | { "method": "github/pr/list", id: RequestId, params: GithubPrListParams, } | { "method": "github/pr/view", id: RequestId, params: GithubPrViewParams, } | { "method": "github/pr/diff", id: RequestId, params: GithubPrDiffParams, } | { "method": "github/pr/defaultBranch", id: RequestId, params: GithubPrDefaultBranchParams, } | { "method": "github/pr/create", id: RequestId, params: GithubPrCreateParams, } | { "method": "github/pr/checkout", id: RequestId, params: GithubPrCheckoutParams, } | { "method": "github/pr/merge", id: RequestId, params: GithubPrMergeParams, } | { "method": "review/diff/get", id: RequestId, params: ReviewDiffGetParams, } | { "method": "process/spawn", id: RequestId, params: ProcessSpawnParams, } | { "method": "process/kill", id: RequestId, params: ProcessKillParams, } | { "method": "process/resizePty", id: RequestId, params: ProcessResizePtyParams, } | { "method": "process/writeStdin", id: RequestId, params: ProcessWriteStdinParams, } | { "method": "terminal/ensure", id: RequestId, params: TerminalEnsureParams, } | { "method": "terminal/attach", id: RequestId, params: TerminalAttachParams, } | { "method": "terminal/profiles", id: RequestId, params: TerminalProfilesParams, } | { "method": "terminal/focus", id: RequestId, params: TerminalFocusParams, } | { "method": "terminal/pause", id: RequestId, params: TerminalPauseParams, } | { "method": "terminal/resume", id: RequestId, params: TerminalResumeParams, } | { "method": "terminal/dispose", id: RequestId, params: TerminalDisposeParams, } | { "method": "system/ports/subscribe", id: RequestId, params: SystemPortsSubscribeParams, } | { "method": "system/ports/unsubscribe", id: RequestId, params: SystemPortsUnsubscribeParams, } | { "method": "connections/subscribe", id: RequestId, params: ConnectionsSubscribeParams, } | { "method": "connections/unsubscribe", id: RequestId, params: ConnectionsUnsubscribeParams, } | { "method": "connections/ssh/list", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/ssh/rename", id: RequestId, params: ConnectionsRenameParams, } | { "method": "connections/ssh/forget", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/open", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/configHosts", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/ssh/inspect", id: RequestId, params: SshInspectParams, } | { "method": "connections/ssh/connect", id: RequestId, params: SshConnectParams, } | { "method": "connections/ssh/cancel", id: RequestId, params: SshCancelParams, } | { "method": "connections/ssh/askpassReply", id: RequestId, params: SshAskpassReplyParams, } | { "method": "connections/ssh/cleanup", id: RequestId, params: SshCleanupParams, } | { "method": "connections/ssh/updateSettings", id: RequestId, params: SshUpdateSettingsParams, } | { "method": "connections/ssh/diagnosticsLog", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/diagnosticsCopy", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/serverLog", id: RequestId, params: SshDiagnosticsRefParams, } | { "method": "connections/ssh/serverLogins", id: RequestId, params: ConnectionsIdParams, } | { "method": "connections/ssh/serverLoginBegin", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/serverLoginStatus", id: RequestId, params: SshServerLoginFlowParams, } | { "method": "connections/ssh/serverLoginComplete", id: RequestId, params: SshServerLoginCompleteParams, } | { "method": "connections/ssh/serverLoginCancel", id: RequestId, params: SshServerLoginFlowParams, } | { "method": "connections/ssh/serverLoginSaveKey", id: RequestId, params: SshServerLoginSaveKeyParams, } | { "method": "connections/ssh/serverLoginLogout", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/serverLoginRemoveCustom", id: RequestId, params: SshServerLoginProviderParams, } | { "method": "connections/ssh/openEphemeral", id: RequestId, params: SshOpenEphemeralParams, } | { "method": "connections/link/get", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/retry", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/retryNow", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/link/requestSignIn", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/ports/list", id: RequestId, params: ConnectionIdParams, } | { "method": "connections/ports/forward", id: RequestId, params: PortsForwardParams, } | { "method": "connections/ports/stop", id: RequestId, params: PortsStopParams, } | { "method": "connections/ports/dismiss", id: RequestId, params: PortsDismissParams, } | { "method": "connections/restore/get", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/restore/set", id: RequestId, params: ConnectionsRestoreState, } | { "method": "connections/restore/progress", id: RequestId, params: ConnectionsNoParams, } | { "method": "connections/endpoint", id: RequestId, params: ConnectionIdParams, } | { "method": "remoteHosts/list", id: RequestId, params: ConnectionsNoParams, } | { "method": "remoteHosts/redeemCode", id: RequestId, params: RemoteHostRedeemParams, } | { "method": "remoteHosts/rename", id: RequestId, params: ConnectionsRenameParams, } | { "method": "remoteHosts/forget", id: RequestId, params: ConnectionsIdParams, } | { "method": "remoteHosts/touch", id: RequestId, params: ConnectionsIdParams, } | { "method": "remoteHosts/presence", id: RequestId, params: RemoteHostPresenceParams, } | { "method": "remoteAccess/setEnabled", id: RequestId, params: RemoteAccessSetEnabledParams, } | { "method": "remoteAccess/setName", id: RequestId, params: RemoteAccessSetNameParams, } | { "method": "remoteAccess/setClientAlias", id: RequestId, params: RemoteAccessSetClientAliasParams, } | { "method": "remoteAccess/rotate", id: RequestId, params: RemoteAccessRotateParams, } | { "method": "remoteAccess/resolveClaim", id: RequestId, params: RemoteAccessResolveClaimParams, } | { "method": "remoteAccess/pairCode", id: RequestId, params: RemoteAccessPairCodeParams, } | { "method": "remoteAccess/revokeClient", id: RequestId, params: RemoteAccessRevokeClientParams, } | { "method": "remoteAccess/settleOwedControllerKeys", id: RequestId, params: RemoteAccessSettleOwedControllerKeysParams, } | { "method": "remoteAccess/deliverScreenControllerKey", id: RequestId, params: RemoteAccessDeliverScreenControllerKeyParams, } | { "method": "remoteAccess/pushPublicKey", id: RequestId, params: RemoteAccessPushPublicKeyParams, } | { "method": "remoteAccess/registerPushSubscription", id: RequestId, params: RemoteAccessRegisterPushSubscriptionParams, } | { "method": "remoteAccess/removePushSubscription", id: RequestId, params: RemoteAccessRemovePushSubscriptionParams, } | { "method": "remoteAccess/registerNativePush", id: RequestId, params: RemoteAccessRegisterNativePushParams, } | { "method": "remoteAccess/removeNativePush", id: RequestId, params: RemoteAccessRemoveNativePushParams, } | { "method": "remoteAccess/activate", id: RequestId, params: RemoteAccessActivateParams, } | { "method": "remoteAccess/state", id: RequestId, params: RemoteAccessStateParams, } | { "method": "pcAccess/readiness", id: RequestId, params: PcAccessReadinessParams, } | { "method": "pcAccess/approve", id: RequestId, params: PcAccessApproveParams, } | { "method": "migrate/profile/status", id: RequestId, params: MigrateProfileStatusParams, } | { "method": "migrate/profile/adopt", id: RequestId, params: MigrateProfileAdoptParams, } | { "method": "desktop/link/resolve", id: RequestId, params: DesktopLinkResolveParams, } | { "method": "desktop/link/resolvePath", id: RequestId, params: DesktopLinkResolvePathParams, } | { "method": "desktop/attachment/resolve", id: RequestId, params: DesktopAttachmentParams, } | { "method": "desktop/attachment/stage", id: RequestId, params: DesktopAttachmentParams, } | { "method": "desktop/workflowConfig/read", id: RequestId, params: DesktopWorkflowConfigReadParams, } | { "method": "desktop/fonts/list", id: RequestId, params: DesktopFontsListParams, } | { "method": "desktop/localLink/open", id: RequestId, params: DesktopLocalLinkOpenParams, } | { "method": "desktop/attachment/write", id: RequestId, params: DesktopAttachmentWriteParams, } | { "method": "desktop/attachment/thumbnail", id: RequestId, params: DesktopAttachmentThumbnailParams, } | { "method": "desktop/launchVersion/record", id: RequestId, params: DesktopLaunchVersionRecordParams, } | { "method": "desktop/launchVersion/acknowledge", id: RequestId, params: DesktopLaunchVersionAcknowledgeParams, } | { "method": "desktop/modelBootstrap/read", id: RequestId, params: DesktopModelBootstrapReadParams, } | { "method": "desktop/nativeToolCache/gc", id: RequestId, params: DesktopNativeToolCacheGcParams, } | { "method": "desktop/userFile/write", id: RequestId, params: DesktopUserFileWriteParams, } | { "method": "desktop/computer/inputAccess/request", id: RequestId, params: DesktopComputerInputAccessRequestParams, } | { "method": "desktopPet/state/read", id: RequestId, params: DesktopPetStateReadParams, } | { "method": "desktopPet/state/write", id: RequestId, params: DesktopPetStateWriteParams, } | { "method": "desktopPet/placement/resolve", id: RequestId, params: DesktopPetPlacementResolveParams, } | { "method": "browser/command", id: RequestId, params: BrowserCommandParams, } | { "method": "visualize/command", id: RequestId, params: VisualizeCommandParams, } | { "method": "computer/userControl", id: RequestId, params: ComputerUserControlParams, } | { "method": "computer/bridge/run", id: RequestId, params: ComputerBridgeRunParams, } | { "method": "computer/bridge/abort", id: RequestId, params: ComputerBridgeAbortParams, } | { "method": "browser/bridge/run", id: RequestId, params: BrowserBridgeRunParams, } | { "method": "browser/bridge/turn", id: RequestId, params: BrowserBridgeTurnParams, } | { "method": "browser/bridge/abort", id: RequestId, params: BrowserBridgeAbortParams, } | { "method": "dev/computer/run", id: RequestId, params: DevComputerRunParams, } | { "method": "notify/test", id: RequestId, params: NotifyTestParams, } | { "method": "notify/state", id: RequestId, params: NotifyStateParams, } | { "method": "ui/settings/announce", id: RequestId, params: UiSettingsChangedParams, } | { "method": "ui/providerModels/announce", id: RequestId, params: UiProviderModelsChangedParams, } | { "method": "host/claim", id: RequestId, params: HostClaimParams, } | { "method": "host/state/set", id: RequestId, params: HostStateSetParams, } | { "method": "host/remoteTarget/set", id: RequestId, params: HostRemoteTargetSetParams, } | { "method": "host/humanOnly/begin", id: RequestId, params: HostHumanOnlyBeginParams, } | { "method": "host/humanOnly/end", id: RequestId, params: HostHumanOnlyEndParams, } | { "method": "takeover/ready", id: RequestId, params: TakeoverReadyParams, } | { "method": "takeover/state", id: RequestId, params: TakeoverStateParams, } | { "method": "test/browserEngine/run", id: RequestId, params: BrowserEngineTestRunParams, } | { "method": "browser/webrtcSignal", id: RequestId, params: BrowserWebrtcSignalParams, } | { "method": "browser/stream", id: RequestId, params: BrowserStreamParams, } | { "method": "browser/screenDisplays", id: RequestId, params: ScreenDisplaysParams, } | { "method": "modelProxy/run", id: RequestId, params: ModelProxyRunParams, };
 
 /**
  * WebSocket close codes (P §4.5, X17).
@@ -1223,6 +1254,11 @@ export type ConfigSetAutoClearParams = { opId: OpId, threadId?: ThreadId, input?
  * Params of `config/setAutoEffortBase`.
  */
 export type ConfigSetAutoEffortBaseParams = { opId: OpId, threadId?: ThreadId, level: string, };
+
+/**
+ * Params of `config/setAutoEffortJudge`: the changed fields of the judge choice, and an API key to store.
+ */
+export type ConfigSetAutoEffortJudgeParams = { opId: OpId, threadId?: ThreadId, judge: JsonValue, secret?: string, };
 
 /**
  * Params of `config/setAutoUpdate`.
@@ -1683,7 +1719,7 @@ export type DomainErrorDetail = { "type": "worktreeBusyJobs", reason: string, ou
 /**
  * `session` or `external` (today's `kind`).
  */
-kind?: string, sessionId?: string, } | { "type": "worktreeMissing", entryId?: string, worktreeId?: string, path?: string, } | { "type": "worktreeFileRecovery", entryId: string, path: string, recoveryRoot: string, } | { "type": "worktreeDefaultBranch", branch: string, } | { "type": "worktreeDiskInsufficient", requiredBytes: number, freeBytes?: number, path: string, reason?: string, } | { "type": "worktreeLargeRepoConfirm", estimateBytes: number, thresholdBytes: number, } | { "type": "worktreeProjectMismatch", projectPath: string, worktreeId?: string, worktreeProject?: string, repoCommonDir?: string, } | { "type": "worktreeRemovalIncomplete", entryId: string, path: string, retryable: boolean, remaining: Array<RemovalRemnant>, reason?: string, revision?: number, } | { "type": "mergeFailed", reason: string, source?: string, aborted?: boolean, } | { "type": "mergeTargetDirty", operation: string, files: Array<string>, count?: number, } | { "type": "roomMemberSwitchedOff", name: string, } | { "type": "scheduleNameTaken", name: string, } | { "type": "scheduleRenameRunning", name: string, } | { "type": "scheduleRenameReloadFailed", name: string, } | { "type": "scheduleCronInvalid", expression: string, reason?: ScheduleCronInvalidReason, } | { "type": "mergeConflict", files: Array<string>, } | { "type": "turnReviewRefused", cause: TurnReviewErrorCode, path?: string, } | { "type": "undoIneligible", reason: UndoIneligibleCode, } | { "type": "undoError", reason: UndoErrorCode, };
+kind?: string, sessionId?: string, } | { "type": "worktreeMissing", entryId?: string, worktreeId?: string, path?: string, } | { "type": "worktreeFileRecovery", entryId: string, path: string, recoveryRoot: string, } | { "type": "worktreeDefaultBranch", branch: string, } | { "type": "worktreeDiskInsufficient", requiredBytes: number, freeBytes?: number, path: string, reason?: string, } | { "type": "worktreeLargeRepoConfirm", estimateBytes: number, thresholdBytes: number, } | { "type": "worktreeProjectMismatch", projectPath: string, worktreeId?: string, worktreeProject?: string, repoCommonDir?: string, } | { "type": "worktreeRemovalIncomplete", entryId: string, path: string, retryable: boolean, remaining: Array<RemovalRemnant>, reason?: string, revision?: number, } | { "type": "mergeFailed", reason: string, source?: string, aborted?: boolean, } | { "type": "mergeTargetDirty", operation: string, files: Array<string>, count?: number, } | { "type": "roomMemberSwitchedOff", name: string, } | { "type": "scheduleNameTaken", name: string, } | { "type": "scheduleRenameRunning", name: string, } | { "type": "scheduleRenameReloadFailed", name: string, } | { "type": "scheduleCronInvalid", expression: string, reason?: ScheduleCronInvalidReason, } | { "type": "diskCritical", freeBytes: number, } | { "type": "mergeConflict", files: Array<string>, } | { "type": "turnReviewRefused", cause: TurnReviewErrorCode, path?: string, } | { "type": "undoIneligible", reason: UndoIneligibleCode, } | { "type": "undoError", reason: UndoErrorCode, };
 
 /**
  * One tracked download (`browser/downloads.ts` `TrackedBrowserDownload`).
@@ -3229,10 +3265,15 @@ export type HostNotificationClickedParams = { threadId: ThreadId,
 connectionId?: string, };
 
 /**
- * `host/notification/close`: closes the toasts still showing for a server's connection (its notifier ended), so a toast cannot be
- * clicked after the link it is about is gone.
+ * `host/notification/close`: closes the notification of one approval or question (`waitId`) that was answered or withdrawn, or
+ * without one every toast still showing for a server's connection (its notifier ended), so a toast cannot be clicked after what
+ * it is about is gone.
  */
-export type HostNotificationCloseParams = { connectionId: string, };
+export type HostNotificationCloseParams = {
+/**
+ * The server connection the notification is for; none for this PC's own.
+ */
+connectionId?: string, waitId?: string, };
 
 export type HostNotificationShowParams = { title: string, body: string, threadId?: ThreadId, sound?: string, volume?: number,
 /**
@@ -3242,7 +3283,11 @@ connectionId?: string,
 /**
  * The server's name, shown as the notification's source.
  */
-label?: string, };
+label?: string,
+/**
+ * The approval or question the notification tells of: `host/notification/close` names it once nothing waits any more.
+ */
+waitId?: string, };
 
 /**
  * Result of `host/notification/status` (Node's host method `notificationStatus`).
@@ -3434,6 +3479,11 @@ feedRanges?: boolean,
  * value whole.
  */
 sectionPatches?: boolean,
+/**
+ * Opens a page for the person looking at it: answers a `setup/hostRequest` with `open`. A client without it is never sent
+ * one.
+ */
+openPages?: boolean,
 /**
  * What this connection shows of a tool's output (a phone). The core sends the rows of `thread/snapshot`, `thread/window/changed`,
  * `thread/transcript/changed` and the feed's item events with each tool output already cut to it, and says on the row how long
@@ -3788,6 +3838,11 @@ export type LocalInferenceEnd = {
  */
 at: string, queueWaitMs: number, durationMs: number, firstResponseMs: number | null, outputTokens: number | null, inputTokens: number | null, tokensPerSecond: number | null, error: string | null, };
 
+/**
+ * Why an installation failed, where a surface words it itself.
+ */
+export type LocalInstallErrorCode = "LOCAL_PROVIDER_DISK_CRITICAL";
+
 export type LocalInstallKind = "pinned_install" | "pin_migration" | "user_update";
 
 export type LocalInstallPhase = "runtime" | "model";
@@ -3805,7 +3860,7 @@ stage: string,
 /**
  * `null` while unknown.
  */
-percent: number | null, updatedAt?: number, error?: string | null,
+percent: number | null, updatedAt?: number, error?: string | null, errorCode?: LocalInstallErrorCode, freeBytes?: number,
 /**
  * Paused partial downloads only.
  */
@@ -4435,7 +4490,10 @@ export type Mutation = { "kind": "none" } | { "kind": "op", "domain": OpDomain }
  */
 export type NewTaskDraft = { projectPath?: string, route?: ModelSelection, workflowId?: string, orchestrationMode?: OrchestrationMode,
 /**
- * Today's `DesktopNewTaskWorktree`.
+ * Today's `DesktopNewTaskWorktree`. `newWorktree`, beside a `branch` and only for a core whose
+ * `project/getProjectBranchMenu` says `acceptsNewWorktree`: `false` works in the checkout that holds the branch, else in the
+ * project folder switched to it (`create` makes it there), and never makes a worktree; `true` makes a worktree with a new
+ * branch that starts at `branch` and merges into it (with `create`: as without the field).
  */
 worktree?: JsonValue,
 /**
@@ -4531,7 +4589,7 @@ export type NotifyTestParams = { opId: OpId, target?: string, };
  * Owner scope of a mutation's op record (P §9.2). For a method whose
  * serialization scope resolves to a thread, the op scope is that thread.
  */
-export type OpDomain = "core" | "thread" | "config" | "account" | "agent" | "instructions" | "connector" | "project" | "projectFs" | "transfer" | "lsp" | "document" | "media" | "channel" | "import" | "mcp" | "skills" | "plugins" | "localProvider" | "terminal" | "process" | "git" | "github" | "remoteAccess" | "notify" | "room" | "memory" | "update" | "voice" | "diagnostics" | "feedback" | "approval" | "host";
+export type OpDomain = "core" | "thread" | "config" | "account" | "agent" | "instructions" | "connector" | "project" | "projectFs" | "transfer" | "lsp" | "document" | "media" | "channel" | "import" | "mcp" | "skills" | "plugins" | "localProvider" | "terminal" | "process" | "git" | "github" | "remoteAccess" | "notify" | "room" | "memory" | "update" | "voice" | "diagnostics" | "feedback" | "approval" | "host" | "storage" | "stats";
 
 /**
  * Client-generated UUIDv7 that makes a mutation idempotent (P §9.1).
@@ -4590,7 +4648,11 @@ openedPopups: Array<string>, refusedRequests?: Array<BrowserRefusedRequest>, };
 /**
  * Today's `DesktopPastedText`.
  */
-export type PastedText = { id: number, text?: string, attachmentRef?: string, sizeBytes?: number, chars?: number, filename?: string, mimeType?: string, source?: string, };
+export type PastedText = { id: number, text?: string, attachmentRef?: string, sizeBytes?: number, chars?: number, filename?: string, mimeType?: string,
+/**
+ * Where the file was picked, on the PC the core runs on.
+ */
+sourcePath?: string, source?: string, };
 
 /**
  * Result of `pcAccess/approve`. `detail` is an English diagnostic for logs, never shown as copy; `exitCode` is
@@ -5168,6 +5230,11 @@ export type ProjectGetProjectUndoSnapshotsParams = { threadId?: ThreadId, projec
 export type ProjectInspectProjectBranchParams = { threadId?: ThreadId, input: JsonValue, };
 
 /**
+ * Params of `project/keepWorktree`.
+ */
+export type ProjectKeepWorktreeParams = { opId: OpId, threadId?: ThreadId, input: JsonValue, };
+
+/**
  * Params of `project/list`.
  */
 export type ProjectListParams = Record<string, never>;
@@ -5211,6 +5278,11 @@ export type ProjectRecoveryDirectoryParams = { path: string, };
  * Params of `project/removeWorktree`.
  */
 export type ProjectRemoveWorktreeParams = { opId: OpId, threadId?: ThreadId, input?: JsonValue, options?: JsonValue, };
+
+/**
+ * Params of `project/restoreWorktree`.
+ */
+export type ProjectRestoreWorktreeParams = { opId: OpId, threadId?: ThreadId, input: JsonValue, };
 
 /**
  * Params of `project/selectProjectBranch`.
@@ -5264,16 +5336,40 @@ export type PromptHistoryChange = { "kind": "added", prompt: string, } | { "kind
 /**
  * One part of a prompt (today's `DesktopPromptContent` array form).
  */
-export type PromptPart = { "type": "text", text?: string, textKind?: string, attachmentRef?: string, sizeBytes?: number, mimeType?: string, filename?: string, } | { "type": "image",
+export type PromptPart = { "type": "text", text?: string, textKind?: string, attachmentRef?: string, sizeBytes?: number, mimeType?: string, filename?: string,
+/**
+ * Where the file was picked, on the PC the core runs on.
+ */
+sourcePath?: string,
+/**
+ * The core's own text the model gets in the content's place; a client's is replaced.
+ */
+reference?: string,
+/**
+ * The files a core-made note names: the model reads its text, the transcript does not show it.
+ */
+attachmentReference?: JsonValue, } | { "type": "image",
 /**
  * Base64 bytes; a part that names a stored `attachment_ref` instead has none.
  */
 data?: string, mimeType: string, attachmentRef?: string, sizeBytes?: number, filename?: string,
 /**
+ * Where the image was picked, on the PC the core runs on.
+ */
+sourcePath?: string,
+/**
  * The id of the `pastedImages` entry this image is: what ties the entry's name and place to it, whatever order
  * either is in. Anything but a positive integer names no entry and is left out.
  */
-pasteId?: number, } | { "type": "file", data?: string, mimeType: string, filename?: string, attachmentRef?: string, sizeBytes?: number, };
+pasteId?: number, } | { "type": "file", data?: string, mimeType: string, filename?: string, attachmentRef?: string, sizeBytes?: number,
+/**
+ * Where the file was picked, on the PC the core runs on.
+ */
+sourcePath?: string,
+/**
+ * The core's own text the model gets in the content's place; a client's is replaced.
+ */
+reference?: string, };
 
 export type PromptPriority = "now" | "next" | "later";
 
@@ -5333,7 +5429,7 @@ export type ProxyCacheTier = "tier3" | "env";
  * What the remote runtime asks of the PC's providers (`ModelProxyProvider`,
  * `quota-reading.mjs:93`, `loadModelProxyProviderConfig`).
  */
-export type ProxyCall = { "method": "send", provider: string, request: ProxyRequest, } | { "method": "sessionSend", provider: string, request: ProxyRequest, } | { "method": "listModels", provider: string, refresh: boolean, } | { "method": "quotaUsable", provider: string, model: string,
+export type ProxyCall = { "method": "send", provider: string, request: ProxyRequest, } | { "method": "sessionSend", provider: string, request: ProxyRequest, } | { "method": "listModels", provider: string, refresh: boolean, learnMedia?: string | null, } | { "method": "quotaUsable", provider: string, model: string,
 /**
  * The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.
  */
@@ -5371,7 +5467,7 @@ export type ProxyErrorKind = "overloaded" | "rateLimited" | "quotaExhausted" | "
 /**
  * One stream event of an attempt (`StreamEvent`).
  */
-export type ProxyEvent = { "type": "itemStart", item: ProxyItemKind, phase: ProxyPhase | null, } | { "type": "textDelta", text: string, } | { "type": "reasoningDelta", text: string, } | { "type": "progressDelta", text: string, } | { "type": "reasoningReplay", replay: ProxyReplay, } | { "type": "toolCallStart", id: string, name: string, } | { "type": "toolCallIdRenamed", from: string, to: string, } | { "type": "toolCallArgsDelta", id: string, delta: string, } | { "type": "toolCallDone", call: ProxyToolCall, } | { "type": "usage", usage: ProxyUsage, } | { "type": "refusal", text: string, } | { "type": "citation", value: JsonValue, } | { "type": "serverToolBlock", value: JsonValue, } | { "type": "providerKeepalive" } | { "type": "progress", kind: ProxyProgress, } | { "type": "chunkProgress", kind: ProxyProgress | null, } | { "type": "finalContent", text: string, } | { "type": "returnedCalls", calls: Array<ProxyToolCall>, } | { "type": "thinkingBlocks", value: JsonValue, } | { "type": "providerState", state: JsonValue, } | { "type": "notice", message: string, warn: boolean, notice?: ProxyNoticePayload | null, } | { "type": "servedModel", model: string, } | { "type": "providerMetadata", value: JsonValue, } | { "type": "responseId", id: string, } | { "type": "accountRouting", provider: string, accountId: string, sessionAccountId: string | null, } | { "type": "accountSwitching", message: string, } | { "type": "accountChanged", provider: string, at: number, } | { "type": "toolExcluded", name: string, index: number, pointer: string, reason: string, message: string, } | { "type": "wireRerouted", route: JsonValue, } | { "type": "outputStarted" } | { "type": "contentSummary", has_thinking: boolean, block_types: Array<string>, } | { "type": "completed", stop: ProxyStop | null, pricingModel: string | null, requestMs: number | null, } | { "type": "attemptDiscarded" } | { "type": "attemptAbandoned", usage: ProxyUsage, model: string | null, } | { "type": "tailAsk", ask: number, route: string, manifest: ProxyManifest, } | { "type": "tailSettle", ask: number, counters: ProxyCounters | null, };
+export type ProxyEvent = { "type": "itemStart", item: ProxyItemKind, phase: ProxyPhase | null, } | { "type": "textDelta", text: string, } | { "type": "reasoningDelta", text: string, } | { "type": "progressDelta", text: string, } | { "type": "thinkingTokens", tokens: number, } | { "type": "reasoningReplay", replay: ProxyReplay, } | { "type": "toolCallStart", id: string, name: string, } | { "type": "toolCallIdRenamed", from: string, to: string, } | { "type": "toolCallArgsDelta", id: string, delta: string, } | { "type": "toolCallDone", call: ProxyToolCall, } | { "type": "usage", usage: ProxyUsage, } | { "type": "refusal", text: string, } | { "type": "citation", value: JsonValue, } | { "type": "serverToolBlock", value: JsonValue, } | { "type": "providerKeepalive" } | { "type": "progress", kind: ProxyProgress, } | { "type": "chunkProgress", kind: ProxyProgress | null, } | { "type": "finalContent", text: string, } | { "type": "returnedCalls", calls: Array<ProxyToolCall>, } | { "type": "thinkingBlocks", value: JsonValue, } | { "type": "providerState", state: JsonValue, } | { "type": "notice", message: string, warn: boolean, notice?: ProxyNoticePayload | null, } | { "type": "servedModel", model: string, } | { "type": "providerMetadata", value: JsonValue, } | { "type": "responseId", id: string, } | { "type": "accountRouting", provider: string, accountId: string, sessionAccountId: string | null, } | { "type": "accountSwitching", message: string, } | { "type": "accountChanged", provider: string, at: number, } | { "type": "toolExcluded", name: string, index: number, pointer: string, reason: string, message: string, } | { "type": "wireRerouted", route: JsonValue, } | { "type": "outputStarted" } | { "type": "contentSummary", has_thinking: boolean, block_types: Array<string>, } | { "type": "completed", stop: ProxyStop | null, pricingModel: string | null, requestMs: number | null, } | { "type": "attemptDiscarded" } | { "type": "attemptAbandoned", usage: ProxyUsage, model: string | null, } | { "type": "tailAsk", ask: number, route: string, manifest: ProxyManifest, } | { "type": "tailSettle", ask: number, counters: ProxyCounters | null, };
 
 /**
  * A failed call as the sender's retry and recovery read it (the classified `ProviderError`);
@@ -5470,7 +5566,7 @@ runtimeContextWindow: number | null, maxOutputTokens: number | null,
 /**
  * The row's own prices, USD per million tokens; absent when not finite.
  */
-inputCostPerM: number | null, outputCostPerM: number | null, cacheReadCostPerM: number | null, cacheWriteCostPerM: number | null, supportsReasoning: boolean | null, reasoningLevels: Array<string>, defaultReasoningLevel: string | null, supportsImages: boolean | null, hidden: boolean, raw: JsonValue | null,
+inputCostPerM: number | null, outputCostPerM: number | null, cacheReadCostPerM: number | null, cacheWriteCostPerM: number | null, supportsReasoning: boolean | null, reasoningLevels: Array<string>, defaultReasoningLevel: string | null, supportsImages: boolean | null, supportsAudioInput: boolean | null, supportsVideoInput: boolean | null, hidden: boolean, raw: JsonValue | null,
 /**
  * The kind of model the listing states (`chat`, `embedding`, ...).
  */
@@ -5486,7 +5582,12 @@ aliasTarget: string | null,
 /**
  * The wire id(s) the picker id is sent under.
  */
-wire: string | { [level: string]: string } | null, picker: ProxyPicker, firstResponseBudget: ProxyBudget | null, };
+wire: string | { [level: string]: string } | null, picker: ProxyPicker, firstResponseBudget: ProxyBudget | null,
+/**
+ * The form the PC's endpoint takes the model's audio and video in; none from a PC that sends neither, `unlearned` while the PC
+ * does not know it yet.
+ */
+mediaWire: string | null, };
 
 /**
  * One display-only transcript notice (`StreamEvent::Notice`).
@@ -5513,6 +5614,10 @@ maxOutputTokensAtMost?: number | null, fast: boolean, toolChoice: string | null,
  * releases it when the request ends.
  */
 forkedTransportScope: boolean,
+/**
+ * Nobody waits for an answer: an empty one is not asked for again. A peer that predates this field asks again.
+ */
+mayEndEmpty: boolean,
 /**
  * The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.
  */
@@ -5794,6 +5899,21 @@ browserWebrtc: number,
  * A take-over's fit is honored and frames are marked.
  */
 browserFit: boolean,
+/**
+ * Input to a page is applied one at a time in the order it arrives, and its `order` (`browser/command`) is kept, so a phone
+ * sends it without waiting for each answer.
+ */
+browserInputOrder: boolean,
+/**
+ * A session terminal's tab may have any 32-bit number (`session-terminal:<id>:<n>`). A core
+ * without it takes one of three digits and gives a terminal asked for under another id one of its own.
+ */
+terminalNumbers: boolean,
+/**
+ * `desktop.activityRailLayout` is written: every item of the activity rail moves. A core without it stores the pins alone, even
+ * where its config still holds a layout.
+ */
+activityRailLayout: boolean,
 /**
  * The encrypted HTTP media lane.
  */
@@ -6109,7 +6229,7 @@ export type SearchUpdatedParams = { sessionId: SearchSessionId, query: string, f
 /**
  * Every section name. The registry is closed: adding one is a contract change.
  */
-export type SectionName = "config" | "projects" | "agentPool" | "agents" | "botOrder" | "presets" | "modelCatalog" | "workflows" | "webSearch" | "toolModules" | "providerSetup" | "providerAccounts" | "usage" | "hostShellJobs" | "terminalActivity" | "terminalTabs" | "remote" | "notice" | "update" | "hostState" | "computer" | "approvalInbox" | "core" | "coreHealth" | "migration" | "catalogIndex" | "reviewDiff" | "gitStatus" | "lspStatus" | "lspDiagnostics" | "mediaJobs" | "ports" | "connections";
+export type SectionName = "config" | "projects" | "agentPool" | "agents" | "botOrder" | "presets" | "modelCatalog" | "workflows" | "webSearch" | "toolModules" | "providerSetup" | "providerAccounts" | "usage" | "hostShellJobs" | "shellPrompts" | "terminalActivity" | "terminalTabs" | "remote" | "notice" | "update" | "hostState" | "computer" | "approvalInbox" | "core" | "coreHealth" | "migration" | "catalogIndex" | "reviewDiff" | "gitStatus" | "lspStatus" | "lspDiagnostics" | "mediaJobs" | "ports" | "connections";
 
 /**
  * The change of a section whose value is a list of objects, told as its rows. It applies to the value of revision `base` alone:
@@ -6182,7 +6302,7 @@ remote: RemoteCapabilities,
  */
 windowScope: number, };
 
-export type ServerNotification = { "method": "thread/snapshot", "params": ThreadSnapshotParams } | { "method": "thread/closed", "params": ThreadIdParams } | { "method": "thread/status/changed", "params": ThreadStatusChangedParams } | { "method": "thread/stage/updated", "params": ThreadStageUpdatedParams } | { "method": "thread/name/updated", "params": ThreadNameUpdatedParams } | { "method": "thread/tokenUsage/updated", "params": TokenUsageUpdatedParams } | { "method": "thread/goal/updated", "params": ThreadValueParams } | { "method": "thread/goal/cleared", "params": ThreadIdParams } | { "method": "thread/queue/changed", "params": ThreadQueueChangedParams } | { "method": "turn/started", "params": TurnNotificationParams } | { "method": "turn/completed", "params": TurnNotificationParams } | { "method": "thread/notification", "params": ThreadNotificationParams } | { "method": "thread/modelRequest/updated", "params": ModelRequestUpdatedParams } | { "method": "thread/toolBatch/updated", "params": ToolBatchUpdatedParams } | { "method": "item/started", "params": ItemNotificationParams } | { "method": "item/completed", "params": ItemNotificationParams } | { "method": "item/agentMessage/delta", "params": ItemDeltaParams } | { "method": "item/reasoning/textDelta", "params": ItemDeltaParams } | { "method": "item/reasoning/summaryTextDelta", "params": ItemDeltaParams } | { "method": "thread/historyReset", "params": ThreadHistoryResetParams } | { "method": "thread/transcript/changed", "params": ThreadTranscriptChangedParams } | { "method": "thread/window/changed", "params": ThreadWindowChangedParams } | { "method": "thread/frame", "params": ThreadFrameParams } | { "method": "thread/runtime/updated", "params": ThreadSectionParams<ThreadRuntime> } | { "method": "thread/route/updated", "params": ThreadSectionParams<ThreadRoute> } | { "method": "thread/context/updated", "params": ThreadSectionParams<ThreadContext> } | { "method": "thread/todo/updated", "params": ThreadSectionParams<JsonValue | null> } | { "method": "thread/quotaResume/updated", "params": ThreadSectionParams<QuotaResume | null> } | { "method": "thread/agents/updated", "params": ThreadSectionParams<ThreadAgents> } | { "method": "thread/shellJobs/updated", "params": ThreadSectionParams<JsonValue> } | { "method": "thread/workflow/updated", "params": ThreadSectionParams<ThreadWorkflow> } | { "method": "thread/workspace/updated", "params": ThreadSectionParams<JsonValue | null> } | { "method": "thread/approvals/updated", "params": ThreadSectionParams<ThreadApprovals> } | { "method": "thread/promptRestore", "params": ThreadSectionParams<PromptRestore | null> } | { "method": "thread/pendingUndo/updated", "params": ThreadSectionParams<PendingUndoState | null> } | { "method": "thread/undoScope/updated", "params": ThreadSectionParams<string> } | { "method": "thread/providerAccount/changed", "params": ThreadSectionParams<ProviderAccountChange | null> } | { "method": "thread/promptHistory/updated", "params": ThreadSectionParams<PromptHistoryChange> } | { "method": "thread/remote/updated", "params": ThreadSectionParams<boolean> } | { "method": "thread/setupUiRequest/updated", "params": ThreadSectionParams<SetupUiRequest | null> } | { "method": "thread/roomView/updated", "params": ThreadSectionParams<ThreadRoomView | null> } | { "method": "error", "params": ErrorNotificationParams } | { "method": "serverRequest/resolved", "params": ServerRequestResolvedParams } | { "method": "host/notification/show", "params": HostNotificationShowParams } | { "method": "host/notification/close", "params": HostNotificationCloseParams } | { "method": "host/browser/viewFrames", "params": HostBrowserViewFramesParams } | { "method": "host/browser/lease/release", "params": HostBrowserLeaseReleaseParams } | { "method": "browser/webrtcSignal", "params": BrowserWebrtcSignalParams } | { "method": "browser/frame", "params": BrowserFrameParams } | { "method": "visualize/changed", "params": VisualizeChangedParams } | { "method": "modelProxy/run/event", "params": ModelProxyRunEventParams } | { "method": "model/proxy/cancel", "params": ModelProxyCancelParams } | { "method": "model/proxy/tail", "params": ModelProxyTailParams } | { "method": "connections/ssh/askpass", "params": SshAskpass } | { "method": "connections/ssh/progress", "params": SshProgress } | { "method": "connections/ssh/cleanupProgress", "params": SshCleanupProgressParams } | { "method": "connections/ssh/serverLoginUpdated", "params": SshServerLoginUpdatedParams } | { "method": "connections/notice", "params": ConnectionsNoticeParams } | { "method": "connections/signIn", "params": ConnectionsSignInParams } | { "method": "setup/hostRequest", "params": SetupHostRequestParams } | { "method": "voice/transcription/progress", "params": VoiceTranscriptionProgressParams } | { "method": "app/snapshot", "params": AppSnapshotParams } | { "method": "thread/started", "params": ThreadStartedParams } | { "method": "thread/summary/updated", "params": ThreadSummaryUpdatedParams } | { "method": "thread/deleted", "params": ThreadIdParams } | { "method": "thread/unlisted", "params": ThreadIdParams } | { "method": "thread/archived", "params": ThreadIdParams } | { "method": "thread/unarchived", "params": ThreadIdParams } | { "method": "warning", "params": WarningParams } | { "method": "configWarning", "params": WarningParams } | { "method": "ui/openRequested", "params": UiOpenRequestedParams } | { "method": "ui/settings/changed", "params": UiSettingsChangedParams } | { "method": "ui/providerModels/changed", "params": UiProviderModelsChangedParams } | { "method": "ui/relayPayloadRefused", "params": UiRelayPayloadRefusedParams } | { "method": "import/progress/updated", "params": ImportProgressUpdatedParams } | { "method": "desktopPet/state/changed", "params": DesktopPetStateChangedParams } | { "method": "remote/pointer", "params": RemotePointerParams } | { "method": "core/drain", "params": CoreDrainParams } | { "method": "config/updated", "params": SectionUpdate } | { "method": "project/updated", "params": SectionUpdate } | { "method": "agent/pool/updated", "params": SectionUpdate } | { "method": "agent/list/updated", "params": SectionUpdate } | { "method": "agent/botOrder/updated", "params": SectionUpdate } | { "method": "model/presets/updated", "params": SectionUpdate } | { "method": "model/catalog/updated", "params": SectionUpdate } | { "method": "workflow/list/updated", "params": SectionUpdate } | { "method": "webSearch/updated", "params": SectionUpdate } | { "method": "toolModules/updated", "params": SectionUpdate } | { "method": "account/updated", "params": SectionUpdate } | { "method": "usage/updated", "params": SectionUpdate } | { "method": "shellJobs/host/updated", "params": SectionUpdate } | { "method": "terminal/activity/updated", "params": SectionUpdate } | { "method": "terminal/tabs/updated", "params": SectionUpdate } | { "method": "remote/state/updated", "params": SectionUpdate } | { "method": "notice/updated", "params": SectionUpdate } | { "method": "update/status/updated", "params": SectionUpdate } | { "method": "host/state/updated", "params": SectionUpdate } | { "method": "computer/updated", "params": SectionUpdate } | { "method": "approval/inbox/updated", "params": SectionUpdate } | { "method": "core/state/updated", "params": SectionUpdate } | { "method": "core/health/updated", "params": SectionUpdate } | { "method": "migration/progress", "params": SectionUpdate } | { "method": "catalog/index/updated", "params": SectionUpdate } | { "method": "review/diff/updated", "params": SectionUpdate } | { "method": "feed/snapshot", "params": FeedSnapshotParams } | { "method": "fs/changed", "params": FsChangedParams } | { "method": "search/updated", "params": SearchUpdatedParams } | { "method": "search/completed", "params": SearchCompletedParams } | { "method": "process/outputDelta", "params": ProcessOutputDeltaParams } | { "method": "process/exited", "params": ProcessExitedParams } | { "method": "login/updated", "params": LoginUpdatedParams } | { "method": "git/status/updated", "params": SectionUpdate } | { "method": "lsp/status/updated", "params": SectionUpdate } | { "method": "lsp/diagnostics/updated", "params": SectionUpdate } | { "method": "media/job/updated", "params": SectionUpdate } | { "method": "system/ports/updated", "params": SectionUpdate } | { "method": "connections/updated", "params": SectionUpdate };
+export type ServerNotification = { "method": "thread/snapshot", "params": ThreadSnapshotParams } | { "method": "thread/closed", "params": ThreadIdParams } | { "method": "thread/status/changed", "params": ThreadStatusChangedParams } | { "method": "thread/stage/updated", "params": ThreadStageUpdatedParams } | { "method": "thread/name/updated", "params": ThreadNameUpdatedParams } | { "method": "thread/tokenUsage/updated", "params": TokenUsageUpdatedParams } | { "method": "thread/goal/updated", "params": ThreadValueParams } | { "method": "thread/goal/cleared", "params": ThreadIdParams } | { "method": "thread/queue/changed", "params": ThreadQueueChangedParams } | { "method": "turn/started", "params": TurnNotificationParams } | { "method": "turn/completed", "params": TurnNotificationParams } | { "method": "thread/notification", "params": ThreadNotificationParams } | { "method": "thread/modelRequest/updated", "params": ModelRequestUpdatedParams } | { "method": "thread/toolBatch/updated", "params": ToolBatchUpdatedParams } | { "method": "item/started", "params": ItemNotificationParams } | { "method": "item/completed", "params": ItemNotificationParams } | { "method": "item/agentMessage/delta", "params": ItemDeltaParams } | { "method": "item/reasoning/textDelta", "params": ItemDeltaParams } | { "method": "item/reasoning/summaryTextDelta", "params": ItemDeltaParams } | { "method": "thread/historyReset", "params": ThreadHistoryResetParams } | { "method": "thread/transcript/changed", "params": ThreadTranscriptChangedParams } | { "method": "thread/window/changed", "params": ThreadWindowChangedParams } | { "method": "thread/frame", "params": ThreadFrameParams } | { "method": "thread/runtime/updated", "params": ThreadSectionParams<ThreadRuntime> } | { "method": "thread/route/updated", "params": ThreadSectionParams<ThreadRoute> } | { "method": "thread/context/updated", "params": ThreadSectionParams<ThreadContext> } | { "method": "thread/todo/updated", "params": ThreadSectionParams<JsonValue | null> } | { "method": "thread/quotaResume/updated", "params": ThreadSectionParams<QuotaResume | null> } | { "method": "thread/agents/updated", "params": ThreadSectionParams<ThreadAgents> } | { "method": "thread/shellJobs/updated", "params": ThreadSectionParams<JsonValue> } | { "method": "thread/workflow/updated", "params": ThreadSectionParams<ThreadWorkflow> } | { "method": "thread/workspace/updated", "params": ThreadSectionParams<JsonValue | null> } | { "method": "thread/approvals/updated", "params": ThreadSectionParams<ThreadApprovals> } | { "method": "thread/promptRestore", "params": ThreadSectionParams<PromptRestore | null> } | { "method": "thread/pendingUndo/updated", "params": ThreadSectionParams<PendingUndoState | null> } | { "method": "thread/undoScope/updated", "params": ThreadSectionParams<string> } | { "method": "thread/providerAccount/changed", "params": ThreadSectionParams<ProviderAccountChange | null> } | { "method": "thread/promptHistory/updated", "params": ThreadSectionParams<PromptHistoryChange> } | { "method": "thread/remote/updated", "params": ThreadSectionParams<boolean> } | { "method": "thread/setupUiRequest/updated", "params": ThreadSectionParams<SetupUiRequest | null> } | { "method": "thread/roomView/updated", "params": ThreadSectionParams<ThreadRoomView | null> } | { "method": "error", "params": ErrorNotificationParams } | { "method": "serverRequest/resolved", "params": ServerRequestResolvedParams } | { "method": "host/notification/show", "params": HostNotificationShowParams } | { "method": "host/notification/close", "params": HostNotificationCloseParams } | { "method": "host/browser/viewFrames", "params": HostBrowserViewFramesParams } | { "method": "host/browser/lease/release", "params": HostBrowserLeaseReleaseParams } | { "method": "browser/webrtcSignal", "params": BrowserWebrtcSignalParams } | { "method": "browser/frame", "params": BrowserFrameParams } | { "method": "visualize/changed", "params": VisualizeChangedParams } | { "method": "modelProxy/run/event", "params": ModelProxyRunEventParams } | { "method": "model/proxy/cancel", "params": ModelProxyCancelParams } | { "method": "model/proxy/tail", "params": ModelProxyTailParams } | { "method": "connections/ssh/askpass", "params": SshAskpass } | { "method": "connections/ssh/progress", "params": SshProgress } | { "method": "connections/ssh/cleanupProgress", "params": SshCleanupProgressParams } | { "method": "connections/ssh/serverLoginUpdated", "params": SshServerLoginUpdatedParams } | { "method": "connections/notice", "params": ConnectionsNoticeParams } | { "method": "connections/signIn", "params": ConnectionsSignInParams } | { "method": "setup/hostRequest", "params": SetupHostRequestParams } | { "method": "voice/transcription/progress", "params": VoiceTranscriptionProgressParams } | { "method": "app/snapshot", "params": AppSnapshotParams } | { "method": "thread/started", "params": ThreadStartedParams } | { "method": "thread/summary/updated", "params": ThreadSummaryUpdatedParams } | { "method": "thread/deleted", "params": ThreadIdParams } | { "method": "thread/unlisted", "params": ThreadIdParams } | { "method": "thread/archived", "params": ThreadIdParams } | { "method": "thread/unarchived", "params": ThreadIdParams } | { "method": "warning", "params": WarningParams } | { "method": "configWarning", "params": WarningParams } | { "method": "ui/openRequested", "params": UiOpenRequestedParams } | { "method": "ui/settings/changed", "params": UiSettingsChangedParams } | { "method": "ui/providerModels/changed", "params": UiProviderModelsChangedParams } | { "method": "ui/relayPayloadRefused", "params": UiRelayPayloadRefusedParams } | { "method": "import/progress/updated", "params": ImportProgressUpdatedParams } | { "method": "storage/clean/updated", "params": StorageCleanUpdatedParams } | { "method": "storage/summary/updated", "params": StorageSummaryUpdatedParams } | { "method": "desktopPet/state/changed", "params": DesktopPetStateChangedParams } | { "method": "remote/pointer", "params": RemotePointerParams } | { "method": "core/drain", "params": CoreDrainParams } | { "method": "config/updated", "params": SectionUpdate } | { "method": "project/updated", "params": SectionUpdate } | { "method": "agent/pool/updated", "params": SectionUpdate } | { "method": "agent/list/updated", "params": SectionUpdate } | { "method": "agent/botOrder/updated", "params": SectionUpdate } | { "method": "model/presets/updated", "params": SectionUpdate } | { "method": "model/catalog/updated", "params": SectionUpdate } | { "method": "workflow/list/updated", "params": SectionUpdate } | { "method": "webSearch/updated", "params": SectionUpdate } | { "method": "toolModules/updated", "params": SectionUpdate } | { "method": "account/updated", "params": SectionUpdate } | { "method": "usage/updated", "params": SectionUpdate } | { "method": "shellJobs/host/updated", "params": SectionUpdate } | { "method": "shell/prompts/updated", "params": SectionUpdate } | { "method": "terminal/activity/updated", "params": SectionUpdate } | { "method": "terminal/tabs/updated", "params": SectionUpdate } | { "method": "remote/state/updated", "params": SectionUpdate } | { "method": "notice/updated", "params": SectionUpdate } | { "method": "update/status/updated", "params": SectionUpdate } | { "method": "host/state/updated", "params": SectionUpdate } | { "method": "computer/updated", "params": SectionUpdate } | { "method": "approval/inbox/updated", "params": SectionUpdate } | { "method": "core/state/updated", "params": SectionUpdate } | { "method": "core/health/updated", "params": SectionUpdate } | { "method": "migration/progress", "params": SectionUpdate } | { "method": "catalog/index/updated", "params": SectionUpdate } | { "method": "review/diff/updated", "params": SectionUpdate } | { "method": "feed/snapshot", "params": FeedSnapshotParams } | { "method": "fs/changed", "params": FsChangedParams } | { "method": "search/updated", "params": SearchUpdatedParams } | { "method": "search/completed", "params": SearchCompletedParams } | { "method": "process/outputDelta", "params": ProcessOutputDeltaParams } | { "method": "process/exited", "params": ProcessExitedParams } | { "method": "login/updated", "params": LoginUpdatedParams } | { "method": "git/status/updated", "params": SectionUpdate } | { "method": "lsp/status/updated", "params": SectionUpdate } | { "method": "lsp/diagnostics/updated", "params": SectionUpdate } | { "method": "media/job/updated", "params": SectionUpdate } | { "method": "system/ports/updated", "params": SectionUpdate } | { "method": "connections/updated", "params": SectionUpdate };
 
 /**
  * One port something listens on, on the server.
@@ -6237,21 +6357,143 @@ export type SettingsScope = "desktop" | "git" | "permissions" | "notifications" 
 /**
  * `setup/declined`, from a Desktop window: it was told the setup change `id` (its conversation's `setupUiRequest`) but does
  * not show that conversation, so it will not claim it. The core answers the change once every window it told has declined
- * or closed.
+ * or closed. A page to open is declined the same way, from a paired phone too.
  */
 export type SetupDeclinedParams = { id: string, };
 
 /**
  * `setup/hostRequest`, to each Desktop window's own socket and never to a paired phone: a setup `status` read of the
  * Desktop host's own state, which any of those windows may claim (`config/claimSetupRequest`) until its claim window ends.
+ * With `open`, to the apps that show its conversation, a paired phone included: the page the first that claims it opens, and
+ * completes with `{ result: { opened } }`; one that does not show the conversation answers `setup/declined`.
  */
-export type SetupHostRequestParams = { id: string, };
+export type SetupHostRequestParams = { id: string, open?: SetupOpenPage, };
+
+/**
+ * The page `target` (a setup `open` target) for the person who has the conversation `thread_id` on screen.
+ */
+export type SetupOpenPage = { threadId: ThreadId, target: string, };
 
 /**
  * The setup tool's desktop request waiting for a window to claim it (Node's session store
  * `setupUiRequest`): its id, and when the thread took it.
  */
 export type SetupUiRequest = { id: string, at: number, };
+
+/**
+ * Result of `stats/getSharedStats`.
+ */
+export type SharedStats = { sharing: StatsSharing,
+/**
+ * The published figures as the server signed them (`kind: "mixdog-stats"`; the shape is that of the server's `sample/`).
+ * Absent while there are none.
+ */
+figures?: unknown,
+/**
+ * When the server last said that `figures` are the newest.
+ */
+checkedAt?: number,
+/**
+ * The server could not be asked now; `figures`, if any, are the ones kept.
+ */
+unreachable: boolean, };
+
+export type SharedStatsQuery = {
+/**
+ * Days the figures cover up to today: 1, 7 or 30. Without it and `day` only `sharing` is answered and nothing is fetched.
+ */
+period?: number,
+/**
+ * The day before today the figures are about, `YYYY-MM-DD`, in place of a period.
+ */
+day?: string,
+/**
+ * Answers with the figures kept and asks the server nothing; otherwise it is asked for the newest each time.
+ */
+held: boolean, };
+
+/**
+ * One question a command waits on.
+ */
+export type ShellPrompt = {
+/**
+ * Names this one asking: the command's next question has another, and a reply to an old one is refused.
+ */
+promptId: string,
+/**
+ * The conversation that shows the card: a sub-agent's command asks in its owner's.
+ */
+threadId: ThreadId,
+/**
+ * The thread whose agent runs the command, when it is another.
+ */
+originThreadId?: ThreadId,
+/**
+ * The background task id the command has or would get (`thread/backgroundTerminals/output` reads its output).
+ */
+taskId: string,
+/**
+ * What the agent says the command does, in the user's language, when its call said it.
+ */
+description?: string, command: string, cwd: string,
+/**
+ * The program's own words, the line its cursor stands on.
+ */
+question: string,
+/**
+ * The last line the program wrote between the previous answer and this question ("wrong password").
+ */
+reply?: string, kind: ShellPromptKind, certainty: ShellPromptCertainty,
+/**
+ * `false`: an ordinary command found waiting. It takes no answer and is only stopped or, with `canRunInteractively`, run again.
+ */
+interactive: boolean, canRunInteractively: boolean, askedAt: number, };
+
+export type ShellPromptActParams = { promptId: string, action: ShellPromptAction, };
+
+export type ShellPromptAction = "dismiss" | "stop" | "runInteractively";
+
+/**
+ * `shell/prompt/answer`: one line for a prompt that is no secret.
+ */
+export type ShellPromptAnswerParams = { promptId: string, text: string, };
+
+/**
+ * How surely the command asks.
+ */
+export type ShellPromptCertainty = "asked" | "maybe";
+
+export type ShellPromptEndReason = "answered" | "dismissed" | "stopped" | "runInteractively" | "withdrawn";
+
+export type ShellPromptEnded = { promptId: string, reason: ShellPromptEndReason,
+/**
+ * The device whose reply ended it.
+ */
+device?: string, };
+
+export type ShellPromptKind = "yesNo" | "text" | "password" | "code" | "key";
+
+export type ShellPromptOutcome = "accepted" | "ended" | "gone";
+
+/**
+ * `shell/prompt/provideSecret`: the private answer. A `password` or `code` prompt takes no other, and every other `interactive`
+ * prompt takes it too (a person may know that a question is one the core did not take for a secret). It goes to the command alone.
+ */
+export type ShellPromptProvideSecretParams = { promptId: string, secret: string, };
+
+/**
+ * What became of a reply to a prompt.
+ */
+export type ShellPromptReplyResponse = { outcome: ShellPromptOutcome, ended?: ShellPromptEnded, };
+
+/**
+ * The value of section `shellPrompts`: every open prompt of the core, in the order they were asked.
+ */
+export type ShellPrompts = { prompts: Array<ShellPrompt>,
+/**
+ * The prompt that ended last.
+ */
+lastEnded?: ShellPromptEnded, };
 
 /**
  * Params of `skills/addSkill`.
@@ -6769,6 +7011,79 @@ keychain?: SshKeychainIssue, };
 export type SshUpdateSettingsParams = { id: string, settings: SshHostSettings, };
 
 /**
+ * `report`: the server has not taken the first report yet. `file`: it just has, and the published figures are about to follow.
+ */
+export type StatsAwaits = "report" | "file";
+
+/**
+ * Params of `stats/getSharedStats`.
+ */
+export type StatsGetSharedStatsParams = { threadId?: ThreadId, input: SharedStatsQuery, };
+
+/**
+ * Params of `stats/lookIn`: none; answers `null` at once.
+ */
+export type StatsLookInParams = Record<string, never>;
+
+/**
+ * The next report to the statistics server.
+ */
+export type StatsNextReport = {
+/**
+ * The UTC day it is about, `YYYY-MM-DD`.
+ */
+day: string,
+/**
+ * Its body, JSON, letter for letter.
+ */
+body: string,
+/**
+ * The day is over, and `body` is sent as it is. Otherwise it is what the day comes to so far.
+ */
+closed: boolean, };
+
+/**
+ * Params of `stats/previewStatsReport`.
+ */
+export type StatsPreviewStatsReportParams = { threadId?: ThreadId, };
+
+/**
+ * Result of `stats/previewStatsReport`.
+ */
+export type StatsReportPreview = {
+/**
+ * Absent while this data folder does not take part: nothing is counted then.
+ */
+next?: StatsNextReport, };
+
+/**
+ * Params of `stats/setStatsSharing`.
+ */
+export type StatsSetStatsSharingParams = { opId: OpId, threadId?: ThreadId, enabled: boolean, };
+
+/**
+ * Whether the statistics can be joined, and whether this data folder takes part.
+ */
+export type StatsSharing = {
+/**
+ * `false`: this version has no statistics; nothing of them is shown.
+ */
+offered: boolean, joined: boolean,
+/**
+ * The person answered whether to take part, or put it off, on any client: the `desktop.statsAsked` of the `config` section,
+ * written with `config/value/write` or by an answer (`stats/setStatsSharing`).
+ */
+asked: boolean,
+/**
+ * Since when it takes part; absent when it does not.
+ */
+since?: number,
+/**
+ * What is still on its way in the first two minutes after joining.
+ */
+awaits?: StatsAwaits, };
+
+/**
  * Params of `statusline/read`.
  */
 export type StatuslineReadParams = {
@@ -6803,7 +7118,317 @@ usageSnapshot?: JsonValue, };
  */
 export type StatuslineReadResult = { status?: JsonValue, limits?: JsonValue, };
 
+/**
+ * Params of `storage/cancelStorageClean`.
+ */
+export type StorageCancelStorageCleanParams = { opId: OpId, threadId?: ThreadId, runId: string, };
+
+/**
+ * Result of `storage/cancelStorageClean`.
+ */
+export type StorageCleanCancelled = {
+/**
+ * `false` when no such run is at work.
+ */
+cancelled: boolean, };
+
+export type StorageCleanFailure = { id: string,
+/**
+ * Absent when the id names nothing listed.
+ */
+kind?: StorageKind, name: string, reason: StorageRefusal,
+/**
+ * The owner's own words, for `refused` and `locked`.
+ */
+message?: string, };
+
+/**
+ * What `storage/cleanStorage` deletes.
+ */
+export type StorageCleanInput = {
+/**
+ * Ids `listStorageItems` gave, 1 to 5000.
+ */
+ids: Array<string>,
+/**
+ * Where the choice was made: the list of a kind, or without it the one of all that is safe. It is told on with the run and
+ * decides nothing.
+ */
+kind?: StorageKind,
+/**
+ * Those of `ids` the person agreed to lose although they hold uncommitted or unmerged work: of the preview's `losses`. Every
+ * other one that does stays. The preview itself does not read it.
+ */
+confirmed?: Array<StorageLoss>, };
+
+/**
+ * Result of `storage/previewStorageClean`: what a choice comes to, for the question before it is deleted.
+ */
+export type StorageCleanPreview = {
+/**
+ * Those of the ids that are still what was listed and can go as far as the last measurement knows.
+ */
+count: number,
+/**
+ * What their deletion frees.
+ */
+bytes: number,
+/**
+ * In how many different conversations any picture, video or attachment among them is shown; absent while that is not known.
+ */
+conversations?: number,
+/**
+ * The worktrees among the ids that hold work, with what of it is lost, looked at now: what the question names, and what
+ * `confirmed` of `storage/cleanStorage` takes back. One that is not here any more changed since it was listed.
+ */
+losses?: Array<StorageLoss>, };
+
+/**
+ * One deletion of chosen items, as far as it is.
+ */
+export type StorageCleanRun = { runId: string,
+/**
+ * `input.kind` of the call that started it: the row it belongs to, on every device.
+ */
+kind?: StorageKind,
+/**
+ * Grows with every change of the run.
+ */
+seq: number, state: StorageCleanState, total: number,
+/**
+ * Items that had their turn, the failed ones included.
+ */
+done: number, freedBytes: number,
+/**
+ * The name of the item at work.
+ */
+current?: string,
+/**
+ * Items that stayed.
+ */
+failed: number,
+/**
+ * The first 200 of them.
+ */
+failures: Array<StorageCleanFailure>, startedAt: number, finishedAt?: number, };
+
+/**
+ * Result of `storage/cleanStorage`, before the first deletion; how it goes is told by `storage/clean/updated`.
+ */
+export type StorageCleanStarted = {
+/**
+ * `false`: another run is at work (`run`), and nothing of this call was taken up.
+ */
+started: boolean, run: StorageCleanRun,
+/**
+ * What more could be chosen where this run was started: with `input.kind` the other items of the kind that can go, without
+ * it the other safe ones.
+ */
+left: number, };
+
+export type StorageCleanState = "running" | "stopping" | "completed" | "cancelled" | "interrupted" | "failed";
+
+/**
+ * Params of `storage/cleanStorage`.
+ */
+export type StorageCleanStorageParams = { opId: OpId, threadId?: ThreadId, input: StorageCleanInput, };
+
+/**
+ * Params of `storage/clean/updated`: progress, and the end.
+ */
+export type StorageCleanUpdatedParams = { run: StorageCleanRun, };
+
+/**
+ * Params of `storage/getStorageSummary`.
+ */
+export type StorageGetStorageSummaryParams = { threadId?: ThreadId, };
+
+export type StorageItem = {
+/**
+ * Opaque. It names the item as it was listed: once the item changed, the same thing is listed under another id and this
+ * one is refused as `changed`.
+ */
+id: string,
+/**
+ * Opaque. It names the thing itself: the same for as long as it is there, whatever it is like. Nothing is chosen by it.
+ */
+subject: string, kind: StorageKind,
+/**
+ * A title, branch or file name; empty when it has none.
+ */
+name: string, detail: StorageItemDetail,
+/**
+ * What its deletion frees: nothing something else still holds is counted.
+ */
+bytes: number,
+/**
+ * `bytes` is not whole yet.
+ */
+measuring: boolean,
+/**
+ * The app itself considers it disposable. Never a conversation, picture, video or attachment.
+ */
+safe: boolean,
+/**
+ * Why it cannot go now; absent when it can.
+ */
+inUse?: StorageRefusal, };
+
+/**
+ * The quiet facts under an item's name; each one absent when it does not apply or is not known.
+ */
+export type StorageItemDetail = { owner?: StorageOwner,
+/**
+ * The title of the conversation it belongs to, where that is not the item's own name.
+ */
+ownerTitle?: string,
+/**
+ * The folder a worktree or conversation belongs to.
+ */
+projectPath?: string,
+/**
+ * Worktree: its commits are all in the branch it came from.
+ */
+merged?: boolean,
+/**
+ * Worktree: how many of its commits that branch lacks.
+ */
+unmerged?: number,
+/**
+ * Worktree: how many files have uncommitted changes, or are ignored by git and made by no install.
+ */
+uncommitted?: number,
+/**
+ * Picture, video, attachment: in how many conversations it is shown.
+ */
+conversations?: number, lastUsedAt?: number,
+/**
+ * Temporary: files the conversation set aside to keep, which the app itself removes only with the conversation. Otherwise
+ * it is what the conversation's commands left behind.
+ */
+setAside?: boolean, };
+
+/**
+ * Result of `storage/listStorageItems`, largest first.
+ */
+export type StorageItems = { items: Array<StorageItem>, nextCursor?: string,
+/**
+ * All the query matches, not this page.
+ */
+total: number, totalBytes: number, measuring: boolean, };
+
+/**
+ * Which items `storage/listStorageItems` lists: those of `kind`, or with `safe` those of every kind the app itself considers
+ * disposable. One of the two is given.
+ */
+export type StorageItemsQuery = { kind?: StorageKind, safe?: boolean,
+/**
+ * `nextCursor` of the page before.
+ */
+cursor?: string,
+/**
+ * Default 100, at most 500.
+ */
+limit?: number, };
+
+/**
+ * What a part of the data folder is.
+ */
+export type StorageKind = "worktrees" | "temporary" | "conversations" | "agentWork" | "media" | "attachments" | "other";
+
+export type StorageKindUsage = { kind: StorageKind,
+/**
+ * What is known so far.
+ */
+bytes: number,
+/**
+ * `bytes` is not whole yet.
+ */
+measuring: boolean,
+/**
+ * Something of the kind can be chosen for deletion.
+ */
+cleanable: boolean, };
+
+/**
+ * Params of `storage/listStorageItems`.
+ */
+export type StorageListStorageItemsParams = { threadId?: ThreadId, query: StorageItemsQuery, };
+
+/**
+ * A worktree with work in it and what is lost with it, as `storage/previewStorageClean` tells it for the question; sent back as it
+ * is in `confirmed` once the person agreed. One that holds other work by the time it is its turn stays.
+ */
+export type StorageLoss = { id: string,
+/**
+ * Files with uncommitted changes and those nothing else has; absent: none.
+ */
+uncommitted?: number,
+/**
+ * Commits the branch it came from lacks; absent: none.
+ */
+unmerged?: number,
+/**
+ * The first of those `uncommitted` counts that are no `copies`, by their paths below the worktree: at most five, sorted.
+ */
+files?: Array<string>,
+/**
+ * The first of those `uncommitted` counts that are included files (`.env` and the like) edited here, or the last of their
+ * kind as the project changed or lost its own: at most five, sorted.
+ */
+copies?: Array<string>,
+/**
+ * Opaque: stands for this very work, by its content. Without it nothing with work in it is deleted.
+ */
+stamp?: string, };
+
+/**
+ * Whose an item is.
+ */
+export type StorageOwner = "conversation" | "agent" | "bot" | "orphan" | "unwritten";
+
+/**
+ * Params of `storage/previewStorageClean`.
+ */
+export type StoragePreviewStorageCleanParams = { threadId?: ThreadId, input: StorageCleanInput, };
+
+/**
+ * Why an item is not deleted, now (`StorageItem.inUse`) or when its turn came (`StorageCleanFailure.reason`).
+ */
+export type StorageRefusal = "running" | "recent" | "needed" | "unread" | "uncommitted" | "unmerged" | "changed" | "locked" | "unknown" | "refused" | "kept";
+
 export type StorageState = "ok" | "durabilityPending" | "indeterminate";
+
+/**
+ * Result of `storage/getStorageSummary`: the last measurement, at once; a stale one is measured again behind it and told by
+ * `storage/summary/updated`.
+ */
+export type StorageSummary = { totalBytes: number,
+/**
+ * Every kind, always in the same order.
+ */
+kinds: Array<StorageKindUsage>,
+/**
+ * What the items of `listStorageItems({ safe: true })` free.
+ */
+safeBytes: number, safeCount: number,
+/**
+ * Some size is not known yet: the totals are lower bounds.
+ */
+measuring: boolean,
+/**
+ * When the last whole measurement ended; absent before the first.
+ */
+measuredAt?: number,
+/**
+ * The deletion that runs, or the last one.
+ */
+clean?: StorageCleanRun, };
+
+/**
+ * Params of `storage/summary/updated`: a measurement got further or ended, or something was deleted.
+ */
+export type StorageSummaryUpdatedParams = { summary: StorageSummary, };
 
 /**
  * Caller options of `turn/start` (today's `DesktopSubmitOptions` without the
@@ -7092,7 +7717,15 @@ threadId: ThreadId, opId: OpId,
 /**
  * Inherit into this existing empty thread (today's `inheritFrom`); absent creates a new thread.
  */
-intoThreadId?: ThreadId, route?: ModelSelection, compact?: boolean, };
+intoThreadId?: ThreadId, route?: ModelSelection, compact?: boolean,
+/**
+ * A prompt's history position: the copy ends before that prompt.
+ */
+beforePosition?: string,
+/**
+ * A reply's history position: the copy ends where that reply's turn ends.
+ */
+throughPosition?: string, };
 
 /**
  * One publication of the session's state as Node's frame publisher made it (`frame-batched-store.mjs`): the changes
@@ -7587,7 +8220,15 @@ classification: JsonValue, projectPath?: string, status?: ThreadStatus, parentTh
 /**
  * Inherit source (`inheritedFromSessionId` today).
  */
-forkedFromId?: ThreadId, agentSession?: boolean, activityAt?: number, incomingTail?: number[], compactCount?: number, readMessageCount?: number, readRevision?: number, working?: boolean, leadWorking?: boolean, agentWorking?: boolean, awaitingApproval?: boolean, awaitingQuestion?: boolean, archived?: boolean, favorite?: boolean, agentHome?: string, agentDeleted?: boolean, taskAgent?: string, handedBy?: Array<string>, taskFrom?: string, readWith?: ThreadId, sessionMode?: string,
+forkedFromId?: ThreadId, agentSession?: boolean, activityAt?: number, incomingTail?: number[], compactCount?: number, readMessageCount?: number, readRevision?: number,
+/**
+ * When the last turn ended that left nothing to read, nobody having asked it anything.
+ */
+quietEndedAt?: number,
+/**
+ * When the last other turn ended.
+ */
+newsEndedAt?: number, working?: boolean, leadWorking?: boolean, agentWorking?: boolean, awaitingApproval?: boolean, awaitingQuestion?: boolean, archived?: boolean, favorite?: boolean, agentHome?: string, agentDeleted?: boolean, taskAgent?: string, handedBy?: Array<string>, taskFrom?: string, readWith?: ThreadId, sessionMode?: string,
 /**
  * Today's `DesktopAgentRoomSummary`.
  */
@@ -7856,7 +8497,7 @@ export type ToolMeta = { code: string, missing: Array<string>, ownerSessionId?: 
 /**
  * Value of the `toolModules` section.
  */
-export type ToolModuleSettings = { instructionFiles: InstructionFilesMode, autoEffortBase: AutoEffortBase, webSearch: EnabledModule, memory: MemoryModule, git: GitModule, office: InstallableModule, tidy: InstallableModule, visualize: InstallableModule, media: InstallableModule, localProvider: LocalProviderModule, autoEffort: AutoEffortModule, };
+export type ToolModuleSettings = { instructionFiles: InstructionFilesMode, autoEffortBase: AutoEffortBase, webSearch: EnabledModule, memory: MemoryModule, git: GitModule, office: InstallableModule, tidy: InstallableModule, visualize: InstallableModule, media: InstallableModule, localProvider: LocalProviderModule, autoEffort: AutoEffortModule, autoEffortJudge?: AutoEffortJudge, };
 
 /**
  * The size a client shows a tool's output at: its first lines lines, at most chars characters.
@@ -8791,11 +9432,23 @@ networkAllowed?: true, versions?: Array<VisualizeVersionView>,
 /**
  * The version shown instead of the live files; `null` = live.
  */
-version?: number | null, compare?: boolean, restoreAssets?: Array<string>,
+version?: number | null, compare?: boolean,
+/**
+ * The live files are not kept as a version. Always `true` when present.
+ */
+liveUnkept?: true, restoreAssets?: Array<string>,
 /**
  * A data URL.
  */
-thumbnail?: string, thumbnailVersion?: number, annotations?: Array<VisualizeAnnotation>,
+thumbnail?: string, thumbnailVersion?: number,
+/**
+ * In place of `thumbnail`: names the picture the desktop holds of `thumbnail_version`.
+ */
+thumbnailId?: string,
+/**
+ * That picture was drawn without the outside network the page may use. Always `true` when present.
+ */
+thumbnailOffline?: true, annotations?: Array<VisualizeAnnotation>,
 /**
  * The running turn's own tab, shown at the user's request while the turn still writes it. Always `true` when
  * present.
@@ -8973,6 +9626,9 @@ export type ClientMethods = {
   "model/list": { params: ModelListParams; result: JsonValue };
   "feedback/upload": { params: FeedbackUploadParams; result: JsonValue };
   "approval/provideSecret": { params: ApprovalProvideSecretParams; result: EmptyResult };
+  "shell/prompt/answer": { params: ShellPromptAnswerParams; result: ShellPromptReplyResponse };
+  "shell/prompt/provideSecret": { params: ShellPromptProvideSecretParams; result: ShellPromptReplyResponse };
+  "shell/prompt/act": { params: ShellPromptActParams; result: ShellPromptReplyResponse };
   "channel/call": { params: ChannelCallParams; result: JsonValue };
   "route/set": { params: RouteSetParams; result: JsonValue };
   "fast/set": { params: FastSetParams; result: JsonValue };
@@ -9068,6 +9724,8 @@ export type ClientMethods = {
   "project/removeWorktree": { params: ProjectRemoveWorktreeParams; result: JsonValue };
   "project/pruneWorktrees": { params: ProjectPruneWorktreesParams; result: JsonValue };
   "project/deleteWorktree": { params: ProjectDeleteWorktreeParams; result: JsonValue };
+  "project/restoreWorktree": { params: ProjectRestoreWorktreeParams; result: JsonValue };
+  "project/keepWorktree": { params: ProjectKeepWorktreeParams; result: JsonValue };
   "project/setArchivedSessionWorktrees": { params: ProjectSetArchivedSessionWorktreesParams; result: JsonValue };
   "project/setProjectConnectorEnabled": { params: ProjectSetProjectConnectorEnabledParams; result: JsonValue };
   "project/clearProjectUndoSnapshots": { params: ProjectClearProjectUndoSnapshotsParams; result: JsonValue };
@@ -9171,6 +9829,7 @@ export type ClientMethods = {
   "config/setTheme": { params: ConfigSetThemeParams; result: JsonValue };
   "config/setWebSearchRoute": { params: ConfigSetWebSearchRouteParams; result: JsonValue };
   "config/setAutoEffortBase": { params: ConfigSetAutoEffortBaseParams; result: JsonValue };
+  "config/setAutoEffortJudge": { params: ConfigSetAutoEffortJudgeParams; result: JsonValue };
   "config/setBuiltinToolEnabled": { params: ConfigSetBuiltinToolEnabledParams; result: JsonValue };
   "config/installBuiltinFeature": { params: ConfigInstallBuiltinFeatureParams; result: JsonValue };
   "config/setWorktreeSettings": { params: ConfigSetWorktreeSettingsParams; result: JsonValue };
@@ -9295,6 +9954,15 @@ export type ClientMethods = {
   "voice/prepareTranscription": { params: VoicePrepareTranscriptionParams; result: JsonValue };
   "tidy/getTidyEngineStatus": { params: TidyGetTidyEngineStatusParams; result: JsonValue };
   "tidy/getTidyInstallStatus": { params: TidyGetTidyInstallStatusParams; result: JsonValue };
+  "storage/getStorageSummary": { params: StorageGetStorageSummaryParams; result: StorageSummary };
+  "storage/listStorageItems": { params: StorageListStorageItemsParams; result: StorageItems };
+  "storage/previewStorageClean": { params: StoragePreviewStorageCleanParams; result: StorageCleanPreview };
+  "storage/cleanStorage": { params: StorageCleanStorageParams; result: StorageCleanStarted };
+  "storage/cancelStorageClean": { params: StorageCancelStorageCleanParams; result: StorageCleanCancelled };
+  "stats/getSharedStats": { params: StatsGetSharedStatsParams; result: SharedStats };
+  "stats/lookIn": { params: StatsLookInParams; result: JsonValue };
+  "stats/previewStatsReport": { params: StatsPreviewStatsReportParams; result: StatsReportPreview };
+  "stats/setStatsSharing": { params: StatsSetStatsSharingParams; result: StatsSharing };
   "skills/skillsStatus": { params: SkillsSkillsStatusParams; result: JsonValue };
   "skills/skillContent": { params: SkillsSkillContentParams; result: JsonValue };
   "skills/getDisabledSkills": { params: SkillsGetDisabledSkillsParams; result: JsonValue };
@@ -9716,6 +10384,8 @@ export type ServerNotificationMethods = {
   "ui/providerModels/changed": UiProviderModelsChangedParams;
   "ui/relayPayloadRefused": UiRelayPayloadRefusedParams;
   "import/progress/updated": ImportProgressUpdatedParams;
+  "storage/clean/updated": StorageCleanUpdatedParams;
+  "storage/summary/updated": StorageSummaryUpdatedParams;
   "desktopPet/state/changed": DesktopPetStateChangedParams;
   "remote/pointer": RemotePointerParams;
   "core/drain": CoreDrainParams;
@@ -9732,6 +10402,7 @@ export type ServerNotificationMethods = {
   "account/updated": SectionUpdate;
   "usage/updated": SectionUpdate;
   "shellJobs/host/updated": SectionUpdate;
+  "shell/prompts/updated": SectionUpdate;
   "terminal/activity/updated": SectionUpdate;
   "terminal/tabs/updated": SectionUpdate;
   "remote/state/updated": SectionUpdate;
@@ -9985,6 +10656,65 @@ export const methodTable = {
       ],
       "params": "v2::approval::ApprovalProvideSecretParams",
       "result": "v2::feed::EmptyResult",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "shell/prompt/answer",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::shell_prompt::ShellPromptAnswerParams",
+      "result": "v2::shell_prompt::ShellPromptReplyResponse",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "shell/prompt/provideSecret",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh"
+      ],
+      "params": "v2::shell_prompt::ShellPromptProvideSecretParams",
+      "result": "v2::shell_prompt::ShellPromptReplyResponse",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "shell/prompt/act",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::shell_prompt::ShellPromptActParams",
+      "result": "v2::shell_prompt::ShellPromptReplyResponse",
       "scope": {
         "kind": "none"
       }
@@ -12081,6 +12811,54 @@ export const methodTable = {
         "relay"
       ],
       "params": "ProjectDeleteWorktreeParams",
+      "result": "JsonValue",
+      "scope": {
+        "field": "threadId",
+        "kind": "threadOrNone"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "project/restoreWorktree",
+      "mutation": {
+        "domain": "project",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "project",
+        "field": "threadId",
+        "kind": "threadOrDomain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "ProjectRestoreWorktreeParams",
+      "result": "JsonValue",
+      "scope": {
+        "field": "threadId",
+        "kind": "threadOrNone"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "project/keepWorktree",
+      "mutation": {
+        "domain": "project",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "project",
+        "field": "threadId",
+        "kind": "threadOrDomain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "ProjectKeepWorktreeParams",
       "result": "JsonValue",
       "scope": {
         "field": "threadId",
@@ -14422,6 +15200,31 @@ export const methodTable = {
         "relay"
       ],
       "params": "ConfigSetAutoEffortBaseParams",
+      "result": "JsonValue",
+      "scope": {
+        "field": "threadId",
+        "key": "config",
+        "kind": "threadOrGlobal"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "config/setAutoEffortJudge",
+      "mutation": {
+        "domain": "config",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "config",
+        "field": "threadId",
+        "kind": "threadOrDomain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "ConfigSetAutoEffortJudgeParams",
       "result": "JsonValue",
       "scope": {
         "field": "threadId",
@@ -17265,6 +18068,190 @@ export const methodTable = {
       ],
       "params": "TidyGetTidyInstallStatusParams",
       "result": "JsonValue",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "storage/getStorageSummary",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::storage::StorageGetStorageSummaryParams",
+      "result": "v2::storage::StorageSummary",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "storage/listStorageItems",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::storage::StorageListStorageItemsParams",
+      "result": "v2::storage::StorageItems",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "storage/previewStorageClean",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::storage::StoragePreviewStorageCleanParams",
+      "result": "v2::storage::StorageCleanPreview",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "storage/cleanStorage",
+      "mutation": {
+        "domain": "storage",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "storage",
+        "kind": "domain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::storage::StorageCleanStorageParams",
+      "result": "v2::storage::StorageCleanStarted",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "storage/cancelStorageClean",
+      "mutation": {
+        "domain": "storage",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "storage",
+        "kind": "domain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::storage::StorageCancelStorageCleanParams",
+      "result": "v2::storage::StorageCleanCancelled",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "stats/getSharedStats",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::stats::StatsGetSharedStatsParams",
+      "result": "v2::stats::SharedStats",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "stats/lookIn",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local"
+      ],
+      "params": "v2::stats::StatsLookInParams",
+      "result": "JsonValue",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
+      "method": "stats/previewStatsReport",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::stats::StatsPreviewStatsReportParams",
+      "result": "v2::stats::StatsReportPreview",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "stats/setStatsSharing",
+      "mutation": {
+        "domain": "stats",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "stats",
+        "kind": "domain"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::stats::StatsSetStatsSharingParams",
+      "result": "v2::stats::StatsSharing",
       "scope": {
         "kind": "none"
       }
@@ -22376,7 +23363,9 @@ export const methodTable = {
       "params": "BrowserCommandParams",
       "result": "JsonValue",
       "scope": {
-        "kind": "none"
+        "field": "input",
+        "kind": "keyed",
+        "namespace": "browserInput"
       }
     },
     {
@@ -23365,6 +24354,16 @@ export const methodTable = {
     },
     {
       "delivery": "app",
+      "method": "storage/clean/updated",
+      "params": "crate::v2::storage::StorageCleanUpdatedParams"
+    },
+    {
+      "delivery": "app",
+      "method": "storage/summary/updated",
+      "params": "crate::v2::storage::StorageSummaryUpdatedParams"
+    },
+    {
+      "delivery": "app",
       "method": "desktopPet/state/changed",
       "params": "crate::v2::desktop_pet::DesktopPetStateChangedParams"
     },
@@ -23441,6 +24440,11 @@ export const methodTable = {
     {
       "delivery": "app",
       "method": "shellJobs/host/updated",
+      "params": "SectionUpdate"
+    },
+    {
+      "delivery": "app",
+      "method": "shell/prompts/updated",
       "params": "SectionUpdate"
     },
     {

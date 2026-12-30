@@ -22,7 +22,10 @@ fn subject_of(name: &str) -> &'static [&'static [&'static str]] {
     const GREP: &[&[&str]] = &[&["pattern", "query"], &["path"], &["glob"]];
     const GLOB: &[&[&str]] = &[&["pattern", "glob"], &["path"]];
     const FIND: &[&[&str]] = &[&["query", "fuzzy"], &["path"]];
-    const COMMAND: &[&[&str]] = &[&["command", "cmd"]];
+    const COMMAND: &[&[&str]] = &[&["description"], &["command", "cmd"]];
+    const AGENT: &[&[&str]] = &[&["action"], &["type"]];
+    const TASK: &[&[&str]] = &[&["action"], &["type"], &["task_id"]];
+    const SKILL: &[&[&str]] = &[&["name", "skill", "skill_name"]];
     let name = canonical(name);
     if is_command(&name) {
         return COMMAND;
@@ -33,6 +36,9 @@ fn subject_of(name: &str) -> &'static [&'static [&'static str]] {
         "grep" => GREP,
         "glob" => GLOB,
         "find" => FIND,
+        "agent" => AGENT,
+        "task" => TASK,
+        "skill" | "skill_view" | "use_skill" | "skill_execute" => SKILL,
         _ => &[],
     }
 }
@@ -261,16 +267,16 @@ impl ArgsPreview {
         Some(Value::Object(self.shown.iter().map(|(key, text)| (key.clone(), Value::String(text.clone()))).collect::<Map<_, _>>()))
     }
 
-    /// Each subject field read so far, redacted as a stored call's arguments are. A string still streaming, or cut at its
-    /// bound (whatever comes of the string after), shows only to its last whole word: the redactor masks a span it has
-    /// seen whole, and a word cut short (the first characters of a token) is not one; a field cut short ends in an
-    /// ellipsis.
+    /// Each subject field read, redacted as a stored call's arguments are. A string still streaming shows nothing: its first
+    /// words read as another subject. One cut at its bound (whatever comes of the string after) shows to its last whole
+    /// word and ends in an ellipsis: the redactor masks a span it has seen whole, and a word cut short (the first
+    /// characters of a token) is not one.
     fn shown_fields(&self) -> Vec<(String, String)> {
         self.fields
             .iter()
+            .filter(|field| field.closed || field.cut)
             .filter_map(|field| {
-                let whole = field.closed && !field.cut;
-                let text = if whole { field.text.as_str() } else { field.text.rfind(char::is_whitespace).map_or("", |at| field.text[..at].trim_end()) };
+                let text = if field.cut { field.text.rfind(char::is_whitespace).map_or("", |at| field.text[..at].trim_end()) } else { field.text.as_str() };
                 if text.is_empty() {
                     return None;
                 }
@@ -344,7 +350,6 @@ impl ArgsPreview {
                     if field.chars < bound {
                         field.text.push(c);
                         field.chars += 1;
-                        *changed = true;
                     } else if !field.cut {
                         field.cut = true;
                         *changed = true;
@@ -428,53 +433,30 @@ mod tests {
         let edit = r#"{"path": "a.rs", "old_string": "let token = 1;", "new_string": "let token = 2;"}"#;
         assert_eq!(read("edit", &[edit]).0, json!({ "path": "a.rs" }));
         assert_eq!(read("grep", &[r#"{"pattern": "fn main", "path": "src", "context": 3}"#]).0, json!({ "pattern": "fn main", "path": "src" }));
+        assert_eq!(read("Skill", &[r#"{"name": "docx", "args": "private"}"#]).0, json!({ "name": "docx" }));
         assert!(ArgsPreview::new("deploy").is_none());
         assert!(ArgsPreview::new("apply_patch").is_none(), "a patch is all body");
     }
 
     #[test]
-    fn a_command_shows_its_head_by_whole_words_with_credentials_masked() {
-        let (shown, _) = read("shell", &[r#"{"command": "npm te"#]);
-        assert_eq!(shown, json!({ "command": "npm" }), "a whole first word shows, the word still streaming does not");
-        let (shown, _) = read("shell", &[r#"{"command": "npm run te"#]);
-        assert_eq!(shown, json!({ "command": "npm run" }));
+    fn a_subject_shows_once_it_is_whole_or_cut_with_credentials_masked() {
+        assert_eq!(read("shell", &[r#"{"description": "Run the te"#]), (json!({}), 0), "no part of a subject still streaming");
+        let (shown, _) = read("shell", &[r#"{"description": "Run the tests", "command": "npm run te"#]);
+        assert_eq!(shown, json!({ "description": "Run the tests" }));
         let secret =
             r#"{"command": "curl https://me:pa55w0rd@ex.com?api_key=zz9 -H X-Token:ghp_abcdefghijklmnop1234 && npm run build --workspace=apps/desktop"}"#;
         let streamed = chars(secret);
         let mut preview = ArgsPreview::new("shell").unwrap();
-        let mut given = 0;
         for fragment in &streamed {
             if let Some(shown) = preview.feed(fragment) {
-                given += 1;
                 let text = shown["command"].as_str().unwrap_or("");
                 for leaked in ["ghp_abcdef", "pa55w0rd", "zz9"] {
                     assert!(!text.contains(leaked), "{leaked} shown in {text}");
                 }
             }
         }
-        assert!(given > 1, "the head grows a word at a time");
         let text = preview.shown[0].1.clone();
         assert!(text.starts_with("curl https://") && text.ends_with('…') && text.chars().count() <= COMMAND_CHARS + 1, "{text}");
-    }
-
-    #[test]
-    fn a_preview_settles_once_its_subject_is_read_and_reads_nothing_after() {
-        let mut preview = ArgsPreview::new("write").unwrap();
-        assert_eq!(preview.feed(r#"{"path": "notes.md", "#), Some(json!({ "path": "notes.md" })));
-        assert!(preview.settled(), "the path is the whole subject");
-        let before = preview.clone();
-        for _ in 0..1_000 {
-            assert_eq!(preview.feed(r#""content": "zzzzzzzzzzzzzzzz"#), None);
-        }
-        assert_eq!(preview, before, "nothing past the subject is read");
-        let mut long = ArgsPreview::new("read").unwrap();
-        let shown = long.feed(&format!(r#"{{"file_path": "{}"#, "docs and notes/".repeat(20))).expect("a preview");
-        assert!(long.settled(), "a path cut at the bound is done");
-        let path = shown["file_path"].as_str().unwrap();
-        assert!(path.chars().count() <= FIELD_CHARS + 1 && path.starts_with("docs and notes/") && path.ends_with('…'), "{path}");
-        let mut unbroken = ArgsPreview::new("read").unwrap();
-        assert_eq!(unbroken.feed(&format!(r#"{{"file_path": "{}"#, "d/".repeat(FIELD_CHARS))), None, "a cut word is never shown");
-        assert!(unbroken.settled());
     }
 
     #[test]
@@ -527,9 +509,12 @@ mod tests {
         assert_eq!(subject_of_arguments("write", &write), json!({ "file_path": "a.rs" }));
         let command = json!({ "command": "curl https://me:pa55w0rd@ex.com/x", "timeout": 5 });
         assert_eq!(subject_of_arguments("shell", &command)["command"], "curl https://[redacted]@ex.com/x");
+        let described = json!({ "command": "x", "description": "Fetch https://me:pa55w0rd@ex.com/x" });
+        assert_eq!(subject_of_arguments("shell", &described)["description"], "Fetch https://[redacted]@ex.com/x");
         assert_eq!(subject_of_arguments("deploy", &json!({ "token": "s3cr3t" })), json!({}));
         assert_eq!(subject_of_arguments("read", &json!({ "__invalidToolArgs": true, "__rawArguments": "{\"path\": \"x" })), json!({}));
         assert_eq!(subject_of_arguments("read", &json!(r#"{"path": "b.rs", "limit": 4}"#)), json!({ "path": "b.rs" }), "arguments as JSON text");
+        assert_eq!(subject_of_arguments("task", &json!({ "action": "cancel", "task_id": "t1", "lines": 5 })), json!({ "action": "cancel", "task_id": "t1" }));
         let bridged = json!({ "name": "edit", "arguments": { "path": "c.rs", "new_string": "body" } });
         assert_eq!(subject_of_arguments("call_tool", &bridged), json!({ "name": "edit", "arguments": { "path": "c.rs" } }));
     }

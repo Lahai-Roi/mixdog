@@ -1,4 +1,4 @@
-import type { BrowserWindow, WebContents } from 'electron';
+import { type BrowserWindow, ipcMain, type WebContents } from 'electron';
 
 import { DESKTOP_IPC } from '../../shared/contract';
 import type { UserInputReason } from '../host/browser-engine/lease';
@@ -12,7 +12,9 @@ import type { createBrowserHostPageIdentity } from './host-page-identity';
 import type { BrowserHttpSignIns } from './http-sign-in';
 import type { createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserNativeViews } from './native-view';
+import { watchBrowserPageDrags } from './page-drags';
 import { createPageFullscreen } from './page-fullscreen';
+import { watchPageKeys } from './page-keys';
 import { browserPageWindow } from './page-window';
 import { type BrowserSessionRegistry, DEFAULT_BROWSER_SESSION_ID } from './session-registry';
 import { createBrowserTaskLifecycle } from './task-lifecycle';
@@ -25,7 +27,8 @@ function watchBrowserGuest(
     display: ReturnType<typeof createBrowserDisplayTracking>;
     displayTextures: ReturnType<typeof createBrowserDisplayTextures>;
     nativeViews: ReturnType<typeof createBrowserNativeViews> | null;
-    fullscreen: ReturnType<typeof createPageFullscreen> | null;
+    views: BrowserHostFoundation['views'];
+    fullscreen: ReturnType<typeof createPageFullscreen>;
     leave: ReturnType<typeof createBrowserLeaveConfirmation>;
     httpSignIns: BrowserHttpSignIns;
     pageIdentity: ReturnType<typeof createBrowserHostPageIdentity>;
@@ -34,11 +37,12 @@ function watchBrowserGuest(
 ): void {
   const { leave } = watchers;
   watchers.display.track(guest);
+  watchers.views.watch(guest);
   // "Continue with Google/GitHub" sign-ins this page completes are remembered.
   watchers.linkedSignIns.watch(guest);
   watchers.displayTextures.attach(guest);
   watchers.nativeViews?.watch(guest);
-  watchers.fullscreen?.watch(guest);
+  watchers.fullscreen.watch(guest);
   // Without a listener Electron keeps the page silently; a person's
   // request is asked about instead (see leave-confirmation).
   guest.on('will-prevent-unload', (event) => leave.vetoed(guest, () => event.preventDefault()));
@@ -71,6 +75,7 @@ export function createBrowserHostPages(options: {
     | 'ensurePartitionReady'
     | 'state'
     | 'sessions'
+    | 'views'
     | 'cdp'
     | 'urlPolicy'
     | 'isBackgroundBusy'
@@ -82,7 +87,7 @@ export function createBrowserHostPages(options: {
     | 'httpSignIns'
     | 'pageIdentity'
     | 'nativeView'
-    | 'sendToRenderer'
+    | 'sendToWindow'
     | 'linkedSignIns'
   >;
   onGuest?: (guest: WebContents) => void;
@@ -91,7 +96,7 @@ export function createBrowserHostPages(options: {
   interruptForLocal: (command: BrowserCommand, reason: UserInputReason, pointer?: boolean) => void;
 }) {
   const { window, base } = options;
-  const { state, sessions } = base;
+  const { state, sessions, views } = base;
   const lifecycle = createBrowserGuestLifecycle({
     window,
     partitionSession: () => base.partition.session,
@@ -101,6 +106,10 @@ export function createBrowserHostPages(options: {
     cdp: base.cdp,
     urlPolicy: base.urlPolicy,
     isBackgroundBusy: base.isBackgroundBusy,
+    isShown: (guest) => base.display.isShown(guest),
+    apart: views.apart,
+    home: views.home,
+    wholeWindow: views.wholeWindow,
     // A page with a queued or running command, or a download of its session,
     // is still in use: a stand-in is not tidied away under it.
     isPageBusy: (sessionId) =>
@@ -109,6 +118,7 @@ export function createBrowserHostPages(options: {
     waitUntilShown: (guest, timeoutMs, signal) => base.display.waitUntilShown(guest, timeoutMs, signal),
     // A popup the person brought up is theirs: no agent turn closes it.
     onPopup: (opener, popup, selected) => {
+      views.join(opener, popup);
       taskLifecycle.inherit(opener, popup);
       if (selected) retainGuest(popup);
     },
@@ -117,12 +127,19 @@ export function createBrowserHostPages(options: {
         display: base.display,
         displayTextures: base.displayTextures,
         nativeViews,
+        views,
         fullscreen,
         leave: base.leave,
         httpSignIns: base.httpSignIns,
         pageIdentity: base.pageIdentity,
         linkedSignIns: base.linkedSignIns,
       });
+      if (nativeViews)
+        watchPageKeys(guest, {
+          appKeys: () => views.hasAppKeys(guest),
+          focusWindow: () => views.windowOfGuest(guest).webContents.focus(),
+          tell: (key) => base.sendToWindow(views.windowOfGuest(guest), DESKTOP_IPC.browserPageKey, key),
+        });
       options.onGuest?.(guest);
     },
     nativeView: base.nativeView,
@@ -130,7 +147,9 @@ export function createBrowserHostPages(options: {
   const nativeViews = base.nativeView
     ? createBrowserNativeViews({
         shell: window,
-        currentGuest: (sessionId) => sessions.currentGuest(sessionId),
+        shellOf: views.windowOf,
+        currentGuest: views.currentGuest,
+        has: views.has,
         // Native input bypasses browserPageControl, so it takes over from the
         // agent here, exactly as a relayed local gesture would. The page
         // already has the input, so nothing waits on the passkey prompt's return.
@@ -160,16 +179,35 @@ export function createBrowserHostPages(options: {
         },
       })
     : null;
-  // A natively presented page is the shell's own view; Electron fullscreens it.
-  const fullscreen = base.nativeView
-    ? null
-    : createPageFullscreen({
-        shell: window,
-        sessionIdForGuest: (guest) => sessions.sessionIdForGuest(guest),
-        currentGuest: (sessionId) => sessions.currentGuest(sessionId),
-        changed: (sessionId, active) =>
-          base.sendToRenderer(DESKTOP_IPC.browserFullscreenChanged, { sessionId, active }),
-      });
+  const fullscreen = createPageFullscreen({
+    shellOf: views.windowOfGuest,
+    viewerOf: views.viewerOf,
+    currentGuest: views.currentGuest,
+    isShown: (guest) => base.display.isShown(guest),
+    // Another window of the session shows another page: it is not told.
+    changed: (viewer, active, shell) => {
+      if (!views.isGone(viewer)) {
+        base.sendToWindow(shell, DESKTOP_IPC.browserFullscreenChanged, {
+          sessionId: views.sessionOf(viewer),
+          active,
+        });
+      }
+    },
+  });
+  views.onMoved((_sessionId, guests, ended) => {
+    fullscreen.moved(guests);
+    // Its window goes with every view still in it.
+    if (ended) nativeViews?.present(ended, null);
+    nativeViews?.moved();
+  });
+  // A page's picture gets no drag of the system's.
+  const stopPageDrags = nativeViews
+    ? watchBrowserPageDrags({
+        ipc: ipcMain,
+        partition: () => base.partition.session,
+        tell: (guest, drag) => base.sendToWindow(views.windowOfGuest(guest), DESKTOP_IPC.browserPageDrag, drag),
+      })
+    : () => {};
   const taskLifecycle = createBrowserHostTaskLifecycle(sessions, state);
   const retainGuest = taskLifecycle.retain;
   const userTakesPage = createUserTakesPage({
@@ -177,5 +215,5 @@ export function createBrowserHostPages(options: {
     claimPage: lifecycle.claimPage,
     retain: retainGuest,
   });
-  return { lifecycle, nativeViews, fullscreen, taskLifecycle, retainGuest };
+  return { lifecycle, nativeViews, fullscreen, taskLifecycle, retainGuest, stopPageDrags };
 }

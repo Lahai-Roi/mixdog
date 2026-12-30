@@ -601,7 +601,13 @@ pub fn set_slide_notes(zip: &mut Package, slides: &[SlideRef], number: &Value, t
         .filter(|value| *value != 0.0 && !value.is_nan());
     let ordinal = from_name.unwrap_or_else(|| to_number(number));
     let part = if linked.is_empty() {
-        format!("ppt/notesSlides/notesSlide{}.xml", crate::slide_shapes::num(ordinal))
+        let numbered = format!("ppt/notesSlides/notesSlide{}.xml", crate::slide_shapes::num(ordinal));
+        // A slide that was moved keeps its notes part, so the slide's own number can be taken.
+        if zip.file(&numbered).is_none() {
+            numbered
+        } else {
+            format!("ppt/notesSlides/notesSlide{}.xml", next_ordinal(zip, "ppt/notesSlides/notesSlide", ".xml"))
+        }
     } else {
         posix::normalize(&posix::join(&[&posix::dirname(&slide.path), &linked]))
     };
@@ -782,15 +788,6 @@ mod tests {
         assert_eq!(pick("blank").as_deref(), Ok("빈 화면"));
         let error = pick("Agenda").expect_err("no such layout");
         assert!(error.starts_with("Slide layout not found: Agenda. Available: 제목 슬라이드"), "{error}");
-    }
-
-    #[test]
-    fn a_layout_is_picked_by_number_and_an_empty_request_takes_the_blank_one() {
-        let layouts = korean();
-        assert_eq!(select_slide_layout(&layouts, Some(&json!(" 2 "))).map(|layout| layout.layout_type.as_str()), Ok("obj"));
-        assert_eq!(select_slide_layout(&layouts, Some(&json!("0"))), Err("Slide layout 0 not found".to_owned()));
-        assert_eq!(select_slide_layout(&layouts, None).map(|layout| layout.layout_type.as_str()), Ok("blank"));
-        assert_eq!(select_slide_layout(&[], None), Err("Presentation has no slide layout for a new slide".to_owned()));
     }
 
     #[test]

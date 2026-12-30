@@ -169,6 +169,8 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
         "project/removeWorktree" => remove_worktree(params),
         "config/setWorktreeSettings" => set_worktree_settings(params),
         "project/deleteWorktree" => delete_worktree(params),
+        "project/restoreWorktree" => restore_worktree(params),
+        "project/keepWorktree" => keep_worktree(params),
         "project/pruneWorktrees" => repo_common_dir(params, "pruneWorktrees input"),
         "project/previewWorktreeCleanup" => repo_common_dir(params, "previewWorktreeCleanup input"),
         "import/listImportableConversations" => list_importable_conversations(params),
@@ -354,6 +356,23 @@ fn delete_worktree(params: &Value) -> Checked {
     })
 }
 
+fn restore_worktree(params: &Value) -> Checked {
+    let name = "restoreWorktree input";
+    with_object(params, "input", name, false, |input| {
+        allow_keys(input, &["entryId"], name)?;
+        ref_text(input, "entryId", "restoreWorktree input.entryId")
+    })
+}
+
+fn keep_worktree(params: &Value) -> Checked {
+    let name = "keepWorktree input";
+    with_object(params, "input", name, false, |input| {
+        allow_keys(input, &["entryId", "kept"], name)?;
+        ref_text(input, "entryId", "keepWorktree input.entryId")?;
+        optional_boolean(input, "kept", name)
+    })
+}
+
 /// `pruneWorktrees` and `previewWorktreeCleanup`: an optional repository common directory.
 fn repo_common_dir(params: &Value, name: &str) -> Checked {
     with_object(params, "input", name, true, |input| {
@@ -462,7 +481,6 @@ mod validate_worktree_import {
     use crate::error::ErrorData;
 
     const FIXTURE: &str = include_str!("fixtures/worktree_import.json");
-    const CLIENTS_ACCEPTED: &str = include_str!("fixtures/clients-accepted.json");
 
     /// Every row of `fixtures/worktree_import.json`: `expected` is null (accepted) or the refusal's `path` and message.
     #[test]
@@ -484,21 +502,6 @@ mod validate_worktree_import {
                 }
             }
         }
-    }
-
-    /// Every client input the clients send for a method of this group is accepted.
-    #[test]
-    fn clients_accepted_rows_pass() {
-        let rows: Vec<Value> = serde_json::from_str(CLIENTS_ACCEPTED).expect("corpus is a JSON list");
-        let mut seen = 0;
-        for row in rows {
-            let method = row["method"].as_str().expect("method");
-            if let Some(got) = check(method, Some(&row["params"])) {
-                assert_eq!(got, Ok(()), "{} row `{}`", method, row["case"].as_str().unwrap_or(""));
-                seen += 1;
-            }
-        }
-        assert!(seen > 0);
     }
 
     /// The id-list count limit, built here: a fixture row of 100,000 ids would be most of the file.

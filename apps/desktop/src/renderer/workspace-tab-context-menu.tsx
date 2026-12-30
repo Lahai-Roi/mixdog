@@ -11,6 +11,7 @@ import { PhoneSheetHead } from './phone-sheet';
 import type { TabMenuAnchor } from './workspace-tab-layout';
 import type { TabRename } from './workspace-tab-strip-state';
 import { moveMenuItemFocus } from './menu-focus';
+import { tabMenuItem } from './separate/part-menu';
 
 function tabAbsolutePath(projectPath: string, rel: string): string {
   const separator = projectPath.includes('\\') ? '\\' : '/';
@@ -69,7 +70,9 @@ export function workspaceTabContextMenu({
       tabOffersRename(selection.id) &&
       sessions?.some((row) => row.id === selection.id) === true);
   const rename = renamable ? (tabRename?.(menuTab) ?? null) : null;
+  const inWindow = tabMenuItem(selection);
   const items: Array<{ label: string; disabled?: boolean; run: () => void }> = [
+    ...(inWindow ? [{ label: inWindow.label, run: inWindow.onSelect }] : []),
     { label: t('Close'), run: () => onCloseTab(menuTab) },
     {
       label: t('Close Others'),

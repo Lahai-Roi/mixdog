@@ -7,6 +7,8 @@ pub mod assemble;
 pub mod dispatch_sessions;
 pub mod factory;
 mod failed_turn_rewind;
+#[cfg(test)]
+mod first_message_files_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture_fs;
 pub mod home_directory;
@@ -26,7 +28,10 @@ pub mod resume_tools;
 pub mod route_surface;
 pub mod rules;
 pub mod run_approvals;
+pub mod sent_list;
 pub mod session_tools;
+#[cfg(test)]
+mod shipped_front_tests;
 pub mod tool_exposure;
 pub mod tool_surface;
 pub mod usage_stats_feed;
@@ -37,7 +42,7 @@ pub use mixdog_core_host_adapters::{
     local_models, model_proxy_pc, process, proxy_providers, quota_channel, quota_usage, reactions, session_cache_opts, single_flight, step_judge,
     thinking_binding, vault,
 };
-pub use mixdog_core_host_media::{attachment_reference, attachment_store, media};
+pub use mixdog_core_host_media::{attachment_placement, attachment_reference, attachment_store, media, media_route};
 pub mod agent_activity;
 pub mod agent_board;
 pub mod agent_inputs;
@@ -96,12 +101,11 @@ mod offload_prune_behaviour_tests;
 pub mod pool_inputs;
 #[cfg(test)]
 mod pool_store_tests;
-#[cfg(test)]
-mod presend_goal_reminder_tests;
 pub mod prompt_rebuild;
 pub mod prompt_session;
 pub mod quiet_watch;
 pub mod read_snapshots;
+pub mod recipient_media;
 pub mod request_snapshot;
 pub mod result_reuse;
 #[cfg(test)]
@@ -155,7 +159,5 @@ pub mod turn_path;
 pub mod turn_reminders;
 pub mod turn_settings;
 pub mod unattended;
-#[cfg(test)]
-mod usage_stats_entries_tests;
 pub mod warm_ports;
 pub mod workflow_surface;

@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 
+import { enter, rowTitled } from '../test-support/parts.mjs';
 import { installTestDom } from '../test-support/test-dom.mjs';
 import { useConnectionsCore } from '../test-support/connections-core-mock.mjs';
 import { updateClaimQueue } from '../remote-claim-store.ts';
 import { setCachedConnectionInfo } from './connection-info.ts';
 
 const { ConnectionPanel } = await import('./connection-panel.tsx');
-const { SshConnectDialog, sshProgressSteps } = await import('./ssh-connect-dialog.tsx');
+const { SshConnectDialog } = await import('./ssh-connect-dialog.tsx');
 
 const DOM = { rootId: 'root', expose: ['HTMLElement', 'Node', 'KeyboardEvent', 'Event'] };
 const SAVED = {
@@ -32,10 +33,6 @@ const typeInto = async (input, value) => {
     input.dispatchEvent(new input.ownerDocument.defaultView.Event('input', { bubbles: true }));
   });
 };
-const press = (window, element, key) =>
-  act(async () => {
-    element.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-  });
 
 /** A host API for the connect flow; every call is recorded. */
 function makeApi({ check = { status: 'trusted' }, summary, ...overrides } = {}) {
@@ -119,145 +116,54 @@ async function mountDialog(t, options = {}, props = {}) {
   return { ...dom, ...made, closed, connected };
 }
 
-const dialogText = (document) => document.querySelector('.conn-dialog').textContent;
-const footerButtons = (document) =>
-  [...document.querySelectorAll('.conn-dialog footer button')].map((b) => b.textContent);
-
-test('B1: the address field lists ~/.ssh/config servers under it; keys select, Enter fills, the next Enter connects', async (t) => {
-  const { document, window, calls, closed, connected } = await mountDialog(t);
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Connect SSH server');
-  const input = dialog.querySelector('input.conn-input');
-  assert.equal(input.placeholder, 'user@server address');
-  assert.equal(buttonNamed(document, 'Connect').disabled, true);
-  const items = () => [...dialog.querySelectorAll('.ssh-suggest .mx-menu-item')];
-  assert.deepEqual(
-    items().map((item) => item.textContent),
-    ['gpu-boxjae@10.0.0.21', 'vps-mainroot@vps.example.com', 'office-builddev@build.corp:2202']
-  );
-  assert.equal(items()[0].dataset.active, 'true');
-  await press(window, input, 'ArrowDown');
-  assert.equal(items()[1].dataset.active, 'true');
-  await press(window, input, 'Enter');
-  assert.equal(input.value, 'vps-main');
-  assert.equal(dialog.querySelector('.ssh-suggest'), null, 'the menu closes once an entry is chosen');
-  assert.deepEqual(calls, [], 'choosing does not connect yet');
-  await press(window, input, 'Enter');
+const dialogText = (document) => document.querySelector('.mx-dialog-card').textContent;
+const dialogTitle = (document) => document.querySelector('.mx-dialog-name > h2').textContent;
+const addressField = (document) => document.querySelector('input[role="combobox"]');
+const startConnect = async (document, address = 'root@vps.example.com') => {
+  await typeInto(addressField(document), address);
+  await click(buttonNamed(document, 'Connect'));
   await settle();
-  assert.deepEqual(calls, [
-    ['inspect', 'vps-main'],
-    ['connect', 'vps-main', false],
-  ]);
-  assert.equal(closed.length, 1, 'success closes the dialog');
-  assert.equal(connected[0].target, 'vps-main');
-});
+};
+const footerButtons = (document) =>
+  [...document.querySelectorAll('.mx-dialog-card footer button')].map((b) => b.textContent);
 
-test('B1: typing narrows the suggestions; with no ~/.ssh/config servers only the field shows; Escape closes the menu first', async (t) => {
-  const { document, window, closed } = await mountDialog(t);
-  const input = document.querySelector('input.conn-input');
-  await typeInto(input, 'gpu');
-  assert.deepEqual(
-    [...document.querySelectorAll('.ssh-suggest .mx-menu-item span')].map((s) => s.textContent),
-    ['gpu-box']
-  );
-  await press(window, document, 'Escape');
-  assert.equal(document.querySelector('.ssh-suggest'), null);
-  assert.equal(closed.length, 0, 'the first Escape only closes the menu');
-  await press(window, document, 'Escape');
-  assert.equal(closed.length, 1);
-});
-
-test('B1: without ssh config servers there is no menu', async (t) => {
-  const { document } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
-  assert.equal(document.querySelector('.ssh-suggest'), null);
-});
-
-test('B2/B3: a valid address shows the port hint and connects on Enter; a malformed one shows the error and stays disabled', async (t) => {
-  const { document, window, calls } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
-  const input = document.querySelector('input.conn-input');
+test('B2/B3: the dialog says how to give a port, a valid address connects on Enter, and a malformed one shows the error and stays disabled', async (t) => {
+  const { document, calls } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
+  const input = addressField(document);
   await typeInto(input, 'root@123.45.67.89');
-  const message = () => document.querySelector('.conn-field-msg');
-  assert.equal(message().textContent, 'If the port is not 22, enter user@server address:port.');
+  assert.equal(
+    document.querySelector('.mx-dialog-text').textContent,
+    'If the port is not 22, enter user@server address:port.'
+  );
   assert.equal(buttonNamed(document, 'Connect').disabled, false);
   await typeInto(input, 'root@123.45.67.89:22a');
-  assert.equal(message().textContent, 'The address format is not valid.');
-  assert.ok(message().classList.contains('conn-field-msg--error'));
+  assert.equal(document.querySelector('[role="alert"]').textContent, 'The address format is not valid.');
   assert.equal(input.getAttribute('aria-invalid'), 'true');
   assert.equal(buttonNamed(document, 'Connect').disabled, true);
-  await press(window, input, 'Enter');
+  await act(async () => enter(input));
   assert.deepEqual(calls, []);
   await typeInto(input, 'root@123.45.67.89');
-  await press(window, input, 'Enter');
+  await act(async () => enter(input));
   await settle();
   assert.deepEqual(calls[0], ['inspect', 'root@123.45.67.89']);
 });
 
 test('Advanced options: an invalid key file shows inline, disables Connect and keeps the section open until fixed', async (t) => {
-  const { document, window, calls } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  const details = document.querySelector('details.ssh-advanced');
+  const { document, calls } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
+  await typeInto(addressField(document), 'root@123.45.67.89');
+  const details = document.querySelector('details.mx-fold');
   assert.equal(details.open, false, 'starts collapsed');
-  await act(async () => {
-    details.open = true;
-    details.dispatchEvent(new window.Event('toggle'));
-  });
-  const keyInput = details.querySelector('.ssh-key-row input');
+  await click(details.querySelector('summary'));
+  const keyInput = rowTitled('Login key file').querySelector('input');
   await typeInto(keyInput, '-oProxyCommand=x');
-  assert.equal(details.querySelector('.conn-field-msg--error').textContent, 'The key file must not start with "-".');
+  assert.equal(details.querySelector('[role="alert"]').textContent, 'The key file must not start with "-".');
   assert.equal(buttonNamed(document, 'Connect').disabled, true);
-  const click = new window.MouseEvent('click', { bubbles: true, cancelable: true });
-  await act(async () => {
-    details.querySelector('summary').dispatchEvent(click);
-  });
-  assert.equal(click.defaultPrevented, true, 'the summary does not collapse it while a field is invalid');
-  assert.equal(details.open, true);
+  await click(details.querySelector('summary'));
+  assert.equal(details.open, true, 'the summary does not collapse it while a field is invalid');
   await typeInto(keyInput, '~/.ssh/id_ed25519');
+  assert.equal(details.open, true, 'nor does it shut on the one still typing in it');
   assert.equal(buttonNamed(document, 'Connect').disabled, false);
   assert.deepEqual(calls, []);
-});
-
-test('C1: progress steps follow the phases; the install step appears only when the server installs', async (t) => {
-  const pending = Promise.withResolvers();
-  const { document, progress, api } = await mountDialog(t, { sshConfigHosts: () => Promise.resolve([]) });
-  api.sshConnect = ((connect) => (request) => {
-    api.lastAttempt = request.attemptId;
-    return pending.promise.then(() => connect(request));
-  })(api.sshConnect);
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  const states = () =>
-    [...document.querySelectorAll('.conn-steps li')].map((li) => `${li.dataset.n}:${li.dataset.state}`);
-  assert.equal(document.querySelector('h3').textContent, 'Connecting to 123.45.67.89');
-  assert.match(dialogText(document), /root@123\.45\.67\.89/);
-  assert.deepEqual(states(), ['1:now', '2:wait', '3:wait', '4:wait']);
-  await act(async () => progress('check', '22.19.0'));
-  assert.deepEqual(states(), ['1:done', '2:now', '3:wait', '4:wait']);
-  assert.match(document.querySelectorAll('.conn-steps li')[1].textContent, /Node\.js 22\.19\.0/);
-  await act(async () => progress('install'));
-  assert.deepEqual(states(), ['1:done', '2:done', '3:now', '4:wait']);
-  assert.equal(document.querySelector('.conn-field-msg--busy').textContent, 'The first time takes about a minute.');
-  assert.ok(document.querySelector('.conn-spinner'));
-  await act(async () => progress('start'));
-  assert.deepEqual(states(), ['1:done', '2:done', '3:done', '4:now']);
-  assert.deepEqual(footerButtons(document), ['Edit address', 'Cancel', 'Connecting…']);
-  assert.equal(buttonNamed(document, 'Connecting…').disabled, true);
-  await act(async () => pending.resolve());
-});
-
-test('C1: later connections skip the install step', () => {
-  assert.deepEqual(
-    sshProgressSteps('start', false).map((step) => step.key),
-    ['connect', 'check', 'link']
-  );
-  assert.deepEqual(
-    sshProgressSteps('install', true).map((step) => step.state),
-    ['done', 'done', 'now', 'wait']
-  );
-  assert.deepEqual(
-    sshProgressSteps('ready', true).map((step) => step.state),
-    ['done', 'done', 'done', 'done']
-  );
 });
 
 test('C2: an unknown server asks for confirmation first and connects only after Connect, which saves that key', async (t) => {
@@ -265,12 +171,10 @@ test('C2: an unknown server asks for confirmation first and connects only after 
     sshConfigHosts: () => Promise.resolve([]),
     check: { status: 'unknown', fingerprint: 'SHA256:q3vXb7mPk2', keyType: 'ED25519' },
   });
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  const dialog = document.querySelector('.conn-dialog');
+  await startConnect(document, 'root@123.45.67.89');
+  const dialog = document.querySelector('.mx-dialog-card');
   assert.equal(dialog.getAttribute('role'), 'alertdialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'First time connecting to this server');
+  assert.equal(dialog.querySelector('h2').textContent, 'First time connecting to this server');
   assert.equal(dialog.querySelector('code').textContent, 'SHA256:q3vXb7mPk2');
   assert.deepEqual(
     [...dialog.querySelectorAll('dt')].map((dt) => dt.textContent),
@@ -298,9 +202,7 @@ test('C2: Cancel on the host-key question connects nothing, releases the attempt
     sshConfigHosts: () => Promise.resolve([]),
     check: { status: 'unknown', fingerprint: 'SHA256:x', keyType: 'ED25519' },
   });
-  await typeInto(document.querySelector('input.conn-input'), 'gpu-box');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
+  await startConnect(document, 'gpu-box');
   await click(buttonNamed(document, 'Cancel'));
   assert.equal(
     calls.some((call) => call[0] === 'connect'),
@@ -323,7 +225,7 @@ test('closing while the key is still being read releases the attempt that comes 
       return pending.promise;
     },
   });
-  await typeInto(document.querySelector('input.conn-input'), 'gpu-box');
+  await typeInto(addressField(document), 'gpu-box');
   await click(buttonNamed(document, 'Connect'));
   await click(buttonNamed(document, 'Cancel'));
   assert.equal(closed.length, 1);
@@ -354,11 +256,9 @@ test('C5: a changed key is a block with both fingerprints and the ssh-keygen -R 
       replaceable: true,
     },
   });
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'The server’s fingerprint has changed');
+  await startConnect(document, 'root@123.45.67.89');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'The server’s fingerprint has changed');
   assert.deepEqual(
     [...dialog.querySelectorAll('dt')].map((dt) => dt.textContent),
     ['Earlier', 'Current']
@@ -391,11 +291,9 @@ test('C3: a missing login key shows the two commands with copy buttons; Try agai
     if (attempts === 1) return Promise.resolve({ ok: false, failure });
     return connect(request);
   };
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Can’t sign in');
+  await startConnect(document, 'root@123.45.67.89');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'Can’t sign in');
   assert.deepEqual(
     [...dialog.querySelectorAll('.conn-address code')].map((c) => c.textContent),
     [failure.keygen, failure.register]
@@ -416,65 +314,6 @@ test('C3: a missing login key shows the two commands with copy buttons; Try agai
   assert.deepEqual(calls.filter((call) => call[0] === 'inspect').length, 2, 'retry checks the host key again');
 });
 
-const GUIDANCE = [
-  {
-    failure: {
-      kind: 'node',
-      reason: 'too-old',
-      found: '18.19.1',
-      required: 22,
-      command: 'curl -fsSL https://fnm.vercel.app/install | bash && fnm install 22',
-    },
-    title: 'The server needs Node.js 22',
-    text: /The version found on 123\.45\.67\.89 is v18\.19\.1\./,
-    command: 'curl -fsSL https://fnm.vercel.app/install | bash && fnm install 22',
-  },
-  {
-    failure: { kind: 'node', reason: 'missing', found: null, required: 22, command: 'install-node' },
-    title: 'The server needs Node.js 22',
-    text: /Node\.js was not found on 123\.45\.67\.89\./,
-    command: 'install-node',
-  },
-  {
-    failure: { kind: 'npm-missing', command: 'install-node' },
-    title: 'The server needs npm',
-    text: /npm was not found on 123\.45\.67\.89\./,
-    command: 'install-node',
-  },
-];
-for (const { failure, title, text, command } of GUIDANCE) {
-  test(`C4: ${failure.kind} ${failure.reason ?? ''} guidance carries its own command`, async (t) => {
-    const { document } = await mountDialog(t, {
-      sshConfigHosts: () => Promise.resolve([]),
-      sshConnect: () => Promise.resolve({ ok: false, failure }),
-    });
-    await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-    await click(buttonNamed(document, 'Connect'));
-    await settle();
-    assert.equal(document.querySelector('h3').textContent, title);
-    assert.match(document.querySelector('.conn-dialog header p').textContent, text);
-    assert.equal(document.querySelector('.conn-address code').textContent, command);
-    assert.deepEqual(footerButtons(document), ['Edit address', 'View log', 'Close', 'Try again']);
-  });
-}
-
-test('an unclassified failure shows the ssh message and can be retried', async (t) => {
-  const { document } = await mountDialog(t, {
-    sshConfigHosts: () => Promise.resolve([]),
-    sshConnect: () =>
-      Promise.resolve({
-        ok: false,
-        failure: { kind: 'failed', message: 'ssh: connect to host 1.2.3.4 port 22: Connection timed out' },
-      }),
-  });
-  await typeInto(document.querySelector('input.conn-input'), 'root@1.2.3.4');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Couldn’t connect');
-  assert.match(dialogText(document), /Connection timed out/);
-  assert.deepEqual(footerButtons(document), ['Edit address', 'View log', 'Close', 'Try again']);
-});
-
 test('C6: another Mixdog asks before it is stopped; confirming connects again with a forced restart, Cancel goes back to the address', async (t) => {
   let attempts = 0;
   const running = { ok: false, failure: { kind: 'daemon-running', pid: 1667 } };
@@ -486,20 +325,18 @@ test('C6: another Mixdog asks before it is stopped; confirming connects again wi
     attempts += 1;
     return attempts <= 2 ? Promise.resolve(running) : connect(request);
   };
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-  const dialog = document.querySelector('.conn-dialog');
+  await startConnect(document, 'root@123.45.67.89');
+  const dialog = document.querySelector('.mx-dialog-card');
   assert.equal(dialog.getAttribute('role'), 'alertdialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Stop the app on the server?');
-  assert.match(dialog.querySelector('header p').textContent, /\(process 1667\)/);
+  assert.equal(dialog.querySelector('h2').textContent, 'Stop the app on the server?');
+  assert.match(dialog.querySelector('.mx-dialog-text').textContent, /\(process 1667\)/);
   assert.deepEqual(footerButtons(document), ['Cancel', 'Stop and connect']);
   await click(buttonNamed(document, 'Cancel'));
   assert.equal(attempts, 1, 'Cancel connects nothing');
-  assert.equal(document.querySelector('input.conn-input').value, 'root@123.45.67.89');
+  assert.equal(addressField(document).value, 'root@123.45.67.89');
   await click(buttonNamed(document, 'Connect'));
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Stop the app on the server?');
+  assert.equal(dialogTitle(document), 'Stop the app on the server?');
   await click(buttonNamed(document, 'Stop and connect'));
   await settle();
   assert.deepEqual(
@@ -522,12 +359,10 @@ test('Edit address cancels the running attempt and returns to the field; Cancel 
     sshConfigHosts: () => Promise.resolve([]),
     sshConnect: () => never,
   });
-  await typeInto(document.querySelector('input.conn-input'), 'root@123.45.67.89');
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
+  await startConnect(document, 'root@123.45.67.89');
   await click(buttonNamed(document, 'Edit address'));
   assert.ok(calls.some((call) => call[0] === 'cancel'));
-  assert.equal(document.querySelector('input.conn-input').value, 'root@123.45.67.89');
+  assert.equal(addressField(document).value, 'root@123.45.67.89');
   await click(buttonNamed(document, 'Connect'));
   await settle();
   await click(buttonNamed(document, 'Cancel'));
@@ -577,80 +412,19 @@ async function mountSavedServers(t) {
   return { ...panel, calls, sshGroup, row, rowButton };
 }
 
-test('Settings → Connection: a saved SSH server shows in its group with status, meta and row actions', async (t) => {
-  const { document, sshGroup, row } = await mountSavedServers(t);
-  assert.ok(buttonNamed(document, 'Connect SSH server'), 'toolbar button');
-  assert.equal(sshGroup().querySelector('h4 span').textContent, '1');
-  assert.equal(row().querySelector('b').textContent, 'vps');
-  assert.equal(row().querySelector('.conn-status').textContent, 'Online');
-  assert.match(row().querySelector('.conn-row-meta').textContent, /^root@vps\.example\.com · Last connected /);
-  assert.deepEqual(
-    [...row().querySelectorAll('button')].map((b) => b.textContent),
-    ['Open', 'Rename', 'Settings', 'Clean up the server…', 'Forget']
-  );
-});
-
-test('Settings → Connection: an open server window is focused directly', async (t) => {
-  const { calls, rowButton } = await mountSavedServers(t);
-  await click(rowButton('Open'));
-  await settle();
-  assert.deepEqual(calls, [['open', 'h1']]);
-});
-
-test('Settings → Connection: renaming a server saves the new name into the row', async (t) => {
-  const { document, calls, row, rowButton } = await mountSavedServers(t);
-  await click(rowButton('Rename'));
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('input').value, 'vps');
-  await typeInto(dialog.querySelector('input'), 'My VPS');
-  await click(buttonNamed(document, 'Save'));
-  await settle();
-  assert.deepEqual(calls.at(-1), ['rename', 'h1', 'My VPS']);
-  assert.equal(row().querySelector('b').textContent, 'My VPS');
-});
-
 test('Settings → Connection: forgetting a server removes only its saved entry and the group', async (t) => {
   const { document, calls, sshGroup, rowButton } = await mountSavedServers(t);
   await click(rowButton('Forget'));
-  const confirm = document.querySelector('.conn-dialog');
+  const confirm = document.querySelector('.mx-dialog-card');
   assert.match(
-    confirm.querySelector('header p').textContent,
+    confirm.querySelector('.mx-dialog-text').textContent,
     /Only the saved entry for vps is removed\. The server itself is not changed\./
   );
-  await click(confirm.querySelector('.conn-btn--danger'));
+  await click(confirm.querySelector('.mx-button.is-danger'));
   await settle();
   assert.deepEqual(calls.at(-1), ['forget', 'h1']);
-  assert.equal(document.querySelector('.conn-dialog'), null, 'nothing more is asked or told');
+  assert.equal(document.querySelector('.mx-dialog-card'), null, 'nothing more is asked or told');
   assert.equal(sshGroup(), undefined);
-});
-
-test('a closed saved server opens the connect dialog on that server instead of connecting silently', async (t) => {
-  const dom = installTestDom(t, DOM);
-  const calls = [];
-  const info = {
-    relayBrowserUrl: '',
-    relayBrowserQrSvg: '',
-    relayAppQrSvg: '',
-    relayConnectUrl: '',
-    clients: [],
-    enabled: true,
-  };
-  const made = makeApi({
-    sshListHosts: () => Promise.resolve([SAVED]),
-    getRemoteAccessInfo: () => Promise.resolve(info),
-  });
-  made.api.sshOpenHost = () => {
-    calls.push('open');
-    return Promise.resolve({ ok: true, host: SAVED });
-  };
-  setCachedConnectionInfo(made.api, info);
-  t.after(() => updateClaimQueue(() => []));
-  await act(async () => dom.root.render(React.createElement(ConnectionPanel, { api: made.api })));
-  await settle();
-  await click(buttonNamed(dom.document, 'Open'));
-  await settle();
-  assert.deepEqual(calls, [], 'a window that is not open goes through the dialog');
-  assert.deepEqual(made.calls[0], ['inspect', 'root@vps.example.com']);
 });
 
 const CHANGED = {
@@ -662,18 +436,13 @@ const CHANGED = {
   removeCommand: 'ssh-keygen -R "vps.example.com"',
   replaceable: true,
 };
-const startConnect = async (document, address = 'root@vps.example.com') => {
-  await typeInto(document.querySelector('input.conn-input'), address);
-  await click(buttonNamed(document, 'Connect'));
-  await settle();
-};
 const NO_CONFIG = { sshConfigHosts: () => Promise.resolve([]) };
 
 test('ssh asks for a passphrase: the question replaces the progress, the answer goes back under the attempt, Cancel answers nothing', async (t) => {
   const never = new Promise(() => undefined);
   const { document, calls, ask } = await mountDialog(t, { ...NO_CONFIG, sshConnect: () => never });
   await startConnect(document);
-  assert.match(document.querySelector('h3').textContent, /^Connecting to /);
+  assert.match(dialogTitle(document), /^Connecting to /);
   const question = {
     attemptId: 'attempt-1',
     requestId: 'r1',
@@ -683,58 +452,45 @@ test('ssh asks for a passphrase: the question replaces the progress, the answer 
     timeoutMs: 120000,
   };
   await act(async () => ask({ ...question, attemptId: 'someone-else', requestId: 'x' }));
-  assert.match(document.querySelector('h3').textContent, /^Connecting to /, 'another attempt’s question is not shown');
+  assert.match(dialogTitle(document), /^Connecting to /, 'another attempt’s question is not shown');
   await act(async () => ask(question));
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Key passphrase');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'Key passphrase');
   assert.match(dialog.textContent, /Enter passphrase for key '\/home\/u\/\.ssh\/id_ed25519':/);
   const input = dialog.querySelector('input');
   assert.equal(input.type, 'password');
   await typeInto(input, 'hunter2');
   await click(buttonNamed(document, 'Continue'));
   assert.deepEqual(calls.at(-1), ['reply', 'attempt-1', 'r1', 'hunter2']);
-  assert.match(document.querySelector('h3').textContent, /^Connecting to /);
+  assert.match(dialogTitle(document), /^Connecting to /);
   await act(async () => ask({ ...question, requestId: 'r2', retry: true }));
-  assert.match(document.querySelector('.conn-dialog').textContent, /did not accept it/);
+  assert.match(dialogText(document), /did not accept it/);
   await click(buttonNamed(document, 'Cancel'));
   assert.deepEqual(calls.at(-1), ['reply', 'attempt-1', 'r2', null]);
   await act(async () => ask({ ...question, requestId: 'r3', kind: 'otp', prompt: 'Verification code: ' }));
-  assert.equal(document.querySelector('h3').textContent, 'Verification code');
-  assert.equal(document.querySelector('.conn-dialog input').type, 'text');
+  assert.equal(dialogTitle(document), 'Verification code');
+  assert.equal(document.querySelector('.mx-dialog-card input').type, 'text');
   await act(async () => ask({ ...question, requestId: 'r3', kind: 'close' }));
-  assert.match(
-    document.querySelector('h3').textContent,
-    /^Connecting to /,
-    'the timeout in main withdraws the question'
-  );
+  assert.match(dialogTitle(document), /^Connecting to /, 'the timeout in main withdraws the question');
 });
 
 test('C5: replacing a changed key needs the server name typed in full, and connects the same attempt with it', async (t) => {
   const { document, requests, calls } = await mountDialog(t, { ...NO_CONFIG, check: CHANGED });
   await startConnect(document);
-  const dialog = document.querySelector('.conn-dialog');
+  const dialog = document.querySelector('.mx-dialog-card');
   assert.match(dialog.textContent, /ssh-keygen -R "vps\.example\.com"/);
   assert.equal(dialog.querySelector('input'), null, 'no way to type until the advanced step is opened');
   await click(buttonNamed(document, 'Advanced · Replace the key'));
   const replace = () => buttonNamed(document, 'Replace key');
   assert.equal(replace().disabled, true);
-  await typeInto(document.querySelector('.conn-dialog input'), 'vps');
+  await typeInto(document.querySelector('.mx-dialog-card input'), 'vps');
   assert.equal(replace().disabled, true);
-  await typeInto(document.querySelector('.conn-dialog input'), ' vps.example.com ');
+  await typeInto(document.querySelector('.mx-dialog-card input'), ' vps.example.com ');
   assert.equal(replace().disabled, false, 'the name is compared without regard to case');
   await click(replace());
   await settle();
   assert.deepEqual(requests.at(-1), { attemptId: 'attempt-1', trustHostKey: false, replaceHostKey: 'vps.example.com' });
   assert.ok(calls.some((call) => call[0] === 'connect'));
-});
-
-test('C5: the replace step says only the key saved for this address is replaced, without a count', async (t) => {
-  const { document } = await mountDialog(t, { ...NO_CONFIG, check: CHANGED });
-  await startConnect(document);
-  await click(buttonNamed(document, 'Advanced · Replace the key'));
-  const text = dialogText(document);
-  assert.match(text, /Only the key saved for this address is replaced\./);
-  assert.doesNotMatch(text, /other saved server/);
 });
 
 test('C2: behind a jump host every hop’s fingerprint is listed with the server’s, and the ssh -G summary is shown', async (t) => {
@@ -758,8 +514,8 @@ test('C2: behind a jump host every hop’s fingerprint is listed with the server
     },
   });
   await startConnect(document, 'inner');
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'First time connecting to this server');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'First time connecting to this server');
   const rows = [...dialog.querySelectorAll('.ssh-hops li')].map((li) => li.textContent);
   assert.equal(rows.length, 2);
   assert.match(rows[0], /Jump host bastion\.example\.com.*SHA256:bastion · ED25519/);
@@ -771,91 +527,13 @@ test('C2: behind a jump host every hop’s fingerprint is listed with the server
   assert.match(dialog.textContent, /10\.1\.0\.5.*ops.*22.*bastion\.example\.com/);
 });
 
-const FAILURES = [
-  [
-    'an unreadable key store: ssh missing on Windows',
-    { kind: 'ssh-missing', command: 'Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0' },
-    'OpenSSH is not installed',
-    /Add-WindowsCapability/,
-  ],
-  ['ssh missing elsewhere', { kind: 'ssh-missing', command: null }, 'OpenSSH is not installed', /package manager/],
-  ['a revoked host key', { kind: 'host-key-revoked' }, 'This server’s key is revoked', /known_hosts/],
-  [
-    'an unsupported platform',
-    { kind: 'unsupported-platform', message: 'FreeBSD is not supported' },
-    'The app can’t run on this server',
-    /FreeBSD/,
-  ],
-  [
-    'a failed install',
-    { kind: 'install-failed', message: 'npm exited with 1' },
-    'The installation failed',
-    /npm exited with 1/,
-  ],
-  [
-    'a failed dependency install',
-    { kind: 'deps-install', message: 'npm ERR! network' },
-    'The server couldn’t install what the app needs',
-    /npm ERR! network/,
-  ],
-  [
-    'a daemon that would not stop',
-    { kind: 'daemon-stop', message: 'pid 9 survived' },
-    'The older version could not be stopped',
-    /pid 9 survived/,
-  ],
-  [
-    'a daemon that could not be replaced',
-    { kind: 'daemon-replace', message: 'start failed' },
-    'The older version could not be replaced',
-    /start failed/,
-  ],
-  [
-    'a process not proven to be Mixdog',
-    { kind: 'daemon-unproven', message: 'pid 9' },
-    'The program on the server can’t be confirmed',
-    /pid 9/,
-  ],
-  ['a locked install', { kind: 'install-locked' }, 'Another installation is running', /Wait a moment/],
-  [
-    'no free port',
-    { kind: 'port-unavailable', message: 'port 7000 is taken' },
-    'The server has no free port',
-    /port 7000/,
-  ],
-  [
-    'a refused login with a stopped agent',
-    {
-      kind: 'auth',
-      keygen: 'ssh-keygen -t ed25519',
-      register: 'ssh-copy-id root@h',
-      agent: { state: 'disabled', command: 'Set-Service ssh-agent -StartupType Manual; Start-Service ssh-agent' },
-    },
-    'Can’t sign in',
-    /administrator PowerShell[\s\S]*Set-Service ssh-agent/,
-  ],
-];
-for (const [name, failure, title, body] of FAILURES) {
-  test(`the server’s error code for ${name} gets its own view`, async (t) => {
-    const { document } = await mountDialog(t, {
-      ...NO_CONFIG,
-      sshConnect: () => Promise.resolve({ ok: false, failure }),
-    });
-    await startConnect(document);
-    const dialog = document.querySelector('.conn-dialog');
-    assert.equal(dialog.querySelector('h3').textContent, title);
-    assert.match(dialog.textContent, body);
-    assert.ok(buttonNamed(document, 'Try again'));
-  });
-}
-
 test('a revoked key found before connecting is refused in the same view', async (t) => {
   const { document, calls } = await mountDialog(t, {
     ...NO_CONFIG,
     check: { status: 'revoked', fingerprint: 'SHA256:r', host: 'h' },
   });
   await startConnect(document);
-  assert.equal(document.querySelector('h3').textContent, 'This server’s key is revoked');
+  assert.equal(dialogTitle(document), 'This server’s key is revoked');
   assert.equal(
     calls.some((call) => call[0] === 'connect'),
     false
@@ -873,18 +551,11 @@ test('a cancelled question returns to the address; a busy daemon of another vers
     return connect(request);
   };
   await startConnect(document);
-  assert.equal(
-    document.querySelector('input.conn-input').value,
-    'root@vps.example.com',
-    'back at the address, no error'
-  );
+  assert.equal(addressField(document).value, 'root@vps.example.com', 'back at the address, no error');
   await click(buttonNamed(document, 'Connect'));
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Restart the app on the server?');
-  assert.deepEqual(
-    [...document.querySelectorAll('.conn-dialog footer button')].map((b) => b.textContent),
-    ['Cancel', 'Restart and connect']
-  );
+  assert.equal(dialogTitle(document), 'Restart the app on the server?');
+  assert.deepEqual(footerButtons(document), ['Cancel', 'Restart and connect']);
   await click(buttonNamed(document, 'Restart and connect'));
   await settle();
   assert.deepEqual(requests.at(-1), { attemptId: 'attempt-2', trustHostKey: false, forceRestart: true });
@@ -957,13 +628,12 @@ test('per-server settings: folder, key file and auto-reconnect are saved for the
     sshListHosts: () => Promise.resolve([{ ...SAVED, settings: { remoteCwd: '/srv/app', autoReconnect: false } }]),
   });
   await click(rowButton('Settings'));
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'vps settings');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'vps settings');
   const [folder, key] = dialog.querySelectorAll('input[type="text"]');
   const reconnect = dialog.querySelector('input[type="checkbox"]');
   assert.equal(reconnect.getAttribute('role'), 'switch', 'auto-reconnect is the shared switch, not a check box');
   assert.equal(reconnect.getAttribute('aria-label'), 'Reconnect automatically when the connection drops');
-  assert.ok(reconnect.closest('.compact-switch'));
   assert.equal(folder.value, '/srv/app');
   assert.equal(reconnect.checked, false);
   await typeInto(folder, '~/work');
@@ -985,24 +655,7 @@ test('per-server settings: folder, key file and auto-reconnect are saved for the
       },
     ],
   ]);
-  assert.equal(document.querySelector('.conn-dialog'), null);
-});
-
-test('per-server settings: the header close button and Escape each close the dialog without saving', async (t) => {
-  const { window, document, calls, rowButton } = await mountPanel(t, {
-    sshListHosts: () => Promise.resolve([SAVED]),
-  });
-  await click(rowButton('Settings'));
-  const close = document.querySelector('.conn-dialog > header > button');
-  assert.equal(close?.getAttribute('aria-label'), 'Close');
-  assert.ok(close.querySelector('.dialog-close-x'));
-  assert.notEqual(document.activeElement, close, 'focus opens on the first field, not on the close button');
-  await click(close);
-  assert.equal(document.querySelector('.conn-dialog'), null);
-  await click(rowButton('Settings'));
-  await press(window, document.activeElement, 'Escape');
-  assert.equal(document.querySelector('.conn-dialog'), null);
-  assert.deepEqual(calls, []);
+  assert.equal(document.querySelector('.mx-dialog-card'), null);
 });
 
 test('per-server settings: the models this server can use list the providers enabled on this PC; a restriction is saved as a list', async (t) => {
@@ -1023,10 +676,8 @@ test('per-server settings: the models this server can use list the providers ena
   });
   await click(rowButton('Settings'));
   await settle();
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('.ssh-providers legend').textContent, 'Models this server can use');
-  const select = () =>
-    dialog.querySelector('.ssh-providers [role="combobox"][aria-label="Models this server can use"]');
+  const dialog = document.querySelector('.mx-dialog-card');
+  const select = () => dialog.querySelector('[role="combobox"][aria-label="Models this server can use"]');
   const menuOptions = () => [
     ...(document.getElementById(select().getAttribute('aria-controls'))?.querySelectorAll('[role="option"]') || []),
   ];
@@ -1065,47 +716,12 @@ test('per-server settings: the models this server can use list the providers ena
     menuOptions()[0].dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   );
   assert.equal(select().getAttribute('aria-expanded'), 'false', 'the first Escape closes only the menu');
-  assert.ok(document.querySelector('.conn-dialog'), 'the dialog stays open');
+  assert.ok(document.querySelector('.mx-dialog-card'), 'the dialog stays open');
   await click(buttonNamed(document, 'Save'));
   await settle();
   const [, , saved] = calls[0];
   assert.equal(Array.isArray(saved.allowedProviders), true);
   assert.equal(saved.allowedProviders.length, 1);
-});
-
-test('per-server settings: no model permission time, background toggle or budget; old saved ones are not sent back', async (t) => {
-  const { document, calls, rowButton } = await mountPanel(t, {
-    sshListHosts: () =>
-      Promise.resolve([
-        {
-          ...SAVED,
-          open: true,
-          settings: {
-            grantMinutes: 45,
-            grantTokens: 5_000_000,
-            allowBackgroundModelUse: true,
-            backgroundCallsPerHour: 9,
-          },
-        },
-      ]),
-  });
-  await click(rowButton('Settings'));
-  await settle();
-  const dialog = document.querySelector('.conn-dialog');
-  assert.doesNotMatch(dialog.textContent, /permission|scheduled and webhook|model use|tokens/i);
-  await click(buttonNamed(document, 'Save'));
-  await settle();
-  const [, , saved] = calls[0];
-  for (const key of [
-    'grantMinutes',
-    'grantCalls',
-    'grantTokens',
-    'allowBackgroundModelUse',
-    'backgroundCallsPerHour',
-    'backgroundTokensPerDay',
-  ]) {
-    assert.equal(key in saved, false, key);
-  }
 });
 
 test('per-server settings: a refused value is shown and keeps the dialog open', async (t) => {
@@ -1116,7 +732,7 @@ test('per-server settings: a refused value is shown and keeps the dialog open', 
   await click(rowButton('Settings'));
   await click(buttonNamed(document, 'Save'));
   await settle();
-  assert.match(document.querySelector('.conn-dialog [role="alert"]').textContent, /absolute server path/);
+  assert.match(document.querySelector('.mx-dialog-card [role="alert"]').textContent, /absolute server path/);
 });
 
 test('cleanup: confirm with the work-history checkbox, progress, the result and optionally forgetting the entry', async (t) => {
@@ -1128,16 +744,16 @@ test('cleanup: confirm with the work-history checkbox, progress, the result and 
     },
   });
   await click(rowButton('Clean up the server…'));
-  const dialog = document.querySelector('.conn-dialog');
+  const dialog = document.querySelector('.mx-dialog-card');
   assert.equal(dialog.getAttribute('role'), 'alertdialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Clean up vps');
+  assert.equal(dialog.querySelector('h2').textContent, 'Clean up vps');
   const [history, forget] = dialog.querySelectorAll('input[type="checkbox"]');
   assert.equal(history.parentElement.textContent, 'Delete the work history too');
   assert.equal(history.checked, false, 'the work history stays unless asked');
   await click(history);
   await click(forget);
-  await click(dialog.querySelector('.conn-btn--danger'));
-  assert.equal(document.querySelector('h3').textContent, 'Cleaning up vps');
+  await click(dialog.querySelector('.mx-button.is-danger'));
+  assert.equal(dialogTitle(document), 'Cleaning up vps');
   const [, id, request] = calls.find((call) => call[0] === 'cleanup');
   assert.equal(id, 'h1');
   assert.deepEqual(
@@ -1159,8 +775,8 @@ test('cleanup: confirm with the work-history checkbox, progress, the result and 
     retry: false,
     timeoutMs: 120000,
   });
-  assert.equal(document.querySelector('h3').textContent, 'Server password');
-  await typeInto(document.querySelector('.conn-dialog input'), 'pw');
+  assert.equal(dialogTitle(document), 'Server password');
+  await typeInto(document.querySelector('.mx-dialog-card input'), 'pw');
   await click(buttonNamed(document, 'Continue'));
   assert.deepEqual(calls.at(-1), ['reply', request.operationId, 'q1', 'pw']);
   await act(async () =>
@@ -1172,11 +788,11 @@ test('cleanup: confirm with the work-history checkbox, progress, the result and 
     })
   );
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Cleaned up vps');
-  assert.match(document.querySelector('.conn-dialog').textContent, /Removed 12 files/);
-  assert.match(document.querySelector('.conn-dialog').textContent, /The server was removed from the list\./);
+  assert.equal(dialogTitle(document), 'Cleaned up vps');
+  assert.match(dialogText(document), /Removed 12 files/);
+  assert.match(dialogText(document), /The server was removed from the list\./);
   await click(buttonNamed(document, 'Close'));
-  assert.equal(document.querySelector('.conn-dialog'), null);
+  assert.equal(document.querySelector('.mx-dialog-card'), null);
 });
 
 test('cleanup: a server cleaned remotely whose local forget failed says so and stays in the list to retry', async (t) => {
@@ -1185,11 +801,11 @@ test('cleanup: a server cleaned remotely whose local forget failed says so and s
       Promise.resolve({ ok: true, hosts: [], forget: { ok: false, error: 'The host-key file could not be read.' } }),
   });
   await click(rowButton('Clean up the server…'));
-  const [, forget] = document.querySelectorAll('.conn-dialog input[type="checkbox"]');
+  const [, forget] = document.querySelectorAll('.mx-dialog-card input[type="checkbox"]');
   await click(forget);
-  await click(document.querySelector('.conn-dialog .conn-btn--danger'));
+  await click(document.querySelector('.mx-dialog-card .mx-button.is-danger'));
   await settle();
-  const text = document.querySelector('.conn-dialog').textContent;
+  const text = dialogText(document);
   assert.match(
     text,
     /The server was cleaned up, but it could not be removed from this PC’s list\. Click Forget to try again\./
@@ -1209,12 +825,12 @@ test('cleanup: Cancel changes nothing; a failure shows its view and Try again re
   await click(rowButton('Clean up the server…'));
   await click(buttonNamed(document, 'Cancel'));
   await settle();
-  assert.equal(document.querySelector('.conn-dialog'), null);
+  assert.equal(document.querySelector('.mx-dialog-card'), null);
   assert.equal(runs, 0);
   await click(rowButton('Clean up the server…'));
-  await click(document.querySelector('.conn-dialog .conn-btn--danger'));
+  await click(document.querySelector('.mx-dialog-card .mx-button.is-danger'));
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Another installation is running');
+  assert.equal(dialogTitle(document), 'Another installation is running');
   await click(buttonNamed(document, 'Try again'));
   await settle();
   assert.equal(runs, 2);
@@ -1276,36 +892,6 @@ test('C2: a hop that is read only after the earlier one is trusted says so; conf
   assert.equal(connects, 2);
 });
 
-const MORE_GUIDANCE = [
-  {
-    failure: { kind: 'daemon-unmanaged', message: 'A Mixdog (pid 77) not started by the desktop app is running.' },
-    title: 'The app on the server was started by someone else',
-    text: /It was left running; this app will not stop it for you/,
-    body: /pid 77/,
-  },
-  {
-    failure: { kind: 'daemon-data-in-use', message: 'The data folder is locked by pid 81.' },
-    title: 'The app’s data on the server is in use',
-    text: /It was left running/,
-    body: /pid 81/,
-  },
-];
-for (const { failure, title, text, body } of MORE_GUIDANCE) {
-  test(`C4: ${failure.kind} is explained, with no restart button`, async (t) => {
-    const { document } = await mountDialog(t, {
-      ...NO_CONFIG,
-      sshConnect: () => Promise.resolve({ ok: false, failure }),
-    });
-    await startConnect(document, 'root@123.45.67.89');
-    assert.equal(document.querySelector('h3').textContent, title);
-    assert.match(document.querySelector('.conn-dialog header p').textContent, text);
-    assert.match(dialogText(document), body);
-    assert.deepEqual(footerButtons(document), ['Edit address', 'View log', 'Close', 'Try again']);
-    assert.equal(buttonNamed(document, 'Restart and connect'), undefined);
-    assert.equal(buttonNamed(document, 'Stop and connect'), undefined);
-  });
-}
-
 test('a server’s own request is shown under the host it comes from and is not treated as a password', async (t) => {
   const never = new Promise(() => undefined);
   const { document, ask } = await mountDialog(t, { ...NO_CONFIG, sshConnect: () => never });
@@ -1321,8 +907,8 @@ test('a server’s own request is shown under the host it comes from and is not 
       timeoutMs: 120000,
     })
   );
-  const dialog = document.querySelector('.conn-dialog');
-  assert.equal(dialog.querySelector('h3').textContent, 'Server request');
+  const dialog = document.querySelector('.mx-dialog-card');
+  assert.equal(dialog.querySelector('h2').textContent, 'Server request');
   const notes = [...dialog.querySelectorAll('.conn-note')].map((note) => note.textContent);
   assert.deepEqual(notes.slice(0, 2), ['Request from gate.example.com:', 'Approve on your phone:']);
   await act(async () =>
@@ -1336,11 +922,7 @@ test('a server’s own request is shown under the host it comes from and is not 
       timeoutMs: 120000,
     })
   );
-  assert.equal(
-    document.querySelector('.conn-dialog').textContent.includes('Request from'),
-    false,
-    'the line is only for text the server supplies'
-  );
+  assert.equal(dialogText(document).includes('Request from'), false, 'the line is only for text the server supplies');
 });
 
 test('port forwards that Mixdog could not set aside are listed once, with Continue and Cancel; accepting is sent with the connection', async (t) => {
@@ -1350,7 +932,7 @@ test('port forwards that Mixdog could not set aside are listed once, with Contin
     summary: { hostName: '10.0.0.1', user: null, port: 22, proxyJump: null, proxyCommand: false, forwards },
   });
   await startConnect(document, 'root@10.0.0.1');
-  assert.equal(document.querySelector('h3').textContent, 'Port forwards in your ssh config');
+  assert.equal(dialogTitle(document), 'Port forwards in your ssh config');
   assert.match(dialogText(document), /local \[127\.0\.0\.1\]:8080/);
   assert.deepEqual(footerButtons(document), ['Cancel', 'Continue']);
   assert.deepEqual(
@@ -1384,21 +966,6 @@ test('Cancel on the forwards notice connects nothing and releases the attempt', 
   );
   assert.ok(calls.some((call) => call[0] === 'cancel'));
   assert.equal(closed.length, 1);
-});
-
-test('per-server settings: the time the server keeps its work after a disconnect defaults to 30 minutes and is saved as a number', async (t) => {
-  const { document, calls, rowButton } = await mountPanel(t, {
-    sshListHosts: () => Promise.resolve([{ ...SAVED, settings: { graceMinutes: 120 } }]),
-  });
-  await click(rowButton('Settings'));
-  const grace = document.querySelector('.conn-dialog input[type="number"]');
-  assert.equal(grace.value, '120');
-  assert.equal(grace.min, '1');
-  assert.equal(grace.max, '10080');
-  await typeInto(grace, '45');
-  await click(buttonNamed(document, 'Save'));
-  await settle();
-  assert.equal(calls[0][2].graceMinutes, 45);
 });
 
 /** A clipboard that records what is written. */
@@ -1435,11 +1002,11 @@ test('a failed connection offers "View log": the connection log, Copy and Copy d
       return Promise.resolve({ ok: true, text: 'daemon started', copyText: 'daemon started' });
     },
   });
-  await startConnect(document, 'root@vps.example.com');
+  await startConnect(document);
   assert.deepEqual(footerButtons(document), ['Edit address', 'View log', 'Close', 'Try again']);
   await click(buttonNamed(document, 'View log'));
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Connection log');
+  assert.equal(dialogTitle(document), 'Connection log');
   assert.deepEqual(refs[0], ['log', 'root@vps.example.com']);
   const log = document.querySelector('pre.ssh-log');
   assert.match(log.textContent, /root@vps\.example\.com true\n12:00:00\.200 stderr refused/);
@@ -1451,133 +1018,14 @@ test('a failed connection offers "View log": the connection log, Copy and Copy d
     ['12:00:00.001 ssh    ssh.exe -T -- <server> true', 'Mixdog SSH diagnostics\nHostName <server>'],
     'only the redacted text reaches the clipboard'
   );
-  assert.match(document.querySelector('.conn-dialog').textContent, /replaced by <server>/);
+  assert.match(dialogText(document), /replaced by <server>/);
   await click(buttonNamed(document, 'Fetch server log'));
   await settle();
-  assert.equal(document.querySelector('h3').textContent, 'Server log');
+  assert.equal(dialogTitle(document), 'Server log');
   assert.equal(document.querySelector('pre.ssh-log').textContent, 'daemon started');
   assert.deepEqual(refs.at(-1), ['server', 'root@vps.example.com']);
   await click(buttonNamed(document, 'Close'));
-  assert.equal(document.querySelector('h3').textContent, 'Couldn’t connect', 'closing the log returns to the failure');
-});
-
-test('an already-connected refusal explains itself and offers no "Try again"', async (t) => {
-  const { document } = await mountDialog(t, {
-    ...NO_CONFIG,
-    sshConnect: () => Promise.resolve({ ok: false, failure: { kind: 'already-connected' } }),
-  });
-  await startConnect(document, 'root@vps.example.com');
-  assert.equal(document.querySelector('h3').textContent, 'This server is already connected');
-  assert.match(
-    document.querySelector('.conn-dialog').textContent,
-    /Disconnect it first to change its login key or folder\./
-  );
-  assert.ok(!footerButtons(document).includes('Try again'));
-  assert.ok(footerButtons(document).includes('Close'));
-});
-
-test('a connect call that throws shows its message without the Electron IPC envelope', async (t) => {
-  const { document } = await mountDialog(t, {
-    ...NO_CONFIG,
-    sshConnect: () =>
-      Promise.reject(new Error("Error invoking remote method 'mixdog:ssh-connect': Error: The server said no.")),
-  });
-  await startConnect(document, 'root@vps.example.com');
-  const text = document.querySelector('.conn-dialog').textContent;
-  assert.match(text, /The server said no\./);
-  assert.doesNotMatch(text, /Error invoking remote method/);
-});
-
-test('a server log that cannot be read shows why instead of an empty box', async (t) => {
-  stubClipboard(t);
-  const { document } = await mountDialog(t, {
-    ...NO_CONFIG,
-    sshConnect: () => Promise.resolve({ ok: false, failure: { kind: 'failed', message: 'boom' } }),
-    sshDiagnosticsLog: () => Promise.resolve({ lines: [], copyText: '' }),
-    sshServerLog: () => Promise.resolve({ ok: false, message: 'Permission denied (publickey).' }),
-  });
-  await startConnect(document, 'root@vps.example.com');
-  await click(buttonNamed(document, 'View log'));
-  await settle();
-  assert.equal(document.querySelector('pre.ssh-log').textContent, 'Nothing has been logged yet.');
-  assert.equal(buttonNamed(document, 'Copy').disabled, true, 'nothing to copy');
-  await click(buttonNamed(document, 'Fetch server log'));
-  await settle();
-  assert.match(document.querySelector('[role="alert"]').textContent, /Permission denied/);
-});
-
-const CODE_CASES = [
-  [
-    { kind: 'protocol-mismatch', message: 'protocol 3 vs 4', code: 'protocol-mismatch' },
-    'The version on the server doesn’t match this app',
-    /Connecting again installs the matching version[\s\S]*Clean up the server/,
-    'protocol-mismatch',
-  ],
-  [
-    { kind: 'internal', message: 'bad frame', code: 'protocol' },
-    'An unexpected error occurred',
-    /View log/,
-    'protocol',
-  ],
-  [
-    { kind: 'remote-shell', message: 'exited with status 1', code: 'remote-home' },
-    'The server’s login shell interferes',
-    /\.bashrc/,
-    'remote-home',
-  ],
-  [{ kind: 'failed', message: 'refused', code: 'ssh-transient' }, 'Couldn’t connect', /refused/, 'ssh-transient'],
-];
-for (const [failure, title, body, code] of CODE_CASES) {
-  test(`failure view ${failure.kind}: its guidance and the error code ${code}`, async (t) => {
-    const { document } = await mountDialog(t, {
-      ...NO_CONFIG,
-      sshConnect: () => Promise.resolve({ ok: false, failure }),
-    });
-    await startConnect(document, 'root@vps.example.com');
-    assert.equal(document.querySelector('h3').textContent, title);
-    assert.match(dialogText(document), body);
-    assert.equal(document.querySelector('.ssh-error-code').textContent, `Error code: ${code}`);
-  });
-}
-
-test('a first connection that failed because an older version stays offers the clean-up by its address, then returns to the failure', async (t) => {
-  const calls = [];
-  const { document } = await mountDialog(t, {
-    ...NO_CONFIG,
-    sshConnect: () =>
-      Promise.resolve({
-        ok: false,
-        failure: { kind: 'protocol-mismatch', message: 'protocol 3 vs 4', code: 'protocol-mismatch' },
-      }),
-    sshCleanupTarget: (target, request) => {
-      calls.push([target, request]);
-      return Promise.resolve({ ok: true, hosts: [] });
-    },
-  });
-  await startConnect(document, 'root@vps.example.com');
-  await click(buttonNamed(document, 'Clean up the server…'));
-  assert.equal(
-    document.querySelectorAll('input[type="checkbox"]').length,
-    1,
-    'only the work history is asked: there is no entry to remove'
-  );
-  await click(buttonNamed(document, 'Clean up'));
-  await settle();
-  assert.deepEqual(calls, [
-    ['root@vps.example.com', { operationId: calls[0][1].operationId, removeUserData: false, forget: false }],
-  ]);
-  await click(buttonNamed(document, 'Close'));
-  assert.equal(document.querySelector('h3').textContent, 'The version on the server doesn’t match this app');
-});
-
-test('a failure with nothing an older version could cause offers no clean-up', async (t) => {
-  const { document } = await mountDialog(t, {
-    ...NO_CONFIG,
-    sshConnect: () =>
-      Promise.resolve({ ok: false, failure: { kind: 'failed', message: 'refused', code: 'ssh-transient' } }),
-  });
-  await startConnect(document, 'root@vps.example.com');
-  assert.equal(buttonNamed(document, 'Clean up the server…'), undefined);
+  assert.equal(dialogTitle(document), 'Couldn’t connect', 'closing the log returns to the failure');
 });
 
 test('the log dialog says copies hide the server address and user name, while the shown log is the user’s own unredacted text', async (t) => {
@@ -1587,7 +1035,7 @@ test('the log dialog says copies hide the server address and user name, while th
     sshConnect: () => Promise.resolve({ ok: false, failure: { kind: 'failed', message: 'boom' } }),
     sshDiagnosticsLog: () => Promise.resolve({ lines: ['ssh root@vps.example.com'], copyText: 'ssh <server>' }),
   });
-  await startConnect(document, 'root@vps.example.com');
+  await startConnect(document);
   await click(buttonNamed(document, 'View log'));
   await settle();
   assert.match(

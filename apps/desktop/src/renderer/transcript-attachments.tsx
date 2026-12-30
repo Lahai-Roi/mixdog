@@ -9,13 +9,14 @@ import {
 import { AttachmentCard, composerCardMeta } from './attachment-card';
 import {
   extractFileMarkers,
-  fileChipKind,
   sentAttachmentIdentity,
+  sentFileMimeType,
   sentFileSource,
   sentPastedTextSource,
   type StoredAttachment,
+  storedFileSource,
 } from './attachment-menu';
-import { openAttachmentSource, useAttachmentContextMenu } from './attachment-context-menu';
+import { useAttachmentContextMenu } from './attachment-context-menu';
 import { MarkdownOpenFileContext, MarkdownSessionContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
@@ -556,6 +557,8 @@ function readStoredPastes(
   };
 }
 
+type AttachmentMenu = ReturnType<typeof useAttachmentContextMenu>;
+
 function SentImageCard({
   session,
   attachmentRef,
@@ -565,6 +568,7 @@ function SentImageCard({
   tooltip,
   queued,
   menuProps,
+  pressOf,
 }: {
   session: string;
   /** Reference of the stored original, from which the host rebuilds the thumbnail. */
@@ -575,11 +579,11 @@ function SentImageCard({
   tooltip?: string;
   /** The message is not in the session's transcript yet (queued behind a turn). */
   queued?: boolean;
-  menuProps: ReturnType<typeof useAttachmentContextMenu>['menuProps'];
+  menuProps: AttachmentMenu['menuProps'];
+  pressOf: AttachmentMenu['pressOf'];
 }) {
   const stored = useStoredImagePreview(session, attachmentRef, !live);
   const preview = live || stored;
-  const openFile = useContext(MarkdownOpenFileContext);
   // The host serves an attachment by id only once the session's transcript
   // names it, which a queued message's does not yet: it opens from the
   // picture on hand instead of a read that would fail.
@@ -587,7 +591,9 @@ function SentImageCard({
   // Without this pane's own full-size picture, a queued image has only the
   // reduced cached thumbnail: it can be viewed, but not copied or saved as the image.
   const viewOnly = queued && !live;
-  const imageSource = { kind: 'image', name, dataUrl: preview, stored: hostFile, viewOnly } as const;
+  const source = preview
+    ? ({ kind: 'image', name, dataUrl: preview, stored: hostFile, viewOnly } as const)
+    : ({ kind: 'image-marker', name, stored: hostFile } as const);
   return (
     <AttachmentCard
       kind="image"
@@ -595,8 +601,8 @@ function SentImageCard({
       imageUrl={preview || undefined}
       tooltip={tooltip}
       meta={preview ? undefined : dims}
-      menu={menuProps(preview ? imageSource : { kind: 'image-marker', name, stored: hostFile })}
-      onOpen={preview ? () => openAttachmentSource(imageSource, openFile) : undefined}
+      menu={menuProps(source)}
+      onOpen={pressOf(() => source)}
     />
   );
 }
@@ -675,6 +681,7 @@ export function SentAttachments({
   pastedRecords,
   fileChips,
   menuProps,
+  pressOf,
 }: {
   item: TranscriptItem;
   session: string;
@@ -684,7 +691,8 @@ export function SentAttachments({
   /** The record of each pasted chip (parallel), paired once over all tokens. */
   pastedRecords: ReadonlyArray<SentAttachmentRecord | undefined>;
   fileChips: ReturnType<typeof extractFileMarkers>['chips'];
-  menuProps: ReturnType<typeof useAttachmentContextMenu>['menuProps'];
+  menuProps: AttachmentMenu['menuProps'];
+  pressOf: AttachmentMenu['pressOf'];
 }) {
   const markerSlots = markerChipRefs(markerChips, item.imageRefs);
   const imageSlots = Array.isArray(item.imageRefs) ? item.imageRefs.length : 0;
@@ -716,6 +724,7 @@ export function SentAttachments({
               name={preview ? name : image.name || 'Image'}
               queued={queued}
               menuProps={menuProps}
+              pressOf={pressOf}
             />
           );
         }),
@@ -732,6 +741,7 @@ export function SentAttachments({
               dims={chip.dims}
               queued={queued}
               menuProps={menuProps}
+              pressOf={pressOf}
             />
           );
         }),
@@ -739,6 +749,7 @@ export function SentAttachments({
       {pastedChips.map((chip, index) => {
         const stored = sentPastedTextSource(chip.token, chip.name, item.id);
         const hostFile = hostFileOf(pastedRecords[index]);
+        const source = () => ({ ...sentPastedTextSource(chip.token, chip.name, item.id), stored: hostFile });
         return (
           <AttachmentCard
             // biome-ignore lint/suspicious/noArrayIndexKey: chips are parsed from a sent message and never reorder.
@@ -747,20 +758,22 @@ export function SentAttachments({
             name={chip.name}
             content={stored.kind === 'pasted-text' ? stored.text : undefined}
             meta={chip.lines === null ? undefined : t('{{count}} lines', { count: chip.lines })}
-            menu={menuProps(() => ({ ...sentPastedTextSource(chip.token, chip.name, item.id), stored: hostFile }))}
+            menu={menuProps(source)}
+            onOpen={pressOf(source)}
           />
         );
       })}
       {fileChips.map((chip, index) => {
-        const kind = fileChipKind(chip);
-        const stored = sentFileSource(chip, item.id);
-        const hostFile = hostFileOf(records.files[index]);
+        const record = records.files[index];
+        const stored = sentFileSource(chip, item.id, record);
+        const hostFile = hostFileOf(record);
+        const source = () => ({ ...sentFileSource(chip, item.id, record), stored: hostFile });
         let meta = '';
         let content: string | undefined;
         if (stored.kind === 'text-file' && stored.text !== undefined) {
           content = stored.text;
           meta = composerCardMeta({ kind: 'text', data: stored.text });
-        } else if ((stored.kind === 'pdf' || stored.kind === 'office') && stored.dataUrl) {
+        } else if ((stored.kind === 'pdf' || stored.kind === 'office' || stored.kind === 'media') && stored.dataUrl) {
           content = stored.dataUrl.split(',')[1] || '';
           meta = composerCardMeta({ kind: stored.kind, data: content });
         }
@@ -768,12 +781,14 @@ export function SentAttachments({
           <AttachmentCard
             // biome-ignore lint/suspicious/noArrayIndexKey: chips are parsed from a sent message and never reorder.
             key={`file-${index}`}
-            kind={kind === 'text-file' ? 'text' : kind}
+            kind={stored.kind === 'text-file' ? 'text' : stored.kind}
             name={chip.name}
+            mimeType={sentFileMimeType(chip, item.id, record)}
             content={content}
             contentId={content ? sentAttachmentIdentity(item.id, chip.token) || undefined : undefined}
             meta={meta}
-            menu={menuProps(() => ({ ...sentFileSource(chip, item.id), stored: hostFile }))}
+            menu={menuProps(source)}
+            onOpen={pressOf(source)}
           />
         );
       })}
@@ -786,8 +801,7 @@ export function SentAttachments({
  *  the rest as file cards that open from the store. */
 export function ReturnedAttachments({ records }: { records: TranscriptItem['attachments'] }) {
   const session = useContext(MarkdownSessionContext);
-  const openFile = useContext(MarkdownOpenFileContext);
-  const { menuProps, menuElement } = useAttachmentContextMenu(openFile);
+  const { menuProps, menuElement, pressOf } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
   const list = Array.isArray(records) ? records : [];
   if (!list.length) return null;
   return (
@@ -804,20 +818,19 @@ export function ReturnedAttachments({ records }: { records: TranscriptItem['atta
               attachmentRef={record.id}
               name={record.name}
               menuProps={menuProps}
+              pressOf={pressOf}
             />
           );
         }
-        let kind: 'text-file' | 'pdf' | 'office' = 'office';
-        if (record.kind === 'text') kind = 'text-file';
-        else if (record.mimeType === 'application/pdf') kind = 'pdf';
-        const source = { kind, name: record.name, stored: storedAttachmentRef(session, record.id) } as const;
+        const source = { ...storedFileSource(record.name, record), stored: storedAttachmentRef(session, record.id) };
         return (
           <AttachmentCard
             key={key}
-            kind={kind === 'text-file' ? 'text' : kind}
+            kind={source.kind === 'text-file' ? 'text' : source.kind}
             name={record.name}
+            mimeType={record.mimeType}
             menu={menuProps(source)}
-            onOpen={() => openAttachmentSource(source, openFile)}
+            onOpen={pressOf(() => source)}
           />
         );
       })}

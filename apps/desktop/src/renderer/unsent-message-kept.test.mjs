@@ -220,6 +220,11 @@ test('a send that fails while its conversation is not shown leaves its message t
   await click(cancelButton(document));
   await frame();
   assert.equal(input().value, 'sent, then left', 'taken back into the empty editor');
+  // The row eases out of the transcript.
+  for (let turn = 0; turn < 60 && sendAgain(document).length; turn += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await frame();
+  }
   assert.equal(sendAgain(document).length, 0);
   await show({ shown: 'sess_elsewhere', selected: 'sess_elsewhere' });
   await show({ shown: 'sess_away', selected: 'sess_away', lane: running });

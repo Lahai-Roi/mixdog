@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-/// The cost source of a failure that reported no usage: the request log lists it, but
-/// statistics and quota totals add no turn for it.
+/// The cost source of a send that used nothing by itself (a failure that reported no usage, a step that only parked tool
+/// calls): the request log lists it, but statistics and quota totals add no turn for it.
 pub const NO_USAGE_COST_SOURCE: &str = "none";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +104,11 @@ pub fn is_conversation_source(source_type: Option<&str>) -> bool {
 /// per-request input/cache usage: both its routes are never aggregated as measured spend.
 pub fn is_unmeasuring_provider(provider: &str) -> bool {
     provider == "cursor-oauth" || provider == "cursor-api"
+}
+
+/// Whether a route's records state that the provider reported no input for them.
+pub(crate) fn input_unknown_sql(signature: &str) -> String {
+    format!("COALESCE(json_extract(json_extract({signature},'$[5]'),'$.inputTokensKnown'),1)=0")
 }
 
 /// Classify from the tier sent on the request, not picker settings or the response alone.

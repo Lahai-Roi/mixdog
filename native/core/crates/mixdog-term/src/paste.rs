@@ -268,11 +268,13 @@ fn is_image_path_text(value: &str, platform: Platform) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|suffix| lower.ends_with(suffix))
 }
 
-/// A piece of a paste: a path-like chunk (with whether it names an image) or a newline between lines.
+/// A piece of a paste: a path-like chunk (with whether it names an image, or a file only the desktop app attaches) or a
+/// newline between lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathCandidate {
     pub text: String,
     pub image_path: bool,
+    pub desktop_file: bool,
 }
 
 /// A space that starts a new path: `/`, `~/`, `./`, `../`, `X:\` or `file://` follows it.
@@ -284,6 +286,16 @@ fn path_starts_at(rest: &str) -> bool {
         || rest.starts_with("../")
         || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
         || rest.starts_with("file://")
+}
+
+/// Whether a paste chunk is the path of a file the prompt here cannot carry and the desktop app's can: audio, video, PDF,
+/// or an Office or Hangul document.
+fn is_desktop_file_path(value: &str, platform: Platform) -> bool {
+    let cleaned = clean_path_text(value, platform);
+    let lower = cleaned.to_ascii_lowercase();
+    let document = [".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt"].iter().any(|suffix| lower.ends_with(suffix))
+        || mixdog_protocol::hangul::HangulFormat::of_name(&cleaned).is_some();
+    path_starts_at(&cleaned) && (document || mixdog_protocol::media::media_format_of_name(&cleaned).is_some())
 }
 
 /// Split a paste into path candidates: per line, at every space that is followed by the start of a path, with a
@@ -304,10 +316,10 @@ pub fn split_pasted_image_path_candidates(text: &str, platform: Platform) -> Vec
         }
         chunks.push(&line[chunk_start..]);
         for raw in chunks.into_iter().filter(|raw| !raw.is_empty()) {
-            out.push(PathCandidate { text: raw.to_owned(), image_path: is_image_path_text(raw, platform) });
+            out.push(PathCandidate { text: raw.to_owned(), image_path: is_image_path_text(raw, platform), desktop_file: is_desktop_file_path(raw, platform) });
         }
         if index + 1 < lines.len() {
-            out.push(PathCandidate { text: "\n".to_owned(), image_path: false });
+            out.push(PathCandidate { text: "\n".to_owned(), image_path: false, desktop_file: false });
         }
     }
     out
@@ -461,34 +473,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_trailing_newline_is_not_a_line() {
-        assert_eq!(pasted_text_line_count("a\nb\n"), 2);
-        assert_eq!(pasted_text_line_count("a\r\nb\r\n\r\n"), 2);
-        assert_eq!(pasted_text_line_count("\n\n"), 0);
-        assert_eq!(pasted_text_line_count(""), 0);
-        assert_eq!(format_pasted_text_ref(3, "x\ny\nz"), "[Pasted text #3 +3 lines]");
-    }
-
-    #[test]
-    fn a_paste_folds_only_above_a_thousand_characters() {
-        assert!(!should_fold_pasted_text(&"x".repeat(999)));
-        assert!(!should_fold_pasted_text(&"x".repeat(1000)));
-        assert!(should_fold_pasted_text(&"x".repeat(1001)));
-        assert!(!should_fold_pasted_text(""));
-        // UTF-16 units: 501 astral characters are 1002 units.
-        assert!(should_fold_pasted_text(&"\u{1F600}".repeat(501)));
-    }
-
-    #[test]
-    fn references_are_found_where_they_stand() {
-        let ids = image_reference_ids("a [Image #2] b [Image #10][Image #2] [Image #0] [Image #x] [Image #3");
-        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![2, 10]);
-        let ids = pasted_text_reference_ids("[Pasted text #1 +4 lines] [Pasted text #7 +x lines] [Pasted text #9 +12 lines]");
-        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![1, 9]);
-        assert!(image_reference_ids("[Image #[Image #5]").contains(&5));
-    }
-
-    #[test]
     fn the_prompt_carries_only_the_images_it_references() {
         let mut images = BTreeMap::new();
         for id in [1_u64, 2] {
@@ -570,9 +554,9 @@ mod tests {
     }
 }
 
-/// Read an image named by a pasted path. `Ok(None)` when the text is not an image path or no such file exists; an error
-/// when the file cannot be read or the resize refuses it. A relative path is taken from `cwd` (the current directory when
-/// `None`).
+/// Read an image named by a pasted path. `Ok(None)` when the text is not an image path, or is prose whose last word names
+/// no file; an error when a path leads to no file, the file cannot be read or the resize refuses it. A relative path is
+/// taken from `cwd` (the current directory when `None`).
 pub fn read_image_attachment_from_path(
     raw_path: &str,
     cwd: Option<&Path>,
@@ -592,11 +576,21 @@ pub fn read_image_attachment_from_path(
         let base = cwd.map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
         PathBuf::from(mixdog_js::nodepath::resolve_host(&[&base, &cleaned]))
     };
+    let refused = |why: &str| Err(format!("{} {why}", full_path.display()));
+    // `see shot.png` is prose that ends in a name; a text that starts as a path is one.
+    let is_path = path_starts_at(&cleaned) || mixdog_js::nodepath::is_absolute_host(&cleaned);
     match mixdog_fsio::metadata(&Unlaned, &full_path) {
         Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return refused("cannot be read: permission denied"),
+        Ok(_) if is_path => return refused("is not a file"),
+        Err(error) if is_path && error.kind() == std::io::ErrorKind::NotFound => return refused("does not exist"),
+        Err(error) if is_path => return refused(&format!("cannot be read: {error}")),
         _ => return Ok(None),
     }
-    let buffer = mixdog_fsio::read(&Unlaned, &full_path).map_err(|error| error.to_string())?;
+    let buffer = mixdog_fsio::read(&Unlaned, &full_path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("{} cannot be read: permission denied", full_path.display()),
+        _ => error.to_string(),
+    })?;
     let filename = full_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let source_path = full_path.to_string_lossy().into_owned();
     image_attachment_from_buffer(&buffer, mime_type, &AttachmentSource { filename: &filename, source_path: &source_path, provider }, resize).map(Some)

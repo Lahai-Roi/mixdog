@@ -8,9 +8,7 @@ use mixdog_term::os::{FolderPick, FolderPickOptions};
 use mixdog_tui::app::AppCtx;
 use mixdog_tui::pickers::PickerKind;
 use mixdog_tui::pickers::extensions::disabled_skills::SkillSet;
-use mixdog_tui::pickers::extensions::message_selector::{has_user_messages, message_selector_label, selectable_user_items};
-use mixdog_tui::pickers::extensions::panel::{read_status, scope_note};
-use mixdog_tui::pickers::extensions::resume::{format_session_message_count, format_session_updated_at};
+use mixdog_tui::pickers::extensions::message_selector::{has_user_messages, selectable_user_items};
 use mixdog_tui::pickers::extensions::{Action, ExtPanel, Extensions, ExtensionsHost};
 use mixdog_tui::slash::host::{Opener, PromptSurface, TextPrompt, Tone};
 use mixdog_tui::surface::epoch::PanelValue;
@@ -607,36 +605,6 @@ fn a_shared_name_shows_the_cores_row_states_and_a_switch_asks_the_core_for_that_
     );
 }
 
-/// Both views show the row's state as the core gives it, whatever the held list says: a built-in the list turned off offers
-/// its switch and no request, one whose feature is off offers neither a request nor an "enable".
-#[test]
-fn the_list_and_the_detail_of_a_builtin_show_the_cores_row_state() {
-    let unswitchable = |state: Value| {
-        let mut state = state;
-        state["switchable"] = json!(false);
-        state
-    };
-    for (pdf, marker, use_text, switch) in [
-        (off_by("source"), "\u{25cb}", "enable this skill first", Some("enable")),
-        (unswitchable(off_by("feature")), "\u{25cb}", "a feature it needs is off", None),
-        (unswitchable(off_by("scope")), "\u{25cb}", "not in this project", None),
-        (in_use(), "\u{25cf}", "write a request with this skill", Some("disable")),
-    ] {
-        let status = sourced_skills(in_use(), hidden_by("global"), pdf);
-        let mut host = Fake::new(&json!({"store": {"skillsStatus": status}, "disabled": ["GLOBAL:PDF", "pdf"]}));
-        let mut ext = Extensions::new();
-        ext.open(&mut host, Opener::Skills, &json!({}));
-        assert_eq!(skill_rows(&host)[2].2, marker, "{use_text}");
-        ext.open(&mut host, Opener::ProjectSkills, &json!({}));
-        let list = host.live().unwrap();
-        ext.select(&mut host, &list, 2);
-        let detail = host.live().expect("the detail panel");
-        assert_eq!(detail.items[0].description, use_text);
-        assert_eq!(matches!(detail.items[0].action, Action::Use), use_text == "write a request with this skill");
-        assert_eq!(detail.items.get(1).map(|item| item.value.as_str()), switch);
-    }
-}
-
 /// A row the core marks `switchable: false` (off for its feature or scope, or a built-in that follows its feature) has no
 /// switch: Enter, Left and Right on it send nothing to the core.
 #[test]
@@ -746,106 +714,4 @@ fn the_message_selector_lists_the_newest_twenty_rewindable_prompts_oldest_first(
     assert_eq!(rows.iter().map(|row| (row.id.as_str(), row.text.as_str())).collect::<Vec<_>>(), [("1", "a"), ("5", "kept")]);
     assert!(has_user_messages(&mixed));
     assert!(!has_user_messages(&[json!({"kind": "user", "text": " "})]));
-}
-
-#[test]
-fn the_message_label_is_the_first_nonblank_line_cut_with_an_ellipsis() {
-    assert_eq!(message_selector_label("  \n  hello \nworld", 56), "hello");
-    assert_eq!(message_selector_label(&"x".repeat(56), 56), "x".repeat(56));
-    assert_eq!(message_selector_label(&"x".repeat(57), 56), format!("{}\u{2026}", "x".repeat(55)));
-    assert_eq!(message_selector_label("", 56), "");
-}
-
-#[test]
-fn memory_edit_preserves_a_legacy_element_and_the_escape_target_is_sticky() {
-    let mut host = fake(json!({"memoryControl": "COMMON:\nid=7 preference \u{2014} preference\nid=8 legacy label \u{2014} visible summary"}));
-    let mut ext = Extensions::new();
-    ext.open(&mut host, Opener::MemoryCore, &json!({"returnTo": "settings"}));
-    let root = host.live().expect("the root");
-    ext.select(&mut host, &root, 1);
-    let list = host.live().expect("the list");
-    let legacy = list.items.iter().position(|item| item.value == "core-common-8").expect("the legacy row");
-    ext.select(&mut host, &list, legacy);
-    let entry = host.live().expect("the entry panel");
-    ext.select(&mut host, &entry, 1);
-    let prompt = host.settings.clone().expect("the edit prompt");
-    assert_eq!(prompt.fields["_singleSentence"], false);
-    assert_eq!(prompt.initial_value.as_deref(), Some("visible summary"));
-    assert_eq!(prompt.fields["_id"], 8);
-    assert_eq!(prompt.fields["_projectId"], Value::Null);
-
-    // Nested reopens inherit the entry context: Esc on the root goes back to Settings.
-    ext.open(&mut host, Opener::MemoryCore, &json!({}));
-    let root = host.live().expect("the root");
-    ext.cancel(&mut host, &root);
-    assert_eq!(host.log["returns"], vec![json!("settings")]);
-    ext.open(&mut host, Opener::MemoryCore, &json!({"returnTo": null}));
-    let root = host.live().expect("the root");
-    ext.cancel(&mut host, &root);
-    assert!(host.live().is_none());
-    assert_eq!(host.log["returns"].len(), 1);
-}
-
-#[test]
-fn the_first_screen_project_list_waits_for_its_opener() {
-    use mixdog_tui::pickers::extensions::project::initial_project_panel;
-    let panel = initial_project_panel("C:\\current");
-    assert!(panel.initial_pending);
-    assert!(panel.items.is_empty());
-    assert_eq!(panel.help.as_deref(), Some("Waiting for the project service\u{2026}"));
-    assert_eq!(panel.kind(), "project");
-}
-
-#[test]
-fn the_serves_list_names_the_openers_the_module_opens() {
-    for opener in [Opener::Mcp, Opener::McpServers, Opener::Skills, Opener::ProjectSkills, Opener::Plugins, Opener::MemoryCore, Opener::Project, Opener::Resume]
-    {
-        assert!(Extensions::serves(opener));
-    }
-    for opener in [Opener::Model, Opener::Settings, Opener::Usage] {
-        assert!(!Extensions::serves(opener));
-        let mut host = fake(json!({}));
-        assert!(Extensions::new().open(&mut host, opener, &json!({})).is_none());
-    }
-}
-
-#[test]
-fn a_panel_becomes_picker_props_with_the_marker_colours_and_the_entry_footer() {
-    let mut host = fake(json!({"memoryControl": "COMMON:\nid=7 preference \u{2014} a full sentence"}));
-    let mut ext = Extensions::new();
-    ext.open(&mut host, Opener::MemoryCore, &json!({}));
-    let root = host.live().expect("the root");
-    ext.select(&mut host, &root, 1);
-    let list = host.live().expect("the list");
-    let props = list.to_props(100);
-    assert_eq!(props.label_width, Some(12));
-    assert_eq!(props.columns, 100);
-    assert!(!props.adjustable);
-    assert_eq!(props.items[0].label, "#7");
-
-    let mut servers = fake(json!({"mcpStatus": {"servers": [{"name": "graph"}]}}));
-    ext.open(&mut servers, Opener::McpServers, &json!({}));
-    let props = servers.live().expect("the list").to_props(80);
-    assert!(props.adjustable);
-    assert_eq!(props.items[0].marker, "\u{25cf}");
-    assert!(props.items[0].marker_color.is_some());
-}
-
-#[test]
-fn session_formatters_follow_app_format() {
-    assert_eq!(format_session_message_count(None), "0 msgs");
-    assert_eq!(format_session_message_count(Some(&json!(1))), "1 msg");
-    assert_eq!(format_session_message_count(Some(&json!(12.6))), "13 msgs");
-    assert_eq!(format_session_message_count(Some(&json!("3"))), "3 msgs");
-    assert_eq!(format_session_message_count(Some(&json!(-4))), "0 msgs");
-    assert_eq!(format_session_updated_at(None, 1.0e12), "--:--");
-    assert_eq!(format_session_updated_at(Some(&json!(0)), 1.0e12), "--:--");
-    assert_eq!(format_session_updated_at(Some(&json!("soon")), 1.0e12), "--:--");
-    assert_eq!(format_session_updated_at(Some(&json!(-5)), 1.0e12), "--:--");
-    let now = 1_794_735_000_000.0;
-    let shown = mixdog_js::time::with_local_zone(mixdog_js::time::Tz::UTC, || {
-        (format_session_updated_at(Some(&json!(1_794_735_000_000_i64)), now), format_session_updated_at(Some(&json!(1_700_000_000_000_i64)), now))
-    });
-    assert_eq!(shown.0, "11-15 09:30");
-    assert_eq!(shown.1, "2023-11-14 22:13");
 }

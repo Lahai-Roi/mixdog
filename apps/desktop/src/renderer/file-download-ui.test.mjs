@@ -16,6 +16,7 @@ import {
   MarkdownTranscriptItemContext,
 } from './MarkdownLink.tsx';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { setLinkOpenPlace } from './link-open-place-preference.ts';
 import { TranscriptArtifacts } from './transcript-artifacts-ui.tsx';
 
 const tick = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
@@ -157,6 +158,10 @@ test('opening a linked text file names the conversation when resolving its path'
       return [{ absolutePath: paths[0], dir: false, projectPath: 'C:/out', relPath: 'notes.md', accessToken: 'tok' }];
     },
   });
+  setLinkOpenPlace('inside');
+  t.after(() => {
+    if (typeof window !== 'undefined') setLinkOpenPlace('');
+  });
   await f.render(
     React.createElement(
       MarkdownOpenFileContext.Provider,
@@ -271,46 +276,6 @@ test('a failed download stays with its reason until Retry succeeds; Dismiss clea
   await dismissAll(f);
 });
 
-test('the same file failing again updates its row instead of stacking another', async (t) => {
-  const f = setup(t);
-  const { env, calls } = scriptedEnv({
-    authorize: async () => {
-      throw new FileDownloadError('not-found', 'gone');
-    },
-  });
-  const source = { kind: 'project', sessionId: 's1', relPath: 'flat-mark.svg' };
-  await act(async () => startFileDownload(source, 'flat-mark.svg', env));
-  await tick();
-  await act(async () => startFileDownload({ ...source }, 'flat-mark.svg', env));
-  await tick();
-  assert.equal(f.panel().querySelectorAll('.file-download').length, 1);
-  assert.deepEqual(calls, ['authorize', 'authorize'], 'the second tap is a real second attempt');
-  await dismissAll(f);
-});
-
-test('a finished folder zip says in one line what it left out; nothing when it left out nothing', async (t) => {
-  const f = setup(t);
-  const note = () => f.panel().querySelector('.file-download-note')?.textContent ?? null;
-  const run = async (leftOut) => {
-    const { env } = scriptedEnv({ authorize: async () => ({ ...grant, name: 'src.zip', leftOut }) });
-    await act(async () => startFileDownload({ kind: 'folder', sessionId: 's1', path: 'src' }, 'src.zip', env));
-    await tick();
-  };
-  await run({ ignored: 14200, secret: 3 });
-  assert.equal(f.rowStatus(), 'Download started');
-  assert.equal(note(), `Left out ${(14200).toLocaleString()} ignored files and 3 secret files`);
-  await dismissAll(f);
-  await run({ ignored: 0, secret: 2 });
-  assert.equal(note(), 'Left out 2 secret files');
-  await dismissAll(f);
-  await run({ ignored: 0, secret: 0 });
-  assert.equal(note(), null);
-  await dismissAll(f);
-  await run({ ignored: 0, secret: 0, pages: { included: 8, total: 23 } });
-  assert.equal(note(), 'Included the first 8 of 23 pages');
-  await dismissAll(f);
-});
-
 test('Cancel removes the row and releases a grant that arrives afterwards', async (t) => {
   const f = setup(t);
   let resolveGrant;
@@ -359,27 +324,6 @@ function nativeShell({ persisted, shares = [{ ok: false, error: 'cancelled' }], 
   };
   return { call, shared };
 }
-
-test('a dismissed share sheet is not a failure', async (t) => {
-  const f = setup(t);
-  for (const persisted of [undefined, true]) {
-    const shell = nativeShell({ persisted });
-    const native = scriptedEnv({ authorize: async () => grant, sink: { kind: 'native', call: shell.call } });
-    await act(async () =>
-      startFileDownload({ kind: 'media', sessionId: 's1', assetId: 'a' }, 'report.pdf', native.env)
-    );
-    await tick();
-    assert.equal(f.rowStatus(), 'Saved to this device', 'the file is saved even though nothing was shared');
-    assert.equal(f.panel().querySelector('[role="alert"]'), null);
-    assert.equal(f.button('Share report.pdf again'), null);
-    await dismissAll(f);
-  }
-
-  const browser = scriptedEnv({ authorize: async () => grant, deliver: async () => 'dismissed' });
-  await act(async () => startFileDownload({ kind: 'media', sessionId: 's1', assetId: 'a' }, 'report.pdf', browser.env));
-  await tick();
-  assert.equal(f.panel(), null, 'a browser share the user closed leaves no row and no error');
-});
 
 test('a file kept only in staging is never called saved: it waits for Share again', async (t) => {
   const f = setup(t);

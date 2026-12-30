@@ -223,13 +223,6 @@ export function useEffectiveSessionCompactEpoch(sessionId: string): number | nul
   return useSyncExternalStore(subscribe, read, read);
 }
 
-/** `sessionId`'s title and run state; null when the catalog does not hold it. */
-export function useSessionGlance(sessionId: string): SessionGlance | null {
-  const subscribe = useCallback((listener: () => void) => subscribeGlance(sessionId, listener), [sessionId]);
-  const read = () => (sessionId ? (glances.get(sessionId) ?? null) : null);
-  return useSyncExternalStore(subscribe, read, read);
-}
-
 /** The title to show for `sessionId` (its current one, else `fallback`). */
 export function useSessionTitle(sessionId: string, fallback: string): string {
   const subscribe = useCallback((listener: () => void) => subscribeGlance(sessionId, listener), [sessionId]);

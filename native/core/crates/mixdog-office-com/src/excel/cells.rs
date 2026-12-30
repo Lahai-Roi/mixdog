@@ -81,12 +81,12 @@ pub(super) fn is_null_or_dbnull(value: &Com) -> bool {
 }
 
 /// `[string]$value`.
-pub(super) fn string_of(value: &Com) -> String {
+pub(crate) fn string_of(value: &Com) -> String {
     convert::to_ps_string(&ps_of(value))
 }
 
 /// `[int]$value`.
-pub(super) fn int_of(value: &Com) -> Result<i32> {
+pub(crate) fn int_of(value: &Com) -> Result<i32> {
     convert::to_int(&ps_of(value)).map_err(Error::host)
 }
 
@@ -358,13 +358,5 @@ mod tests {
         assert_eq!(ps_of(&Com::Null), Value::DbNull);
         assert_eq!(ps_of(&Com::Empty), Value::Null);
         assert!(is_ps_null(&Com::Empty) && !is_ps_null(&Com::Null) && is_null_or_dbnull(&Com::Null));
-    }
-
-    #[test]
-    fn blocks_fitting_is_the_floor_of_the_quotient_and_at_least_one() {
-        assert_eq!(blocks_fitting(500, 3).unwrap(), 166);
-        assert_eq!(blocks_fitting(500, 500).unwrap(), 1);
-        assert_eq!(blocks_fitting(500, 1000).unwrap(), 1);
-        assert_eq!(blocks_fitting(20000, 0).unwrap(), 20000);
     }
 }

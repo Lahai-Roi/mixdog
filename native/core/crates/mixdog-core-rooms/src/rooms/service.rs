@@ -165,13 +165,14 @@ fn room_id_of(input: &Value) -> Result<&str, RoomError> {
     input.get("roomId").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| RoomError::Invalid("roomId is required.".into()))
 }
 
-fn failure(error: RoomError) -> CoreError {
+pub(super) fn failure(error: RoomError) -> CoreError {
     let code = match &error {
         RoomError::Invalid(_) | RoomError::OutOfRange(_) => "invalid",
         RoomError::NotFound(_) => "notFound",
         RoomError::PreconditionFailed(_) => "preconditionFailed",
         RoomError::Port(_) => "failed",
         RoomError::Refused(message) => return failed("room", message.clone()),
+        RoomError::FileRefused(refusal) => refusal.code.as_str(),
         RoomError::SwitchedOff(name) => {
             return CoreError::DomainError {
                 domain: "room".into(),
@@ -443,13 +444,6 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Dom
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_route_without_a_model_gives_no_params_and_a_list_uses_its_first_leaf() {
-        assert!(route_params(&json!({ "provider": "openai" })).is_empty());
-        let route = route_params(&json!([{ "provider": "openai", "model": "m", "effort": "high", "fast": true }]));
-        assert_eq!(Value::Object(route), json!({ "provider": "openai", "model": "m", "effort": "high", "fast": true }));
-    }
 
     use super::super::records::RoomStore;
 

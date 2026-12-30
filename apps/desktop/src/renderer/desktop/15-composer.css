@@ -65,8 +65,8 @@
   background: linear-gradient(to bottom, transparent, var(--mx-sheet-surface, var(--mx-workspace-sheet)));
 }
 /* The island slot's resting height is its pill plus the stage's floor gap.
-   Pill, stage and the draft's context bar all read these properties, so the
-   bar cannot drift from the slot it stands in for (phones set the pill below). */
+   Pill, stage and the phone's pickers line all read these properties, so the
+   line cannot drift from the slot it stands in for (phones set the pill below). */
 .conversation {
   /* The transcript's jump-to-latest chip reads the same stage gap. */
   --island-stage-gap: 12px;
@@ -75,15 +75,6 @@
   --island-pill-height: 34px;
   --island-stage-gap: 12px;
   --island-rest-height: calc(var(--island-pill-height) + var(--island-stage-gap));
-}
-/* A draft's context bar takes the session island slot's resting height with
-   its controls centred in it: the first submit swaps bar for island without
-   moving the transcript. */
-.composer-context-bar {
-  min-height: var(--island-rest-height);
-  max-height: 56px;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 /* ── Composer island ──────────────────────────────────────────────────────
@@ -146,7 +137,7 @@
 .composer-island-slot[data-mode="panel"] > .composer-island-stage {
   position: absolute;
   inset-inline: 0;
-  top: 0;
+  bottom: 0;
   box-sizing: border-box;
   height: calc(var(--island-rest-pill-height, var(--island-pill-height)) + var(--island-stage-gap));
 }
@@ -208,13 +199,14 @@
 }
 /* Nothing to carry: the island vanishes; its slot follows after the grace
    (ComposerIsland; same content test as ISLAND_CONTENT there). */
-.composer-island:not(
+.composer-island:not([data-zone]):not(
   :has(
     .composer-island-seg,
     .session-goal-island,
     .composer-island-approval,
     .composer-island-flash,
     .composer-island-quota,
+    .composer-island-panel,
     .turn-review-bar
   )
 ) {
@@ -256,7 +248,7 @@
   display: none;
 }
 .composer-island-seg,
-.composer-island .session-goal-trigger {
+:is(.composer-island, .composer-zone) .session-goal-trigger {
   position: relative;
   min-width: 0;
   height: 26px;
@@ -280,20 +272,13 @@
 .composer-island-seg:hover:not(:disabled),
 .composer-island-seg:focus-visible,
 .composer-island-seg[aria-expanded="true"],
-.composer-island .session-goal-trigger:hover,
-.composer-island .session-goal-trigger:focus-visible {
+:is(.composer-island, .composer-zone) .session-goal-trigger:is(:hover, :focus-visible) {
   color: var(--mx-text);
   background: var(--composer-island-wash);
   outline: none;
 }
 .composer-island-seg:disabled {
   cursor: default;
-}
-/* An undecided segment's room (IslandSegmentPending): its last advance so the
-   arriving segment moves nothing. */
-.composer-island-pill > .composer-island-reserve {
-  flex: none;
-  height: 26px;
 }
 /* The divider between the work group (Goal, agents, shells) and the git group
    (branch, files, git action): drawn only while both groups have something. */
@@ -311,7 +296,7 @@
   display: block;
 }
 /* The git action ends the pill as a plain segment. */
-.composer-island-pill > .composer-island-seg.composer-island-git {
+:is(.composer-island-pill, .composer-item) > .composer-island-seg.composer-island-git {
   gap: 0;
   padding: 0;
   font-size: var(--mx-font-meta);
@@ -347,12 +332,18 @@
   gap: 6px;
   padding: 0 9px;
 }
-.composer-island:is([data-fit~="git-word"]:where(:not([data-measuring])), [data-measuring~="git-word"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="git-word"]:where(:not([data-measuring])),
+    [data-measuring~="git-word"]
+  )
   .composer-island-git-main
   > span {
   display: none;
 }
-.composer-island:is([data-fit~="git-word"]:where(:not([data-measuring])), [data-measuring~="git-word"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="git-word"]:where(:not([data-measuring])),
+    [data-measuring~="git-word"]
+  )
   .composer-island-git-main {
   padding: 0 8px;
 }
@@ -448,7 +439,8 @@
 }
 /* Only text that can ellipsize gives way on a narrow island: the Goal while
    it still shows its title. Counts never shrink. */
-.composer-island-pill > .composer-island-seg,
+:is(.composer-island-pill, .composer-item) > .composer-island-seg,
+.composer-item > .session-goal-island,
 .composer-island-pill:has(> .composer-island-seg ~ .composer-island-seg) > .session-goal-island {
   flex-shrink: 0;
 }
@@ -476,22 +468,50 @@
 }
 .composer-island-pulse {
   background: var(--mx-accent);
-  animation: composer-island-pulse calc(40s / 24) steps(5, end) infinite;
+  animation: composer-island-pulse calc(100s / 60) steps(5, end) infinite;
 }
-/* An ease-in-out 1 -> 0.35 -> 1, sampled every eighth: steps() replaces the
+/* An ease-in-out 1 -> 0.35 -> 1, sampled every twentieth: steps() replaces the
    easing, so the curve is in the stops. */
 @keyframes composer-island-pulse {
-  12.5%,
-  87.5% {
-    opacity: 0.916;
+  0%,
+  100% {
+    opacity: 1;
+  }
+  5%,
+  95% {
+    opacity: 0.987;
+  }
+  10%,
+  90% {
+    opacity: 0.947;
+  }
+  15%,
+  85% {
+    opacity: 0.878;
+  }
+  20%,
+  80% {
+    opacity: 0.784;
   }
   25%,
   75% {
     opacity: 0.675;
   }
-  37.5%,
-  62.5% {
-    opacity: 0.434;
+  30%,
+  70% {
+    opacity: 0.566;
+  }
+  35%,
+  65% {
+    opacity: 0.472;
+  }
+  40%,
+  60% {
+    opacity: 0.403;
+  }
+  45%,
+  55% {
+    opacity: 0.363;
   }
   50% {
     opacity: 0.35;
@@ -536,7 +556,7 @@
 .composer-island-seg > svg {
   flex: none;
 }
-.composer-island-pill > .composer-island-seg.composer-island-seg-shell {
+:is(.composer-island-pill, .composer-item) > .composer-island-seg.composer-island-seg-shell {
   flex-shrink: 1;
 }
 .composer-island-dot-idle {
@@ -565,16 +585,18 @@
   flex: none;
   color: var(--mx-text-muted);
 }
-/* The pill's labels give way one step at a time (useIslandFit): data-fit
+/* The pill's labels give way one step at a time on a phone (useIslandFit): data-fit
    lists the steps taken, in its order (git-word, files-word, files-lines,
    shell-word, agents-word, resume-time, goal-time, branch-cap, branch-glyph,
-   resume-glyph, tight). A fit reads a form under data-measuring instead,
+   resume-glyph, tight). The zones of an arranged composer take those up to
+   branch-cap, on a phone to resume-glyph, several at once
+   (15-composer-zones.css). A fit reads a form under data-measuring instead,
    which names that form's steps and lays the pill out at its natural width
    over the form shown. */
 .composer-island[data-measuring] > .composer-island-pill {
   width: max-content;
 }
-.composer-island[data-mode="panel"][data-measuring-rest] > .composer-island-pill {
+.composer-island[data-mode="panel"][data-measuring-rest] > .composer-island-pill:not([data-tab-host]) {
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -583,23 +605,35 @@
   pointer-events: none;
   max-width: var(--island-measure-room, 100%);
 }
-.composer-island[data-mode="panel"][data-measuring-rest][data-measuring] > .composer-island-pill {
+.composer-island[data-mode="panel"][data-measuring-rest][data-measuring] > .composer-island-pill:not([data-tab-host]) {
   width: max-content;
   max-width: none;
 }
 /* A count segment whose words gave way: its glyph and bare count, closer. */
-.composer-island:is([data-fit~="agents-word"]:where(:not([data-measuring])), [data-measuring~="agents-word"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="agents-word"]:where(:not([data-measuring])),
+    [data-measuring~="agents-word"]
+  )
   .composer-island-seg-agents,
-.composer-island:is([data-fit~="shell-word"]:where(:not([data-measuring])), [data-measuring~="shell-word"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="shell-word"]:where(:not([data-measuring])),
+    [data-measuring~="shell-word"]
+  )
   .composer-island-seg-shell,
-.composer-island:is([data-fit~="files-word"]:where(:not([data-measuring])), [data-measuring~="files-word"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="files-word"]:where(:not([data-measuring])),
+    [data-measuring~="files-word"]
+  )
   .turn-review-segment {
   --island-seg-word: none;
   --island-seg-count: inline-block;
   gap: 5px;
   padding-inline: 8px;
 }
-.composer-island:is([data-fit~="files-lines"]:where(:not([data-measuring])), [data-measuring~="files-lines"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="files-lines"]:where(:not([data-measuring])),
+    [data-measuring~="files-lines"]
+  )
   .composer-island-seg.turn-review-segment
   .diff-stats {
   display: none;
@@ -608,7 +642,7 @@
    by width: capped, it shows the short name (no branch prefix, no base), so
    long and short names keep one width and may still squeeze to a readable
    width; past that only its glyph stays. */
-.composer-island-pill > .composer-island-seg.composer-island-seg-branch {
+:is(.composer-island-pill, .composer-item) > .composer-island-seg.composer-island-seg-branch {
   flex-shrink: 1;
 }
 .composer-island-seg-prefix {
@@ -622,41 +656,63 @@
   flex: none;
   color: var(--mx-accent);
 }
-.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="branch-cap"]:where(:not([data-measuring])),
+    [data-measuring~="branch-cap"]
+  )
   .composer-island-seg-branch {
   gap: 5px;
   padding-inline: 8px;
 }
-.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="branch-cap"]:where(:not([data-measuring])),
+    [data-measuring~="branch-cap"]
+  )
   .composer-island-seg-branch
   :is(.composer-island-seg-prefix, .composer-island-seg-sub) {
   display: none;
 }
-.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="branch-cap"]:where(:not([data-measuring])),
+    [data-measuring~="branch-cap"]
+  )
   .composer-island-seg-branch
   .composer-island-seg-text {
   max-width: 104px;
 }
-.composer-island:is([data-fit~="branch-glyph"]:where(:not([data-measuring])), [data-measuring~="branch-glyph"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="branch-glyph"]:where(:not([data-measuring])),
+    [data-measuring~="branch-glyph"]
+  )
   .composer-island-seg-branch
   .composer-island-seg-text {
   display: none;
 }
-/* A waiting quota resume gives way to its time alone, then to its clock. */
+/* A waiting quota resume gives way to its time (on a PC with the word for it),
+   then on a phone to its clock. */
 .composer-island-seg-resume > .composer-island-seg-time {
   display: none;
 }
-.composer-island:is([data-fit~="resume-time"]:where(:not([data-measuring])), [data-measuring~="resume-time"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="resume-time"]:where(:not([data-measuring])),
+    [data-measuring~="resume-time"]
+  )
   .composer-island-seg-resume
   > :is(.composer-island-seg-text, .composer-island-seg-sub) {
   display: none;
 }
-.composer-island:is([data-fit~="resume-time"]:where(:not([data-measuring])), [data-measuring~="resume-time"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="resume-time"]:where(:not([data-measuring])),
+    [data-measuring~="resume-time"]
+  )
   .composer-island-seg-resume
   > .composer-island-seg-time {
   display: inline;
 }
-.composer-island:is([data-fit~="resume-glyph"]:where(:not([data-measuring])), [data-measuring~="resume-glyph"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="resume-glyph"]:where(:not([data-measuring])),
+    [data-measuring~="resume-glyph"]
+  )
   .composer-island-seg-resume
   > .composer-island-seg-time {
   display: none;
@@ -918,7 +974,7 @@ html[data-mixdog-mobile-tabs] .composer-island .session-goal-panel {
   gap: 2px;
   padding: 0 8px;
 }
-.composer-island .composer-island-phead {
+:is(.composer-island, .approval-prompt) .composer-island-phead {
   min-height: 42px;
   gap: 8px;
   padding: 0 8px 0 var(--island-panel-inset);
@@ -942,7 +998,7 @@ html[data-mixdog-mobile-tabs] .composer-island .session-goal-panel {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.composer-island .composer-island-tab {
+:is(.composer-island, .approval-prompt) .composer-island-tab {
   min-width: 0;
   flex: 0 1 auto;
   padding: 0;
@@ -1267,10 +1323,10 @@ ul.composer-island-jobs > .composer-island-row {
   white-space: pre-wrap;
   word-break: break-all;
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--mx-text) 24%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--mx-terminal-fg) 24%, transparent) transparent;
 }
 .composer-island-output-log[data-empty="true"] {
-  color: var(--mx-text-muted);
+  color: color-mix(in srgb, var(--mx-terminal-fg) 67%, transparent);
   font-family: var(--mx-font-sans);
 }
 .composer-island-output-log:focus-visible {
@@ -1295,7 +1351,7 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island-output-jump[hidden] {
   display: none;
 }
-.composer-island-pill > .composer-island-seg.composer-island-seg-shell[data-finished="true"] {
+:is(.composer-island-pill, .composer-item) > .composer-island-seg.composer-island-seg-shell[data-finished="true"] {
   color: var(--mx-text-muted);
 }
 /* A work segment at zero (no agents, shells or to-dos) stays in the pill, muted. */
@@ -1409,12 +1465,10 @@ ul.composer-island-jobs > .composer-island-row {
   color: var(--mx-row-title-ink);
   font-weight: var(--mx-weight-medium);
 }
-/* What stands after the chevron (the mark, the count) ends the line. */
-.composer-island-agent-fold-cv + * {
-  margin-left: auto;
-}
 .composer-island-agent-fold-cv {
   flex: none;
+  /* What stands after the chevron (the mark, the count) ends the line. */
+  margin-right: auto;
   color: var(--mx-text-muted);
   transform: translateY(1px);
 }
@@ -1518,7 +1572,7 @@ ul.composer-island-jobs > .composer-island-row {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.composer-island .composer-island-phead-meta {
+:is(.composer-island, .approval-prompt) .composer-island-phead-meta {
   display: block;
   margin-inline-start: 4px;
   text-align: right;
@@ -1545,9 +1599,6 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island-agents .agent-pool-row > .schedules-row-copy {
   min-width: 0;
   flex: 1 1 auto;
-}
-.composer-island-agents .agent-pool-row[data-dragging="true"] {
-  opacity: var(--mx-op-dim);
 }
 /* The name takes all the room the columns after it leave; cut only past it. */
 .composer-island-agents .agent-pool-heading {
@@ -1603,11 +1654,12 @@ ul.composer-island-jobs > .composer-island-row {
   color: var(--mx-warning);
   flex: none;
 }
-/* The quota banner: one pill line in the island's material at the
-   composer's width, between the island and the prompt input. Only the icon
-   carries the warning hue. A radius of half the one-line height draws the
-   same pill, and a banner that wraps onto more lines a rounded card. */
-.composer-quota-card {
+/* A notice (ComposerNotice.tsx: the quota's, a command's that may be asking):
+   one pill line in the island's material at the composer's width, between the
+   island and the prompt input. Only the icon carries the warning hue. A radius
+   of half the one-line height draws the same pill, and a notice that wraps
+   onto more lines a rounded card. */
+.composer-notice {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1628,20 +1680,21 @@ ul.composer-island-jobs > .composer-island-row {
   letter-spacing: -0.005em;
   white-space: nowrap;
 }
-.composer-quota-card-icon {
+.composer-notice-icon {
   flex: none;
   align-self: center;
   color: var(--mx-warning);
 }
 /* No part wraps inside itself; the parts wrap between them. What gives way,
-   in order: the guidance (it takes only the room left on its line, and when
-   that runs out it is hidden, keeping its box so the overflow measurement
-   stays stable); the title, to its short form (useCompactQuota); the resume
-   button, to a line of its own; the reset, under the title; and last the
-   title, cut. The icon and the title are one part, so the icon never stands
-   on a line of its own. The text block is the button's height, so one line
-   stays centred in the pill. */
-.composer-quota-card-text {
+   in order: the quiet line (it takes only the room left on its line; when
+   that runs out the quota's guidance is hidden, keeping its box so the
+   overflow measurement stays stable, and a command's words are cut); the
+   quota's title, to its short form (useCompactQuota); the button, to a line
+   of its own; the reset, under the title; and last the title, cut. The icon
+   and the title are one part, so the icon never stands on a line of its own.
+   The text block is the button's height, so one line stays centred in the
+   pill. */
+.composer-notice-text {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 30px;
@@ -1651,49 +1704,52 @@ ul.composer-island-jobs > .composer-island-row {
   align-content: center;
   gap: 0 6px;
 }
-.composer-quota-card-text > * {
+.composer-notice-text > * {
   flex: none;
 }
-.composer-quota-card-text > .composer-quota-card-head {
+.composer-notice-text > .composer-notice-head {
   flex: 0 1 auto;
   min-width: 0;
   display: flex;
   align-items: baseline;
   gap: 8px;
 }
-.composer-quota-card-head > .composer-quota-card-title {
+.composer-notice-head > .composer-notice-title {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* `contain: inline-size` keeps the guidance's text out of the line's
+/* `contain: inline-size` keeps the quiet line's text out of the line's
    minimum width, so it is the only part that gives way. */
-.composer-quota-card-text > .composer-quota-card-guide {
+.composer-notice-text > .composer-notice-guide {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   contain: inline-size;
 }
-.composer-quota-card-title {
+.composer-command-card .composer-notice-guide {
+  text-overflow: ellipsis;
+}
+.composer-notice-title {
   font-weight: var(--mx-weight-semibold);
 }
 .composer-quota-card-reset,
-.composer-quota-card-guide {
+.composer-notice-guide {
   color: var(--mx-text-muted);
 }
-.composer-quota-card[data-guidance-hidden="true"] .composer-quota-card-guide {
+.composer-quota-card[data-guidance-hidden="true"] .composer-notice-guide {
   visibility: hidden;
 }
-.composer-quota-card[data-reset-wrapped="true"] .composer-quota-card-text,
-.composer-quota-card[data-reset-wrapped="true"] .composer-quota-card-head {
+.composer-quota-card[data-reset-wrapped="true"] .composer-notice-text,
+.composer-quota-card[data-reset-wrapped="true"] .composer-notice-head {
   flex-basis: 100%;
 }
 .composer-quota-card[data-reset-wrapped="true"] .composer-quota-card-reset-sep {
   display: none;
 }
-/* The island's primary button, as a pill: a still clock while off, a
-   spinning loader while the resume is reserved. */
-.composer-quota-card .composer-quota-card-resume {
+/* The island's primary button, as a pill: a resume's clock is still while
+   off, a spinning loader while the resume is reserved. */
+.composer-notice .composer-notice-button {
   flex: none;
   margin-left: auto;
   display: inline-flex;
@@ -1704,14 +1760,14 @@ ul.composer-island-jobs > .composer-island-row {
   border-radius: 999px;
   font-weight: var(--mx-weight-semibold);
 }
-.composer-quota-card-resume-icon {
+.composer-notice-button-icon {
   flex: none;
 }
-.composer-quota-card-resume[data-reserved="true"] .composer-quota-card-resume-icon {
+.composer-notice-button[data-reserved="true"] .composer-notice-button-icon {
   animation: var(--mx-motion-spin);
 }
 @media (prefers-reduced-motion: reduce) {
-  .composer-quota-card-resume[data-reserved="true"] .composer-quota-card-resume-icon {
+  .composer-notice-button[data-reserved="true"] .composer-notice-button-icon {
     animation: none;
   }
 }
@@ -1752,7 +1808,8 @@ ul.composer-island-jobs > .composer-island-row {
     linear-gradient(var(--composer-island-rule), var(--composer-island-rule)) top /
     calc(100% - 2 * var(--island-panel-inset)) var(--mx-hairline) no-repeat;
 }
-.composer-island :is(.composer-island-panel-foot, .turn-review-files-foot, .session-goal-controls) {
+:is(.composer-island, .approval-prompt)
+  :is(.composer-island-panel-foot, .turn-review-files-foot, .session-goal-controls) {
   min-height: 44px;
   display: flex;
   flex-wrap: wrap;
@@ -2223,9 +2280,6 @@ html[data-mixdog-mobile-tabs] :is(.composer-island-seg, .composer-island .sessio
   height: 28px;
   padding-inline: 11px;
 }
-html[data-mixdog-mobile-tabs] .composer-island-pill > .composer-island-reserve {
-  height: 28px;
-}
 html[data-mixdog-mobile-tabs] .composer-island .composer-island-seg.composer-island-git {
   gap: 0;
   padding-inline: 0;
@@ -2240,7 +2294,7 @@ html[data-mixdog-mobile-tabs] .composer-island-phead {
   min-height: 44px;
   padding-inline: 8px;
 }
-html[data-mixdog-mobile-tabs] .composer-island .composer-island-phead {
+html[data-mixdog-mobile-tabs] :is(.composer-island, .approval-prompt) .composer-island-phead {
   min-height: 44px;
   padding: 0 8px 0 var(--island-panel-inset);
 }
@@ -2249,7 +2303,7 @@ html[data-mixdog-mobile-tabs] .composer-island-tab {
   gap: 7px;
   padding-inline: 11px;
 }
-html[data-mixdog-mobile-tabs] .composer-island .composer-island-tab {
+html[data-mixdog-mobile-tabs] :is(.composer-island, .approval-prompt) .composer-island-tab {
   padding-inline: 0;
 }
 /* The header's close button: a 44px tap area, its glyph kept where the 32px
@@ -2268,44 +2322,50 @@ html[data-mixdog-mobile-tabs] :is(.composer-island-close, .composer-island-flash
 }
 /* Touch targets: every panel button takes the 44px touch tier; the footer
    row grows around it with its own 7/8px. */
-html[data-mixdog-mobile-tabs] .composer-island-button:where(:not(.composer-quota-card-resume)) {
+html[data-mixdog-mobile-tabs] .composer-island-button:where(:not(.composer-notice-button)) {
   height: var(--mx-touch);
   padding-inline: 12px;
 }
-.composer-quota-card[data-inline] {
+.composer-notice[data-inline] {
   flex-wrap: nowrap;
 }
-.composer-quota-card[data-inline] .composer-quota-card-text {
+.composer-notice[data-inline] .composer-notice-text {
   flex-wrap: nowrap;
   align-items: center;
 }
-.composer-quota-card[data-inline] .composer-quota-card-head {
+.composer-notice[data-inline] .composer-notice-head {
   flex: 1;
   align-items: center;
 }
-.composer-quota-card[data-inline] .composer-quota-card-title {
+/* The words beside a command's title take the room it leaves. */
+.composer-command-card[data-inline] .composer-notice-head {
+  flex: 0 1 auto;
+}
+.composer-notice[data-inline] .composer-notice-title {
   flex: 1;
 }
-.composer-quota-card[data-inline] .composer-quota-card-resume {
+.composer-notice[data-inline] .composer-notice-button {
   position: relative;
   justify-content: center;
-  min-width: 110px;
   padding-inline: 8px;
 }
-.composer-quota-card[data-inline] .composer-quota-card-resume::after {
+.composer-quota-card[data-inline] .composer-notice-button {
+  min-width: 110px;
+}
+.composer-notice[data-inline] .composer-notice-button::after {
   content: "";
   position: absolute;
   inset-inline: 0;
   height: var(--mx-touch);
 }
 .composer-quota-card[data-compact],
-.composer-quota-card[data-compact] :is(.composer-quota-card-head, .composer-quota-card-resume) {
+.composer-quota-card[data-compact] :is(.composer-notice-head, .composer-notice-button) {
   column-gap: 4px;
 }
-.composer-quota-card[data-compact] .composer-quota-card-title {
+.composer-quota-card[data-compact] .composer-notice-title {
   font-size: var(--mx-font-meta);
 }
-.composer-quota-card[data-compact] .composer-quota-card-resume {
+.composer-quota-card[data-compact] .composer-notice-button {
   min-width: 0;
 }
 /* A long branch name in a panel head reads over two lines before it is cut;
@@ -2547,14 +2607,6 @@ html:not([data-mixdog-mobile-tabs])
   margin-top: 4px;
   padding: 0 8px;
 }
-/* Pre-chat: project / workflow / branch pickers at the line's left end. */
-.composer-model-line > .composer-model-line-context {
-  display: flex;
-  align-items: center;
-  flex: 0 1 auto;
-  min-width: 0;
-  gap: 2px;
-}
 .composer-model-line-controls {
   display: flex;
   align-items: center;
@@ -2585,14 +2637,14 @@ html:not([data-mixdog-mobile-tabs])
   max-width: 100%;
 }
 /* The readout is muted text (no hover card) that opens the Usage view on
-   click. It never shrinks: the component measures the line and drops parts
-   (cache hit, then the token total, then the whole readout) to fit; the
-   ellipsis only catches a measuring miss. The agents panel's usage footer is
-   the same readout (FittedReadout), not clickable. */
+   click. It never shrinks: the phone's component measures the line and drops
+   parts (cache hit, then the token total, then the whole readout) to fit, a
+   PC's zone folds; the ellipsis only catches a measuring miss. The agents
+   panel's usage footer is the same readout (FittedReadout), not clickable. */
 :is(.composer-model-line, .composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout[hidden] {
   display: none;
 }
-:is(.composer-model-line, .composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout {
+:is(.composer-model-line, .composer-item, .composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout {
   display: flex;
   align-items: center;
   gap: var(--readout-gap, 8px); /* ITEM_GAP in composer-usage-readout.tsx, or FittedReadout's own gap */
@@ -2634,9 +2686,9 @@ html:not([data-mixdog-mobile-tabs])
 .composer-readout-item > svg {
   flex: none;
 }
-/* A changing value in the room of a wider text (ReadoutItem.room): the hidden
-   copy of that text sets the box, the value keeps to its end, so a digit more
-   or less never moves the items beside it. */
+/* A changing value in the room of a text of as many zeros (ReadoutItem.room):
+   the hidden copy of that text sets the box, so a figure that ticks by never
+   moves the items beside it. */
 .composer-readout-steady {
   display: inline-block;
   text-align: end;
@@ -2661,14 +2713,12 @@ html:not([data-mixdog-mobile-tabs])
   background: var(--mx-danger);
 }
 /* Hover answers like the model trigger beside it: a wash and the text colour. */
-.composer-model-line > .composer-usage-readout:hover,
-.composer-model-line > .composer-usage-readout:focus-visible {
+:is(.composer-model-line, .composer-item) > .composer-usage-readout:is(:hover, :focus-visible) {
   color: var(--mx-text);
   background: var(--mx-hover);
 }
-/* Composer style "detail": a muted icon + "workflow · mode" left of the model
-   trigger, a hairline between (in the card's row it gives way before the
-   model). No box; hover answers like the readout. */
+/* The route: a muted icon + "workflow · mode". No box; hover answers like the
+   readout. */
 .composer-route-label {
   display: inline-flex;
   align-items: center;
@@ -2703,21 +2753,13 @@ html:not([data-mixdog-mobile-tabs])
 .composer-route-label-workflow {
   color: var(--mx-text-soft);
 }
-.composer-route-divider {
-  flex: none;
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: var(--mx-border);
+/* Under the card: "basic" centres the readout, "detail" puts the readout at
+   the left and the route label at the right end. */
+.composer-model-line[data-card="basic"] > .composer-usage-readout {
+  margin-inline: auto;
 }
-/* Under the card: the session's project and branch at the left, the readout
-   and context gauge at the right end. */
-.composer-model-line[data-card] > .composer-usage-readout,
-.composer-model-line[data-card] > .composer-model-aside {
+.composer-model-line[data-card] > .composer-route-label {
   margin-left: auto;
-}
-.composer-model-line[data-card] > .composer-usage-readout:not([hidden]) + .composer-model-aside {
-  margin-left: 2px;
 }
 .composer-session-context {
   display: flex;
@@ -2761,8 +2803,8 @@ html:not([data-mixdog-mobile-tabs])
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* The card (Composer.tsx `card`: every coding composer, or a bot's bar too
-   narrow for its items): the typing band, then the + and the model with its
+/* The card (Composer.tsx `card`: a phone, or a PC whose layout puts something
+   inside the field): the typing band, then the + and the model with its
    gauge at the left, the mic and send at the right. 88 in all: a 44 band whose
    24 line sits centred over the 44 control row, its text on the same edge as
    the transcript and the + glyph below it. */
@@ -2774,6 +2816,18 @@ html form.composer.composer[data-card] {
    the gap itself rather than hug the window edge. */
 html:not([data-mixdog-mobile-tabs]) .composer-region:has(> form.composer[data-card]):not(:has(> .composer-model-line)) {
   padding-bottom: 12px;
+}
+/* A new task in one line whose conversation will have the card has the room of it (Composer.tsx `roomAhead`): from the
+   text down the card is 45 longer. Without a line under it the card keeps the floor's 12 instead, of which 27 are left
+   beside a line of the new task's own, and 67 beside none. */
+.composer-room-ahead {
+  height: 67px;
+}
+.composer-model-line ~ .composer-room-ahead {
+  height: 27px;
+}
+.composer-model-line ~ .composer-room-ahead[data-line] {
+  height: 45px;
 }
 html form.composer.composer[data-card] > .composer-input-row {
   flex: 0 0 100%;
@@ -2873,11 +2927,11 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   flex: 0 0 auto;
   margin-left: 2px;
 }
-.composer-model-aside .session-context-indicator svg {
+.composer-model-aside .session-context-indicator:where(:not([data-face])) svg {
   width: 18px;
   height: 18px;
 }
-/* An empty ring says nothing: the gauge appears once there is a reading. */
+/* An empty ring says nothing: the phone's gauge appears once there is a reading. */
 .composer-model-aside .session-context-indicator[data-active="false"] {
   display: none;
 }
@@ -3234,22 +3288,6 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
     transform: none;
   }
 }
-.model-provider-add {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: var(--mx-radius-md);
-  color: var(--mx-icon-muted);
-  cursor: pointer;
-}
-.model-provider-add:hover,
-.model-provider-add:focus-visible {
-  color: var(--mx-icon);
-  outline: none;
-}
 .model-catalog-body {
   width: 100%;
   position: relative;
@@ -3464,15 +3502,6 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   align-self: stretch;
   margin: 0;
   background: transparent;
-}
-.model-provider-add {
-  background: transparent;
-  box-shadow: none;
-}
-.model-provider-add:hover,
-.model-provider-add:focus-visible {
-  background: var(--mx-hover);
-  box-shadow: none;
 }
 .model-provider-heading {
   display: inline-flex;
@@ -4037,26 +4066,6 @@ button.attachment-card-file {
   text-align: left;
   cursor: default;
 }
-.mx-select-root[data-trigger-style="settings"] .mx-select-trigger {
-  height: 32px;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 6px 6px 12px;
-  background: var(--mx-bg-base);
-  box-shadow: var(--mx-button);
-}
-.mx-select-root[data-trigger-style="settings"] .mx-select-trigger:hover:not(:disabled),
-.mx-select-root[data-trigger-style="settings"] .mx-select-trigger[aria-expanded="true"] {
-  background: var(--mx-bg-layer-1);
-  box-shadow: var(--mx-button);
-}
-/* A bare chevron in muted ink, like every other select (polish pass: the
-   boxed up/down grabber read as a native stepper). */
-.mx-select-root[data-trigger-style="settings"] .mx-select-trigger svg {
-  width: 16px;
-  height: 16px;
-  color: var(--mx-icon-muted);
-}
 .mx-select-trigger:hover:not(:disabled),
 .mx-select-trigger[aria-expanded="true"] {
   background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-bg-base);
@@ -4068,8 +4077,7 @@ button.attachment-card-file {
 }
 /* Settings/action triggers press like the buttons they read as; the composer
    and schedules ghost variants keep their own transparent treatment. */
-.mx-select-trigger:active:not(:disabled),
-.mx-select-root[data-trigger-style="settings"] .mx-select-trigger:active:not(:disabled) {
+.mx-select-trigger:active:not(:disabled) {
   background: var(--mx-flat-press);
 }
 .mx-select-trigger:disabled {

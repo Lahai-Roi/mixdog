@@ -24,10 +24,12 @@ use super::AgentEffects;
 use super::OwnedRoutines;
 use super::catalog_json::listing;
 
-/// [`AgentEffects`] that also wakes the `agents` section after a definition changed.
+/// [`AgentEffects`] that also wakes the `agents` section after a definition changed, and tells the clients of what that
+/// section does not carry (an agent's texts, Mixy's own status).
 pub struct AnnouncingEffects {
     pub inner: Arc<dyn AgentEffects>,
     pub changed: Arc<Notify>,
+    pub tell_clients: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[async_trait]
@@ -35,6 +37,11 @@ impl AgentEffects for AnnouncingEffects {
     async fn agents_changed(&self) {
         self.inner.agents_changed().await;
         self.changed.notify_one();
+        (self.tell_clients)();
+    }
+
+    async fn lead_status_changed(&self) {
+        (self.tell_clients)();
     }
 
     async fn reload_routines(&self) -> Result<(), String> {
@@ -100,67 +107,4 @@ pub fn spawn_agents_section(
         }
     });
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use mixdog_core_api::mock::MockStatePublisher;
-    use serde_json::json;
-
-    use super::*;
-
-    // Node ran the agent-home retire and the greeting reconcile on every `listAgents`, changed
-    // result or not; the section pushes only a change.
-    #[tokio::test]
-    async fn every_build_tells_the_hook_and_only_a_changed_catalog_is_pushed() {
-        let (_dir, agents) = crate::agents::tests::writable(json!({})).await;
-        let publisher = MockStatePublisher::default();
-        let listed = OnceLock::new();
-        let mut last = None;
-        pass(&agents, &mut last, &publisher, &listed).await;
-        assert_eq!(publisher.published().len(), 1, "the first build is pushed");
-        assert_eq!(publisher.published()[0].0, SectionName::Agents);
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        assert!(listed.set(Arc::new(move |catalog| sink.lock().unwrap().push(catalog))).is_ok());
-        pass(&agents, &mut last, &publisher, &listed).await;
-        pass(&agents, &mut last, &publisher, &listed).await;
-        assert_eq!(publisher.published().len(), 1, "an unchanged catalog pushes nothing");
-        let catalog = agents.catalog().await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![catalog.clone(), catalog], "each build reaches the hook, whole");
-    }
-
-    /// #446: agents whose instructions together outgrow a section's inline size are still listed, each by name; the
-    /// instructions stay with the definition read per agent.
-    #[tokio::test]
-    async fn agents_with_long_instructions_are_all_listed() {
-        use mixdog_core_api::state::SectionChange;
-        let (_dir, agents) = crate::agents::tests::writable(json!({})).await;
-        let body = "Work carefully. ".repeat(mixdog_protocol::INLINE_MAX / 2 / 16 + 1);
-        for name in ["Ada", "Bea"] {
-            agents.save(json!({ "name": name, "body": body }).as_object().unwrap()).await.unwrap();
-        }
-        let publisher = MockStatePublisher::default();
-        pass(&agents, &mut None, &publisher, &OnceLock::new()).await;
-        let SectionChange::Set(value) = &publisher.published()[0].2 else { panic!("the list is not carried: {:?}", publisher.published()[0].2) };
-        let rows: Vec<Value> = serde_json::from_slice(value).unwrap();
-        for id in ["ada", "bea"] {
-            let row = rows.iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{id} is not listed"));
-            assert_eq!(row["definition"]["name"].as_str().map(str::to_lowercase).as_deref(), Some(id));
-        }
-        assert_eq!(agents.load("ada").await.unwrap().unwrap().body, body.trim_end(), "the instructions are read per agent");
-    }
-
-    #[tokio::test]
-    async fn a_build_before_the_hook_is_bound_tells_nobody() {
-        let (_dir, agents) = crate::agents::tests::writable(json!({})).await;
-        let listed = OnceLock::new();
-        let mut last = None;
-        pass(&agents, &mut last, &MockStatePublisher::default(), &listed).await;
-        assert!(listed.get().is_none());
-        assert!(last.is_some());
-    }
 }

@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "root": true,
   "vcs": {
     "enabled": true,
@@ -44,9 +44,7 @@
       "!**/*.min.js",
       "!apps/desktop/src/renderer/public/boot.js",
       "!src/defaults/skills/pptx/scripts/review-deck.mjs",
-      "!apps/desktop/src/renderer/test-support/whole-outcome.mjs",
       "!apps/desktop/src/renderer/test-support/phone-world.mjs",
-      "!apps/desktop/src/renderer/remote-protocol-chat-node-export.mjs",
       "!apps/desktop/src/shared/test-recorded/*.recorded.mjs",
       "!apps/desktop/src/renderer/remote-protocol-chat-harness/lib/pg-version.json",
       "!apps/desktop/src/renderer/*.core/*.json",

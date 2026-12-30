@@ -5,7 +5,7 @@
 // Every other action lives in ⋯ regardless of width (the one exception is an
 // `inline` action such as Visualize's comment toggle). The left identity
 // takes the remaining width and ellipsizes.
-import { Check, ChevronRight, ExternalLink, Maximize2, MoreHorizontal, Minimize2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, Maximize2, MoreHorizontal, Minimize2, X } from 'lucide-react';
 import {
   createContext,
   useCallback,
@@ -20,7 +20,11 @@ import {
 import { createPortal } from 'react-dom';
 import { anchoredPanelGeometry, anchoredPanelStyle, paneBounds } from './anchored-panel';
 import { t } from './i18n';
+import { MenuCheck } from './menu-check';
 import { useMobileBack } from './mobile-back';
+import type { SeparatePanelKind } from '../shared/separate-window';
+import { useOutParts } from './separate/out-parts';
+import { panelGrip, panelMenuItem } from './separate/part-menu';
 import { PhoneSheetHead, usePhoneSheet } from './phone-sheet';
 import { useRowMenuClamp } from './row-menu-geometry';
 import { useMobileRemoteSurface } from './mobile-surface';
@@ -70,6 +74,20 @@ export interface DockExternalOpen {
   onOpen?(): void;
 }
 
+/** The panel a header stands on, where the panel can have a window of its own. */
+export interface DockHeaderPart {
+  kind: SeparatePanelKind;
+  sessionId: string;
+}
+
+/** `actions` led by the panel's way into a window of its own, or back from it. */
+export function withWindowAction(actions: readonly DockAction[], part: DockHeaderPart | undefined): DockAction[] {
+  const item = part && panelMenuItem(part);
+  if (!item) return [...actions];
+  const [first, ...rest] = actions;
+  return [item, ...(first ? [{ ...first, separatorBefore: true }] : []), ...rest];
+}
+
 /** In-flow dock surfaces (file, diff, Changes) share the dock's expanded
  *  state: the dock provides it and every DockHeaderRow below picks it up, so
  *  each shows the same expand/collapse control. Browser and terminal live in
@@ -78,7 +96,7 @@ export const PaneDockExpandContext = createContext<{ expanded: boolean; toggle()
 
 /** Splits header actions: `inline` ones are buttons, everything else is a ⋯
  *  menu item at every width. */
-export function splitDockActions(actions: readonly DockAction[]): { inline: DockAction[]; menu: DockAction[] } {
+function splitDockActions(actions: readonly DockAction[]): { inline: DockAction[]; menu: DockAction[] } {
   return { inline: actions.filter((action) => action.inline), menu: actions.filter((action) => !action.inline) };
 }
 
@@ -162,22 +180,26 @@ function menuNavigationTarget(key: string, enabled: HTMLButtonElement[], index: 
   return undefined;
 }
 
-/** On a phone sheet (`sheet`) the check stands at the row's end and the row keeps its glyph. */
 function DockMenuItemButton({
   item,
+  glyphColumn,
+  checkColumn,
   sheet,
   onPick,
   onOpenSubmenu,
 }: {
   item: DockAction;
+  /** Some row of the menu has an icon: the others leave its room. */
+  glyphColumn: boolean;
+  /** Some row of the menu can be checked: a right-hand text leaves the check's room. */
+  checkColumn: boolean;
   sheet: boolean;
   onPick(): void;
   onOpenSubmenu(item: DockAction): void;
 }) {
   const Glyph = item.icon;
-  let glyph: ReactNode = null;
-  if (item.checked && !sheet) glyph = <Check size={14} aria-hidden={true} />;
-  else if (Glyph) glyph = <Glyph size={16} aria-hidden={true} />;
+  const detail = item.detail || (item.badge ? String(item.badge) : '');
+  const chevron = Boolean(item.submenu) && !sheet;
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: the role is menuitemcheckbox/menuitemradio whenever `checked` is set.
     <button
@@ -201,13 +223,11 @@ function DockMenuItemButton({
         item.onSelect();
       }}
     >
-      <span className="dock-header-menu-glyph">{glyph}</span>
-      <span>{item.label}</span>
-      {(item.detail || item.badge) && (
-        <small className="dock-header-menu-detail">{item.detail || String(item.badge)}</small>
-      )}
-      {item.submenu && !sheet && <ChevronRight className="dock-header-menu-chevron" size={14} aria-hidden={true} />}
-      {sheet && item.checked && <Check className="dock-header-menu-check" size={20} aria-hidden={true} />}
+      {glyphColumn && <span className="dock-header-menu-glyph">{Glyph && <Glyph size={16} aria-hidden={true} />}</span>}
+      <span className="dock-header-menu-label">{item.label}</span>
+      {detail && <small className="dock-header-menu-detail">{detail}</small>}
+      {(item.checked !== undefined || (checkColumn && detail && !chevron)) && <MenuCheck checked={item.checked} />}
+      {chevron && <ChevronRight className="dock-header-menu-chevron" size={14} aria-hidden={true} />}
     </button>
   );
 }
@@ -268,6 +288,8 @@ export function DockOverflowMenu({
   const [submenuOf, setSubmenuOf] = useState<string | null>(null);
   const submenuItem = submenuOf === null ? undefined : items.find((item) => item.id === submenuOf);
   const shownItems = submenuItem?.submenu ?? items;
+  const glyphColumn = shownItems.some((item) => item.icon);
+  const checkColumn = shownItems.some((item) => item.checked !== undefined);
   const menuLabel = submenuItem?.label ?? triggerLabel;
   // The key listener attaches once per open, so it reads the shown level from
   // a ref; `returnTo` is the parent item a step back focuses.
@@ -422,6 +444,8 @@ export function DockOverflowMenu({
               <DockMenuItemButton
                 key={item.id}
                 item={item}
+                glyphColumn={glyphColumn}
+                checkColumn={checkColumn}
                 sheet={sheet}
                 onPick={close}
                 onOpenSubmenu={(parent) => setSubmenuOf(parent.id)}
@@ -446,6 +470,7 @@ export function DockHeaderRow({
   className,
   ariaLabel,
   external,
+  part,
 }: {
   /** Accessible name for the row when it carries no visible title. */
   ariaLabel?: string;
@@ -453,6 +478,8 @@ export function DockHeaderRow({
   left: ReactNode;
   actions?: readonly DockAction[];
   external?: DockExternalOpen;
+  /** Held by the row, the panel comes off into a window; a tab of it takes only itself. */
+  part?: DockHeaderPart;
   onClose?(): void;
   closeLabel?: string;
   expanded?: boolean;
@@ -475,7 +502,8 @@ export function DockHeaderRow({
   const phoneSwitch = usePhoneDockSwitchActions(phone, moreOpen);
   const split = splitDockActions(actions);
   const inline = split.inline;
-  const menu = [...split.menu, ...phoneSwitch];
+  useOutParts();
+  const menu = [...withWindowAction(split.menu, part), ...phoneSwitch];
   const closeText = closeLabel ?? t('Close panel');
   const expandText = isExpanded ? (restoreLabel ?? t('Restore')) : (expandLabel ?? t('Expand'));
   return (
@@ -485,6 +513,7 @@ export function DockHeaderRow({
       data-dock-header=""
       role={ariaLabel ? 'group' : undefined}
       aria-label={ariaLabel}
+      {...panelGrip(part)}
     >
       <div className="dock-header-left">{left}</div>
       <div className="dock-header-controls">

@@ -29,7 +29,7 @@ or requests a setting with no mutation action.
 | `voice`       | Voice Built-in card on the Extensions tab                                                    |
 | `connection`  | Web-app pairing; Desktop only                                                                |
 
-An attached Desktop may navigate and return `opened:true`. There is no dedicated
+The app that shows the conversation opens it and returns `opened:true`. There is no dedicated
 `harness` target; open the nearest surface (`outputstyle`, `workflow`, `agents`,
 `profile`, or `settings`) and name the exact Harness configuration page.
 
@@ -44,11 +44,13 @@ An attached Desktop may navigate and return `opened:true`. There is no dedicated
   from other apps (UI-only), and confirm question answers and next message
   suggestion (`set_appearance`; on a phone or remote browser these two stay
   under Display, with that device's settings).
+  Reply style is here too (`set_appearance` `replyStyle`).
 - Settings → Display: display language, time format, start screen, side panels
   and their position, session tabs, link preview, markdown default view, plus
-  desktop-only "Expand tool activity" (collapsed / commands and edits /
-  everything; `set_appearance` `toolActivityExpansion`, saved per device;
-  `Ctrl+O` toggles everything open for the current window).
+  desktop-only "Expand tool activity" (which groups of calls start open, each
+  call shut: collapsed / commands and edits / everything; `set_appearance`
+  `toolActivityExpansion`, saved per device; `Ctrl+O` toggles every call open
+  for the current window).
 - Settings → AI behavior (rail section): Context, Work style, and Worktrees;
   Output style and Delegation mode moved to Settings → Harness configuration.
 - Settings → Work style: Web search (Load instruction files moved to

@@ -4,10 +4,13 @@ import type { DirectKey } from '../../shared/desktop-api-split';
 import { routeDesktopNotification, routeDesktopOperation } from '../../shared/core-lanes/desktop-operation-route';
 import { termActivity } from '../../shared/core-lanes/section-reads';
 import { readTerminalActivityEvent, type TerminalActivityEvent } from '../../shared/terminal-activity';
+import type { TerminalFeedPosition } from '../../shared/terminal-feed-reader';
 import { terminalActivityChanges, terminalReply, terminalSizeOwnerChanges } from '../../shared/terminal-protocol';
 import type { TerminalSizeOwner, TerminalSizeOwnerEvent } from '../../shared/terminal-size-owner';
+import { endingTerminal, followCoreTerminals } from '../session-terminal-tabs';
 import type { TerminalDataEvent } from './terminal-data-buffer';
 import {
+  type CarriedTerminal,
   isTerminalAttachCancelled,
   sessionOf,
   TerminalAttachCancelledError,
@@ -30,6 +33,11 @@ type TerminalApi = Pick<DesktopApi, DirectKey<'terminal'>> & {
   terminalFeedGeneration(id: unknown): number | null;
   terminalSessionGeneration(session: unknown): number | null;
   subscribeTabTermData(id: unknown, listener: (event: TerminalDataEvent, gen?: number) => void): () => void;
+  /** See the feed's `handOver` and `keep`; null for a tab this window does not read. */
+  handOverTerminal<T>(id: string, read: (position: TerminalFeedPosition) => T): Promise<T | null>;
+  keepTerminal(id: string): void;
+  /** The tab's next attach goes on from what another window handed over. */
+  carryTerminal(id: string, terminal: CarriedTerminal): void;
 };
 
 export function createTerminalApi(ctx: DirectContext, options?: { deferredDetachTimeoutMs?: number }): TerminalApi {
@@ -57,6 +65,7 @@ export function createTerminalApi(ctx: DirectContext, options?: { deferredDetach
   // Tabs claimed by a live consumer that resolved cleanly (including a termEnsure link-loss fallback awaiting reconnect),
   // cleared on termDetach or termDispose so a sibling abort can never strip reconnect recovery from a live pane.
   const activeConsumers = new Set<string>();
+  const carried = new Map<string, CarriedTerminal>();
   // The feed module loads on the first attach: a window that never opens a terminal never evaluates it.
   type TerminalFeed = ReturnType<typeof createTerminalFeed>;
   let feed: TerminalFeed | null = null;
@@ -182,7 +191,8 @@ export function createTerminalApi(ctx: DirectContext, options?: { deferredDetach
           }
         },
         hasDataConsumer,
-        { ready, unreplacedReady }
+        { ready, unreplacedReady },
+        carried
       );
       return feed;
     });
@@ -202,6 +212,12 @@ export function createTerminalApi(ctx: DirectContext, options?: { deferredDetach
       }
     }
     if (snapshot || (change.type === 'section' && change.section === 'terminalTabs')) {
+      const client = connection.protocolClient();
+      followCoreTerminals(
+        sectionValue('terminalTabs'),
+        client?.store.appFeed()?.epoch,
+        client?.server?.capabilities?.remote?.terminalNumbers
+      );
       // A window never claims a size ('' owns nothing): a phone's grid is followed.
       for (const event of terminalSizeOwnerChanges(owners, sectionValue('terminalTabs'), '')) {
         for (const listener of [...sizeOwnerListeners]) listener(event);
@@ -381,6 +397,9 @@ export function createTerminalApi(ctx: DirectContext, options?: { deferredDetach
       clearTabState(id);
       feed?.detach(id);
     },
+    handOverTerminal: async (id, read) => (await feed?.handOver(id, read)) ?? null,
+    keepTerminal: (id) => feed?.keep(id),
+    carryTerminal: (id, terminal) => void carried.set(id, terminal),
     termProfiles: async () => {
       const { method, params } = routeDesktopOperation('termProfiles', []);
       // The profile list is the core's answer as Node gave it.
@@ -397,6 +416,7 @@ export function createTerminalApi(ctx: DirectContext, options?: { deferredDetach
     },
     async termDispose(id: unknown): Promise<void> {
       const tab = id as string;
+      endingTerminal(tab);
       clearTabState(tab);
       evictInflight(tab);
       // A new tab under this id has a feed of its own, which its ensure attaches; an attach in flight is the old tab's.

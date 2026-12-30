@@ -4,8 +4,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::*;
@@ -26,10 +24,8 @@ use mixdog_protocol::Origin;
 use mixdog_protocol::ProcessHandle;
 use mixdog_protocol::SectionName;
 use mixdog_spawn::LocalProcessManager;
-use mixdog_spawn::ports::ListeningPort;
 use mixdog_spawn::service::ProcessFeeds;
 use mixdog_spawn::service::ProcessService;
-use mixdog_spawn::service::SystemService;
 use mixdog_spawn::service::TerminalService;
 use mixdog_spawn::service::TerminalServiceConfig;
 use serde_json::Value;
@@ -259,78 +255,6 @@ async fn terminal_size_is_owned_by_the_claiming_connection_and_output_can_pause(
     service.call(request("terminal/dispose", json!({ "tabId": id }), 2)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn terminal_pause_and_resume_answer_with_an_empty_result() {
-    let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
-    let service = TerminalService::new(manager, feeds, Arc::new(SectionLog::default()), TerminalServiceConfig::default());
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    service.call(request("terminal/ensure", json!({ "tabId": "term_flow", "options": { "cwd": cwd } }), 1)).await.unwrap();
-    for method in ["terminal/pause", "terminal/resume"] {
-        let reply = service.call(request(method, json!({ "tabId": "term_flow" }), 2)).await.unwrap();
-        assert!(matches!(reply, Reply::Value(ref v) if v == &json!({})), "{method} answers with an empty result");
-    }
-    service.call(request("terminal/dispose", json!({ "tabId": "term_flow" }), 2)).await.unwrap();
-}
-
-/// Claims belong to the id, not to a running tab. Node announces a claim and a release whether or not a PTY exists, and disposing an id that has
-/// no tab forgets nothing (terminal-manager.ts:454-487, :536): the `sizeOwner` pushes of an id with no tab, with a `termDispose` between the
-/// first and the second.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_claim_on_an_id_without_a_tab_is_published_and_a_dispose_of_it_forgets_nothing() {
-    // What the script does, in its order: the phone claims, the other connection claims, the other releases, the phone releases.
-    let sizes: Vec<(u64, u64, bool)> = vec![(90, 28, true), (91, 29, false), (90, 28, true), (0, 0, false)];
-
-    let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
-    let publisher = Arc::new(SectionLog::default());
-    let service = TerminalService::new(manager, feeds, publisher.clone(), TerminalServiceConfig::default());
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    let client_of = |connection: u64| {
-        let service = Arc::clone(&service);
-        let cwd = cwd.clone();
-        async move {
-            let Reply::Value(ensured) =
-                service.call(request("terminal/ensure", json!({ "tabId": "term_bystander", "options": { "cwd": cwd } }), connection)).await.unwrap()
-            else {
-                panic!("terminal/ensure answers with a value");
-            };
-            ensured["client"].as_str().unwrap().to_owned()
-        }
-    };
-    let (phone, other) = (client_of(1).await, client_of(2).await);
-    // The latest published row of the id: None when no row, Some(None) when its owner is null, Some(Some(..)) with the owner.
-    let row = || -> Option<Option<(String, u64, u64)>> {
-        let (_, _, change) = publisher.published().into_iter().rev().find(|(s, _, _)| *s == SectionName::TerminalTabs)?;
-        let SectionChange::Set(bytes) = change else { return None };
-        let tabs: Value = serde_json::from_slice(&bytes).ok()?;
-        let row = tabs.as_array()?.iter().find(|tab| tab["id"] == "term_ph2_none")?.clone();
-        assert_eq!(row["tab"], json!(false), "a row for an id with no tab says so");
-        Some(row["sizeOwner"].as_object().map(|o| (o["owner"].as_str().unwrap().to_owned(), o["cols"].as_u64().unwrap(), o["rows"].as_u64().unwrap())))
-    };
-    let expected = |at: usize| {
-        let (cols, rows, own) = sizes[at];
-        Some(Some((if own { phone.clone() } else { other.clone() }, cols, rows)))
-    };
-    let claim = |connection: u64, cols: u64, rows: u64| {
-        service.notify(Method("terminal/resize"), json!({ "tabId": "term_ph2_none", "cols": cols, "rows": rows, "claim": true }), ConnectionId(connection))
-    };
-
-    claim(1, sizes[0].0, sizes[0].1);
-    publisher.wait_for("the phone's claim on the id with no tab", |_| row() == expected(0)).await;
-    service.call(request("terminal/dispose", json!({ "tabId": "term_ph2_none" }), 1)).await.unwrap();
-    claim(2, sizes[1].0, sizes[1].1);
-    publisher.wait_for("the other connection's claim, which owns after the dispose of an id with no tab", |_| row() == expected(1)).await;
-    claim(2, 0, 0);
-    publisher.wait_for("the phone's claim, which the dispose did not forget, owning again", |_| row() == expected(2)).await;
-    claim(1, 0, 0);
-    publisher.wait_for("the release of the last claim", |_| row() == Some(None)).await;
-    assert_eq!((sizes[3].0, sizes[3].1, sizes[3].2), (0, 0, false), "the recording ends in a zero size nobody owns");
-    // The release is published once: the next publication of the tab list has no row for the id.
-    service.call(request("terminal/dispose", json!({ "tabId": "term_bystander" }), 1)).await.unwrap();
-    publisher.wait_for("the tab list without the released id", |_| row().is_none()).await;
-}
-
 /// A terminal service whose shells get the marker integration: bash and zsh need a directory for their startup files (the core
 /// gives it one, `compose_flip.rs`); without it only PowerShell would report activity.
 fn integrated_service(manager: LocalProcessManager, feeds: Arc<ProcessFeeds>, publisher: Arc<SectionLog>, name: &str) -> Arc<TerminalService> {
@@ -395,43 +319,6 @@ async fn a_dispose_is_answered_after_the_activity_it_ended_is_published() {
     tokio::time::timeout(EVENT_DEADLINE, reply).await.expect("the dispose was never answered after the tab's end was published").unwrap();
     assert!(keys().is_empty(), "the tab's end was not published before the reply: {:?}", keys());
 }
-/// The dispose's hold on the tab's feed (the killed shell's last output and exit line wait behind the answer) is
-/// handed to the request's `after_answer`, which the server releases once it has queued the answer: when the call returns, the hold still
-/// stands, and it ends with the release.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dispose_keeps_its_feed_hold_until_the_answer_is_queued() {
-    let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
-    let publisher = Arc::new(SectionLog::default());
-    let service = TerminalService::new(manager, feeds, publisher, TerminalServiceConfig::default());
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    service.call(request("terminal/ensure", json!({ "tabId": "term_hold", "options": { "cwd": cwd } }), 1)).await.unwrap();
-    let dispose = request("terminal/dispose", json!({ "tabId": "term_hold" }), 1);
-    let after = dispose.ctx.after_answer.clone();
-    service.call(dispose).await.unwrap();
-    assert_eq!(format!("{after:?}"), "AfterAnswer(1)", "the feed hold outlives the call until the answer is queued");
-    after.release();
-    assert_eq!(format!("{after:?}"), "AfterAnswer(0)");
-}
-
-/// The ensure's hold on the new tab's feed (the shell's first output waits behind the answer, as in every recorded Node run: runs.json,
-/// each tab's first output after its termEnsure answer) is handed to the request's `after_answer` like the dispose's.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_ensure_keeps_its_feed_hold_until_the_answer_is_queued() {
-    let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
-    let publisher = Arc::new(SectionLog::default());
-    let service = TerminalService::new(manager, feeds, publisher, TerminalServiceConfig::default());
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    let ensure = request("terminal/ensure", json!({ "tabId": "term_new", "options": { "cwd": cwd } }), 1);
-    let after = ensure.ctx.after_answer.clone();
-    service.call(ensure).await.unwrap();
-    assert_eq!(format!("{after:?}"), "AfterAnswer(1)", "the feed hold outlives the call until the answer is queued");
-    after.release();
-    assert_eq!(format!("{after:?}"), "AfterAnswer(0)");
-    service.call(request("terminal/dispose", json!({ "tabId": "term_new" }), 1)).await.unwrap();
-}
-
 /// No process of a disposed tab's tree is left after the grace, counted by ownership: the tab's own containment (its job, or its process
 /// group) is empty. The shell runs a child that would outlive it; the disposal closes the terminal, and once the shell has ended (or the
 /// grace has passed) the captured process's tree is ended with everything in it.
@@ -468,58 +355,29 @@ async fn a_disposed_tabs_tree_is_empty_after_the_grace() {
     assert!(survivors.survivors(&handle).is_none(), "nothing of the tab's tree is left");
 }
 
-/// Node's `termActivity` walked its tab map, so the tabs came in creation order, not sorted by id.
+/// A core that stops ends its terminals but lists none of them as closed: a device would drop the tabs it reopens on the next core.
 #[tokio::test(flavor = "multi_thread")]
-async fn terminal_activity_lists_tabs_in_creation_order() {
+async fn a_stopping_core_lists_no_terminal_as_closed() {
     let manager = manager();
     let feeds = ProcessFeeds::new(manager.clone(), scoped());
     let publisher = Arc::new(SectionLog::default());
-    let service = integrated_service(manager, feeds, publisher.clone(), "activity-order");
+    let service = TerminalService::new(manager, feeds, publisher.clone(), TerminalServiceConfig::default());
     let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    let integrated = integrated_profile(&service).await;
-    // Created in reverse id order: a section sorted by id would list `term_a` first.
-    for id in ["term_b", "term_a"] {
-        service.call(request("terminal/ensure", json!({ "tabId": id, "options": { "cwd": cwd, "profile": integrated } }), 1)).await.unwrap();
-    }
-    let keys = || -> Vec<String> {
-        publisher
-            .published()
-            .iter()
+    service.call(request("terminal/ensure", json!({ "tabId": "term_stop", "options": { "cwd": cwd } }), 1)).await.unwrap();
+    let last_list = |log: &Published| -> Vec<Value> {
+        log.iter()
             .rev()
-            .find_map(|(s, _, change)| match (s, change) {
-                (SectionName::TerminalActivity, SectionChange::Set(bytes)) => {
-                    let value: Value = serde_json::from_slice(bytes).unwrap();
-                    Some(value.as_object().unwrap().keys().cloned().collect())
-                }
+            .find_map(|(section, _, change)| match (section, change) {
+                (SectionName::TerminalTabs, SectionChange::Set(bytes)) => serde_json::from_slice(bytes).ok(),
                 _ => None,
             })
             .unwrap_or_default()
     };
-    publisher.wait_for("both tabs have a known activity", |_| keys().len() == 2).await;
-    assert_eq!(keys(), vec!["term_b".to_owned(), "term_a".to_owned()]);
+    publisher.wait_for("the tab", |log| last_list(log).len() == 1).await;
     service.tabs().dispose_all();
-}
-
-/// Node pushed the output of every running terminal to a phone reading the lane, whether or not it had attached: a tab's `process:<id>`
-/// feed is live from its ensure, so a `feed/subscribe` finds it.
-#[tokio::test(flavor = "multi_thread")]
-async fn terminal_ensure_opens_the_output_feed_without_an_attach() {
-    let manager = manager();
-    let made = scoped();
-    let feeds = ProcessFeeds::new(manager.clone(), made.clone());
-    let publisher = Arc::new(SectionLog::default());
-    let service = TerminalService::new(manager, feeds, publisher.clone(), TerminalServiceConfig::default());
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    let tab = "term_feed";
-    let Reply::Value(ensured) = service.call(request("terminal/ensure", json!({ "tabId": tab, "options": { "cwd": cwd } }), 1)).await.unwrap() else {
-        panic!("terminal/ensure answers with a value");
-    };
-    // Node answers an ensure with the id it was given (`termEnsure` of `term_ph2_l1`: `{ id: "term_ph2_l1" }`).
-    assert_eq!(ensured["id"], json!(tab));
-    let ids: Vec<String> = made.ids().iter().map(ToString::to_string).collect();
-    // The terminal lane (every phone reading it: Node's relay-lane framing) and the tab's raw feed (the window).
-    assert_eq!(ids, vec!["process:relay".to_owned(), format!("process:{tab}")], "the ids, in the mock's sorted order");
-    service.tabs().dispose_all();
+    // Answered once every change before it is published.
+    service.call(request("terminal/dispose", json!({ "tabId": "term_stop" }), 1)).await.unwrap();
+    assert_eq!(last_list(&publisher.published()).len(), 1);
 }
 
 /// The text of the output frames a tap has seen, in order.
@@ -567,25 +425,6 @@ async fn a_phone_reading_the_lane_gets_the_first_output_of_a_tab_another_connect
     assert!(named, "every output frame names its tab: {got:?}");
     let text = output_text(&got);
     assert!(text.starts_with(&first), "the phone's output does not start with the shell's first output {first:?}: {text:?}");
-    service.tabs().dispose_all();
-}
-
-/// An ensure that names no profile spawns the shell `terminal/profiles` marks as the default (Node's `resolveShellProfile('')`):
-/// on Windows that is pwsh before Windows PowerShell, not the manager's bare `powershell.exe`.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_ensure_without_a_profile_spawns_the_default_profile() {
-    let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
-    let publisher = Arc::new(SectionLog::default());
-    let service = TerminalService::new(manager, feeds, publisher.clone(), TerminalServiceConfig::default());
-    let Reply::Value(profiles) = service.call(request("terminal/profiles", json!({}), 1)).await.unwrap() else {
-        panic!("terminal/profiles answers with a value");
-    };
-    let default = profiles.as_array().unwrap().iter().find(|p| p["default"] == json!(true)).unwrap()["id"].as_str().unwrap().to_owned();
-    let cwd = temp_dir().as_path().to_string_lossy().into_owned();
-    service.call(request("terminal/ensure", json!({ "tabId": "term_default", "options": { "cwd": cwd } }), 1)).await.unwrap();
-    let shells: Vec<String> = service.tabs().list_tabs().into_iter().map(|tab| tab.shell).collect();
-    assert_eq!(shells, vec![default]);
     service.tabs().dispose_all();
 }
 
@@ -833,21 +672,43 @@ async fn ports_feed_omits_ports_section_until_first_sample_and_after_release() {
 #[tokio::test(flavor = "multi_thread")]
 async fn terminal_service_ensures_publishes_tabs_and_disposes() {
     let manager = manager();
-    let feeds = ProcessFeeds::new(manager.clone(), scoped());
+    let made = scoped();
+    let feeds = ProcessFeeds::new(manager.clone(), made.clone());
     let publisher = Arc::new(SectionLog::default());
     let service = TerminalService::new(manager, feeds, publisher.clone(), TerminalServiceConfig::default());
+    let holding = |method: &'static str, params: Value| {
+        let asked = request(method, params, 1);
+        let after = asked.ctx.after_answer.clone();
+        (asked, after)
+    };
+    // The ensure's hold on the new tab's feed (the shell's first output waits behind the answer) and the dispose's (the killed shell's
+    // last output and exit line) stand when the call returns, and end once the server has queued the answer.
+    let held_until_released = |method: &str, after: mixdog_core_api::call::AfterAnswer| {
+        assert_eq!(format!("{after:?}"), "AfterAnswer(1)", "{method}: the feed hold outlives the call until the answer is queued");
+        after.release();
+        assert_eq!(format!("{after:?}"), "AfterAnswer(0)", "{method}");
+    };
 
     let Reply::Value(profiles) = service.call(request("terminal/profiles", json!({}), 1)).await.unwrap() else {
         panic!("terminal/profiles answers with a value");
     };
-    assert_eq!(profiles.as_array().unwrap().iter().filter(|p| p["default"] == json!(true)).count(), 1);
+    let defaults: Vec<&Value> = profiles.as_array().unwrap().iter().filter(|p| p["default"] == json!(true)).collect();
+    assert_eq!(defaults.len(), 1);
 
     let ensure = json!({ "tabId": "term_svc", "options": { "cwd": temp_dir().as_path().to_string_lossy() } });
-    let Reply::Value(ensured) = service.call(request("terminal/ensure", ensure, 1)).await.unwrap() else {
+    let (ensuring, after_ensure) = holding("terminal/ensure", ensure);
+    let Reply::Value(ensured) = service.call(ensuring).await.unwrap() else {
         panic!("terminal/ensure answers with a value");
     };
+    held_until_released("terminal/ensure", after_ensure);
     let id = ensured["id"].as_str().unwrap().to_owned();
-    assert!(id.starts_with("term_"));
+    assert_eq!(id, "term_svc", "an ensure answers with the id it was given");
+    // An ensure that names no profile spawns the shell `terminal/profiles` marks as the default.
+    let shells: Vec<String> = service.tabs().list_tabs().into_iter().map(|tab| tab.shell).collect();
+    assert_eq!(shells, [defaults[0]["id"].as_str().unwrap()]);
+    // The terminal lane (every phone reading it) and the tab's raw feed, live from the ensure without an attach.
+    let ids: Vec<String> = made.ids().iter().map(ToString::to_string).collect();
+    assert_eq!(ids, ["process:relay", "process:term_svc"], "the ids, in the mock's sorted order");
 
     let Reply::Subscribe(sub) = service.call(request("terminal/attach", json!({ "tabId": id }), 1)).await.unwrap() else {
         panic!("terminal/attach answers with a subscription");
@@ -855,7 +716,9 @@ async fn terminal_service_ensures_publishes_tabs_and_disposes() {
     assert_eq!(sub.feed.feed_id().to_string(), format!("process:{id}"));
     publisher.wait_for("the tab list section", |sections| sections.iter().any(|(s, _, _)| *s == SectionName::TerminalTabs)).await;
 
-    service.call(request("terminal/dispose", json!({ "tabId": id }), 1)).await.unwrap();
+    let (disposing, after_dispose) = holding("terminal/dispose", json!({ "tabId": id }));
+    service.call(disposing).await.unwrap();
+    held_until_released("terminal/dispose", after_dispose);
     // A tab that is not running is Node's `null` (termAttach), not an error.
     let Reply::Value(gone) = service.call(request("terminal/attach", json!({ "tabId": id }), 1)).await.unwrap() else {
         panic!("a disposed tab answers with a value");

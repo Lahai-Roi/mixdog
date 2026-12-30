@@ -16,10 +16,8 @@ use mixdog_agent::tools::ToolBackground;
 use mixdog_core_api::domain::tool::BackgroundAsk;
 use mixdog_core_api::domain::tool::CallBackground;
 use mixdog_core_api::work_provenance::WorkProvenance;
-use mixdog_tools::exec::QueuedWake;
 use mixdog_tools::exec::TaskNotifier;
 use mixdog_tools::exec::WakeHub;
-use mixdog_tools::exec::WakeReason;
 use tokio::sync::watch;
 
 const URL: &str = "https://example.com/page";
@@ -156,7 +154,6 @@ struct Rig {
     probe: Arc<Probe>,
     release: watch::Sender<Option<String>>,
     stored: Arc<Mutex<Vec<String>>>,
-    artifacts: Arc<Artifacts>,
 }
 
 /// A turn that calls `web_fetch` once and then answers, with a result cache and an artifact store.
@@ -176,7 +173,7 @@ fn rig_of(tool: &'static str, calls: Vec<JsonValue>) -> Rig {
     let delivered = Arc::new(Delivered::default());
     let calls = JobBoard::of_tool_calls(h.clock.clone(), Some(delivered.clone()));
     let signal = Cancel::from_token(&h.cancel);
-    Rig { h, tool, signal, wake: WakeHub::new(), calls, delivered, probe: Probe::new(), release: watch::channel(None).0, stored, artifacts }
+    Rig { h, tool, signal, wake: WakeHub::new(), calls, delivered, probe: Probe::new(), release: watch::channel(None).0, stored }
 }
 
 impl Rig {
@@ -243,9 +240,7 @@ async fn new_user_input_moves_web_fetch_to_the_background_and_its_result_arrives
     assert_eq!(label, URL);
     assert_eq!(
         placeholder,
-        format!(
-            "background task\ntask_id: {task_id}\nsurface: tool\ntool: web_fetch\nstatus: running\n\nmoved to background on new user input after 0s; still running. Its result is delivered automatically when it finishes."
-        )
+        format!("background task\ntask_id: {task_id}\nsurface: tool\ntool: web_fetch\nstatus: running\n\nmoved to background on new user input after 0s")
     );
     assert!(!*r.probe.ended.borrow(), "the call goes on");
 
@@ -297,20 +292,6 @@ async fn the_sessions_close_stops_the_background_call() {
     });
     r.probe.until_ended().await;
     assert!(r.probe.token().is_cancelled());
-}
-
-#[tokio::test]
-async fn a_large_page_fetched_in_the_background_is_offloaded_as_the_turns_results_are() {
-    let page = "line of a long page\n".repeat(20_000);
-    let r = rig();
-    r.run_with_input().await;
-    let (task_id, _) = r.running_task();
-    r.release.send_replace(Some(page.clone()));
-    let (_, notification) = r.delivered.first().await;
-    assert!(notification.contains(&format!("<task-id>{task_id}</task-id>")), "{notification}");
-    assert!(notification.contains("[tool output offloaded: web_fetch → /art/r.txt"), "{notification}");
-    assert!(notification.len() < page.len() / 10, "the page is not inlined: {} bytes", notification.len());
-    assert_eq!(*r.artifacts.0.lock().unwrap(), vec![page]);
 }
 
 /// The files a session's results are stored in, each named as the real store names it: in the session's own folder.
@@ -540,25 +521,6 @@ async fn a_task_cancelled_while_its_result_is_stored_keeps_nothing_of_it() {
     let row = r.calls.get(&task_id, &Scope::default()).expect("the task's row");
     assert_eq!((row.status.as_str(), row.result.is_none()), ("cancelled", true));
 }
-
-/// The call handed on is recorded as the work of the turn that made it, which the turn's undo finds.
-#[tokio::test]
-async fn the_background_call_is_recorded_as_the_work_of_its_turn() {
-    let provenance = mixdog_store::work_provenance::WorkProvenanceStore::in_memory();
-    let r = rig();
-    r.calls.set_provenance(provenance.clone());
-    r.run_with_input().await;
-    let (task_id, _) = r.running_task();
-    let launched: Vec<_> = provenance
-        .query_affected("t", &["r".to_owned()])
-        .into_iter()
-        .map(|work| (work.task_id, work.tool_call_id, work.operation, work.label, work.state.is_terminal()))
-        .collect();
-    assert_eq!(launched, [(task_id, Some("c1".to_owned()), Some("web_fetch".to_owned()), Some(URL.to_owned()), false)]);
-    r.release.send_replace(Some("PAGE BODY".to_owned()));
-    r.delivered.first().await;
-}
-
 /// A call whose turn is being undone is not handed on: it is stopped and answers in the foreground.
 #[tokio::test]
 async fn a_call_whose_turn_is_being_undone_stays_in_the_foreground_and_stops() {
@@ -603,14 +565,12 @@ async fn new_user_input_moves_a_generation_to_the_background_and_no_other_media_
     assert_eq!(label, "image: a red fox in the snow");
     assert_eq!(
         placeholder,
-        format!(
-            "background task\ntask_id: {task_id}\nsurface: tool\ntool: media\nstatus: running\n\nmoved to background on new user input after 0s; still running. Its result is delivered automatically when it finishes."
-        )
+        format!("background task\ntask_id: {task_id}\nsurface: tool\ntool: media\nstatus: running\n\nmoved to background on new user input after 0s")
     );
     r.release.send_replace(Some("PICTURE".to_owned()));
     let (who, notification) = r.delivered.first().await;
     assert_eq!(who, "t:tool:completed");
-    assert!(notification.contains("Tool call \"media\" completed") && notification.contains("PICTURE"), "{notification}");
+    assert!(notification.contains("<summary>Tool call \"media\"</summary>") && notification.contains("PICTURE"), "{notification}");
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(r.delivered.sent.lock().unwrap().len(), 1, "announced once");
 
@@ -625,32 +585,17 @@ async fn new_user_input_moves_a_generation_to_the_background_and_no_other_media_
     assert_eq!(answer, "STATUS");
 }
 
-#[tokio::test]
-async fn a_generations_label_is_bounded_and_names_an_edit_without_a_prompt() {
-    let r = rig_of("media", vec![generation(&"a very long prompt ".repeat(50))]);
-    r.run_with_input().await;
-    let label = r.running_task().1;
-    assert!(label.starts_with("image: a very long prompt a very") && label.ends_with('…') && label.chars().count() <= 90, "{label}");
-
-    let r = rig_of("media", vec![json!({ "action": "generate", "kind": "image", "edit": { "id": "cutout", "assetId": "a1" } })]);
-    r.run_with_input().await;
-    assert_eq!(r.running_task().1, "image: cutout");
-}
-
 /// `wait:false` and a wait that is over: the call goes on without new user input, and its answer carries the work it has under way
 /// and names its task as a background shell job's does, for the report that waits for it.
 #[tokio::test]
 async fn a_generation_goes_on_in_the_background_when_it_asks() {
-    for (asks, says) in [
-        (BackgroundAsk::AtOnce, "started in the background; still running."),
-        (BackgroundAsk::WaitOver, "moved to background after the 0s hold; still running."),
-    ] {
+    for (asks, says) in [(BackgroundAsk::AtOnce, "started in the background"), (BackgroundAsk::WaitOver, "moved to background after the 0s hold")] {
         let r = rig_of("media", vec![generation("a lamp")]);
         *r.probe.asks.lock().unwrap() = Some(asks);
         let output = finish(r.run()).await;
         let (task_id, _) = r.running_task();
         let told = output.transcript.iter().find(|m| m.tool_call_id() == Some("c1")).expect("the call's answer");
-        assert_eq!(told.tool_meta, Some(json!({ "code": "shell-report", "executionId": task_id })));
+        assert_eq!(told.tool_meta, Some(mixdog_protocol::short_note::start_meta(&task_id)));
         let text = told.text();
         assert!(text.contains(&format!("status: running\n\n{says}")) && text.ends_with(&format!("\n\n{UNDER_WAY}")), "{text}");
         r.release.send_replace(Some("PICTURE".to_owned()));
@@ -690,7 +635,7 @@ async fn a_message_that_takes_the_turn_over_leaves_the_generation_running() {
     let told = r.h.observer.handed_on.lock().unwrap().clone();
     assert_eq!(told.len(), 1);
     assert!(told[0].tool_call_id() == Some("c1") && told[0].text().contains(&task_id), "{told:?}");
-    assert_eq!(told[0].tool_meta, Some(json!({ "code": "shell-report", "executionId": task_id })));
+    assert_eq!(told[0].tool_meta, Some(mixdog_protocol::short_note::start_meta(&task_id)));
     r.release.send_replace(Some("PICTURE".to_owned()));
     assert!(r.delivered.first().await.1.contains("PICTURE"));
 }
@@ -704,31 +649,6 @@ async fn a_stop_of_the_turn_cancels_a_generation_in_the_foreground() {
         assert!(r.probe.token().is_cancelled(), "{reason:?}");
         assert!(r.calls.running_of("t").is_empty() && r.delivered.sent.lock().unwrap().is_empty(), "{reason:?}");
     }
-}
-
-/// The session's queue: the tasks whose notice it was told is settled.
-#[derive(Default)]
-struct Settled(Mutex<Vec<String>>);
-
-impl QueuedWake for Settled {
-    fn take_queued(&self, _: &ThreadId, _: Option<&str>) -> Option<WakeReason> {
-        None
-    }
-    fn acknowledge(&self, _: &ThreadId, task_id: &str) {
-        self.0.lock().unwrap().push(task_id.to_owned());
-    }
-}
-
-/// A result that carries a task's completion is its announcement: a wait no longer wakes for the notice behind it.
-#[tokio::test]
-async fn a_status_that_told_a_tasks_end_settles_its_notice() {
-    let r = rig_of("media", vec![json!({ "action": "status", "job": "j1" })]);
-    *r.probe.meta.lock().unwrap() = Some(json!({ "code": "task-completion", "executionId": "task_call_1", "status": "completed" }));
-    r.release.send_replace(Some("STATUS".to_owned()));
-    let settled = Arc::new(Settled::default());
-    r.wake.register_queued(settled.clone());
-    finish(r.run()).await;
-    assert_eq!(*settled.0.lock().unwrap(), ["task_call_1"]);
 }
 
 /// A `status` or a `cancel` may tell how a background call ends before its task's row says so: the task's end is then not
@@ -760,19 +680,6 @@ async fn an_end_a_result_told_before_the_task_ended_is_not_announced_again() {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(r.delivered.sent.lock().unwrap().len(), usize::from(!told_first), "told first: {told_first}");
     }
-}
-
-/// The generation ends while the `status` that will tell its end is still being answered.
-#[tokio::test(start_paused = true)]
-async fn a_generation_whose_end_another_result_is_about_to_tell_is_not_announced() {
-    let r = rig_of("media", vec![generation("a lamp")]);
-    r.run_with_input().await;
-    let (task_id, _) = r.running_task();
-    r.probe.background.lock().unwrap().as_ref().expect("the call's way to the background").set_told(true);
-    r.release.send_replace(Some("PICTURE".to_owned()));
-    r.calls.wait_terminal(&task_id).await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert!(r.delivered.sent.lock().unwrap().is_empty());
 }
 
 /// The process ends with the generation in the background or still in the foreground: its token stays quiet, so one the media

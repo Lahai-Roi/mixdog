@@ -180,7 +180,7 @@ impl super::turn_ops::ManualCompaction for TestCompaction {
         rows: &[Value],
         budget_tokens: u64,
         summarize: bool,
-        _: Option<&str>,
+        _: Option<(&ThreadId, &str)>,
     ) -> Result<Option<Vec<Value>>, mixdog_core_api::CoreError> {
         lock(&self.heir_asked).push((budget_tokens, summarize));
         lock(&self.heir_seen).push(rows.to_vec());
@@ -273,7 +273,7 @@ impl super::turn_ops::ManualCompaction for TestCompaction {
         let offloads = lock(&self.offloads).clone();
         let listed: Vec<std::path::PathBuf> = candidates.iter().filter(|path| path.exists()).cloned().collect();
         if let Some((data, now)) = offloads {
-            offload_store(&data, thread).prune(candidates, transcripts.clone(), copies, now).await;
+            offload_store(&data, thread).prune_guarded(candidates, transcripts.clone(), copies.read, copies.delete, now).await;
         }
         lock(&self.pruned_deleted).push(listed.iter().filter(|path| !path.exists()).count());
         lock(&self.pruned).push((thread.as_str().to_owned(), transcripts));
@@ -1600,12 +1600,26 @@ impl ThreadStore for CallCounted {
         Ok((0, Vec::new()))
     }
 
+    fn item_places(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, asked: &[(String, Vec<String>)]) -> Result<Option<super::seams::ItemPlaces>, CoreError> {
+        if self.pages { self.inner.item_places(lane, id, asked) } else { Ok(None) }
+    }
+
+    fn missing_names(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Option<super::seams::RowsNamed>, CoreError> {
+        lock(&self.calls).push("missing_names");
+        self.inner.missing_names(lane, id)
+    }
+
+    fn put_names(&self, names: super::seams::RowsNamed) -> futures::future::BoxFuture<'static, Result<(), CoreError>> {
+        self.inner.put_names(names)
+    }
+
     fn history_tail_decor(
         &self,
         lane: &InLane<InteractiveIo>,
         id: &ThreadId,
         rows: usize,
     ) -> Result<(u64, Vec<ItemRecord>, Vec<super::seams::RowDecor>, bool), CoreError> {
+        lock(&self.calls).push("history_tail_decor");
         if self.pages {
             return self.inner.history_tail_decor(lane, id, rows);
         }
@@ -2368,6 +2382,37 @@ impl super::DraftSettings for NoDraftSettings {
     }
 }
 
+/// An intake that takes a file only on the model it names.
+pub struct TakesFilesOn(pub &'static str);
+
+#[async_trait::async_trait]
+impl super::PromptIntake for TakesFilesOn {
+    async fn admit(&self, _: &ThreadId, _: &str, model: &str, params: &Value) -> Result<(), super::IntakeRefusal> {
+        let mut parts = params["input"]["prompt"].as_array().into_iter().flatten();
+        if model == self.0 || !parts.any(|part| part["type"] == "file") {
+            return Ok(());
+        }
+        Err(super::IntakeRefusal { code: Some("media-model"), message: format!("a.wav was not sent to {model}: {model} takes no audio.") })
+    }
+}
+
+/// An intake that sends every stored file by a path.
+pub struct PlacesFiles;
+
+#[async_trait::async_trait]
+impl super::PromptIntake for PlacesFiles {
+    async fn admit(&self, _: &ThreadId, _: &str, _: &str, _: &Value) -> Result<(), super::IntakeRefusal> {
+        Ok(())
+    }
+
+    async fn place(&self, _: &ThreadId, mut prompt: Value) -> Value {
+        for part in prompt.as_array_mut().into_iter().flatten().filter(|part| part["attachmentRef"].is_string()) {
+            part["reference"] = json!("[kept on disk]");
+        }
+        prompt
+    }
+}
+
 /// A task workspace that is a fixed path (no folder is made).
 pub struct FixedTaskWorkspace(pub &'static str);
 
@@ -2396,6 +2441,8 @@ pub struct RecordingPlace {
     /// The Projects marked used after an accepted new task, in order; `touch_error` makes that write fail.
     pub touched: std::sync::Mutex<Vec<String>>,
     pub touch_error: Option<String>,
+    /// What the next entered worktree answers: the folder held for the first turn.
+    pub held: std::sync::Mutex<Option<Box<dyn Send>>>,
 }
 
 #[async_trait::async_trait]
@@ -2415,9 +2462,9 @@ impl super::NewThreadPlace for RecordingPlace {
         worktree: &Value,
         input: Option<&Value>,
         _: &mixdog_rt::CancellationToken,
-    ) -> Result<(), mixdog_core_api::CoreError> {
+    ) -> Result<Option<Box<dyn Send>>, mixdog_core_api::CoreError> {
         self.entered.lock().expect("entered").push((thread.as_str().to_owned(), worktree.clone(), input.cloned()));
-        Ok(())
+        Ok(self.held.lock().expect("held").take())
     }
 }
 
@@ -2692,7 +2739,12 @@ impl mixdog_core_run::run_host::guards::RunningWork for TestWork {
     fn running(&self, _: &str, surface: &str, _: bool) -> Vec<mixdog_agent::agent_tool::flow::seams::RunningTask> {
         let running = surface == "agent" && self.0.load(Ordering::SeqCst);
         running
-            .then(|| mixdog_agent::agent_tool::flow::seams::RunningTask { task_id: "task_agent".into(), surface: surface.into(), label: "agent".into() })
+            .then(|| mixdog_agent::agent_tool::flow::seams::RunningTask {
+                task_id: "task_agent".into(),
+                surface: surface.into(),
+                label: "agent".into(),
+                running_ms: None,
+            })
             .into_iter()
             .collect()
     }
@@ -2845,6 +2897,8 @@ pub struct Deletes(
     pub Mutex<Vec<String>>,
     /// What the purge of a deleted bot finds.
     pub Mutex<super::delete::RetiredAgent>,
+    /// Why the purge of a retired bot fails, when it does.
+    pub Mutex<Option<String>>,
 );
 
 impl Deletes {
@@ -2962,6 +3016,9 @@ impl super::delete::DeleteSeams for Deletes {
     }
     async fn purge_retired_agent(&self, agent_id: &str) -> Result<super::delete::RetiredAgent, String> {
         self.note(format!("purgeAgentDefinition:{agent_id}"));
+        if let Some(failure) = lock(&self.12).clone() {
+            return Err(failure);
+        }
         Ok(*lock(&self.11))
     }
     fn thread_deleted(&self, thread: &ThreadId) {
@@ -3050,13 +3107,19 @@ impl Drop for Ended {
     }
 }
 
-/// The built-in skills the rig reports.
+/// The built-in skills the rig reports, and the ones it reports from the next turn's start on.
 #[derive(Default)]
-pub struct TestBuiltinSkills(pub Mutex<Option<std::collections::HashSet<String>>>);
+pub struct TestBuiltinSkills(pub Mutex<Option<std::collections::HashSet<String>>>, pub Mutex<Option<std::collections::HashSet<String>>>);
 
 impl super::BuiltinSkills for TestBuiltinSkills {
-    fn names(&self) -> Option<std::collections::HashSet<String>> {
+    fn names(&self, _: &std::path::Path) -> Option<std::collections::HashSet<String>> {
         lock(&self.0).clone()
+    }
+
+    fn refresh(&self) {
+        if let Some(read) = lock(&self.1).take() {
+            *lock(&self.0) = Some(read);
+        }
     }
 }
 
@@ -3536,6 +3599,7 @@ impl HeldClock {
         Self(release)
     }
 }
+
 /// A shell registry that owns nothing.
 pub struct NoShells;
 

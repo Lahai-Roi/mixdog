@@ -25,6 +25,7 @@ import { detachTerminal } from './remote-protocol-terminal';
 import { mediaLaneSupported, remoteMediaLaneUrl } from './remote-media-lane';
 import { VISIBLE_SESSIONS_STORAGE_KEY, MAX_RESTORED_VISIBLE_SESSIONS } from './remote-shim-state';
 import type { RemoteShimContext } from './remote-shim-state';
+import { refuseOverStoredView } from './stored-view-refusal';
 import {
   REMOTE_WEBRTC_SCREEN_DISPLAYS_METHOD,
   REMOTE_WEBRTC_SIGNAL_METHOD,
@@ -262,6 +263,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // lane is disabled): blob: URLs for media, a srcdoc document for pages.
     resolveLocalPaths: (paths, sessionId) => call('resolveLocalPaths', sessionId ? [paths, sessionId] : [paths]),
     readLocalFile: (path) => call('readLocalFile', [path]),
+    readStoredFile: (ref, size) => call<string | null>('readStoredFile', [ref, size]),
     fileDownloads,
     openSessionAttachment: (sessionId, attachmentId) => call('attachmentOpen', [sessionId, attachmentId]),
     readAttachmentThumbnail: (attachmentRef) => call<string | null>('readAttachmentThumbnail', [attachmentRef]),
@@ -269,7 +271,18 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     markSessionRead: (sessionId, messageCount, consumedUnread) =>
       call<boolean>('markSessionRead', [sessionId, messageCount, consumedUnread]),
     subscribeSessions: (listener) => sessionsCatalog.subscribe(listener),
-    subscribeSessionDeleted: (listener) => listenOn(ctx.sessionDeletedListeners, listener),
+    subscribeSessionDeleted: (listener) => {
+      const off = listenOn(ctx.sessionDeletedListeners, listener);
+      // After the mount this listener is part of: what closes the tab listens by then.
+      queueMicrotask(() => {
+        for (const sessionId of ctx.untoldDeletions) {
+          if (!ctx.sessionDeletedListeners.has(listener)) return;
+          ctx.untoldDeletions.delete(sessionId);
+          listener(sessionId);
+        }
+      });
+      return off;
+    },
     listAgentPool: () => readCatalog(agentsCatalog, 'listAgentPool'),
     searchSessionContent: (query) => call('searchSessionContent', [query]),
     subscribeAgentPool: (listener) => agentsCatalog.subscribe(listener),
@@ -284,6 +297,8 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       if (offset !== undefined) return call('readShellJobOutput', [sessionId, taskId, offset]);
       return call('readShellJobOutput', [sessionId, taskId]);
     },
+    answerShellPrompt: (promptId, text) => call('answerShellPrompt', [promptId, text]),
+    actOnShellPrompt: (promptId, action) => call('actOnShellPrompt', [promptId, action]),
     getQuotaAutoResume: () => call('getQuotaAutoResume', []),
     viewerDevice: () => call('viewerDevice', []),
     getTaskWorkspace: () => call('getTaskWorkspace', []),
@@ -355,7 +370,10 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
         includeIgnored === true,
         includeDirectories === true,
       ]),
-    getSnapshot: () => call('getSnapshot'),
+    getSnapshot: () => {
+      const answer = call<Awaited<ReturnType<DesktopApi['getSnapshot']>>>('getSnapshot');
+      return ctx.storedView ? ctx.storedView.orStored(answer) : answer;
+    },
     subscribeState: (listener) => listenOn(stateListeners, listener),
     termEnsure: (id, cwd, shell, size) =>
       call('termEnsure', size ? [id, cwd ?? null, shell ?? null, size] : [id, cwd ?? null, shell ?? null]),
@@ -547,13 +565,20 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     setFast: (enabled, sessionId) => call('setFast', [enabled, sessionId]),
     readSettings: () => call('readSettings'),
     updateSetting: (key, enabled) => call('updateSetting', [key, enabled]),
-    readMarkdownDefaultView: () => call('readMarkdownDefaultView'),
     readActivityRailPins: () => call('readActivityRailPins'),
     updateActivityRailPins: (pins) => call('updateActivityRailPins', [pins]),
     subscribeActivityRailPins: (listener) => listenOn(ctx.activityRailPinsListeners, listener),
+    updateActivityRailLayout: (layout, revision) => call('updateActivityRailLayout', [layout, revision]),
+    activityRailMovesAll: () => call('activityRailMovesAll'),
+    readMarkdownDefaultView: () => call('readMarkdownDefaultView'),
+    writeMarkdownDefaultView: (view) => call('writeMarkdownDefaultView', [view]),
+    readReplyStyle: () => call('readReplyStyle'),
+    writeReplyStyle: (style) => call('writeReplyStyle', [style]),
+    noteShownOnce: (what, value) => call('noteShownOnce', [what, value]),
     notifyProviderModelsChanged: (origin) => fire('notifyProviderModelsChanged', [origin]),
     subscribeProviderModelsChanged: (listener) => listenOn(ctx.providerModelsListeners, listener),
     subscribeDesktopNotices: (listener) => listenOn(ctx.desktopNoticeListeners, listener),
+    dismissDiskNotice: (volume) => call('dismissDiskNotice', [volume]),
     invokeCapability: <T = unknown>(request: DesktopCapabilityRequest, options?: { signal?: AbortSignal }) => {
       if (request.capability !== 'transcribeAudio') {
         return call<DesktopCapabilityResult<T>>('invokeCapability', [hostSelection(request)]);
@@ -580,6 +605,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // Always present: settings pages subscribe once at mount, possibly before
     // the handshake. An older host simply never emits the event.
     subscribeSettingsChanged: (listener) => listenOn(ctx.settingsChangedListeners, listener),
+    subscribeSetupOpenRequests: (listener) => listenOn(ctx.setupOpenListeners, listener),
     subscribeTurnReviewChanged: (listener) => listenOn(ctx.turnReviewChangedListeners, listener),
     subscribeOrchestrationModeChanged: (listener) => listenOn(ctx.orchestrationModeListeners, listener),
     // An older host answers `unknown method`; the caller keeps its own defaults.
@@ -600,6 +626,8 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // Refused like the pane reads, so an open (a chat link) can fall back to
     // the route an older host still serves instead of doing nothing.
     visualizeCommand: async (command) => {
+      // Asked before the wait below, which would carry what was tapped over to the connected PC.
+      refuseOverStoredView();
       await visualizeServed();
       return (await call<VisualizeCommandResult | null>('visualizeCommand', [command])) ?? undefined;
     },
@@ -619,6 +647,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       return call('visualizePanePages', [sessionId, tabId, index, options]);
     },
     visualizeExport: async (sessionId, tabId, format, pane) => {
+      refuseOverStoredView();
       await ctx.connect();
       // The export arrives as a download: a host without the lane cannot hand it over.
       if (!ctx.peerVisualize || !ctx.peerFileDownloads)
@@ -686,6 +715,11 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   // take-over's fit and marks its frames, so only there may the pane wait.
   // null: no host authenticated yet (disconnected): not known either way.
   Object.defineProperty(api, 'remoteBrowserFit', { enumerable: true, get: () => ctx.peerBrowserFit });
+  // Read per access: a reconnect may reach a host that predates `browserInputOrder`.
+  Object.defineProperty(api, 'remoteBrowserInputOrder', {
+    enumerable: true,
+    get: () => ctx.peerBrowserInputOrder === true,
+  });
   // The WebRTC live view and ordered relay input (shared/remote-webrtc.ts):
   // read per access, a reconnect may reach a host that predates `browserWebrtc`.
   const webrtc: Required<RemoteWebrtcBridge> = {

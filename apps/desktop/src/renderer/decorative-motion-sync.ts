@@ -1,7 +1,7 @@
-/** Loops that step at 24 fps (decorative-motion-steps.test.mjs holds their CSS to it). A CSS animation starts on the display frame
- *  that mounted or resumed it, so anchoring every loop's start time to the timeline origin puts them on one 1/24 s grid: loops
- *  stepping apart each add their own 24 window frames a second. */
-export const DECORATIVE_LOOPS: ReadonlySet<string> = new Set([
+/** Loops that step 60 times a second. A CSS animation starts on the display frame
+ *  that mounted or resumed it, so anchoring every loop's start time to the timeline origin puts them on one 1/60 s grid: loops
+ *  stepping apart each add their own 60 window frames a second on a faster screen. */
+const DECORATIVE_LOOPS: ReadonlySet<string> = new Set([
   'live-activity-arc-flow',
   'live-activity-logo-spin',
   'live-activity-persistent-trace',
@@ -29,9 +29,8 @@ interface ShimmerMask {
 const maskGlints = new Map<Element, ShimmerMask | null>();
 let maskTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** The cadence the glint's CSS declares, or `null` while its pause rules hold
- *  it (the same rules that paused the animation: `animation-play-state`, and
- *  reduced motion hiding the glint). The duration is read as a number: its
+/** The cadence the glint's CSS declares, or `null` while it declares none (out
+ *  of sight), pauses it (`animation-play-state`) or reduced motion hides it. The duration is read as a number: its
  *  serialized text keeps only six digits, which drift off the timeline's grid. */
 function readShimmerMask(glint: Element): ShimmerMask | null {
   const style = glint.ownerDocument.defaultView?.getComputedStyle(glint);
@@ -106,7 +105,7 @@ function coversShimmer(target: Element): boolean {
  *  phone chat list's are ::before), and every spinner: ProgressSpinner's box,
  *  then the bare glyphs. The Server ports refresh icon is not one: it turns
  *  from its resting pose, which a locked start would jump away from. */
-export const DECORATIVE_LOOP_HOSTS = [
+const DECORATIVE_LOOP_HOSTS = [
   '.live-activity-arcs',
   '.live-activity-arc-strip',
   '.persistent-glyph-trace',
@@ -119,18 +118,17 @@ export const DECORATIVE_LOOP_HOSTS = [
   '.mx-bot-sent-dot',
   '.session-rail ul.composer-island-jobs .sidebar-resource-icon',
   '.spin',
-  '.composer-quota-card-resume-icon',
+  '.composer-notice-button-icon',
   '.sidebar-dialog-loading > svg',
   '.github-device-code-spinner',
 ].join(', ');
 
 /** The attributes the loops' own rules read, below the root: a change of one starts a loop on an element that stays. */
-export const LOOP_STATES = ['data-state', 'data-kind', 'data-finished', 'data-reserved'];
+const LOOP_STATES = ['data-state', 'data-kind', 'data-finished', 'data-reserved'];
 
-/** The attributes below the root whose changes pause or resume these loops
- *  (the CSS pause rules). A resumed CSS animation restarts its clock where it
- *  was held, and no event reports it. */
-export const MOTION_SIGNALS = [
+/** The attributes below the root whose changes stop these loops or start them again (the CSS rules for loops out of
+ *  sight): one that starts again needs its lock ahead of the paint. */
+const MOTION_SIGNALS = [
   'data-offscreen',
   'data-conversation-parked',
   'data-parked',
@@ -138,12 +136,11 @@ export const MOTION_SIGNALS = [
   'data-surface-active',
 ];
 
-/** Icons given `spin` while mounted. They turn from their resting pose, so their loop keeps the start it got: the clock's pose,
- *  at once or on a later resume, would be a jump. */
+/** Icons given `spin` while mounted. They turn from their resting pose, so their loop keeps the start it got: the clock's pose
+ *  would be a jump. */
 const fromRest = new WeakSet<Element>();
 
-/** Whether a signal's current value holds the loops below it (the CSS pause
- *  rules): a pause needs no lock, only the resume does. */
+/** Whether a signal's current value stops the loops below it: only their start needs a lock. */
 function signalHolds(target: Element, attribute: string): boolean {
   if (attribute === 'data-retained') return target.hasAttribute(attribute);
   if (attribute === 'data-surface-active') return target.getAttribute(attribute) === 'false';

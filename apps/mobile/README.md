@@ -19,7 +19,7 @@ The reason the app exists is **reliable native push**:
   `{ platform, token, publicKey, sandbox? }` to the host with `registerNativePush`
   over the E2EE channel — only if the host advertises `nativePush: 1`.
 - Push payloads are the encrypted `mx` field (`mixdog-native-push-v1`, see
-  `apps/desktop/src/shared/native-push-crypto.ts`). iOS: the Notification Service
+  `native/core/crates/mixdog-remote/src/push/native_crypto.rs`). iOS: the Notification Service
   Extension decrypts and rewrites the alert. Android: `MixdogMessagingService`
   decrypts the FCM data message and posts a local notification.
 - Approval notifications carry **Allow** / **Deny**; they open the app on that
@@ -40,6 +40,14 @@ The reason the app exists is **reliable native push**:
   `startAppUpdate`, `cancelAppUpdate`, `installAppUpdate`, `dismissAppUpdate`,
   `openAppUpdateInBrowser`; state changes fire `mixdognativeupdate`). iOS updates
   come through TestFlight.
+- It keeps, per saved PC, a random key in the system key store (`getStoredViewKey`:
+  `MixdogViewKeys` under Android Keystore, `MixdogKeychain` on iOS). With it the web
+  app stores its last view encrypted on the phone (the end of the conversation open
+  last and the session list, `apps/desktop/src/renderer/remote-stored-view.ts`) and
+  shows it on a cold start until the PC answers. Only a main-frame page of the relay
+  origin the PC is saved with gets or drops its key (`pcs` of `setAllowedOrigins`).
+  The key goes when the PC leaves the saved list or its pairing ends; without one
+  (an older app, a browser page) nothing is stored.
 
 ## Origin allow-list (security)
 
@@ -49,7 +57,11 @@ in the WebView; every other link opens in the system browser (no wildcard
 `allowNavigation`). The native bridge is limited the same way:
 
 - The pairing screen reports the saved origins (`setAllowedOrigins`, accepted
-  from the bundled screen only); each platform persists them.
+  from the bundled screen only); each platform persists them. The saved PCs' ids
+  go along (`hostIds`): Android shows no push from a PC that is not among them.
+  iOS shows none with the app open; otherwise a silent "Mixdog" / 🔔 in the
+  notification list, without the text or the actions, because dropping an alert
+  there takes an entitlement Apple grants. The PC itself is not told and keeps sending.
 - Android: `MixdogNativeHost` is an AndroidX `WebMessageListener` registered with
   those origins as rules and re-checks main frame + origin on every message;
   `MixdogWebViewClient` guards top-level navigation.
@@ -71,7 +83,7 @@ which calls `openHostPicker` to return to the pairing screen.
 | `src/`                             | Bundled pairing screen (`main.ts`, `hosts.ts`) + tests                                                                           |
 | `android/`                         | Gradle project; `io.mixdog.app` Java sources (`MixdogNativeHost`, `MixdogMessagingService`, `MixdogKeys`, `NativePushCrypto`, …) |
 | `ios/App/`                         | Xcode project (CocoaPods); `App` target, `NotificationService` extension, `Shared/` (compiled into both)                         |
-| `test-vectors/native-push-v1.json` | Cross-check vector for the native decryptors (mirrors `NATIVE_PUSH_TEST_VECTOR`)                                                 |
+| `test-vectors/native-push-v1.json` | Cross-check vector for the native decryptors                                                                                    |
 | `scripts/`                         | `build-web.mjs`, `verify-native-config.mjs` (static native-config checks)                                                        |
 
 ## Commands
@@ -125,6 +137,17 @@ npm run sync:ios       # build web, cap sync ios (+ pod install, macOS)
   `en-US`/`ko` from `testflight/what-to-test.*.txt`, adds the build to the
   external group (`TESTFLIGHT_EXTERNAL_GROUP_ID` variable/secret, default
   `ef50f70b-0be0-484c-80f0-a5c178e63bef`) and submits it for beta app review.
+  Both the archive and the upload run on GitHub's hosted `xcode-27` Mac, since
+  App Store Connect takes only the iOS 27 SDK from April 2027 and the project's
+  own Mac has Xcode 26. When GitHub has no such Mac free it cancels the queued
+  job before its first step: that release ships no iOS build (and none with an
+  older SDK), while desktop, Android and the relay go out as usual. To finish it,
+  re-run the cancelled job on that Deploy run within 7 days; the jobs after it
+  follow.
+- `.github/workflows/mobile-ios-simulator.yml` — run by hand, or by a push to an
+  `ios-*-sdk` branch; needs no secret. Builds the app with Xcode 27 and starts it
+  in iOS simulators (`scripts/check-ios-simulator.mjs`). Run it before a release
+  that changes the native iOS project, a Capacitor version or the Xcode version.
 
 ## Repository secrets
 
@@ -188,6 +211,9 @@ with it (a revoked signature fails processing with ITMS-90035).
   additional (idempotent) user script; WebKit cannot remove scripts, so a
   forgotten host keeps a stale script until relaunch — it is still refused
   navigation and every native call.
+- On iOS `Browser.open` resolves but shows nothing: Capacitor 7 presents it in a
+  window that belongs to no scene. Only the Android update screen uses it; iOS
+  opens web pages with the native `openExternalUrl`.
 - Xcode and the Android SDK were not available when this was written: the
   native projects are statically checked (`npm run verify:native`) and the Java
   decryptor was verified on a JVM against the shared vector, but neither

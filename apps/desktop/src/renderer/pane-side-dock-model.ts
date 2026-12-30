@@ -1,5 +1,6 @@
 import { DESKTOP_WORKSPACE_MIN_WIDTH } from '../shared/window-layout';
 import type { WorkspaceSelection } from './nav-types';
+import type { PaneLeaf } from './pane-layout';
 import {
   closeSideFileTab,
   keepSideFileTabs,
@@ -43,8 +44,8 @@ export type PaneSideDockEntry = {
   diff: PaneSideDockDiff | null;
   /** Who the file tabs, Files tree and diff in the entry belong to: the
    *  session (`paneDockOwnerOf`), or the New Task draft, that brought them
-   *  up; they show beside that tab only. Absent when the pane showed neither
-   *  (a main file tab). */
+   *  up; they show beside that tab only. Absent when the pane showed no
+   *  conversation (Studio, a main file tab): they show beside such tabs. */
   owner?: string;
   /** The other tabs' file tabs, Files tree and diff, by owner, while the
    *  owner's are in front: each kept as it stood, front included, and back in
@@ -74,16 +75,16 @@ export function paneDockOwnerOf(selection: WorkspaceSelection | null | undefined
   return '';
 }
 
+/** The owner keys of each pane's tabs. */
+export function paneDockOwners(leaves: readonly PaneLeaf[]): Record<string, string[]> {
+  return Object.fromEntries(leaves.map((leaf) => [leaf.id, leaf.tabs.map((tab) => paneDockOwnerOf(tab))]));
+}
+
 export const PANE_SIDE_DOCK_KEY = 'mixdog.desktop.pane-side-dock.v1';
 /** The session panel's one width for every pane. */
 export const SESSION_RAIL_WIDTH_KEY = 'mixdog.desktop.session-rail-width.v1';
-/** One shared width preference for every side-dock surface (panel, browser/
- *  file, terminal): resizing any of them sets the width the next one opens at.
- *  v2 replaces the per-surface v1 keys, which are no longer read except the
- *  browser one below as the first-run seed. */
-export const PANE_SIDE_DOCK_WIDTH_KEY = 'mixdog.desktop.pane-side-dock-width.v2';
-const PANE_SIDE_DOCK_LEGACY_BROWSER_WIDTH_KEY = 'mixdog.desktop.pane-side-dock-browser-width.v1';
-/** Every side-dock surface opens at this width. */
+/** The default of the terminal, a sub-agent's conversation and the diff, and
+ *  what a wider default gives way to beside a diff (pairedPanelFloor). */
 export const PANE_SIDE_DOCK_DEFAULT_WIDTH = 500;
 /** Every side-dock surface floors at the same width (Claude stops at ~282px);
  *  anything narrower is the overlay/takeover ladder's job. */
@@ -98,12 +99,13 @@ export const PANE_SIDE_DOCK_MAX_WIDTH = 1160;
  *  the browser's. */
 export const PANE_SIDE_DOCK_DIFF_WIDTH_KEY = 'mixdog.desktop.pane-side-dock-diff-width.v1';
 export const PANE_SIDE_DOCK_DIFF_DEFAULT_WIDTH = PANE_SIDE_DOCK_DEFAULT_WIDTH;
+export const PANE_SIDE_DOCK_BORDERS_WIDTH = 2;
 /** The dock is its own floating sheet: its left gap plus the two 1px borders
  *  come on top of the measured column width on desktop. Keep in step with
  *  --mx-sheet-gap in pane-layout.css. */
-export const PANE_SIDE_DOCK_SHEET_FRAME_WIDTH = 2 + 2;
+export const PANE_SIDE_DOCK_SHEET_FRAME_WIDTH = 2 + PANE_SIDE_DOCK_BORDERS_WIDTH;
 /** A sheet floating over the conversation leaves it this much on its left. */
-export const PANE_SIDE_OVERLAY_INSET = 48;
+const PANE_SIDE_OVERLAY_INSET = 48;
 /** Where a sheet at a pane's right edge stands: beside the conversation,
  *  over it, or over the whole pane. */
 export type PaneSidePresentation = 'beside' | 'overlay' | 'full';
@@ -343,14 +345,12 @@ function storedDockDiff(entry: Record<string, unknown> | null, storedSurface: st
 
 function storedDockParked(
   entry: Record<string, unknown> | null,
-  owner: string,
   sessionSurfaces: ReadonlySet<string>,
   held: { diff: PaneSideDockDiff | null; files: readonly PaneSideDockFile[]; folder: PaneSideDockFolder | null }
 ): PaneSideDockEntry['parked'] {
   const stored = entry?.parked && typeof entry.parked === 'object' ? (entry.parked as Record<string, unknown>) : null;
   const surface = typeof stored?.surface === 'string' ? stored.surface : null;
   const valid =
-    owner !== '' &&
     surface !== null &&
     (surface === '' ||
       sessionSurfaces.has(surface) ||
@@ -390,8 +390,8 @@ function normalizePaneSideDockEntry(raw: unknown, context: DockNormalizeContext)
     activeFile = sideFileKey(files[files.length - 1]);
   }
   const owner = entry && typeof entry.owner === 'string' ? entry.owner : '';
-  const parked = storedDockParked(entry, owner, sessionSurfaces, { diff, files, folder });
-  const held = storedDockHeld(entry, owner, live);
+  const parked = storedDockParked(entry, sessionSurfaces, { diff, files, folder });
+  const held = storedDockHeld(entry, hasPaneLocal({ diff, files, folder }) ? owner : null, live);
   return {
     open,
     view,
@@ -406,10 +406,10 @@ function normalizePaneSideDockEntry(raw: unknown, context: DockNormalizeContext)
 }
 
 /** The other owners' held file tabs, Files tree and diff; a part holding
- *  nothing, or the front owner's own, drops. Keeps the live map when nothing changed. */
+ *  nothing, or one of `owner`, whose own are in front, drops. Keeps the live map when nothing changed. */
 function storedDockHeld(
   entry: Record<string, unknown> | null,
-  owner: string,
+  owner: string | null,
   live: boolean
 ): Readonly<Record<string, PaneDockHeld>> | undefined {
   const raw = entry?.held && typeof entry.held === 'object' ? (entry.held as Record<string, unknown>) : null;
@@ -531,7 +531,7 @@ export function sameParked(a: PaneSideDockEntry['parked'], b: PaneSideDockEntry[
 export function paneDockRestored(entry: PaneSideDockEntry, session: string): PaneSideDockEntry {
   const own = entry.held?.[session] ? withPaneLocalOwner(entry, session) : entry;
   const parked = own.parked;
-  if (!session || own.owner !== session || !parked || !paneLocalSurface(parked.surface)) return own;
+  if ((own.owner ?? '') !== session || !parked || !paneLocalSurface(parked.surface)) return own;
   if (paneLocalSurface(own.surface)) return own;
   return { ...own, open: parked.open, surface: parked.surface, parked: { open: own.open, surface: own.surface } };
 }
@@ -566,9 +566,9 @@ function withHeld(entry: PaneSideDockEntry, held: Readonly<Record<string, PaneDo
 export function withPaneLocalOwner(entry: PaneSideDockEntry, owner: string): PaneSideDockEntry {
   const current = entry.owner ?? '';
   const incoming = entry.held?.[owner];
-  if (current === owner || (!incoming && !hasPaneLocal(entry))) return entry;
-  const { [owner]: _incoming, ...others } = entry.held ?? {};
   const outgoing = hasPaneLocal(entry);
+  if (incoming ? current === owner && outgoing : current === owner || !outgoing) return entry;
+  const { [owner]: _incoming, ...others } = entry.held ?? {};
   const held = outgoing ? { ...others, [current]: heldOf(entry) } : others;
   const next = outgoing ? withoutPaneLocal(withHeld(entry, {})) : withHeld(entry, {});
   return withHeld(incoming ? movedInto(next, incoming, owner) : next, held);
@@ -589,10 +589,27 @@ export function withParkedOpen(
 export const paneLocalSurface = (surface: string) =>
   surface === PANE_DOCK_DIFF_SURFACE || surface === PANE_DOCK_FILE_SURFACE || surface === PANE_DOCK_FILES_SURFACE;
 
-/** Another session's file tabs, Files tree or diff are in front of `entry`
+/** What `owner` has in the entry, in front or held; null for nothing. */
+export function paneDockPart(entry: PaneSideDockEntry, owner: string): PaneDockHeld | null {
+  if ((entry.owner ?? '') === owner && hasPaneLocal(entry)) return heldOf(entry);
+  return entry.held?.[owner] ?? null;
+}
+
+/** `entry` with `part` as all that `owner` has in it. */
+export function withPaneDockPart(
+  entry: PaneSideDockEntry,
+  owner: string,
+  part: PaneDockHeld | null
+): PaneSideDockEntry {
+  const { [owner]: _held, ...others } = entry.held ?? {};
+  const bare = withHeld((entry.owner ?? '') === owner ? withoutPaneLocal(entry) : entry, others);
+  return part && hasPaneLocal(part) ? movedInto(withPaneLocalOwner(bare, owner), part, owner) : bare;
+}
+
+/** Another tab's file tabs, Files tree or diff are in front of `entry`
  *  for a pane showing `session` ('' for none). */
 export function paneDockForeign(entry: PaneSideDockEntry, session: string): boolean {
-  return paneLocalSurface(entry.surface) && Boolean(entry.owner) && entry.owner !== session;
+  return paneLocalSurface(entry.surface) && (entry.owner ?? '') !== session;
 }
 
 /** `entry` without its file tabs, Files tree, diff and owner; folded when one
@@ -606,13 +623,15 @@ function withoutPaneLocal(entry: PaneSideDockEntry): PaneSideDockEntry {
 }
 
 /** The pane now holding `owner`'s tab ('' for none), unless it already has
- *  `owner`'s own dock: the only pane `owner`'s dock parts can move to. */
-export function paneDockHandoverTarget(
+ *  `owner`'s own dock: the only pane `owner`'s dock parts can move to. What
+ *  stands beside no conversation belongs to its pane and moves to none. */
+function paneDockHandoverTarget(
   docks: Readonly<Record<string, PaneSideDockEntry>>,
   paneSessions: Readonly<Record<string, readonly string[]>>,
   owner: string,
   from: string
 ): string {
+  if (!owner) return '';
   const holder = Object.keys(paneSessions).find((id) => id !== from && (paneSessions[id]?.includes(owner) ?? false));
   const dest = holder ? (docks[holder] ?? CLOSED_ENTRY) : null;
   return holder && dest && (dest.owner ?? '') !== owner && !dest.held?.[owner] ? holder : '';
@@ -657,8 +676,8 @@ export function reconcilePaneDockOwners(
   };
   for (const leafId of Object.keys(docks)) {
     const entry = next[leafId];
-    const owner = entry.owner;
-    if (owner && !tabbed(leafId, owner)) {
+    const owner = entry.owner ?? '';
+    if ((owner || hasPaneLocal(entry)) && !tabbed(leafId, owner)) {
       // A draft became a session in this pane: its file tabs are that session's.
       const successor = successorOf(owner);
       if (successor && tabbed(leafId, successor) && !entry.held?.[successor])
@@ -672,7 +691,7 @@ export function reconcilePaneDockOwners(
       }
     }
     for (const [heldOwner, part] of Object.entries(next[leafId].held ?? {})) {
-      if (!heldOwner || tabbed(leafId, heldOwner)) continue;
+      if (tabbed(leafId, heldOwner)) continue;
       const current = next[leafId];
       const { [heldOwner]: _part, ...rest } = current.held ?? {};
       const successor = successorOf(heldOwner);
@@ -689,29 +708,29 @@ export function reconcilePaneDockOwners(
   return next;
 }
 
-/** The dirty side files of a pane's dock entry that closing a tab with owner
- *  key `owner` leaves with no editor: every part when the pane closes with
- *  the tab (its entry drops out), else what `owner` holds there (nothing else
- *  can show it; reconcilePaneDockOwners keeps it in place). A part whose
- *  owner keeps a tab in another pane follows that tab instead, when
- *  `tabbedElsewhere` (paneDockHandoverTarget) names a pane to take it. */
-export function dirtySideFilesClosedWith(
-  entry: PaneSideDockEntry | undefined,
-  owner: string,
-  paneCloses: boolean,
-  tabbedElsewhere: (owner: string) => boolean,
+/** The unsaved side files no tab leads to any more once the panes hold the
+ *  tabs `next` names (paneDockOwners) and the owners `closed` are gone: all in
+ *  a pane that goes, else those of `closed` and, with the last tab that has no
+ *  conversation, of none. A session another only took the place of keeps its
+ *  own, and what another pane takes over follows its tab. */
+export function unsavedWithoutPlace(
+  docks: Readonly<Record<string, PaneSideDockEntry>>,
+  next: Readonly<Record<string, readonly string[]>>,
+  closed: readonly string[],
   isDirty: (fileKey: string) => boolean
 ): PaneSideDockFile[] {
-  if (!entry) return [];
-  const parts: Array<[string, Pick<PaneSideDockEntry, 'files'>]> = [
-    [entry.owner ?? '', entry],
-    ...Object.entries(entry.held ?? {}),
-  ];
-  return parts
-    .filter(([partOwner]) =>
-      paneCloses ? !(partOwner && tabbedElsewhere(partOwner)) : Boolean(owner) && partOwner === owner
-    )
-    .flatMap(([, part]) => (part.files ?? []).filter((file) => isDirty(sideFileKey(file))));
+  return Object.entries(docks).flatMap(([leafId, entry]) =>
+    dockParts(entry).flatMap(([owner, part]) => {
+      const stays = next[leafId] && (next[leafId].includes(owner) || (owner !== '' && !closed.includes(owner)));
+      if (stays || paneDockHandoverTarget(docks, next, owner, leafId)) return [];
+      return (part.files ?? []).filter((file) => isDirty(sideFileKey(file)));
+    })
+  );
+}
+
+/** What each owner has in a pane's dock, the front owner's first. */
+export function dockParts(entry: PaneSideDockEntry): Array<[string, Pick<PaneSideDockEntry, 'files'>]> {
+  return [[entry.owner ?? '', entry], ...Object.entries(entry.held ?? {})];
 }
 
 /** `dest` taking over `entry`'s file tabs, Files tree and diff (and its front
@@ -738,7 +757,7 @@ function movedInto(dest: PaneSideDockEntry, entry: PaneDockHeld, owner: string):
     ...moved,
     open: front.open,
     surface: front.surface,
-    ...(owner ? { parked: { open: dest.open, surface: dest.surface } } : {}),
+    parked: { open: dest.open, surface: dest.surface },
   };
 }
 
@@ -899,7 +918,12 @@ export function withPaneDockDiffClosed(entry: PaneSideDockEntry): PaneSideDockEn
   };
 }
 
-export function readStoredWidth(key: string, min: number, max: number, initial: number): number {
+export function readStoredWidth<Initial extends number | null>(
+  key: string,
+  min: number,
+  max: number,
+  initial: Initial
+): number | Initial {
   try {
     const stored = Number(window.localStorage.getItem(key));
     return Number.isFinite(stored) && stored > 0 ? Math.max(min, Math.min(max, stored)) : initial;
@@ -908,20 +932,10 @@ export function readStoredWidth(key: string, min: number, max: number, initial: 
   }
 }
 
-/** The shared dock width: the v2 key wins whenever it holds anything (a
- *  corrupt value falls back to the default); only an absent or empty v2 seeds
- *  from the legacy browser key. */
-export function readSharedDockWidth(): number {
-  let hasCurrent = false;
+export function commitWidthPref(key: string, value: number | string): void {
   try {
-    hasCurrent = Boolean(window.localStorage.getItem(PANE_SIDE_DOCK_WIDTH_KEY));
+    window.localStorage.setItem(key, String(value));
   } catch {
-    /* unreadable storage: defaults */
+    /* session-only */
   }
-  return readStoredWidth(
-    hasCurrent ? PANE_SIDE_DOCK_WIDTH_KEY : PANE_SIDE_DOCK_LEGACY_BROWSER_WIDTH_KEY,
-    PANE_SIDE_DOCK_MIN_WIDTH,
-    PANE_SIDE_DOCK_MAX_WIDTH,
-    PANE_SIDE_DOCK_DEFAULT_WIDTH
-  );
 }

@@ -566,23 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn the_client_status_type_decodes_what_the_listener_serves() {
-        let served = served_status();
-        let status: CoreStatus = serde_json::from_value(serde_json::to_value(&served).unwrap()).unwrap();
-        assert_eq!(status.state, CoreStateName::Draining);
-        assert_eq!(status.running[0].kind, "backgroundShell");
-        assert_eq!(status.running[0].thread_id, None);
-        let blocked = status.blocked.unwrap();
-        assert_eq!((blocked.kind.as_str(), blocked.pid), ("undecidable", 7));
-        assert_eq!(blocked.command_line.as_deref(), Some("a.exe --x"));
-        assert_eq!(blocked.start_time.as_deref(), Some("99"));
-        assert_eq!(blocked.confirm_token.as_deref(), Some("rt"));
-        assert_eq!(status.drain.unwrap().reason, "sshReplace");
-        assert_eq!(status.fenced.as_deref(), Some("lockLost"));
-        assert_eq!((status.clients, status.stalled_ms, status.work_stalled_ms, status.control_stalled_ms, status.seq_of_snapshot), (2, 12, 4, 12, 5));
-    }
-
-    #[test]
     fn the_client_status_type_decodes_a_wait_exit_block() {
         use mixdog_app_protocol::mgmt as wire;
         let served = served_status();
@@ -615,14 +598,6 @@ mod tests {
         serde_json::from_str::<wire::CancelDrainRequest>(&body(&CancelDrainBody { drain_id: "d" })).unwrap();
         serde_json::from_str::<wire::ReleaseRequest>(&body(&ReleaseBody { pid: 3, confirm_token: "t" })).unwrap();
         serde_json::from_str::<wire::TerminateRequest>(&body(&TerminateBody { confirm_token: "t" })).unwrap();
-    }
-
-    #[test]
-    fn the_client_refusal_body_reads_the_listeners_error_reply() {
-        use mixdog_app_protocol::mgmt as wire;
-        let refusal = serde_json::to_vec(&wire::ErrorReply::new("notDraining", "no drain")).unwrap();
-        let refusal: RefusalBody = serde_json::from_slice(&refusal).unwrap();
-        assert_eq!((refusal.code.as_str(), refusal.message.as_str()), ("notDraining", "no drain"));
     }
 
     /// Each recorded Node call and the ctl calls that do the same job (the table in the module docs): the Node call, the

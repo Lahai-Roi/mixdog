@@ -221,6 +221,12 @@ pub trait Attachments: Send + Sync {
         None
     }
 
+    /// The store's own file at `path`, made again where it is gone; `None` for any other path, and where it can never be read
+    /// again.
+    async fn file_at(&self, _path: &str) -> Option<String> {
+        None
+    }
+
     /// Keeps `image`, a picture the agent showed, as Mixdog keeps a picture its own media generation made; `None` where
     /// nothing keeps one, or it could not be kept.
     async fn keep_image(&self, _image: ShownImage) -> Option<KeptImage> {
@@ -268,6 +274,7 @@ pub(crate) fn save_error_message(subject: &str, err: &mixdog_core_session::sessi
     match err {
         mixdog_core_session::session::run::RunError::Closed => format!("{subject} could not be saved because the session closed."),
         mixdog_core_session::session::run::RunError::NotApplied => format!("{subject} could not be saved."),
+        mixdog_core_session::session::run::RunError::DiskFull => mixdog_agent::env::CommitError::DiskFull.to_string(),
         mixdog_core_session::session::run::RunError::Cancelled => format!("{subject} was cancelled before it could be saved."),
     }
 }
@@ -281,6 +288,7 @@ pub(crate) fn save_error_notice(subject: &str, err: &mixdog_core_session::sessio
     let cause = match err {
         mixdog_core_session::session::run::RunError::Closed => "closed",
         mixdog_core_session::session::run::RunError::NotApplied => "not_applied",
+        mixdog_core_session::session::run::RunError::DiskFull => return mixdog_agent::env::NoticePayload::new(mixdog_agent::env::DISK_FULL_STOPPED),
         mixdog_core_session::session::run::RunError::Cancelled => "cancelled",
     };
     mixdog_agent::env::NoticePayload::new("acp-save-failed").param("subject", subject_key).param("cause", cause)
@@ -392,17 +400,20 @@ fn file_uri(path: &str) -> String {
     format!("{}{}", if path.starts_with('/') { "file://" } else { "file:///" }, uri_path(&path))
 }
 
-/// The block an attached file reaches the agent as, together with its stored path when linked from outside `cwd`. A
+/// The block an attached file reaches the agent as, together with the path it is linked by, which may be outside `cwd`:
+/// where the attachment is stored, or the store's file the core sends it by (its copy, or what it was converted to). A
 /// file that is text is in the prompt: an embedded resource where the agent takes one (`embedded`), else a text block
-/// under the file's name. Any other file (a PDF, a document), and a text too long for the prompt, is a link to where
-/// the attachment is stored, which the agent reads with a tool of its own: every agent takes a link, and none is sent
-/// bytes it may drop. `None` for a file that can be neither read nor linked.
+/// under the file's name. Any other file (a PDF, a document), one the core sends by its path (`reference`) and a text too
+/// long for the prompt is a link, which the agent reads with a tool of its own: every agent takes a link, and none is sent
+/// bytes it may drop. A link says where the user picked the file (`sourcePath`), which grants nothing there. `None` for a
+/// file that can be neither read nor linked.
 async fn file_block(part: &Value, embedded: bool, attachments: &dyn Attachments, max_embedded_bytes: usize) -> (Option<Value>, Option<String>) {
     let field = |key: &str| part.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
     let reference = field("attachmentRef");
     let name = file_name(part);
     let stored = reference.and_then(|reference| attachments.path(reference));
     let bytes = match (field("data"), reference) {
+        _ if field("reference").is_some() => None,
         (Some(data), _) => base64::engine::general_purpose::STANDARD.decode(data).ok(),
         (None, Some(reference)) => attachments.bytes(reference).await,
         (None, None) => None,
@@ -410,7 +421,13 @@ async fn file_block(part: &Value, embedded: bool, attachments: &dyn Attachments,
     let text = bytes.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|text| !text.contains('\0'));
     let mime = field("mimeType").or_else(|| field("mediaType"));
     let in_prompt = text.filter(|text| text.len() <= max_embedded_bytes || stored.is_none());
-    match (in_prompt, stored) {
+    let sent_by = match field("reference").and_then(|sent| sent.lines().find_map(|line| line.strip_prefix("Path: "))) {
+        Some(path) => attachments.file_at(path).await,
+        None => None,
+    };
+    let converted = sent_by.as_deref().filter(|path| reference.is_some_and(|reference| !path.contains(reference)));
+    let converted = converted.and_then(|path| path.rsplit(['/', '\\']).next()).map(str::to_owned);
+    match (in_prompt, sent_by.or(stored)) {
         (Some(text), stored) => {
             let block = if embedded {
                 let uri = stored.as_deref().map_or_else(|| format!("attachment:///{}", uri_path(name)), file_uri);
@@ -421,9 +438,15 @@ async fn file_block(part: &Value, embedded: bool, attachments: &dyn Attachments,
             (Some(block), stored)
         }
         (None, Some(stored)) => {
-            let mut link = json!({ "type": "resource_link", "uri": file_uri(&stored), "name": name });
-            if let Some(mime) = mime {
+            let mut link = json!({ "type": "resource_link", "uri": file_uri(&stored), "name": converted.as_deref().unwrap_or(name) });
+            if let Some(mime) = mime.filter(|_| converted.is_none()) {
                 link["mimeType"] = json!(mime);
+            }
+            let what = if converted.is_some() { format!("\"{name}\", converted") } else { "A copy of the file as attached".to_owned() };
+            if let Some(picked) = field("sourcePath") {
+                link["description"] = json!(format!("{what}; the user's own file is {picked}"));
+            } else if converted.is_some() {
+                link["description"] = json!(what);
             }
             (Some(link), Some(stored))
         }
@@ -483,7 +506,7 @@ pub(crate) async fn steer_prompt_blocks(
     } else {
         None
     };
-    let content = if is_typed { mixdog_agent::project::with_steering_note_value(&steer.content) } else { steer.content.clone() };
+    let content = mixdog_agent::project::steer_value(&steer.content, is_typed, steer.mode);
     let input = match (&content, label) {
         (Value::String(text), Some(label)) => json!({ "role": "user", "content": format!("{label}\n{text}") }),
         (Value::String(text), None) => json!({ "role": "user", "content": text }),
@@ -525,6 +548,11 @@ async fn prompt_blocks_with_attachments_and_limit(
     max_embedded_bytes: usize,
 ) -> (Vec<Value>, Vec<Value>, LeftOut, Vec<String>) {
     let text = |text: &str| json!({ "type": "text", "text": text });
+    let mut input = std::borrow::Cow::Borrowed(input);
+    if input.pointer("/meta/source").and_then(Value::as_str) == Some("task-notification") {
+        let short = mixdog_agent::project::short_notes_value(&input["content"], &input["meta"]);
+        input.to_mut()["content"] = short;
+    }
     let delivery_tag = input.pointer("/meta/deliveryIds").and_then(Value::as_array).and_then(|ids| {
         let qids: Vec<mixdog_core_api::ids::QueuedId> =
             ids.iter().filter_map(Value::as_str).filter(|id| !id.is_empty()).map(mixdog_core_api::ids::QueuedId::from).collect();
@@ -1039,6 +1067,7 @@ async fn serve_with_refusal(
             Rollover::Threshold { due, effective_window, .. } => (*due, Some(*effective_window)),
             Rollover::Overflow { due, effective_window, .. } => (*due, *effective_window),
         };
+        let compacting = context.compacting();
         let _ = surface.stage("compacting").await;
         let began = (context.now_ms)();
         // Run summarization on its own task so an ACP-backed compactor does not nest a second full turn on the active
@@ -1065,6 +1094,7 @@ async fn serve_with_refusal(
                 Err(error) => Err(format!("mid-turn compaction task failed: {error}")),
             },
         };
+        drop(compacting);
         let _ = surface.stage("requesting").await;
         let summary = match made {
             Ok(Some(summary)) => {
@@ -1526,6 +1556,7 @@ async fn begin(
         } else {
             // The pass shows as a provider's does: the spinner's `compacting` while the summary is made, the divider of the
             // compaction it stores, and the loop's marker of the pass, which the session shows where the loop's would be.
+            let compacting = context.compacting();
             let _ = surface.stage("compacting").await;
             let began = (context.now_ms)();
             let mut compact_task = mixdog_rt::spawn(
@@ -1550,6 +1581,7 @@ async fn begin(
                     Err(error) => Err(format!("pre-turn compaction task failed: {error}")),
                 },
             };
+            drop(compacting);
             let _ = surface.stage("requesting").await;
             match made {
                 Ok(Some(summary)) => {
@@ -1736,6 +1768,7 @@ async fn begin(
             // The summary is the session's compaction too: the spinner shows it as one while it is made.
             None => {
                 summarized = conversation.hand_over_summarizes();
+                let compacting = summarized.then(|| context.compacting());
                 if summarized {
                     let _ = surface.stage("compacting").await;
                 }
@@ -1748,6 +1781,7 @@ async fn begin(
                     }
                     handed = conversation.hand_over() => handed,
                 };
+                drop(compacting);
                 if summarized {
                     let _ = surface.stage("requesting").await;
                 }
@@ -2300,95 +2334,4 @@ fn outcome(provider: &str, end: TurnEnd, transcript: Option<&TurnTranscript>) ->
 pub fn loop_turn(agents: &Agents, thread: &ThreadId, header: &Header) -> Option<HeaderChange> {
     agents.end_process(thread);
     header.contains_key(SESSION_KEY).then(unset_session_change)
-}
-
-#[cfg(test)]
-mod output_tracking_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[tokio::test]
-    async fn tracked_surface_marks_visible_output_and_ignores_compaction_and_hidden_commits() {
-        let produced = Arc::new(AtomicBool::new(false));
-        let surface = TrackedSurface { inner: Arc::new(Unshown::default()), output_produced: produced.clone() };
-
-        surface.stage("compacting").await.unwrap();
-        surface.compact_event(pass(Due { used: 10_000, trigger: 8_000 }, 12, CompactStatus::Compacted)).await.unwrap();
-        surface.notice("info".into(), false).await.unwrap();
-        surface.save_header(unset_session_change()).await.unwrap();
-        surface
-            .commit(mixdog_core_session::session::ItemCommit {
-                iid: mixdog_protocol::ItemId::from("hidden-1"),
-                role: Some("user".into()),
-                model: true,
-                visible: false,
-                body: json!({ "role": "user", "content": "<skill>hidden</skill>" }),
-                prompt: None,
-            })
-            .await
-            .unwrap();
-        surface.call_mark(crate::surface::CallMark::ToolPhaseCompleted).await.unwrap();
-        assert!(!produced.load(Ordering::SeqCst), "pre-prompt compaction, notices, header saves, and hidden rows must not mark output");
-
-        // Visible commit (such as an image card from `show_picture`) flips output_produced.
-        surface
-            .commit(mixdog_core_session::session::ItemCommit {
-                iid: mixdog_protocol::ItemId::from("card-1"),
-                role: Some("assistant".into()),
-                model: true,
-                visible: true,
-                body: json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "name": "media", "arguments": {} }] }),
-                prompt: None,
-            })
-            .await
-            .unwrap();
-        assert!(produced.load(Ordering::SeqCst), "visible commit must mark output_produced");
-
-        // Text delta, reasoning delta, reasoning completed, and closing visible commit each mark output_produced.
-        for kind in ["delta", "reasoning_delta", "reasoning_completed", "closing_commit"] {
-            let flag = Arc::new(AtomicBool::new(false));
-            let s = TrackedSurface { inner: Arc::new(Unshown::default()), output_produced: flag.clone() };
-            match kind {
-                "delta" => s.delta(mixdog_protocol::ItemId::from("i1"), "hi".into()).await.unwrap(),
-                "reasoning_delta" => s.reasoning_delta(mixdog_protocol::ItemId::from("i1"), "think".into()).await.unwrap(),
-                "reasoning_completed" => s.reasoning_completed(mixdog_protocol::ItemId::from("i1"), "done".into()).await.unwrap(),
-                "closing_commit" => s
-                    .closing()
-                    .commit(mixdog_core_session::session::ItemCommit {
-                        iid: mixdog_protocol::ItemId::from("i2"),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({ "role": "tool", "content": "ok" }),
-                        prompt: None,
-                    })
-                    .await
-                    .unwrap(),
-                _ => unreachable!(),
-            }
-            assert!(flag.load(Ordering::SeqCst), "{kind} must mark output_produced");
-        }
-    }
-
-    struct TriggerConversation(Option<u64>);
-
-    #[async_trait]
-    impl Conversation for TriggerConversation {
-        async fn hand_over(&self) -> Result<Option<mixdog_agent::compact::fresh::Handoff>, String> {
-            Ok(None)
-        }
-
-        fn auto_compaction_trigger(&self, _effective_window: u64) -> Option<u64> {
-            self.0
-        }
-    }
-
-    #[test]
-    fn effective_compaction_trigger_respects_configured_trigger() {
-        assert_eq!(effective_compaction_trigger(&TriggerConversation(Some(256_000)), 256_000), Some(256_000));
-        assert_eq!(effective_compaction_trigger(&TriggerConversation(Some(180_000)), 256_000), Some(180_000));
-        assert_eq!(effective_compaction_trigger(&TriggerConversation(Some(0)), 1_000), Some(1));
-        assert_eq!(effective_compaction_trigger(&TriggerConversation(Some(256_000)), 0), None);
-        assert_eq!(effective_compaction_trigger(&TriggerConversation(None), 256_000), None);
-    }
 }

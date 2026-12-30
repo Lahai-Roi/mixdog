@@ -495,15 +495,12 @@ fn eval_stdev(name: &str, args: &[Value]) -> Value {
 fn eval_trimmean(args: &[Value]) -> Result<Value, Failure> {
     let mut a = value_error!(list(arg(args, 0)));
     let p = value_error!(numeric(arg(args, 1)));
+    if !(0.0..=1.0).contains(&p) {
+        return Ok(Value::Error(ErrorValue::Num));
+    }
     sort(&mut a, true);
-    // FLOOR(n*p,2)/2, followed by rest/initial, whose `idx || 1`
-    // makes a zero trim remove one item from EACH end in this library.
-    let trim = ((a.len() as f64 * p / 2.0).floor() * 2.0) / 2.0;
-    let trim = if trim == 0.0 || trim.is_nan() { 1.0 } else { trim };
-    let start = slice_index(trim, a.len());
-    let rest = &a[start..];
-    let end = slice_index(rest.len() as f64 - trim, rest.len());
-    Ok(Value::Number(mean(&rest[..end])))
+    let trim = (a.len() as f64 * p / 2.0).floor() as usize;
+    Ok(Value::Number(mean(&a[trim..a.len() - trim])))
 }
 fn run(name: &str, args: &[Value]) -> Result<Value, Failure> {
     let result = match name {
@@ -545,10 +542,6 @@ fn extreme(iter: impl Iterator<Item = f64>, maximum: bool, empty: bool) -> Value
         return Value::Number(0.0);
     }
     Value::Number(iter.fold(if maximum { f64::NEG_INFINITY } else { f64::INFINITY }, |a, b| if maximum { math::max(a, b) } else { math::min(a, b) }))
-}
-fn slice_index(index: f64, length: usize) -> usize {
-    let n = length as f64;
-    if index < 0.0 { (n + index.trunc()).max(0.0) as usize } else { index.trunc().min(n).max(0.0) as usize }
 }
 fn regression_call(name: &str, args: &[Value]) -> Result<Value, Failure> {
     let offset = usize::from(name == "FORECAST");

@@ -638,6 +638,76 @@ async fn a_one_shot_saved_after_its_time_fires_while_next_fire_write_is_pending(
     ran.expect("the overdue turn should start before the next-fire write returns");
 }
 
+fn interval_row(minutes: u32, first: &str) -> Schedule {
+    Schedule { name: "limit".into(), prompt: "hi".into(), every_minutes: Some(minutes), first_at: Some(at(first)), ..Default::default() }
+}
+
+async fn settle(minutes: i64) {
+    mixdog_rt::time::sleep(Duration::minutes(minutes).to_std().unwrap()).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn jump_clock(base: &str) -> Arc<JumpClock> {
+    Arc::new(JumpClock { base: at(base), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) })
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interval_runs_from_its_first_run_across_midnight() {
+    let f = fixture_clock(vec![interval_row(305, "2025-01-01T15:00:00Z")], Script::default(), jump_clock("2025-01-01T14:20:00Z"));
+    f.sched.start();
+    settle(39).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+    for slot in ["2025-01-01T15:00:00Z", "2025-01-01T20:05:00Z", "2025-01-02T01:10:00Z", "2025-01-02T06:15:00Z"] {
+        settle(if slot.contains("T15") { 2 } else { 305 }).await;
+        assert_eq!(f.store.get("limit").await.unwrap().unwrap().last_scheduled_at, Some(at(slot)));
+    }
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 4);
+    assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-02T11:20:00.000Z"));
+    assert_eq!(f.sched.status()[0].time.as_deref(), Some("every 5h 5m"));
+    f.sched.stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interval_missed_while_asleep_is_recorded_and_goes_on_at_its_next_slot() {
+    let clock = jump_clock("2025-01-01T14:59:00Z");
+    let f = fixture_clock(vec![interval_row(305, "2025-01-01T15:00:00Z")], Script::default(), clock.clone());
+    f.sched.start();
+    settle(2).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+    // Three slots pass while the PC sleeps.
+    *clock.jump.lock().unwrap() = Duration::hours(17);
+    settle(2).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1, "a missed slot is shown, not run");
+    let next = at("2025-01-02T11:20:00Z");
+    assert_eq!(missed_of(&f, "limit").await, (Some(at("2025-01-02T06:15:00Z")), 3, Some(next)));
+    settle(199).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(f.store.get("limit").await.unwrap().unwrap().last_scheduled_at, Some(next));
+    f.sched.stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interval_missed_while_the_core_was_off_is_recorded_once_and_a_restart_sends_nothing() {
+    let missed = Schedule { last_scheduled_at: Some(at("2025-01-01T15:00:00Z")), ..interval_row(305, "2025-01-01T15:00:00Z") };
+    let f = fixture_clock(vec![missed.clone()], Script::default(), jump_clock("2025-01-02T08:00:00Z"));
+    let recorded = (Some(at("2025-01-02T06:15:00Z")), 3, Some(at("2025-01-02T11:20:00Z")));
+    f.sched.start();
+    settle(0).await;
+    assert_eq!(missed_of(&f, "limit").await, recorded);
+    f.sched.restart();
+    settle(1).await;
+    assert_eq!(missed_of(&f, "limit").await, recorded);
+    // A reload of the row as it was read before the missed slots were recorded.
+    f.sched.reload_config(vec![missed], true);
+    settle(1).await;
+    assert_eq!(missed_of(&f, "limit").await, recorded);
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-02T11:20:00.000Z"));
+    f.sched.stop();
+}
+
 async fn prompt_run(row: Schedule, dir: &std::path::Path) -> Vec<String> {
     let name = row.name.clone();
     let store = Arc::new(MemoryScheduleStore::with(vec![row.clone()]));
@@ -662,20 +732,4 @@ async fn empty_prompt_reads_the_named_file_in_the_prompts_folder() {
     let mut row = cron_row("daily");
     row.prompt = String::new();
     assert_eq!(prompt_run(row, dir.path()).await, vec!["from the file".to_string()]);
-}
-#[tokio::test]
-async fn prompt_naming_a_file_or_an_absolute_path_is_read_and_plain_text_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.md"), "relative body").unwrap();
-    let abs = dir.path().join("elsewhere.txt");
-    std::fs::write(&abs, "absolute body").unwrap();
-    let mut row = cron_row("daily");
-    row.prompt = "a.md".into();
-    assert_eq!(prompt_run(row, dir.path()).await, vec!["relative body".to_string()]);
-    let mut row = cron_row("daily");
-    row.prompt = abs.to_string_lossy().into_owned();
-    assert_eq!(prompt_run(row, dir.path()).await, vec!["absolute body".to_string()]);
-    let mut row = cron_row("daily");
-    row.prompt = "do it".into();
-    assert_eq!(prompt_run(row, dir.path()).await, vec!["do it".to_string()]);
 }

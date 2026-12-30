@@ -260,10 +260,14 @@ pub trait SideQuestions: Send + Sync {
     }
 }
 
-/// The stored transcripts of the copies of a session's conversation in other sessions (`offloadCopies`), serialized
-/// as `JSON.stringify` writes them: awaited by a prune only once an old sidecar the session itself does not keep
-/// remains. `None` (one cannot be read) deletes nothing.
-pub type OffloadCopies = futures::future::BoxFuture<'static, Option<String>>;
+pub struct OffloadCopies {
+    /// The stored transcripts of the copies of a session's conversation in other sessions (`offloadCopies`), serialized
+    /// as `JSON.stringify` writes them: awaited by a prune only once an old sidecar the session itself does not keep
+    /// remains. `None` (one cannot be read) deletes nothing.
+    pub read: futures::future::BoxFuture<'static, Option<String>>,
+    /// Runs each delete.
+    pub delete: mixdog_core_run::run_host::artifact::DeleteGuard,
+}
 
 /// The manual compaction of a session, as `session-ops.mjs` `compact` drives it: the host owns
 /// the compaction engine (`compactSessionMessages`) and the session's hooks, the session's actor
@@ -287,15 +291,15 @@ pub trait ManualCompaction: Send + Sync {
     /// `compactConversationForHeir` (`inheritance.mjs`): `rows`, the conversation of `source` the carry measured (its committed
     /// turns as bound to the heir's prefix, `carrySource`, after the source's system blocks), compacted to fit `budget_tokens`
     /// by the source's compactor, on a copy - nothing of the source is touched. `summarize` (an explicitly chosen compacted
-    /// carry) summarizes whatever the size. The rows of the result, system blocks included; `None` when the compaction yields
-    /// no conversation.
+    /// carry) summarizes whatever the size. `copy_to`: the heir, whose tool-result folder takes what the compaction archives, and
+    /// its provider. The rows of the result, system blocks included; `None` when the compaction yields no conversation.
     async fn compact_for_heir(
         &self,
         source: &ThreadId,
         rows: &[Value],
         budget_tokens: u64,
         summarize: bool,
-        copy_to: Option<&str>,
+        copy_to: Option<(&ThreadId, &str)>,
     ) -> Result<Option<Vec<Value>>, CoreError>;
     /// `session.postCompactHook({ trigger })`, best-effort.
     async fn post_compact(&self, thread: &ThreadId, trigger: &str);
@@ -330,8 +334,8 @@ pub trait ManualCompaction: Send + Sync {
         None
     }
     /// When (epoch ms) the idle thread whose header is `header` has its background summary started: shortly before the
-    /// cache of its last real request expires. `None`: idle summaries are off (`compaction.idlePrecompute`, the default),
-    /// no forkable request, or a cache that never expires.
+    /// cache of its last real request expires. `None`: idle summaries are off (`compaction.idlePrecompute`, the default, or a
+    /// bot's chat with the bots' switch off), no forkable request, or a cache that never expires.
     fn idle_prep_at(&self, _thread: &ThreadId, _header: &mixdog_store::schema::record::Header) -> Option<f64> {
         None
     }
@@ -341,8 +345,8 @@ pub trait ManualCompaction: Send + Sync {
     async fn prepare_idle(&self, _thread: &ThreadId, _still_idle: &(dyn Fn() -> bool + Send + Sync)) {}
     /// The user came back before the thread's cache expired: a summary written for its auto-clear is let go.
     fn drop_idle_prep(&self, _thread: &ThreadId) {}
-    /// The thread's session ended: its background summary is let go, and what it spent goes to `record` (the usage
-    /// ledger) now, or as a stopped summary ends, not at a next run that may never come.
+    /// The thread's session ended: its background summary is let go (a bot's chat keeps one across an unload), and what it
+    /// spent goes to `record` (the usage ledger) now, or as a stopped summary ends, not at a next run that may never come.
     fn close_prep(&self, _thread: &ThreadId, _record: mixdog_agent::compact::prep::SpendRecorder) {}
     /// The configured values the route section carries besides the session's own: `autoClear` (`getAutoClear`), `systemShell`
     /// (`normalizeSystemShellConfig(config.shell)`) and `webSearchRoute` (`webSearchRouteOrDefault(config.webSearchRoute)`), for

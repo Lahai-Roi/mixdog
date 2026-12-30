@@ -1,9 +1,10 @@
 import type { Json } from './api.ts';
 import { asObj, isObj } from './obj.ts';
 import type { Obj } from './obj.ts';
-import { CORE_CUT_FIELDS, cutOutputStatsOf, paddedToWholeLines } from './rows/cut-output.ts';
+import { CORE_CUT_FIELDS, cutOutputStatsOf, paddedToWholeLines, textDigest } from './rows/cut-output.ts';
 import * as node from './rows/index.mjs';
 import type { AggregateCall, AggregateHeader } from './rows/index.mjs';
+import { StartedTasks } from './rows/started-tasks.ts';
 
 const FINISHED = new Set(['completed', 'failed', 'declined', 'interrupted']);
 
@@ -101,6 +102,7 @@ function sameJson(a: unknown, b: unknown): boolean {
  *  the row it has, as the desktop does, would otherwise keep a second. A row shown before its record was stored has no
  *  position yet: it takes the record's. Null when they differ. */
 export function heldInPlace(told: Obj, held: Obj): Obj | null {
+  if (told.kind === 'thought') keepWholeThought(told, held);
   if (liveRows.has(told) !== liveRows.has(held) || stoppedRows.has(told) !== stoppedRows.has(held)) return null;
   const at = positions.get(told);
   const was = positions.get(held);
@@ -110,9 +112,21 @@ export function heldInPlace(told: Obj, held: Obj): Obj | null {
   return held;
 }
 
-/** One `ThreadItem` as its transcript row; `null` for an item that has none (reasoning: today's thinking is the `thinking` state
- * field, never a row). A control tool's or a task wait's row is one the merge draws nothing for (`isTranscriptHiddenToolRow`), so
- * the record's position stands with the row merged after it. */
+/** `told`, a thought the core cut for this client, takes the whole text `held` has of it when that is the text the core cut:
+ *  a client that followed the thought as it streamed reads nothing again, and shows no less of it once its record comes. A
+ *  text the core stored otherwise (a value redacted) is never brought back. */
+export function keepWholeThought(told: Obj, held: { readonly text?: unknown }): void {
+  const whole = text(held.text);
+  if (told.remoteOutputDigest === undefined || told.remoteOutputDigest !== textDigest(whole)) return;
+  told.text = whole;
+  delete told.remoteOutputTruncated;
+  delete told.remoteOutputOnRequest;
+  delete told.remoteOutputDigest;
+}
+
+/** One `ThreadItem` as its transcript row; `null` for an item that has none (thinking its provider told no word of). A control
+ * tool's or a task wait's row is one the merge draws nothing for (`isTranscriptHiddenToolRow`), so the record's position stands
+ * with the row merged after it. */
 export function rowOf(item: Obj): Obj | null {
   const m = asObj(item.meta);
   const row = item.type === 'roomRow' ? roomRowItem(item, m) : rowBody(item, m);
@@ -353,6 +367,16 @@ export function itemRows(item: Obj): Obj[] {
   const row = rowOf(item);
   return row === null ? [] : [row];
 }
+
+/** A model's thinking as its provider gave it: the whole text, else its summary; '' when it gave neither. */
+export function thoughtText(item: Obj): string {
+  for (const parts of [item.content, item.summary]) {
+    const told = Array.isArray(parts) ? parts.filter((part) => typeof part === 'string' && /\S/.test(part)) : [];
+    if (told.length > 0) return told.join('\n\n');
+  }
+  return '';
+}
+
 function rowBody(item: Obj, m: Obj): Obj | null {
   const id = item.id as Json;
   const failed = m.status === 'failed';
@@ -368,8 +392,20 @@ function rowBody(item: Obj, m: Obj): Obj | null {
         ...atField(m),
         ...routeFields(m),
       };
-    case 'reasoning':
-      return null;
+    case 'reasoning': {
+      const said = thoughtText(item);
+      const { startedAt, redacted } = asObj(m.ext);
+      return said || redacted === true
+        ? {
+            kind: 'thought',
+            id,
+            text: said,
+            ...(redacted === true ? { redacted } : {}),
+            ...(finite(startedAt) ? { startedAt } : {}),
+            ...atField(m),
+          }
+        : null;
+    }
     case 'turnEnd':
       return turnEndRow(item, m);
     case 'mcpToolCall':
@@ -440,7 +476,7 @@ function rowBody(item: Obj, m: Obj): Obj | null {
 
 /** The `turndone` row of a turn end (turn.mjs `turnDoneItem`, restore.mjs `restoredTranscriptItems` for a stored completion): the
  * typed members are the row's own attributes, and what only the live end states (`outputTokens`, `thinkingElapsedMs`, `toolCount`,
- * `attemptId`, `completionVerb`, `loopStartedAt`, `backgroundRemaining`) is `meta.ext`, applied last by `rowOf`. */
+ * `thoughtShown`, `attemptId`, `completionVerb`, `loopStartedAt`, `backgroundRemaining`) is `meta.ext`, applied last by `rowOf`. */
 function turnEndRow(item: Obj, m: Obj): Obj {
   return {
     kind: 'turndone',
@@ -480,7 +516,8 @@ function toolMetaField(value: unknown): Obj {
 
 /** A tool row the transcript does not show: a control tool, a task wait, a pending/unanswered skill call or a built-in skill
  * load, a `call_tool` bridge request judged as the tool it runs. An uncommitted provisional call shows as the row its commit
- * keeps. Imported runs carry counts only (never results) and stay shown. */
+ * keeps. Imported runs carry counts only (never results) and stay shown. `skillShown`: the core took the skill for no built-in
+ * one as the call was made, so its row stands from the call on; the result, once there, decides alone. */
 export function isTranscriptHiddenToolRow(row: {
   name?: unknown;
   args?: unknown;
@@ -488,6 +525,7 @@ export function isTranscriptHiddenToolRow(row: {
   count?: unknown;
   completedCount?: unknown;
   imported?: unknown;
+  skillShown?: unknown;
 }): boolean {
   // A background tool call's report card is judged as the tool it ran; a question's shows only as the question's card.
   const reported = node.reportedToolName(row.name, row.args);
@@ -502,7 +540,7 @@ export function isTranscriptHiddenToolRow(row: {
     node.isTaskWaitToolCall(String(target.name ?? ''), target.args)
   )
     return true;
-  if (row.imported === true) return false;
+  if (row.imported === true || (row.skillShown === true && !text(row.result).trim())) return false;
   return node.isTranscriptHiddenToolItem({ name: target.name, result: row.result });
 }
 
@@ -574,7 +612,7 @@ function toolRow(
   if (!live && m.status === 'interrupted' && output === undefined) row.stopped = true;
   const result = output ?? '';
   row.result = result;
-  // `attachRestoredToolResult` -> `assignUiDiffFromMessage`: the result message's diff is the card's.
+  // The result message's diff is the card's.
   Object.assign(row, node.stringUiDiffPatch(run.uiDiff), toolMetaField(run.toolMeta ?? ext.toolMeta));
   if (typeof run.rawResult === 'string') row.rawResult = run.rawResult;
   // A cancel/crash body is not a red failure (restore.mjs): it shows its own non-error tone.
@@ -623,6 +661,21 @@ const runCards = new WeakMap<Obj, { live: boolean; rows: readonly Obj[]; card: O
 const standaloneCards = new WeakMap<Obj, Obj>();
 /** A live card with its sealed header, by the card: [open, sealed]. */
 const sealedCards = new WeakMap<Obj, [Obj | undefined, Obj | undefined]>();
+/** A `task` call's row with the task it names (`startedTask`), by its row. */
+const taskRows = new WeakMap<Obj, { task: Obj; row: Obj }>();
+/** The tasks started in the rows a merged list was made of, by the list; one merged on from it goes on with them. */
+const mergedStarts = new WeakMap<readonly Obj[], StartedTasks>();
+function withStartedTask(item: Obj, starts: StartedTasks): Obj {
+  const task = starts.of(item);
+  if (!task) return item;
+  const held = taskRows.get(item);
+  if (held && held.task.kind === task.kind && held.task.label === task.label) return held.row;
+  const row = standsAt({ ...item, startedTask: task }, item, item);
+  if (liveRows.has(item)) liveRows.add(row);
+  if (stoppedRows.has(item)) stoppedRows.add(row);
+  taskRows.set(item, { task, row });
+  return row;
+}
 type RunMember = { item: Obj; category: string };
 type NonEmptyRunMembers = readonly [RunMember, ...RunMember[]];
 
@@ -718,10 +771,12 @@ export function mergeToolRowsFrom(
         marks: marks.slice(0, at),
         from: resumeFrom,
         end,
+        starts: mergedStarts.get(held),
       },
       follows
     )
   );
+  if (mergedStarts.get(merged)?.takeLate()) return mergeToolRows(rows, follows);
   if (stop >= 0 && same) {
     const made = mergeMarks.get(merged);
     const resume = marks[stop + 1];
@@ -815,7 +870,7 @@ export function createMergedRowProjection<K>(projectFor: (key: K) => (row: unkno
 
 export function* mergeToolRowsSteps(
   rows: readonly Obj[],
-  resume?: { rows: Obj[]; marks: number[]; from: number; end?: number },
+  resume?: { rows: Obj[]; marks: number[]; from: number; end?: number; starts?: StartedTasks | undefined },
   follows?: Json
 ): Generator<void, Obj[], void> {
   const merged: Obj[] = resume?.rows ?? [];
@@ -854,8 +909,14 @@ export function* mergeToolRowsSteps(
   const end = resume?.end ?? rows.length;
   if (mergeCount) mergeCount.merged += end - (resume?.from ?? 0);
   let hidden: string[] = [];
+  const starts = resume?.starts ?? new StartedTasks();
   for (let index = resume?.from ?? 0; index < end; index += 1) {
-    const item = rows[index];
+    const row = rows[index];
+    if (row) starts.add(row);
+  }
+  for (let index = resume?.from ?? 0; index < end; index += 1) {
+    const row = rows[index];
+    const item = row && withStartedTask(row, starts);
     if (!item) continue;
     if (++seen % ROWS_PER_STEP === 0) yield;
     if (item.kind === 'tool' && isTranscriptHiddenToolRow(item)) {
@@ -925,6 +986,7 @@ export function* mergeToolRowsSteps(
   if (last && hidden.length > 0) hiddenAfter.set(last, hidden);
   else if (last) hiddenAfter.delete(last);
   mergeMarks.set(merged, marks);
+  mergedStarts.set(merged, starts);
   return merged;
 }
 
@@ -1038,10 +1100,12 @@ function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generat
       const item = members[i]?.item;
       if (!item) continue;
       if (item.toolMeta !== undefined) member.toolMeta = item.toolMeta;
+      if (item.startedTask !== undefined) member.startedTask = item.startedTask;
       if (item.stopped === true) member.stopped = true;
       if (item.provisional === true) member.provisional = true;
       if (item.inputStreaming === true) member.inputStreaming = true;
       if (finite(item.inputReadyAt)) member.inputReadyAt = item.inputReadyAt;
+      if (item.skillShown === true) member.skillShown = true;
       // The row's own id names the call from its first card to its stored row: the core keeps the card's id when the
       // provider's id comes late (`run.callId` then changes) and gives the stored call the card's id
       // (`apply_provisional_tool_identities`). A live member's id is its provider id.
@@ -1507,6 +1571,7 @@ function roomRowText(room: Obj, body: string): string {
   const names = Array.isArray(room.names) ? room.names.join(', ') : '';
   const who = names || text(room.name) || text(room.speaker) || 'agent';
   if (room.kind === 'user' || room.kind === 'speech') return body;
+  if (room.kind === 'notice') return `${who} · ${body}`;
   if (room.kind === 'pass') return room.failed ? `${who} · no reply` : `${who} · pass`;
   if (room.kind === 'cap' && room.usage) return 'Paused: the usage limit was reached.';
   if (room.kind === 'cap') return 'Stopped at the room limit. Continue to run another batch.';

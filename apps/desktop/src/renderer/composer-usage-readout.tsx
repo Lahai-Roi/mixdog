@@ -13,17 +13,25 @@ import type { Snapshot } from './desktop-types';
 import { t } from './i18n';
 import { useSurfaceActive } from './surface-activity';
 import { asRecord } from './text-format';
-import { usageMoney } from './usage-format';
+import { formatHitPercent } from './usage-format';
+import { writeUsageSurfaceMode } from './usage-surface-mode';
 
 /** Layout placement token provided by enclosing rows (e.g. ComposerModelLine) so
  *  FittedReadout re-fits synchronously in useLayoutEffect when card/row mode flips. */
 export const ReadoutLayoutContext = createContext<string>('');
+
+/** In the PC's composer each figure of the readout is an element of its own (composer-layout.ts): the one this readout
+ *  is there. Null draws the whole line. */
+export const ReadoutPartContext = createContext<keyof ReadoutParts | null>(null);
 
 interface SessionUsageTotals {
   /** Fresh prompt tokens, over the calls whose prompt was measured. */
   input: number;
   cacheRead: number;
   cacheWrite: number;
+  /** The cache hit rate of the conversation's own requests, as the core counts it (a compaction's summary requests are in
+   *  the sums above and not in this); null until one of them read the cache. */
+  cacheHitShare: number | null;
   /** Output of every call; null on a record saved before the sum existed. */
   output: number | null;
   /** Output of the timed calls (positive output and positive duration). */
@@ -46,6 +54,7 @@ export function sessionUsageTotals(stats: unknown): SessionUsageTotals | null {
     input: count(totals.input),
     cacheRead: count(totals.cacheRead),
     cacheWrite: count(totals.cacheWrite),
+    cacheHitShare: count(totals.cacheHitShare) || null,
     output: totals.output == null ? null : count(totals.output),
     speedOutputTokens: requestMs > 0 ? count(totals.requestOutputTokens) : count(totals.speedOutputTokens),
     speedMs: requestMs > 0 ? requestMs : count(totals.speedMs),
@@ -56,13 +65,6 @@ export function sessionUsageTotals(stats: unknown): SessionUsageTotals | null {
 export function outputTokensPerSecond(totals: SessionUsageTotals | null): number | null {
   if (!totals || totals.speedMs <= 0 || totals.speedOutputTokens <= 0) return null;
   return (totals.speedOutputTokens * 1000) / totals.speedMs;
-}
-
-/** Cache read over the whole prompt (input + cache read + cache write); null
- *  until the session has any cache read. */
-export function cacheHitShare(totals: SessionUsageTotals | null): number | null {
-  if (!totals || totals.cacheRead <= 0) return null;
-  return totals.cacheRead / (totals.input + totals.cacheRead + totals.cacheWrite);
 }
 
 /** Every token the session has used: fresh input, cache read and write, output.
@@ -138,7 +140,7 @@ export interface ReadoutItem {
   /** The widest `text` / `word` a changing value takes: the line's form is
    *  chosen against these, so a value ticking by never flips it. */
   fit?: { text: string; word: string };
-  /** The text whose room the value is drawn in, so its changing never moves the items beside it. */
+  /** The text whose room the value is drawn in, so that one of as many digits never moves the items beside it. */
   room?: { text: string; word: string };
 }
 
@@ -146,11 +148,6 @@ interface ReadoutParts {
   total: ReadoutItem | null;
   speed: ReadoutItem | null;
   hit: ReadoutItem | null;
-}
-
-/** 97.8%: a cache-hit share as the readout shows it. */
-export function formatHitPercent(share: number): string {
-  return `${(share * 100).toFixed(1)}%`;
 }
 
 /** The widest total formatCompactTokens draws and the widest share formatHitPercent draws, as the line reserves them. */
@@ -175,12 +172,9 @@ export function tokensReadoutItem(tokens: string): ReadoutItem {
   };
 }
 
-/** The usage readout's total: a figure without its decimal (`40k`) keeps the room of `40.0k`. */
+/** The usage readout's total, always with its decimal (`40.0k`), so the line stays put as it grows. */
 function totalReadoutItem(total: number): ReadoutItem {
-  const tokens = formatCompactTokens(total);
-  const item = tokensReadoutItem(tokens);
-  const decimal = tokens.replace(/^(\d+)(?=[kMBT])/, '$1.0');
-  return decimal === tokens ? item : { ...item, room: { text: decimal, word: tokensReadoutItem(decimal).word } };
+  return tokensReadoutItem(formatCompactTokens(total).replace(/^(\d+)(?=[kMBT])/, '$1.0'));
 }
 
 /** The cache-hit item (`Cache hit 97.8%`) for an already formatted value. */
@@ -194,8 +188,8 @@ export function cacheHitReadoutItem(percent: string): ReadoutItem {
 }
 
 /** The composer line's parts: the total and the share counted at the widest figure they draw, so one growing mid-turn
- *  never tips the PC composer into its card (useOneLineOverflow reads the line's worded width). */
-export function composerReadoutParts(usage: SessionUsageTotals | null, liveSpeed: number | null = null): ReadoutParts {
+ *  never tips the line into another form. */
+function composerReadoutParts(usage: SessionUsageTotals | null, liveSpeed: number | null = null): ReadoutParts {
   const parts = usageReadoutParts(usage, liveSpeed);
   const { total, hit } = parts;
   return {
@@ -210,11 +204,9 @@ export function composerReadoutParts(usage: SessionUsageTotals | null, liveSpeed
 export function usageReadoutParts(usage: SessionUsageTotals | null, liveSpeed: number | null = null): ReadoutParts {
   const total = totalTokens(usage);
   const speed = liveSpeed ?? outputTokensPerSecond(usage);
-  const hit = cacheHitShare(usage);
+  const hit = usage?.cacheHitShare ?? null;
   const speedValue = speed === null ? '' : String(Math.round(speed));
-  // Reserve three digits so switching between live and average rates keeps the line's form.
-  const widestSpeed = '0'.repeat(Math.max(3, speedValue.length));
-  const speedRoom = { text: `${widestSpeed}/s`, word: `${widestSpeed} tok/s` };
+  const speedOf = (digits: number) => ({ text: `${'0'.repeat(digits)}/s`, word: `${'0'.repeat(digits)} tok/s` });
   return {
     total: total === null ? null : totalReadoutItem(total),
     speed: speedValue
@@ -223,8 +215,10 @@ export function usageReadoutParts(usage: SessionUsageTotals | null, liveSpeed: n
           text: `${speedValue}/s`,
           label: t('Output speed {{speed}}', { speed: `${speedValue} tok/s` }),
           word: `${speedValue} tok/s`,
-          fit: speedRoom,
-          room: speedRoom,
+          // Counted at three digits, so switching between live and average rates keeps the line's form; drawn as wide
+          // as its own, so the dots beside it stand in the middle.
+          fit: speedOf(Math.max(3, speedValue.length)),
+          room: speedOf(speedValue.length),
         }
       : null,
     hit: hit === null ? null : cacheHitReadoutItem(formatHitPercent(hit)),
@@ -237,7 +231,7 @@ const DISPLAY_ORDER = ['total', 'speed', 'hit'];
 
 /** The estimated-cost item for an already formatted amount (`$6,216.60`); its `$` marks it, so it carries no icon. */
 export function costReadoutItem(cost: string): ReadoutItem {
-  const label = t('Island: {{cost}} est. cost', { cost });
+  const label = t('Island: {{cost}} API value', { cost });
   return { icon: null, text: cost, label, word: label };
 }
 
@@ -245,13 +239,15 @@ export function costReadoutItem(cost: string): ReadoutItem {
  *  with its cache hit (0.0% until a cache read lands), and the session's
  *  estimated cost after it where the row has the room. The cost is the first
  *  to go: the worded line without it comes before any icon form. */
-export function usageWithCostVariants(snapshot: Snapshot, liveSpeed: number | null = null): ReadoutItem[][] {
+export function usageWithCostVariants(
+  snapshot: Snapshot,
+  cost: ReadoutItem | null,
+  liveSpeed: number | null = null
+): ReadoutItem[][] {
   const parts = usageReadoutParts(sessionUsageTotals(snapshot.stats), liveSpeed);
   if (parts.total && !parts.hit) parts.hit = cacheHitReadoutItem(formatHitPercent(0));
   const variants = readoutVariants(parts);
-  const usd = Number(asRecord(snapshot.stats)?.costUsd);
-  if (!variants.length || !Number.isFinite(usd) || usd <= 0) return variants;
-  const cost = costReadoutItem(usageMoney(usd));
+  if (!variants.length || !cost) return variants;
   const [worded, icons, ...fewer] = variants;
   return [
     [
@@ -321,7 +317,7 @@ export function readoutVariants(
 }
 
 /** Index of the fullest variant whose width fits `available`, or -1 when none does. */
-export function fittingVariant(widths: number[], available: number): number {
+function fittingVariant(widths: number[], available: number): number {
   return widths.findIndex((width) => width <= available);
 }
 
@@ -371,8 +367,9 @@ function ReadoutMark({ icon: Icon }: { icon: ReadoutItem['icon'] }) {
 }
 
 function ReadoutItems({ items }: { items: ReadoutItem[] }): ReactNode {
-  return items.map((item) => (
-    <span key={item.label} className="composer-readout-item" role="img" title={item.label} aria-label={item.label}>
+  return items.map((item, index) => (
+    // biome-ignore lint/suspicious/noArrayIndexKey: the label holds the value, and a value that changes must not mount its item anew
+    <span key={index} className="composer-readout-item" role="img" title={item.label} aria-label={item.label}>
       <ReadoutMark icon={item.icon} />
       {item.room ? (
         <span className="composer-readout-steady" data-fit={item.room.text}>
@@ -448,9 +445,6 @@ export function FittedReadout({
       const widths = variants.map(
         (items) => items.reduce((sum, item) => sum + itemWidth(item), 0) + gap * (items.length - 1) + padding + 2
       );
-      // The worded form (variant 0): what the PC's one-line layout needs
-      // before the card takes over (useOneLineOverflow).
-      button.dataset.fullWidth = String(Math.ceil(widths[0] ?? 0) + 8);
       return widths;
     };
     if (!surfaceActive) {
@@ -552,14 +546,43 @@ export function FittedReadout({
   );
 }
 
-/** Muted icon + value items; a click opens the Usage view. */
-export function ComposerUsageReadout({ snapshot, onOpenUsage }: { snapshot: Snapshot; onOpenUsage(): void }) {
-  const liveSpeed = liveTokensPerSecond(snapshot.spinner);
-  const variants = readoutVariants(
-    composerReadoutParts(sessionUsageTotals(snapshot.stats), liveSpeed),
-    KEEP_ORDER,
-    DISPLAY_ORDER,
-    { iconOnly: true }
+/** A readout under the composer. The phone's fits itself into its line; on a PC the zone folds what stands in it, so both
+ *  its forms are drawn and the stylesheet shows one: the words, or the barest the variants have. */
+export function ComposerReadout({
+  variants,
+  onClick,
+  title,
+}: {
+  variants: ReadoutItem[][];
+  onClick(): void;
+  title: string;
+}) {
+  const inZone = useContext(ReadoutPartContext) !== null;
+  if (!inZone) return <FittedReadout variants={variants} onClick={onClick} title={title} />;
+  if (!variants.length) return null;
+  return (
+    <button type="button" className="composer-usage-readout" onClick={onClick} title={title}>
+      <span className="composer-words">
+        <ReadoutItems items={variants[0]} />
+      </span>
+      <span className="composer-figures">
+        <ReadoutItems items={variants[variants.length - 1]} />
+      </span>
+    </button>
   );
-  return <FittedReadout variants={variants} onClick={onOpenUsage} title={t('Open usage')} />;
+}
+
+/** Muted icon + value items; a press opens the usage window on its token usage. */
+export function ComposerUsageReadout({ snapshot, onOpenUsage }: { snapshot: Snapshot; onOpenUsage(): void }) {
+  const part = useContext(ReadoutPartContext);
+  const liveSpeed = liveTokensPerSecond(snapshot.spinner);
+  const parts = composerReadoutParts(sessionUsageTotals(snapshot.stats), liveSpeed);
+  const variants = readoutVariants(part ? { [part]: parts[part] } : parts, KEEP_ORDER, DISPLAY_ORDER, {
+    iconOnly: true,
+  });
+  const open = () => {
+    writeUsageSurfaceMode('tokens');
+    onOpenUsage();
+  };
+  return <ComposerReadout variants={variants} onClick={open} title={t('Open usage')} />;
 }

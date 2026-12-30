@@ -12,6 +12,7 @@ use super::decoder::fallback_record;
 use super::decoder::stop_reason;
 use super::decoder::update_shows;
 use super::replay_blocks;
+use super::signature;
 
 /// `MAX_NON_STREAMING_TOKENS`: the largest `max_tokens` the API takes without streaming.
 const MAX_NON_STREAMING_TOKENS: u64 = 64_000;
@@ -66,8 +67,8 @@ fn refuse_cut_call(blocks: &mut [Value], stop: Option<&str>) {
     }
 }
 
-/// `relays_updates`: the request was sent asking for progress updates ([`super::betas::sent_display_updates`]).
-pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relays_updates: bool) -> Vec<StreamEvent> {
+/// `sorts_notes`: the request asked for the thinking's summary, whose blocks are the reasoning's or notes by their signature.
+pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, sorts_notes: bool) -> Vec<StreamEvent> {
     let stop = message.get("stop_reason").and_then(Value::as_str);
     let mut blocks: Vec<Value> = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
     refuse_cut_call(&mut blocks, stop);
@@ -83,12 +84,18 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
         out.push(StreamEvent::ServedModel(model));
     }
     let field = |block: &Value, name: &str| block.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
-    let note = |block: &Value| Some(field(block, "thinking")).filter(|text| relays_updates && kind(block) == "thinking" && update_shows(text));
+    let narrates = |block: &Value| sorts_notes && signature::narrates(&field(block, "signature")) == Some(true);
+    let note = |block: &Value| Some(field(block, "thinking")).filter(|text| kind(block) == "thinking" && update_shows(text) && narrates(block));
+    let reasoning = |block: &Value| Some(field(block, "thinking")).filter(|text| kind(block) == "thinking" && !text.is_empty() && !narrates(block));
     if blocks.iter().any(|block| note(block).is_some()) {
-        // The text too as it would stream, among the notes: what is shown of a reply with notes is what its deltas showed.
+        // The text and the reasoning too as they would stream, among the notes: what is shown of a reply with notes is what
+        // its deltas showed.
         let mut after = None;
         for block in &blocks {
-            if let Some(text) = note(block) {
+            if let Some(text) = reasoning(block) {
+                let goes_on = matches!(out.last(), Some(StreamEvent::ReasoningDelta(_)));
+                out.push(StreamEvent::ReasoningDelta(if goes_on { format!("\n\n{text}") } else { text }));
+            } else if let Some(text) = note(block) {
                 out.push(StreamEvent::ProgressDelta(if after.is_some() { format!("\n\n{text}") } else { text }));
                 after = Some("note");
             } else if kind(block) == "text" {
@@ -106,6 +113,10 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
             }
         }
     } else {
+        let reasoning: Vec<String> = blocks.iter().filter_map(reasoning).collect();
+        if !reasoning.is_empty() {
+            out.push(StreamEvent::ReasoningDelta(reasoning.join("\n\n")));
+        }
         let text: String = blocks.iter().filter(|b| kind(b) == "text").map(|b| field(b, "text")).collect();
         if !text.is_empty() {
             // The whole text at once: no text delta streamed (`onTextDelta` is not called).

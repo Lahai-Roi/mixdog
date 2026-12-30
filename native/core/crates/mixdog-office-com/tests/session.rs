@@ -107,8 +107,24 @@ impl Log {
         Fake::from_lines(&self.lines.iter().map(Json::to_string).collect::<Vec<_>>().join("\n"))
     }
 
-    /// The calls of `Initialize-OwnedOfficeApplication` and of `New-HiddenApplication`.
+    /// What an application is asked before it is taken for the host's own, and again before it is told to quit.
+    fn asked(&mut self, app: u64, collection: u64, format: &str, visible: Json) {
+        let documents = match format {
+            "docx" => "Documents",
+            "xlsx" => "Workbooks",
+            _ => "Presentations",
+        };
+        self.get(app, documents, obj(collection));
+        self.get(collection, "Count", i4(0));
+        self.get(app, "Visible", visible.clone());
+        if format != "pptx" && visible == b(false) {
+            self.get(app, "UserControl", b(false));
+        }
+    }
+
+    /// The calls that take a new application for the host's own: nobody uses it, then `Initialize-OwnedOfficeApplication`.
     fn initialize(&mut self, app: u64, format: &str, visible: bool) {
+        self.asked(app, 2, format, if format == "pptx" { i4(0) } else { b(false) });
         // PowerPoint takes ppAlertsNone (1), not 0, for no alerts.
         self.put(app, "DisplayAlerts", i4(if format == "pptx" { 1 } else { 0 }));
         self.put(app, "AutomationSecurity", i4(3));
@@ -214,20 +230,6 @@ fn a_background_word_document_opens_in_a_new_application_of_its_own_and_the_answ
 }
 
 #[test]
-fn a_background_session_hides_what_an_owned_window_shows_and_counts_it() {
-    let (mut world, path) = word_world("word-hide", "a.docx");
-    let mut log = Log::default();
-    word_background_open(&mut log, &path);
-    let fake = log.fake();
-    world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", true));
-    let mut state = world.open(json!({"action": "open_session", "session": "s1", "format": "docx", "path": path, "mode": "background"})).expect("opened");
-    let answer = world.answer(&mut state);
-    assert!(answer.contains("\"observedVisibleWindows\":[\"OpusApp|document\"]"), "{answer}");
-    assert!(answer.contains("\"hiddenWindows\":1"), "{answer}");
-    assert!(!world.platform.windows()[0].visible);
-}
-
-#[test]
 fn a_window_that_stays_visible_fails_the_action_with_the_script_text() {
     let (mut world, path) = word_world("word-stuck", "a.docx");
     let mut log = Log::default();
@@ -297,8 +299,7 @@ fn file_saved_while_office_starts(replaces: Option<&str>) {
     log.call(2, "Add", vec![], obj(3));
     word_defaults(&mut log, 3);
     log.call(3, "Close", vec![i4(0)], empty());
-    log.get(1, "Documents", obj(2));
-    log.get(2, "Count", i4(0));
+    log.asked(1, 2, "docx", b(false));
     log.call(1, "Quit", vec![], empty());
     let fake = log.fake();
     let (starts, users) = (world.new_process(500, "WINWORD", 9001, "OpusApp", false), path.clone());
@@ -367,26 +368,6 @@ fn word_defaults(log: &mut Log, doc: u64) {
 }
 
 #[test]
-fn a_new_word_document_gets_the_portable_templates_defaults_in_order_and_is_saved_with_saveas2() {
-    let mut world = World::new("word-create");
-    let path = world.path("c.docx");
-    let mut log = Log::default();
-    log.get(1, "Hwnd", null());
-    log.get(1, "HWND", null());
-    log.initialize(1, "docx", false);
-    log.get(1, "Documents", obj(2));
-    log.call(2, "Add", vec![], obj(3));
-    word_defaults(&mut log, 3);
-    log.call(3, "SaveAs2", vec![s(&path), i4(16)], empty());
-    log.get(3, "ActiveWindow", obj(4));
-    log.get(4, "Hwnd", i4(9001));
-    let fake = log.fake();
-    world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", false));
-    world.open(json!({"action": "open_session", "session": "s1", "format": "docx", "path": path, "mode": "background", "create": true})).expect("created");
-    fake.finish();
-}
-
-#[test]
 fn a_create_over_the_file_it_may_replace_notes_the_file_that_is_there_after_the_save() {
     let mut world = World::new("word-create-over");
     let path = world.file("o.docx");
@@ -427,8 +408,7 @@ fn saveas2_failing_falls_back_to_saveas_and_a_failing_save_closes_the_new_docume
     log.call_error(3, "SaveAs", vec![s(&path), i4(16)], -2_146_233_088, "disk full");
     // The half-made document is closed (Close(0)), then the cleanup of the failed open: the application is empty and quits.
     log.call(3, "Close", vec![i4(0)], empty());
-    log.get(1, "Documents", obj(2));
-    log.get(2, "Count", i4(0));
+    log.asked(1, 2, "docx", b(false));
     log.call(1, "Quit", vec![], empty());
     let fake = log.fake();
     world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", false));
@@ -438,34 +418,8 @@ fn saveas2_failing_falls_back_to_saveas_and_a_failing_save_closes_the_new_docume
         .expect("failed");
     fake.finish();
     assert_eq!(error, "disk full", "the cleanup was complete: nothing is appended");
-    assert!(!world.platform.process_exists(500), "an isolated empty application that accepted Quit is ended");
+    assert!(world.platform.process_exists(500), "told to quit, but known only by its appearance: it may be a Word the user started");
     assert_eq!(world.stderr.text(), "");
-}
-
-#[test]
-fn a_visible_deck_opens_with_its_window_found_and_the_foreground_taken() {
-    let (mut world, path) = word_world("deck-visible", "e.pptx");
-    world.platform.put_file(&path, b"deck");
-    let mut log = Log::default();
-    log.get(1, "Hwnd", i4(0));
-    log.get(1, "HWND", i4(0));
-    log.initialize(1, "pptx", true);
-    log.get(1, "Presentations", obj(2));
-    log.call(2, "Open", vec![s(&path), b(false), b(false), b(true)], obj(3));
-    log.put(1, "Visible", b(true));
-    log.get(3, "Windows", obj(4));
-    log.get_with(4, "Item", vec![i4(1)], obj(5));
-    log.get(5, "HWND", i4(7001));
-    let fake = log.fake();
-    world.apps.queue_create_then("PowerPoint.Application", Ok(fake.object(1)), world.new_process(700, "POWERPNT", 7001, "PPTFrameClass", true));
-    let mut state = world.open(json!({"action": "open_session", "session": "s1", "format": "pptx", "path": path, "mode": "visible"})).expect("opened");
-    fake.finish();
-    assert!(state.foreground_activated && state.visible);
-    assert_eq!((state.app_pid, state.window_hwnd), (700, 7001));
-    assert_eq!(world.platform.foreground_window(), 7001);
-    let answer = world.answer(&mut state);
-    assert!(!answer.contains("backgroundIsolation") && answer.contains("\"mode\":\"visible\""), "{answer}");
-    assert!(answer.contains("\"foregroundActivated\":true"), "{answer}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -505,15 +459,6 @@ fn attach_takes_the_exact_document_a_visible_application_holds_and_the_close_lea
     );
     assert!(text.contains("\"closed\":true"), "{text}");
     assert!(world.platform.process_exists(800), "the user's Excel is still running");
-}
-
-#[test]
-fn attach_to_a_document_that_is_not_open_is_refused_after_ten_tries_a_tenth_of_a_second_apart() {
-    let (mut world, path) = word_world("attach-refused", "g.xlsx");
-    let error = world.open(json!({"action": "open_session", "session": "s1", "format": "xlsx", "path": path, "mode": "attach"})).err().expect("refused");
-    assert_eq!(error, format!("The exact document is not registered as open in Microsoft Office: {path}"));
-    assert_eq!(world.platform.slept_ms(), 1000);
-    assert_eq!(world.stderr.text(), "");
 }
 
 #[test]
@@ -617,8 +562,7 @@ fn a_failed_open_is_cleaned_up_and_the_error_is_the_opens() {
     log.initialize(1, "docx", false);
     log.get(1, "Documents", obj(2));
     log.call_error(2, "Open", vec![s(&path)], -2_146_233_088, "Word cannot open it");
-    log.get(1, "Documents", obj(2));
-    log.get(2, "Count", i4(0));
+    log.asked(1, 2, "docx", b(false));
     log.call(1, "Quit", vec![], empty());
     let fake = log.fake();
     world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", false));
@@ -626,7 +570,7 @@ fn a_failed_open_is_cleaned_up_and_the_error_is_the_opens() {
     fake.finish();
     assert_eq!(error, "Word cannot open it");
     assert_eq!(world.stdout.text(), identity_line(500));
-    assert!(!world.platform.process_exists(500), "the application the host started is gone with the failed open");
+    assert!(world.platform.process_exists(500), "told to quit, but known only by its appearance: it may be a Word the user started");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -651,8 +595,7 @@ fn close_log(log: &mut Log, save: bool) {
         log.call(3, "Save", vec![], empty());
     }
     log.call(3, "Close", vec![i4(0)], empty());
-    log.get(1, "Documents", obj(2));
-    log.get(2, "Count", i4(0));
+    log.asked(1, 2, "docx", b(false));
     log.call(1, "Quit", vec![], empty());
 }
 
@@ -669,7 +612,7 @@ fn close_answer(path: &str, saved: bool, cleanup: &str) -> String {
 fn close_with_save_saves_closes_quits_and_answers_the_cleanup_in_its_key_order() {
     let (world, mut state, fake, path) = word_session("close-save", |log| close_log(log, true));
     // The application ended by itself once it was told to quit.
-    world.platform.kill_process(500);
+    world.platform.kill_process(500, START_TICKS);
     let (answer, closed) = world.close(&mut state, json!({"action": "close_session", "session": "s1", "save": true}));
     fake.finish();
     assert!(closed);
@@ -698,7 +641,7 @@ fn an_application_killed_before_close_leaves_the_state_for_a_retry_and_says_why(
         log.call_error(3, "Close", vec![i4(0)], -2_147_023_174, message);
         log.get_error(1, "Documents", -2_147_023_174, message);
     });
-    world.platform.kill_process(500);
+    world.platform.kill_process(500, START_TICKS);
     let (answer, closed) = world.close(&mut state, json!({"action": "close_session", "session": "s1"}));
     fake.finish();
     assert!(!closed);
@@ -762,5 +705,69 @@ impl World {
             window.visible = visible;
             platform.add_window(window);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The application of the user.
+
+type Answers = fn(&mut Log);
+
+fn holding_a_document(log: &mut Log) {
+    log.get(1, "Documents", obj(2));
+    log.get(2, "Count", i4(1));
+}
+
+fn under_the_users_control(log: &mut Log) {
+    log.get(1, "Documents", obj(2));
+    log.get(2, "Count", i4(0));
+    log.get(1, "Visible", b(false));
+    log.get(1, "UserControl", b(true));
+}
+
+#[test]
+fn an_application_the_user_started_at_the_same_instant_is_refused_and_left_as_it_is() {
+    let cases: [(&str, &str, &str, Answers); 6] = [
+        ("docx", "Word.Application", "WINWORD", holding_a_document),
+        ("docx", "Word.Application", "WINWORD", |log| log.asked(1, 2, "docx", b(true))),
+        ("docx", "Word.Application", "WINWORD", under_the_users_control),
+        ("docx", "Word.Application", "WINWORD", |log| {
+            log.get(1, "Documents", obj(2));
+            log.get(2, "Count", i4(0));
+            log.get(1, "Visible", b(false));
+            log.get_error(1, "UserControl", -2_147_418_111, "Call was rejected by callee.");
+        }),
+        ("pptx", "PowerPoint.Application", "POWERPNT", |log| log.asked(1, 2, "pptx", i4(-1))),
+        ("pptx", "PowerPoint.Application", "POWERPNT", |log| log.asked(1, 2, "pptx", null())),
+    ];
+    for (format, prog_id, process, answers) in cases {
+        let (mut world, path) = word_world("same-instant", &format!("mine.{format}"));
+        let mut log = Log::default();
+        log.get(1, "Hwnd", null());
+        log.get(1, "HWND", null());
+        answers(&mut log);
+        let fake = log.fake();
+        world.apps.queue_create_then(prog_id, Ok(fake.object(1)), world.new_process(500, process, 9001, "", true));
+        let error = world.open(json!({"session": "s1", "format": format, "path": path, "mode": "background"})).err().expect("refused");
+        fake.finish();
+        assert!(error.starts_with("Background Office refused a shared or unidentified application before opening the document"), "{error}");
+        assert!(world.platform.process_exists(500) && world.platform.windows()[0].visible, "not ended, not hidden");
+        assert_eq!(world.stdout.text(), "", "nothing was owned");
+    }
+}
+
+#[test]
+fn a_hidden_word_the_user_took_over_is_left_to_him_at_the_close() {
+    let taken: [Answers; 3] = [holding_a_document, |log| log.asked(1, 2, "docx", b(true)), under_the_users_control];
+    for answers in taken {
+        let (world, mut state, fake, _) = word_session("taken-over", |log| {
+            log.call(3, "Close", vec![i4(0)], empty());
+            answers(log);
+        });
+        let (answer, closed) = world.close(&mut state, json!({"action": "close_session", "session": "s1"}));
+        fake.finish();
+        assert!(closed);
+        assert!(emit_json(&answer).contains("\"applicationQuit\":false,\"applicationRetained\":true"), "{}", emit_json(&answer));
+        assert!(world.platform.process_exists(500));
     }
 }

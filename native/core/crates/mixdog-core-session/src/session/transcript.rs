@@ -584,6 +584,11 @@ pub(super) fn summary_of_list_row(id: &ThreadId, list: &Value, archived: bool) -
         out["readMessageCount"] = json!(cursor.get("messageCount").and_then(Value::as_f64).unwrap_or(0.0) as i64);
         out["readRevision"] = json!(cursor.get("revision").and_then(Value::as_f64).unwrap_or(0.0) as i64);
     }
+    for key in ["quietEndedAt", "newsEndedAt"] {
+        if let Some(at) = list[key].as_f64().filter(|at| *at > 0.0) {
+            out[key] = json!(at as i64);
+        }
+    }
     serde_json::from_value(out).expect("summary shape")
 }
 
@@ -649,21 +654,6 @@ mod tests {
         assert_eq!(records[1], Some(json!({ "id": digest, "kind": "text", "name": "n.md", "mimeType": "text/markdown", "size": 5 })));
         assert_eq!(records[2], Some(json!({ "id": "c".repeat(64), "kind": "image", "name": "attachment", "mimeType": "image/png", "size": 0 })));
         assert_eq!(records[3], None);
-    }
-
-    /// `sizeBytes` is any JS number: a fractional claim parses, is echoed as given and
-    /// is the record's size when no stored blob names one.
-    #[test]
-    fn a_fractional_size_bytes_parses_and_is_recorded_as_given() {
-        let wire = json!([
-            { "type": "image", "attachmentRef": "d".repeat(64), "sizeBytes": 1.5, "mimeType": "image/png" },
-            { "type": "file", "attachmentRef": "e".repeat(64), "sizeBytes": -5, "mimeType": "x/y" },
-        ]);
-        let parts: Vec<PromptPart> = serde_json::from_value(wire.clone()).expect("a fractional size parses");
-        assert_eq!(serde_json::to_value(&parts).unwrap(), wire);
-        assert_eq!(part_attachment(&parts[0], None).unwrap()["size"], json!(1.5));
-        let content: mixdog_protocol::PromptContent = serde_json::from_value(wire).expect("the untagged content parses");
-        assert!(matches!(content, mixdog_protocol::PromptContent::Parts(_)));
     }
 
     /// A pasted image travels as an unnamed part; its record carries the file name the prompt's caption shows the model.

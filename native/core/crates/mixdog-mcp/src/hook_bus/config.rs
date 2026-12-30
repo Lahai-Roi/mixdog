@@ -287,8 +287,6 @@ struct CachedRegistry {
 pub(crate) struct SourceCache {
     trusted: Option<CachedTrusted>,
     registry: Option<CachedRegistry>,
-    #[cfg(test)]
-    pub(crate) source_parses: usize,
 }
 
 impl SourceCache {
@@ -302,10 +300,6 @@ impl SourceCache {
         {
             problems.extend(cached.problems.iter().cloned());
             return Arc::clone(&cached.projects);
-        }
-        #[cfg(test)]
-        {
-            self.source_parses += 1;
         }
         let mut projects = HashSet::new();
         let mut found = Problems::new();
@@ -341,40 +335,22 @@ impl SourceCache {
         {
             return installed(&cached.entries);
         }
-        #[cfg(test)]
-        {
-            self.source_parses += 1;
+        if matches!(reg_stamp, FileStamp::Missing) {
+            self.registry = Some(CachedRegistry { stamp: reg_stamp, entries: Arc::new(Vec::new()) });
+            return Ok(Vec::new());
         }
-        self.registry = None;
-        let read = match prefetched {
-            Some(bytes) => Ok(Some(bytes)),
-            None if matches!(stamp, FileStamp::Missing) => Ok(None),
-            None => mixdog_statefile::read_content(&path),
-        };
-        let listed = match read {
-            Ok(Some(bytes)) => plugins_of(&bytes).ok_or_else(|| "not a valid plugin registry".to_owned()),
-            Ok(None) => {
-                last_read().remove(&path);
-                self.registry = Some(CachedRegistry { stamp, entries: Arc::default() });
-                return Vec::new();
-            }
-            Err(error) => Err(format!("could not be read: {error}")),
-        };
-        let shown = match listed {
-            Ok(list) => {
-                let entries = Arc::new(parse_registered_plugins(&list));
-                last_read().insert(path, Value::Array(list));
-                self.registry = Some(CachedRegistry { stamp, entries: Arc::clone(&entries) });
-                return installed(&entries);
-            }
-            Err(shown) => shown,
-        };
-        let kept = kept_document(&path).and_then(|kept| kept.as_array().cloned());
-        let (list, problem) = match kept {
-            Some(list) => (list, kept_problem(&shown)),
-            None => match mixdog_statefile::read_content(&backup_path(&path)).ok().flatten().and_then(|bytes| plugins_of(&bytes)) {
-                Some(list) => (list, FileProblem::Partial(format!("{shown}; its backup is read, so the hooks of plugins added since are missing"))),
-                None => (Vec::new(), FileProblem::Partial(format!("{shown}; the hooks of the plugins are not loaded"))),
+        let bytes = match prefetched_bytes {
+            Some(bytes) => bytes,
+            None => match mixdog_statefile::read_content(&reg_path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.registry = Some(CachedRegistry { stamp: FileStamp::Missing, entries: Arc::new(Vec::new()) });
+                    return Ok(Vec::new());
+                }
+                Err(_) => {
+                    self.registry = None;
+                    return Ok(Vec::new());
+                }
             },
         };
         problems.push((path, problem));

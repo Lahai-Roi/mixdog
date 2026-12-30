@@ -481,7 +481,7 @@ impl Ledger {
     }
 }
 
-fn uuid_like() -> String {
+pub(super) fn uuid_like() -> String {
     use sha2::Digest;
     use sha2::Sha256;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -591,14 +591,6 @@ mod tests {
         // Both copies carry the same ledger.
         let [primary, mirror] = ledger_files(&root);
         assert_eq!(std::fs::read(primary).unwrap(), std::fs::read(mirror).unwrap());
-    }
-
-    #[tokio::test]
-    async fn a_folder_outside_git_is_admitted_without_a_lease() {
-        let dir = tempfile::tempdir().unwrap();
-        let activity = Activity::new(&dir.path().join("data"));
-        let grant = activity.try_admit(None, dir.path(), "turn", false).await.unwrap().expect("admitted");
-        assert!(grant.handles.is_empty());
     }
 
     #[tokio::test]

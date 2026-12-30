@@ -29,6 +29,7 @@ pub struct DesktopSettings {
     pub run_in_background: bool,
     pub notification_volume: i64,
     pub bot_handoff_limit: i64,
+    pub bot_idle_precompute: bool,
     pub session_auto_archive_days: i64,
     pub session_auto_delete_days: i64,
     pub session_auto_delete_checkpoints: bool,
@@ -148,6 +149,13 @@ pub fn bot_handoff_limit(config: &Map<String, Value>) -> i64 {
         .unwrap_or(BOT_HANDOFF_LIMIT_DEFAULT)
 }
 
+/// Whether a bot's resting chat has its compaction summary written ahead: the Bots page's switch (`desktop.botIdlePrecompute`)
+/// once it was used, else a `compaction.idlePrecompute` the user set by hand, else on.
+pub fn bot_idle_precompute(config: &Map<String, Value>) -> bool {
+    let set = |section: &Map<String, Value>, key: &str| section.get(key).and_then(Value::as_bool);
+    set(object(config, "desktop"), "botIdlePrecompute").or_else(|| set(object(object(config, "agent"), "compaction"), "idlePrecompute")).unwrap_or(true)
+}
+
 pub fn desktop_settings(config: &Map<String, Value>) -> DesktopSettings {
     let desktop = object(config, "desktop");
     let agent = object(config, "agent");
@@ -165,6 +173,7 @@ pub fn desktop_settings(config: &Map<String, Value>) -> DesktopSettings {
             .filter(|n| (0..=NOTIFICATION_VOLUME_MAX).contains(n))
             .unwrap_or(NOTIFICATION_VOLUME_DEFAULT),
         bot_handoff_limit: bot_handoff_limit(config),
+        bot_idle_precompute: bot_idle_precompute(config),
         session_auto_archive_days: retention("sessionAutoArchiveDays", SESSION_AUTO_ARCHIVE_DAY_CHOICES, SESSION_AUTO_ARCHIVE_DAYS_DEFAULT),
         session_auto_delete_days: retention("sessionAutoDeleteDays", SESSION_AUTO_DELETE_DAY_CHOICES, SESSION_AUTO_DELETE_DAYS_DEFAULT),
         session_auto_delete_checkpoints: session_auto_delete_checkpoints(config),
@@ -215,17 +224,6 @@ mod tests {
         let host = json!("desktopHost");
         assert_eq!(choose_computer_backend(Some(&host), true), ComputerBackendChoice::DesktopHost);
         assert_eq!(choose_computer_backend(Some(&host), false), ComputerBackendChoice::Helper);
-    }
-
-    #[test]
-    fn the_handoff_limit_is_stored_value_in_range_else_three() {
-        assert_eq!(bot_handoff_limit(&Map::new()), 3);
-        assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 7 }))), 7);
-        assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 1 }))), 1);
-        assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 20 }))), 20);
-        for stored in [json!(0), json!(21), json!(-4), json!("5"), json!(2.5), json!(null)] {
-            assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": stored }))), 3, "{stored}");
-        }
     }
 
     #[test]

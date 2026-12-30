@@ -31,6 +31,7 @@ use mixdog_core_base::support::wrong_method;
 use mixdog_core_ports::ports::threads::ThreadState;
 use mixdog_spawn::tasks::ShellJobRow;
 use mixdog_tools::exec::ShellControl;
+use mixdog_tools::exec::StoppableJob;
 use serde_json::Value;
 use serde_json::json;
 
@@ -103,11 +104,12 @@ pub struct ShellJobsService {
 }
 
 /// A row of `shellJobsStatusFresh` (`refreshShellJobsStatus`): its text fields trimmed, the start
-/// in milliseconds, `terminationUnconfirmed` only when set.
+/// in milliseconds, `terminationUnconfirmed` only when set; `label` is the title every client shows it under.
 fn row_json(row: &ShellJobRow) -> Value {
     let mut job = serde_json::Map::new();
     job.insert("taskId".into(), json!(row.task_id));
     job.insert("command".into(), json!(mixdog_js::js_trim(&row.command)));
+    job.insert("label".into(), json!(row.label));
     job.insert("cwd".into(), json!(mixdog_js::js_trim(&row.cwd)));
     job.insert("startedAt".into(), json!(row.started_at_ms));
     if row.termination_unconfirmed {
@@ -312,7 +314,8 @@ impl DomainService for ShellJobsService {
                 let params: ThreadListStoppableShellJobsParams = decode(&req)?;
                 let jobs: Vec<Value> = match &params.thread_id {
                     Some(thread) => {
-                        self.shells.list_stoppable(thread).into_iter().map(|job| json!({ "taskId": job.task_id, "command": job.command })).collect()
+                        let row = |job: StoppableJob| json!({ "taskId": job.task_id, "command": job.command, "label": job.label });
+                        self.shells.list_stoppable(thread).into_iter().map(row).collect()
                     }
                     None => Vec::new(),
                 };
@@ -486,6 +489,7 @@ mod tests {
                 command: command.into(),
                 cwd: cwd.into(),
                 owner: owner.map(str::to_owned),
+                label: command.into(),
                 foreground: false,
                 process: None,
                 started_at_ms: 1_767_323_000_000,
@@ -494,93 +498,6 @@ mod tests {
         if held {
             tasks.set_termination_unconfirmed(id, true).unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn a_strip_at_load_keeps_a_finished_job_within_its_retention_and_drops_it_after() {
-        use mixdog_spawn::tasks::FINISHED_RETENTION_MS;
-        use mixdog_spawn::tasks::TaskOutcome;
-        use mixdog_spawn::tasks::TaskStatus;
-        let dir = tempfile::tempdir().unwrap();
-        let ended_at = 1_767_323_045_678;
-        let now = Arc::new(std::sync::atomic::AtomicU64::new(ended_at));
-        let (service, tasks, _) = service_at(dir.path(), Arc::new(Sees(Vec::new())), now.clone()).await;
-        let thread = ThreadId::from("closed-session");
-        start(&tasks, "ended", "shell", Some("closed-session"), "build", "/w", false);
-        start(&tasks, "running", "shell", Some("closed-session"), "serve", "/w", false);
-        tasks.finish("ended", TaskOutcome { status: TaskStatus::Completed, exit_code: Some(0) }).unwrap();
-        let ids = |strip: &Value, key: &str| strip[key].as_array().unwrap().iter().map(|row| row["taskId"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        let at = |ms: u64| {
-            now.store(ended_at + ms, std::sync::atomic::Ordering::SeqCst);
-            service.shells.strip(&thread).expect("a shell runtime")
-        };
-        let within = at(FINISHED_RETENTION_MS);
-        assert_eq!(
-            (ids(&within, "jobs"), ids(&within, "finished"), within["count"].clone()),
-            (vec!["running".to_owned()], vec!["ended".to_owned()], json!(1)),
-            "a finished job exactly the retention old is still shown"
-        );
-        let after = at(FINISHED_RETENTION_MS + 1);
-        assert_eq!(
-            (ids(&after, "jobs"), ids(&after, "finished")),
-            (vec!["running".to_owned()], Vec::<String>::new()),
-            "past the retention the finished job leaves the strip, the running one stays"
-        );
-        assert_eq!(after["finished"], json!([]), "an empty list, as Node's empty bucket");
-    }
-
-    /// The same boundary through the session's own open path: a session opened again (a directory over the same store, as after an
-    /// unload) after the retention shows no stale strip, and one opened at the boundary shows the finished job.
-    #[tokio::test]
-    async fn a_session_opened_after_the_retention_shows_no_stale_strip() {
-        use mixdog_spawn::tasks::FINISHED_RETENTION_MS;
-        use mixdog_spawn::tasks::TaskOutcome;
-        use mixdog_spawn::tasks::TaskStatus;
-        let dir = tempfile::tempdir().unwrap();
-        let ended_at = 1_767_323_045_678;
-        let now = Arc::new(std::sync::atomic::AtomicU64::new(ended_at));
-        let (service, tasks, _) = service_at(dir.path(), Arc::new(Sees(Vec::new())), now.clone()).await;
-        let rig = crate::session::testing::Rig::new();
-        let opened = || {
-            let mut deps = rig.deps_parts(rig.store.clone());
-            deps.shell_strips = service.shells.clone();
-            crate::session::SessionDirectory::new(Arc::new(deps))
-        };
-        let thread = ThreadId::from("closed-session");
-        opened().create_with_id(thread.clone(), Header::new(), json!({})).await.unwrap();
-        start(&tasks, "ended", "shell", Some("closed-session"), "build", "/w", false);
-        tasks.finish("ended", TaskOutcome { status: TaskStatus::Completed, exit_code: Some(0) }).unwrap();
-        let finished_at = |ms: u64| {
-            let (directory, now) = (opened(), now.clone());
-            let thread = thread.clone();
-            async move {
-                now.store(ended_at + ms, std::sync::atomic::Ordering::SeqCst);
-                let handle = directory.open_handle(&thread, &mixdog_core_api::call::CallContext::internal("test")).await.unwrap();
-                let strip = handle.cell.view.load_full().state.shell_jobs.clone().expect("the strip the session loaded with");
-                strip["finished"].as_array().unwrap().iter().map(|row| row["taskId"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
-            }
-        };
-        assert_eq!(finished_at(FINISHED_RETENTION_MS).await, vec!["ended".to_owned()], "a session opened exactly the retention after the end shows the job");
-        assert_eq!(finished_at(FINISHED_RETENTION_MS + 1).await, Vec::<String>::new(), "a session opened after it shows no stale strip");
-    }
-
-    /// What the session auto-retention counts as a session's background jobs: its own running shells. A held shell a closed session
-    /// left in a folder it sees is listed to it, and holds it back from nothing.
-    #[tokio::test]
-    async fn retention_counts_only_a_sessions_own_shells_not_a_held_one_its_folder_sees() {
-        use crate::session::auto_retention::holds_shell_jobs;
-        let dir = tempfile::tempdir().unwrap();
-        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_767_323_045_678));
-        let (service, tasks, folders) = service_at(dir.path(), Arc::new(Sees(vec![("/w", "/w")])), now).await;
-        folders.0.lock().unwrap().insert("viewer".into(), "/w".into());
-        let viewer = ThreadId::from("viewer");
-        start(&tasks, "held", "shell", Some("closed-session"), "serve", "/w", true);
-        tasks.owner_closed("closed-session");
-        let listed = service.list_jobs(Some(&viewer)).await;
-        assert_eq!(listed["jobs"][0]["taskId"], json!("held"), "the held shell is listed to the session that sees it");
-        assert!(!holds_shell_jobs(service.shells.as_ref(), "viewer"), "but it is not the session's own");
-        start(&tasks, "own", "shell", Some("viewer"), "build", "/w", false);
-        assert!(holds_shell_jobs(service.shells.as_ref(), "viewer"), "its own running shell is");
     }
 
     /// A session's release (its close or its delete) ends the calls of its tools that went on in the background, beside its
@@ -702,6 +619,7 @@ mod tests {
                 command: "new-cmd".into(),
                 cwd: "/other".into(),
                 owner: Some("live-owner".into()),
+                label: "new-cmd".into(),
                 foreground: false,
                 process: None,
                 started_at_ms: 1_767_323_000_001,

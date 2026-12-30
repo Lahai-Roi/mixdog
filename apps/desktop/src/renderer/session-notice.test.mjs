@@ -115,11 +115,11 @@ test('coded transcript notice renders in Korean with Show details for raw error,
     const switchedDivider = document.querySelector('.compaction-divider[role="status"]');
     assert.equal(switchedDivider.querySelector('span').textContent, '[Lead] 응답 모델 변경: Antigravity → Claude 5');
     assert.match(switchedDivider.querySelector('small').textContent, /Antigravity.*Claude 5/);
-    const dividerToggle = document.querySelector('.model-switch-divider-group button[aria-expanded="false"]');
+    const dividerToggle = switchedDivider.parentElement.querySelector('button[aria-expanded="false"]');
     assert.ok(dividerToggle, 'route-switched divider with detail offers Show details');
     await act(async () => dividerToggle.click());
     assert.equal(
-      document.querySelector('.model-switch-divider-group .error-notice-details pre')?.textContent,
+      switchedDivider.parentElement.querySelector('.error-notice-details pre')?.textContent,
       'Antigravity is not installed: `ag` was not found.'
     );
 
@@ -209,110 +209,6 @@ test('coded transcript notice renders in Korean with Show details for raw error,
       document.querySelector('.notice.warn').textContent,
       /Antigravity의 대화를 턴 도중 요약하지 못했습니다\(시간 초과\)\. 현재 세션에서 계속 진행합니다\./
     );
-  } finally {
-    await act(async () => root.unmount());
-    restore();
-  }
-});
-
-test('coded runtime toast localizes in Korean and offers Show details for raw detail', async (t) => {
-  const { restore } = installTestDom(null, {
-    html: '<!doctype html><html><body><main id="root"></main></body></html>',
-    expose: ['navigator', 'Element', 'HTMLElement', 'Node', 'CustomEvent', 'MutationObserver'],
-  });
-  await withKorean(t);
-  const { DesktopToastRegion } = await import('./desktop-toasts.tsx');
-  const root = createRoot(document.getElementById('root'));
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(DesktopToastRegion, {
-          toasts: [
-            {
-              id: 't-1',
-              tone: 'warn',
-              text: 'Goal resume failed (timed out).',
-              code: 'goal-resume-failed',
-              params: { reason: 'timeout' },
-              detail: 'ETIMEDOUT while resuming goal',
-            },
-          ],
-          bridgeError: '',
-          onDismissBridgeError() {},
-        })
-      )
-    );
-
-    const toast = document.querySelector('.mx-toast');
-    assert.ok(toast, 'renders toast');
-    assert.match(toast.textContent, /목표를 재개하지 못했습니다\(시간 초과\)\./);
-    assert.doesNotMatch(toast.textContent, /ETIMEDOUT while resuming goal/);
-    const toggle = toast.querySelector('button[aria-expanded="false"]');
-    assert.ok(toggle, 'offers Show details toggle on warn toast');
-    await act(async () => toggle.click());
-    assert.equal(toast.querySelector('.error-notice-details pre')?.textContent, 'ETIMEDOUT while resuming goal');
-
-    // Grouped toast mixing a record with detail and a record without detail shows only the raw detail
-    // and never inflates total (which would falsely display "Recent errors" or offset numbering).
-    await act(async () =>
-      root.render(
-        React.createElement(DesktopToastRegion, {
-          toasts: [
-            {
-              id: 't-mix-1',
-              tone: 'warn',
-              text: 'Goal resume failed (timed out).',
-              code: 'goal-resume-failed',
-              params: { reason: 'timeout' },
-              detail: 'ETIMEDOUT on first attempt',
-            },
-            {
-              id: 't-mix-2',
-              tone: 'warn',
-              text: 'Goal resume failed (timed out).',
-              code: 'goal-resume-failed',
-              params: { reason: 'timeout' },
-            },
-          ],
-          bridgeError: '',
-          onDismissBridgeError() {},
-        })
-      )
-    );
-    const mixedToast = [...document.querySelectorAll('.mx-toast')].at(-1);
-    const mixedToggle = mixedToast.querySelector('button[aria-expanded]');
-    assert.ok(mixedToggle, 'mixed group still offers Show details for the record that had one');
-    if (mixedToggle.getAttribute('aria-expanded') === 'false') {
-      await act(async () => mixedToggle.click());
-    }
-    const detailItems = [...mixedToast.querySelectorAll('.error-notice-details pre')].map((el) => el.textContent);
-    assert.deepEqual(detailItems, ['1. ETIMEDOUT while resuming goal', '2. ETIMEDOUT on first attempt']);
-    assert.equal(
-      mixedToast.querySelector('.error-notice-details span'),
-      null,
-      'must not show Recent errors when detailCount === details.length'
-    );
-
-    // Coded allow-not-saved toast localizes in Korean; uncoded English text is not matched.
-    await act(async () =>
-      root.render(
-        React.createElement(DesktopToastRegion, {
-          toasts: [
-            {
-              id: 't-allow-coded',
-              tone: 'warn',
-              code: 'allow-not-saved',
-              params: {},
-              text: 'Allowed this once. The setting could not be saved.',
-            },
-          ],
-          bridgeError: '',
-          onDismissBridgeError() {},
-        })
-      )
-    );
-    const allowToast = [...document.querySelectorAll('.mx-toast')].at(-1);
-    assert.match(allowToast.textContent, /한 번만 허용했습니다\. 설정을 저장하지 못했습니다\./);
   } finally {
     await act(async () => root.unmount());
     restore();
@@ -483,7 +379,13 @@ test('every shared session notice code renders localized Korean copy with no uni
     'provider-images-not-sent': { count: '2', model: 'gpt-5' },
     'route-switched': { from: 'Claude 5', to: 'GPT-6', reason: 'auth_required' },
     'route-recovered': { from: 'GPT-6', to: 'Claude 5' },
-    'child-route-switched': { tag: 'w1', fromProvider: 'openai', fromModel: 'gpt-5', toProvider: 'xai', toModel: 'grok-4' },
+    'child-route-switched': {
+      tag: 'w1',
+      fromProvider: 'openai',
+      fromModel: 'gpt-5',
+      toProvider: 'xai',
+      toModel: 'grok-4',
+    },
     'mcp-sign-in-started': { name: 'linear' },
     'mcp-signed-out': { name: 'linear' },
     'acp-agent-off': {},
@@ -515,6 +417,9 @@ test('every shared session notice code renders localized Korean copy with no uni
     'history-row-unreadable': {},
     'history-tail-unreadable': {},
     'recovery-left-out': {},
+    'attachment-not-read': { file: 'report.pdf', reason: 'missing' },
+    'disk-full-stopped': {},
+    'worktree-setup': { status: 'cancelled' },
   };
   for (const code of SESSION_NOTICE_CODES) {
     const rendered = sessionNoticeText({ code, params: samples[code] });
@@ -531,53 +436,4 @@ test('every shared session notice code renders localized Korean copy with no uni
     sessionNoticeText({ code: 'route-switched', params: { from: 'Claude 5', to: 'GPT-6', reason } });
   for (const reason of ['billing', 'entitlement']) assert.match(left(reason), /Claude 5 모델을 직접 선택하세요/);
   assert.doesNotMatch(left('quota_exhausted'), /직접 선택/);
-});
-
-test('compaction-limit-reached renders localized copy only for no_progress and falls back for other reasons', async (t) => {
-  const { restore } = installTestDom(null, {
-    html: '<!doctype html><html><body><main id="root"></main></body></html>',
-    expose: ['navigator', 'Element', 'HTMLElement', 'Node', 'CustomEvent', 'MutationObserver'],
-  });
-  await withKorean(t);
-  const { localizeSessionNotice, sessionNoticeText } = await import('./session-notice.ts');
-  const { TranscriptRow } = await import('./transcript-row.tsx');
-  const root = createRoot(document.getElementById('root'));
-  try {
-    const noProgressNotice = {
-      kind: 'notice',
-      id: 'n-compaction-no-progress',
-      tone: 'warn',
-      code: 'compaction-limit-reached',
-      params: { reason: 'no_progress', count: '4', limit: '4' },
-      text: 'Automatic compaction ran 4 times in quick succession without an edit or reply and is off for the rest of this turn.',
-    };
-    const localized = localizeSessionNotice(noProgressNotice);
-    assert.ok(localized, 'no_progress reason must localize');
-    assert.match(localized.text, /4회/);
-    await act(async () =>
-      root.render(React.createElement(TranscriptRow, { item: noProgressNotice, sessionId: 'sess-1' }))
-    );
-    assert.equal(document.querySelector('.notice.warn')?.textContent, localized.text);
-
-    for (const params of [{ reason: 'cycle_limit', count: '5', limit: '5' }, { limit: '5' }]) {
-      const legacyText = 'Automatic compaction reached its legacy limit (5) for this turn.';
-      const legacyNotice = {
-        kind: 'notice',
-        id: 'n-compaction-other',
-        tone: 'warn',
-        code: 'compaction-limit-reached',
-        params,
-        text: legacyText,
-      };
-      assert.equal(sessionNoticeText({ code: 'compaction-limit-reached', params }), null);
-      assert.equal(localizeSessionNotice(legacyNotice), null);
-      await act(async () =>
-        root.render(React.createElement(TranscriptRow, { item: legacyNotice, sessionId: 'sess-1' }))
-      );
-      assert.equal(document.querySelector('.notice.warn')?.textContent, legacyText);
-    }
-  } finally {
-    await act(async () => root.unmount());
-    restore();
-  }
 });

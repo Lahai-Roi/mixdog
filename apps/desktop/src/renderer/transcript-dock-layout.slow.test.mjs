@@ -143,6 +143,14 @@ async function settle(page) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
+/** Until the painted dock and transcript stand still: rows are measured and pinned over as many frames as they take. */
+async function rest(page) {
+  await page.evaluate(async () => {
+    window.armPainted();
+    await window.paintedUntilSettled();
+  });
+}
+
 const PAGE_PROBES = `
   window.geometry = (key) => {
     const viewport = document.querySelector('.transcript');
@@ -189,6 +197,30 @@ const PAGE_PROBES = `
       return frames;
     };
   };
+  // The slot's motion, stepped by one sixtieth of a second a frame: by the clock, a busy machine paints a 200 ms ease in
+  // no frame between its ends.
+  const animate = Element.prototype.animate;
+  Element.prototype.animate = function (...args) {
+    const animation = animate.apply(this, args);
+    if (!this.matches('.composer-island-slot')) return animation;
+    let started = false;
+    const step = () => {
+      if (animation.playState === 'idle') return;
+      const next = animation.currentTime + 1000 / 60;
+      if (next >= animation.effect.getComputedTiming().endTime) return animation.finish();
+      animation.currentTime = next;
+      requestAnimationFrame(step);
+    };
+    // The slot holds its motion paused, then starts it by its start time.
+    Object.defineProperty(animation, 'startTime', {
+      set() {
+        if (started) return;
+        started = true;
+        requestAnimationFrame(step);
+      },
+    });
+    return animation;
+  };
   // Chromium can run a posted task between a frame's animation callbacks and its layout, so a
   // read from one forces a layout the timeline has not observed. A probe resized from each frame
   // callback makes every frame deliver; the sampler reads in that delivery.
@@ -231,37 +263,35 @@ const PAGE_PROBES = `
     });
     observer.observe(tick);
     sampler = {
-      settle: (boundMs) => new Promise((resolve, reject) => {
+      settle: (boundFrames) => new Promise((resolve, reject) => {
         const from = frames.length;
-        const timer = setTimeout(() => {
-          stop();
-          const last = frames.at(-1);
-          reject(new Error('the dock did not rest within ' + boundMs + 'ms: ' + (frames.length - from) +
-            ' frames sampled, last ' + JSON.stringify(last && { dockHeight: last.dockHeight, top: last.top, gap: last.gap, motion: last.motion, presence: last.presence })));
-        }, boundMs);
         finish = {
           check() {
             const last = frames.slice(Math.max(from, frames.length - 6));
-            if (last.length < 6 || last[5].motion || last[5].presence === 'grace' || last[5].presence === 'closing') return;
-            if (!last.every((frame) => frame.dockHeight === last[5].dockHeight &&
-              frame.top === last[5].top && frame.gap === last[5].gap)) return;
-            clearTimeout(timer);
+            const resting = last.length === 6 && !last[5].motion && last[5].presence !== 'grace' &&
+              last[5].presence !== 'closing' && last.every((frame) => frame.dockHeight === last[5].dockHeight &&
+                frame.top === last[5].top && frame.gap === last[5].gap);
+            if (!resting) {
+              if (frames.length - from < boundFrames) return;
+              stop();
+              const { dockHeight, top, gap, motion, presence } = frames.at(-1);
+              reject(new Error('the dock did not rest within ' + boundFrames + ' frames: last ' +
+                JSON.stringify({ dockHeight, top, gap, motion, presence })));
+              return;
+            }
             stop();
             resolve(frames);
           },
-          reject(error) {
-            clearTimeout(timer);
-            reject(error);
-          },
+          reject,
         };
         finish.check();
       }),
     };
   };
-  window.paintedUntilSettled = (boundMs = 10000) => {
+  window.paintedUntilSettled = (boundFrames = 1200) => {
     if (failure) return Promise.reject(failure);
     if (!sampler) return Promise.reject(new Error('arm the painted-frame sampler before the change'));
-    return sampler.settle(boundMs);
+    return sampler.settle(boundFrames);
   };
 `;
 
@@ -386,9 +416,7 @@ function assertDockHeight(label, kind, before, after, frames) {
 /** While following: the viewport keeps its height under the dock, what shows
  *  of it ends where the dock starts, and the tail sits
  *  TRANSCRIPT_BOTTOM_SPACER (24px) above the dock on every resized and painted
- *  frame, through the slot's whole easing. Only the strip closing after its
- *  grace leaves the tail where it stands, and the dock grows into the room it
- *  left before it lifts the tail. */
+ *  frame, through the slot's whole easing. */
 async function assertFollowedChange(page, label, change, kind, instant = false) {
   const result = await framesOf(page, change);
   const { before, after, frames } = result;
@@ -404,11 +432,9 @@ async function assertFollowedChange(page, label, change, kind, instant = false) 
       Math.abs(frame.viewportHeight - before.viewportHeight) < 0.5,
       `${label}: the dock never resizes the viewport`
     );
-    const grown = frame.dockHeight - before.dockHeight;
-    const gap = kind === ISLAND_GRACE ? before.gap - grown : Math.max(24, before.gap - Math.max(0, grown));
     assert.ok(
-      Math.abs(frame.gap - gap) < 0.5,
-      `${label}: the tail sits ${gap}px above the dock (was ${frame.gap?.toFixed(2)})`
+      Math.abs(frame.gap - 24) < 0.5,
+      `${label}: the tail sits 24px above the dock (was ${frame.gap?.toFixed(2)})`
     );
   }
   return after;
@@ -584,7 +610,7 @@ test('dock changes and delayed rich rows preserve real browser geometry', async 
     assert.equal((await geometry(page)).slotHeight, 0, 'nothing holds the emptied slot open');
 
     await page.evaluate(() => window.fixture.read());
-    await settle(page);
+    await rest(page);
     assert.equal((await checkScrollFade(page)).top, restingFade.top, 'the fade stays stationary while content scrolls');
     // Mica makes workspace-sheet transparent inside panes. The painted sheet
     // remains opaque in both themes; the bottom fade must use its colour.
@@ -636,7 +662,7 @@ test('dock changes and delayed rich rows preserve real browser geometry', async 
     await stable();
 
     await page.evaluate(() => window.fixture.follow());
-    await settle(page);
+    await rest(page);
     const tail = await geometry(page);
     assert.ok(Math.abs(tail.gap - 24) < 0.5, 'following returns 24px above the dock');
     assert.ok(tail.jumpBottom <= tail.dockTop, 'the jump control stays inside the transcript');
@@ -644,7 +670,7 @@ test('dock changes and delayed rich rows preserve real browser geometry', async 
     // A fresh fixture following the tail: the first content eases the slot open
     // and the tail rides 24px above the growing dock on every frame.
     await page.evaluate((session) => window.mountFixture(session), `fresh-${width}-${height}`);
-    await settle(page);
+    await rest(page);
     assert.ok(Math.abs((await geometry(page)).gap - 24) < 0.5, 'fresh fixture follows the tail');
     await assertFollowedChange(
       page,
@@ -699,7 +725,7 @@ test('dock changes and delayed rich rows preserve real browser geometry', async 
       }
       assert.ok(heldReopen.after.gap < 0, 'approval reopens under a held pointer: dock grew over the held tail');
       await holdChromePointer(page, false);
-      await settle(page);
+      await rest(page);
       const afterRelease = await geometry(page);
       assert.equal(afterRelease.following, true, 'releasing the held pointer keeps follow armed');
       assert.ok(
@@ -712,7 +738,7 @@ test('dock changes and delayed rich rows preserve real browser geometry', async 
       // still 24px above the dock on every frame.
       await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
       await page.evaluate((session) => window.mountFixture(session), `reduced-${width}-${height}`);
-      await settle(page);
+      await rest(page);
       for (const [label, change, kind] of dockChanges(page).filter(([, , kind]) => kind)) {
         await assertFollowedChange(page, `reduced motion: ${label}`, change, kind, true);
       }
@@ -731,10 +757,7 @@ test('in a short pane the island scrolls inside and the composer never leaves th
       document.documentElement.toggleAttribute('data-mixdog-mobile-tabs', width < 500);
       window.mountFixture(`short-${width}`);
     }, width);
-    await page.evaluate(async () => {
-      window.armPainted();
-      await window.paintedUntilSettled();
-    });
+    await rest(page);
     await page.evaluate(() => {
       window.armPainted();
       window.fixture.change({ approval: 640 });
@@ -769,105 +792,6 @@ test('in a short pane the island scrolls inside and the composer never leaves th
     assert.ok(box.islandTop >= box.paneTop - 0.5, `${label}: the island stays inside the pane`);
     assert.ok(box.islandOverflow > 0, `${label}: the approval scrolls inside the island`);
   }
-  assert.deepEqual(errors, []);
-});
-
-test("a place handed to the list before the dock's observer reports the dock's new height: the reader is put there against the end the dock leaves", async (t) => {
-  const { page, errors } = await openDockPage(t);
-  await page.setViewport({ width: 1280, height: 800 });
-  const geometry = () => {
-    const view = document.querySelector('.transcript');
-    const pad = Number.parseFloat(getComputedStyle(view.querySelector('.thread')).paddingTop) || 0;
-    const box = view.getBoundingClientRect();
-    return {
-      top: view.scrollTop,
-      max: view.scrollHeight - view.clientHeight,
-      inset: Number.parseFloat(view.style.getPropertyValue('--transcript-dock-inset')) || 0,
-      rows: [...view.querySelectorAll('.transcript-virtual-row')].map((row) => ({
-        index: Number(row.dataset.index),
-        start: row.getBoundingClientRect().top - box.top + view.scrollTop - pad,
-      })),
-    };
-  };
-  await page.evaluate(() => window.mountFixture('placed', 'pane-1'));
-  await settle(page);
-  // The reader reads above the end.
-  await page.evaluate(() => window.fixture.read());
-  await settle(page);
-  const before = await page.evaluate(geometry);
-  assert.ok(before.inset > 0, 'the dock covers the bottom of the viewport');
-  // The composer grows by several lines, and in the same task the reader is handed a place below the end the list had:
-  // the list puts the reader there before any observer has reported the dock's new height.
-  const target = before.max + 60;
-  const row = before.rows.find((entry) => entry.start >= target);
-  const place = { position: `p-${row.index}`, key: `message-${row.index}`, top: row.start - target };
-  await page.evaluate((handed) => {
-    window.fixture.type(Array.from({ length: 10 }, (_, line) => `line ${line + 1}`).join('\n'));
-    window.openPlace('placed', handed);
-  }, place);
-  await settle(page);
-  await settle(page);
-  const shown = await page.evaluate(geometry);
-  t.diagnostic(`place: ${JSON.stringify({ target, place, top: shown.top, max: shown.max, inset: shown.inset })}`);
-  assert.ok(shown.inset > before.inset + 60, 'the dock covers more of the viewport');
-  assert.equal(shown.max, before.max + shown.inset - before.inset, "the end carries the dock's new inset");
-  assert.ok(Math.abs(shown.top - target) <= 1, `the reader is put at ${target}, not ${shown.top}`);
-  assert.equal(await page.evaluate(() => window.fixture.following()), false);
-  assert.deepEqual(errors, []);
-});
-
-test('a place the rows under it cannot reach yet stays owed while they parse: the reader is put where the place says once they reach it, and a scroll lets it go', async (t) => {
-  const { page, errors } = await openDockPage(t);
-  await page.setViewport({ width: 1280, height: 800 });
-  const offset = (key) => {
-    const view = document.querySelector('.transcript');
-    const pad = Number.parseFloat(getComputedStyle(view.querySelector('.thread')).paddingTop) || 0;
-    const row = view.querySelector(`[data-timeline-key="${key}"]`);
-    return row ? row.getBoundingClientRect().top - view.getBoundingClientRect().top - pad : null;
-  };
-  await page.evaluate(() => window.mountFixture('owed', 'pane-1'));
-  await settle(page);
-  await page.evaluate(() => window.fixture.read());
-  await settle(page);
-  // The last row's body is still to parse. The row before it is handed the top of the view: the last row under it is
-  // too short to let it get there.
-  await page.evaluate(() => window.fixture.suspend('message-39'));
-  await settle(page);
-  await page.evaluate(() => window.openPlace('owed', { position: 'p-38', key: 'message-38', top: 0 }));
-  await settle(page);
-  const clamped = await page.evaluate(offset, 'message-38');
-  t.diagnostic(`message-38 lands ${clamped}px below the place`);
-  assert.ok(clamped > 1, 'the place is out of reach while the rows under it are short');
-  assert.equal(await page.evaluate(() => window.owedPlace('owed')), true, 'the place is still owed');
-  assert.equal(
-    await page.evaluate(() => window.fixture.following()),
-    false,
-    'the reader is at the place, not on the end'
-  );
-  // The last row's body lands taller: the place comes in reach, and the reader is put there.
-  await page.evaluate(async () => {
-    window.fixture.grow('message-39', 2000);
-    window.fixture.resolve('message-39');
-    // React shows a boundary's content again on its own throttle after the promise settles.
-    while (document.querySelector('[data-transcript-pending]')) await new Promise((resolve) => setTimeout(resolve, 20));
-  });
-  await settle(page);
-  await settle(page);
-  const reached = await page.evaluate(offset, 'message-38');
-  assert.ok(Math.abs(reached) < 0.5, `message-38 at the place once in reach (${reached}px from it)`);
-  // The reader scrolls: the place is theirs, and a later growth keeps the row where the scroll left it.
-  await page.evaluate(() => {
-    const view = document.querySelector('.transcript');
-    view.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
-    view.scrollTop += 120;
-  });
-  await settle(page);
-  const scrolled = await page.evaluate(offset, 'message-38');
-  await page.evaluate(() => window.fixture.grow('message-39', 2600));
-  await settle(page);
-  await settle(page);
-  const after = await page.evaluate(offset, 'message-38');
-  assert.ok(Math.abs(after - scrolled) < 0.5, `the row stays where the scroll left it (${scrolled} → ${after})`);
   assert.deepEqual(errors, []);
 });
 

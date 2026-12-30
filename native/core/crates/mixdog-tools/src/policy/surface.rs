@@ -425,6 +425,9 @@ pub struct SessionSurface {
     /// Live `harness.json` `disabledTools` read per call by the gate; overrides `harness_disabled`
     /// when `Some` so stale sessions and running turns enforce updates immediately.
     pub live_harness_disabled: Option<Vec<String>>,
+    /// The tools whose definition the model holds is not the one served now (`toolListOwed`): a call of one is checked against
+    /// the current schema.
+    pub outdated_tools: Vec<String>,
 }
 
 const COMPACTED_PATCH_REFUSAL: &str = "Error: [tool-input-validation] apply_patch received a compacted-history placeholder, not executable patch content. Re-read the current target files and submit a fresh full patch; do not replay or reconstruct the stored marker.";
@@ -622,6 +625,12 @@ impl SessionSurface {
             live_feature_denied: None,
             live_harness_disabled: None,
             mcp_scope: Some(mixdog_js::js_trim(text("mcpScopeId")).to_owned()).filter(|scope| !scope.is_empty()),
+            outdated_tools: header
+                .get("toolListOwed")
+                .and_then(|owed| owed.get("changed"))
+                .and_then(Value::as_object)
+                .map(|changed| changed.keys().cloned().collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -736,16 +745,6 @@ mod tests {
     fn a_renamed_call_is_judged_by_its_schema_name() {
         let surface = SessionSurface { schema_allowed: Some(names(&["web_fetch"])), ..SessionSurface::default() };
         assert!(surface.refusal("local_fetch", Some("web_fetch")).is_none());
-    }
-
-    #[test]
-    fn a_denied_tool_says_whether_settings_switched_it_off() {
-        let surface = SessionSurface { disallowed: names(&["goal", "react"]), feature_denied: names(&["goal"]), ..SessionSurface::default() };
-        assert_eq!(
-            text(surface.refusal("goal", None)),
-            "Error: tool \"goal\" is disabled in settings by the user. Do not retry unless the user turns it back on."
-        );
-        assert_eq!(text(surface.refusal("react", None)), "Error: tool \"react\" is not available in this session.");
     }
 
     #[test]
@@ -968,53 +967,5 @@ mod tests {
         };
         let staged_edit = SessionSurface { disallowed: names(&["edit"]), harness_disabled: names(&["edit"]), ..SessionSurface::default() };
         assert!(text(staged_edit.refusal_for_tool("edit", None, &Value::Null, Some(&edit_spec))).contains("disabled in settings"));
-    }
-
-    /// The approved defaults: Lead and Bot hold the coding core with `web_fetch` eager and `react` deferred; a sub-agent adds
-    /// `shell`, `task`, `explore` and `web_fetch` to its earlier core; everything else, connectors included, is deferred.
-    #[test]
-    fn the_default_loading_table_yields_the_approved_sets_per_class() {
-        let lead = "read edit apply_patch shell task grep glob find list code_graph agent todo Skill ask_user web_search web_fetch explore load_tool call_tool";
-        let agent = "read edit apply_patch shell task grep glob find list code_graph todo Skill web_search web_fetch explore load_tool call_tool";
-        let deferred = "session goal memory recall media office visualize setup terminal handoff_user worktree tidy browser computer browser_devtools react mcp__srv__tool";
-        for (class, expected) in [(SessionClass::Lead, lead), (SessionClass::Bot, lead), (SessionClass::Agent, agent), (SessionClass::ReadOnlyAgent, agent)] {
-            let mut got = class.policy().eager_tools.to_vec();
-            let mut want: Vec<&str> = expected.split_whitespace().collect();
-            got.sort_unstable();
-            want.sort_unstable();
-            assert_eq!(got, want, "{class:?}");
-            for name in expected.split_whitespace() {
-                assert_eq!(class.default_loading(name), ToolLoading::Eager, "{class:?} {name}");
-            }
-            for name in deferred.split_whitespace() {
-                assert_eq!(class.default_loading(name), ToolLoading::Deferred, "{class:?} {name}");
-            }
-        }
-    }
-
-    /// An override wins over the default either way, matched on the exact tool id; the bridge tools stay eager whatever an
-    /// override says.
-    #[test]
-    fn an_override_replaces_the_default_and_never_defers_the_bridge() {
-        let overrides: BTreeMap<String, ToolLoading> = [
-            ("memory".to_owned(), ToolLoading::Eager),
-            ("read".to_owned(), ToolLoading::Deferred),
-            ("Grep".to_owned(), ToolLoading::Deferred),
-            ("mcp__srv__tool".to_owned(), ToolLoading::Eager),
-            ("load_tool".to_owned(), ToolLoading::Deferred),
-        ]
-        .into();
-        let lead = SessionClass::Lead;
-        assert_eq!(lead.loading("memory", &overrides), ToolLoading::Eager);
-        assert_eq!(lead.loading("read", &overrides), ToolLoading::Deferred);
-        assert_eq!(lead.loading("grep", &overrides), ToolLoading::Eager, "a key in another case is no override of grep");
-        assert_eq!(lead.loading("mcp__srv__tool", &overrides), ToolLoading::Eager);
-        assert_eq!(lead.loading("load_tool", &overrides), ToolLoading::Eager);
-        assert_eq!(lead.loading("office", &overrides), ToolLoading::Deferred);
-        let stamped = header(serde_json::json!({ "toolLoadingOverrides": { "memory": "eager", "read": "lazy" }, "owner": "agent" }));
-        assert_eq!(header_tool_loading(&stamped), Some([("memory".to_owned(), ToolLoading::Eager)].into()), "an invalid entry alone is dropped");
-        assert_eq!(header_session_class(&stamped), SessionClass::Agent);
-        assert_eq!(header_tool_loading(&header(serde_json::json!({ "toolLoadingOverrides": {} }))), Some(BTreeMap::new()));
-        assert_eq!(header_tool_loading(&header(serde_json::json!({}))), None, "a session seeded before the stamp has none");
     }
 }

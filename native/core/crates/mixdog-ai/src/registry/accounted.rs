@@ -18,15 +18,18 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::FutureExt;
 use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
+use mixdog_core_api::domain::media_input::MediaInputs;
 use mixdog_core_api::domain::provider::{
-    DeliveryState, ModelListing, ModelRequest, ModelStream, ProviderAdapter, ProviderError, RequestOptions, SendEnd, StreamEvent, TransportFault, Usage,
-    WireCodec, WireRouting,
+    DeliveryState, ModelListing, ModelRequest, ModelStream, ProviderAdapter, ProviderError, RequestOptions, SendEnd, StopReason, StreamEvent, TransportFault,
+    Usage, WireCodec, WireRouting,
 };
 use mixdog_core_api::domain::retry::RetryPolicy;
 use mixdog_protocol::ProviderId;
 use serde_json::Value;
 
-use super::accounting::{Completed, Facts, Outcome, Recorded, SendAccounting, SendIdentity, UsagePricing, UsageSink, random_uuid, wall_ms};
+use super::accounting::{Completed, Facts, Outcome, Recorded, SendAccounting, SendIdentity, ShareTag, UsagePricing, UsageSink, random_uuid, wall_ms};
+use super::egress::InputsOf;
+use crate::providers::media_part::holds_media;
 
 #[derive(Default)]
 struct Journal {
@@ -96,6 +99,8 @@ pub(crate) enum StepDisposition {
     /// One or more upstream prompts settled on this send (`wall` is `Some` when settlement
     /// spanned multiple sends or combined prompts; `None` keeps ordinary single-send timing).
     Settled { wall: Option<SettledWall> },
+    /// As `Settled`, on a send that parked again, where a prompt that opened its own request settled without a measurement.
+    Unmeasured { wall: Option<SettledWall> },
 }
 
 /// Handle passed into a spawned provider task to publish its step disposition without relying on task-local propagation.
@@ -257,11 +262,13 @@ fn admitted(mut stages: mixdog_core_api::domain::provider::SendStages) -> mixdog
 pub struct Scope {
     /// `opts.usageSessionId || opts.sessionId`: the session whose spend this is.
     pub session_id: Option<String>,
-    /// `session.sourceType || opts.sourceType || opts.requestKind`.
+    /// `opts.sourceType || opts.requestKind || session.sourceType`.
     pub source_type: String,
     pub owner_session_id: Option<String>,
     /// `session.routeFallbackPrimary` while the session stands on `provider`.
     pub primary: Option<(String, String)>,
+    /// What the shared statistics count the send by; none for a send they leave out.
+    pub share: Option<ShareTag>,
 }
 
 /// Reads the [`Scope`] of a send. The host implements it over the session directory.
@@ -274,10 +281,11 @@ pub struct RequestScope;
 
 impl SendScope for RequestScope {
     fn of(&self, _provider: &str, request: &ModelRequest) -> Scope {
-        let RequestOptions { session_id, usage_session_id, source_type, request_kind, .. } = &request.options;
+        let RequestOptions { session_id, usage_session_id, usage_owner_session_id, source_type, request_kind, .. } = &request.options;
         Scope {
             session_id: usage_session_id.clone().or_else(|| session_id.clone()),
             source_type: source_type.clone().or_else(|| request_kind.clone()).unwrap_or_default(),
+            owner_session_id: usage_owner_session_id.clone(),
             ..Scope::default()
         }
     }
@@ -385,11 +393,27 @@ pub struct AccountedAdapter {
     name: String,
     deps: Arc<AccountingDeps>,
     groups: Groups,
+    inputs: InputsOf,
 }
 
 impl AccountedAdapter {
     pub fn wrap(inner: Arc<dyn ProviderAdapter>, name: &str, deps: Arc<AccountingDeps>) -> Arc<dyn ProviderAdapter> {
-        Arc::new(Self { inner, name: name.to_owned(), deps, groups: Groups::default() })
+        Self::with_inputs(inner, name, deps, Arc::new(|_| MediaInputs::default()))
+    }
+
+    /// [`Self::wrap`] that tells each attempt what its model reads ([`RequestOptions::media_inputs`]).
+    pub fn with_inputs(inner: Arc<dyn ProviderAdapter>, name: &str, deps: Arc<AccountingDeps>, inputs: InputsOf) -> Arc<dyn ProviderAdapter> {
+        Arc::new(Self { inner, name: name.to_owned(), deps, groups: Groups::default(), inputs })
+    }
+
+    /// Only a request that holds audio or video is copied for it.
+    fn told_inputs(&self, request: Arc<ModelRequest>) -> Arc<ModelRequest> {
+        if !holds_media(&request.messages) {
+            return request;
+        }
+        let mut request = Arc::unwrap_or_clone(request);
+        request.options.media_inputs = (self.inputs)(&request.model);
+        Arc::new(request)
     }
 
     /// The accounting this attempt belongs to: its group's, while a group is open, else a new send's.
@@ -413,6 +437,7 @@ impl AccountedAdapter {
     /// One request of the inner provider (an attempt, or its re-issue of a spent send) under the send's accounting.
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn accounted(&self, request: Arc<ModelRequest>, reissue: bool) -> Result<Box<dyn ModelStream>, ProviderError> {
+        let request = self.told_inputs(request);
         let accounting = self.open(&request)?;
         let group = request.options.send_group.clone().map(|id| (id, Arc::clone(&self.groups)));
         let sent = request.options.send_identity.clone();
@@ -471,6 +496,7 @@ impl AccountedAdapter {
         SendAccounting::new(identity, Arc::clone(&deps.pricing), (deps.ledger)())
             .with_sources(Arc::clone(&deps.now), Arc::clone(&deps.new_id))
             .with_account(Arc::clone(&deps.account))
+            .with_share(scope.share)
     }
 }
 
@@ -539,6 +565,9 @@ impl ProviderAdapter for AccountedAdapter {
     fn cache_warm(&self) -> Option<&dyn mixdog_core_api::domain::cache_warm::CacheWarmSend> {
         self.inner.cache_warm()
     }
+    fn input_count(&self) -> Option<&dyn mixdog_core_api::domain::input_count::InputCount> {
+        self.inner.input_count()
+    }
     fn native_documents(&self) -> Option<bool> {
         self.inner.native_documents()
     }
@@ -547,6 +576,12 @@ impl ProviderAdapter for AccountedAdapter {
     }
     async fn media_support(&self, request: &ModelRequest) -> mixdog_core_api::domain::provider::MediaSupport {
         self.inner.media_support(request).await
+    }
+    async fn media_wire(&self, request: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        self.inner.media_wire(request).await
+    }
+    async fn learn_media(&self, request: &ModelRequest) -> Result<(), ProviderError> {
+        self.inner.learn_media(request).await
     }
     async fn takes_vision(&self, request: &ModelRequest) -> bool {
         self.inner.takes_vision(request).await
@@ -760,11 +795,14 @@ impl ModelStream for AccountedStream {
                 let ended = (self.now)();
                 let (partial, model) = report.partial();
                 let facts = report.usage.as_ref().or(partial).map(Facts::from);
-                let parked_only = report.disposition == Some(StepDisposition::ParkedOnly)
-                    && matches!(stop, Some(mixdog_core_api::domain::provider::StopReason::ToolUse))
+                // Neither parking a tool call nor the end of a parked pause that used nothing is a request.
+                let paused = matches!(report.disposition, Some(StepDisposition::ParkedOnly | StepDisposition::Settled { wall: Some(_) }))
+                    && matches!(stop, Some(StopReason::ToolUse))
                     && facts.is_none();
                 let settled_wall = match report.disposition {
-                    Some(StepDisposition::Settled { wall: Some(wall) }) if !parked_only => Some(wall.resolve(ended, mixdog_rt::time::Instant::now())),
+                    Some(StepDisposition::Settled { wall: Some(wall) } | StepDisposition::Unmeasured { wall: Some(wall) }) if !paused => {
+                        Some(wall.resolve(ended, mixdog_rt::time::Instant::now()))
+                    }
                     _ => None,
                 };
                 let done = Completed {
@@ -781,8 +819,8 @@ impl ModelStream for AccountedStream {
                     ..Completed::default()
                 };
                 self.leave_wire();
-                let parked = matches!(stop, Some(mixdog_core_api::domain::provider::StopReason::ToolUse)).then_some(report.cancellation).flatten();
-                let outcome = if parked_only { Outcome::Deferred(done) } else { Outcome::Completed(done) };
+                let parked = matches!(stop, Some(StopReason::ToolUse)).then_some(report.cancellation).flatten();
+                let outcome = if paused { Outcome::Deferred(done) } else { Outcome::Completed(done) };
                 let write = self.pending.write(async move {
                     let recorded = accounting.finish(outcome).await;
                     if let Some(rx) = parked {

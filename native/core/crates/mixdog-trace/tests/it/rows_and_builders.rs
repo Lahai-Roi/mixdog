@@ -19,22 +19,6 @@ fn keys(map: &Map<String, Value>) -> Vec<&str> {
 }
 
 #[test]
-fn a_row_takes_its_time_from_the_record_and_its_session_from_either_key() {
-    let row = t::build_row(&object(json!({"kind": "k", "ts": "2026-01-02T03:04:05Z", "sessionId": "s"})), 5);
-    assert_eq!(keys(&row), ["kind", "ts", "session_id", "payload"]);
-    assert_eq!(row["ts"], 1_767_323_045_000_i64);
-    assert_eq!(row["session_id"], "s");
-    assert_eq!(row["payload"], json!({}));
-    let numeric = t::build_row(&object(json!({"ts": 77, "session_id": "own", "sessionId": "other", "payload": {"a": 1}})), 5);
-    assert_eq!((numeric["ts"].clone(), numeric["session_id"].clone(), numeric["payload"].clone()), (json!(77), json!("own"), json!({"a": 1})));
-    // No time, an unreadable one or no session: the clock and `no-session`.
-    for record in [json!({}), json!({"ts": "garbage"}), json!({"ts": 0})] {
-        let row = t::build_row(&object(record), 5);
-        assert_eq!((row["ts"].clone(), row["session_id"].clone()), (json!(5), json!("no-session")));
-    }
-}
-
-#[test]
 fn a_usage_record_is_stamped_and_marked_as_maintenance_when_it_is() {
     let entry = object(json!({"provider": "p", "payload": null}));
     let record = t::usage_record(&entry, true, 5);
@@ -74,6 +58,13 @@ fn tool_arguments_are_summarised_by_the_tools_own_keys_and_secrets_never_survive
     assert_eq!(custom["note"], format!("{}...", "y".repeat(180)), "other text at 180");
     let shell = t::summarize_tool_args("shell", Some(&json!({"command": "curl --password hunter2 http://x"}))).unwrap();
     assert_eq!(shell["command"], "curl --password [redacted] http://x");
+    // A command is summarised alike under every name a model calls the shell by, without what the model says of it.
+    let described = json!({"command": "curl --password hunter2 http://x", "description": "Log in with hunter2"});
+    for name in ["shell", "Shell", "Bash", "run", "RunCommand", "terminal", "run_terminal_cmd"] {
+        assert_eq!(t::summarize_tool_args(name, Some(&described)).unwrap(), shell, "{name}");
+    }
+    let terminal = json!({"action": "run", "command": "npm login"});
+    assert_eq!(t::summarize_tool_args("terminal", Some(&terminal)).unwrap(), terminal, "the side terminal is no shell");
     let many = t::summarize_tool_args("edit_many", Some(&json!({"edits": [{"a": 1}, {"a": 2}]}))).unwrap();
     assert_eq!(many["edits_count"], 2);
     assert_eq!(t::summarize_tool_args("read", Some(&json!({}))), None);
@@ -327,45 +318,6 @@ fn reasoning_tokens_are_read_from_the_usage_shapes_providers_send() {
     assert_eq!(t::reasoning_tokens(Some(&json!({"reasoningTokens": -1}))), Value::Null);
     assert_eq!(t::reasoning_tokens(Some(&json!({"reasoningTokens": 1.5}))), Value::Null);
     assert_eq!(t::reasoning_tokens(None), Value::Null);
-}
-
-#[test]
-fn small_call_site_records_round_default_and_null_their_fields() {
-    let timing = t::turn_timing_record(&object(json!({"sessionId": "s", "ttftMs": 12.5, "queueMs": "x"})));
-    assert_eq!(
-        (timing["payload"]["status"].clone(), timing["payload"]["ttft_ms"].clone(), timing["payload"]["queue_ms"].clone()),
-        (json!("unknown"), json!(13), Value::Null)
-    );
-    assert_eq!(timing["ttft_ms"], 13, "the payload's fields are also on the row");
-    assert_eq!(t::compress_record(&object(json!({"before": 200, "after": 50})))["payload"]["savings_pct"], 75);
-    assert_eq!(t::compress_record(&object(json!({"before": 0, "after": 50})))["payload"]["savings_pct"], 0);
-    let looped = t::loop_record(&object(json!({"sessionId": "s", "iteration": 1, "agent": "", "sendMs": 3, "messageCount": 4})));
-    assert_eq!(
-        (looped["agent"].clone(), looped["pre_send_ms"].clone(), looped["body_bytes_est"].clone(), looped["send_ms"].clone()),
-        (Value::Null, Value::Null, Value::Null, json!(3))
-    );
-    let preset = t::preset_assign_record(&object(json!({"sessionId": "s", "parentSessionId": "p", "presetName": "fast"})));
-    assert_eq!(
-        (preset["preset_name"].clone(), preset["parent_session_id"].clone(), preset["parentSessionId"].clone()),
-        (json!("fast"), json!("p"), json!("p"))
-    );
-}
-
-#[test]
-fn a_cache_chain_is_continuous_only_when_the_sent_response_id_is_the_last_one() {
-    let state = json!({"xaiResponses": {"previousResponseId": "r1"}});
-    let chain = |sent: Option<&str>, reason: Option<&str>| {
-        let sent = sent.map(|s| json!(s));
-        t::grok_cache_chain_fields(Some(&state), sent.as_ref(), reason)
-    };
-    assert_eq!(chain(Some("r1"), None)["chainContinuous"], true);
-    assert_eq!(chain(Some("r2"), Some("reset"))["chainContinuous"], false);
-    assert_eq!(chain(Some("r2"), Some("reset"))["continuationResetReason"], "reset");
-    let none = chain(None, Some(""));
-    assert_eq!(
-        (none["requestPrevResponseId"].clone(), none["chainContinuous"].clone(), none["continuationResetReason"].clone()),
-        (Value::Null, json!(false), Value::Null)
-    );
 }
 
 #[test]

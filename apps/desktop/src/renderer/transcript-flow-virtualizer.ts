@@ -78,6 +78,22 @@ export function flowMountedWindowsEqual(a: FlowWindow, b: FlowWindow): boolean {
   return true;
 }
 
+/** How many rows a list put away keeps mounted. */
+const PUT_AWAY_ROWS = 24;
+
+/** What of `win` a list put away keeps mounted, to be shown again as it is: the rows in view, and those around them up
+ *  to its bound. */
+export function putAwayFlowWindow(win: FlowWindow, visible: { start: number; end: number }): FlowWindow {
+  if (win.start < 0 || win.end - win.start < PUT_AWAY_ROWS) return win;
+  const from = Math.min(Math.max(visible.start, win.start), win.end);
+  const to = Math.max(from, Math.min(visible.end, win.end));
+  const spare = Math.max(0, PUT_AWAY_ROWS - (to - from + 1));
+  const below = Math.min(spare >> 1, win.end - to);
+  const start = Math.max(win.start, from - (spare - below));
+  const end = to + below;
+  return { start, end, visibleStart: from, visibleEnd: to, pinnedOutside: [] };
+}
+
 /** The rows `win` mounts out of `count`, ascending: in-flow rows with the pinned-outside rows before and after them. */
 export function mountedFlowRows(win: FlowWindow, count: number): { index: number; pinnedOutside: boolean }[] {
   const mounted: { index: number; pinnedOutside: boolean }[] = [];
@@ -117,7 +133,6 @@ export class TranscriptFlowModel {
   /** Each row's size once whatever eases in it has landed, as taken last; rows from `sizesFrom` on are taken again. */
   private readonly sizes = new TranscriptRowSums();
   private sizesFrom = 0;
-  private cachedMeasurements: TranscriptVirtualMeasurement[] | null = null;
   private indexByKey = new Map<unknown, number>();
   private keyIndexDirty = true;
   /** Rows easing their height (transcript-height-motion.tsx): what each paints this frame less the size it lands at,
@@ -137,7 +152,6 @@ export class TranscriptFlowModel {
   /** Sizes from row `index` on are taken again. */
   private staleFrom(index: number): void {
     this.sizesFrom = Math.min(this.sizesFrom, index);
-    this.cachedMeasurements = null;
   }
 
   setRows(
@@ -233,7 +247,6 @@ export class TranscriptFlowModel {
     if (prev !== undefined && Math.abs(prev - next) < 0.01) return false;
     if (prev !== undefined && Math.abs(prev - next) > 50) noteScrollJumpEvent('row-height', key, prev, next);
     this.measured.set(key, next);
-    this.cachedMeasurements = null;
     const index = this.indexOfKey(key);
     if (index >= 0 && index < this.sizesFrom) this.sizes.set(index, next);
     return true;
@@ -249,7 +262,6 @@ export class TranscriptFlowModel {
     if (Math.abs(delta) < 0.01) this.easing.delete(key);
     else this.easing.set(key, delta);
     this.easingAt = null;
-    this.cachedMeasurements = null;
     return true;
   }
 
@@ -257,11 +269,11 @@ export class TranscriptFlowModel {
   clearEasing(key: unknown): boolean {
     if (!this.easing.delete(key)) return false;
     this.easingAt = null;
-    this.cachedMeasurements = null;
     return true;
   }
 
-  private easingRows(): readonly { index: number; delta: number }[] {
+  /** The easing rows, and how much more each paints than it lands at. */
+  easingRows(): readonly { index: number; delta: number }[] {
     if (this.easingAt) return this.easingAt;
     const rows: { index: number; delta: number }[] = [];
     for (const [key, delta] of this.easing) {
@@ -331,7 +343,6 @@ export class TranscriptFlowModel {
     this.sizes.truncate(this.sizesFrom);
     while (this.sizes.count < n) this.sizes.push(this.landingSizeAt(this.sizes.count));
     this.sizesFrom = n;
-    this.cachedMeasurements = null;
   }
 
   rowStart(index: number): number {
@@ -402,8 +413,6 @@ export class TranscriptFlowModel {
   }
 
   getMeasurements(): TranscriptVirtualMeasurement[] {
-    this.ensureSizes();
-    if (this.cachedMeasurements) return this.cachedMeasurements;
     const n = this.rows.length;
     const items: TranscriptVirtualMeasurement[] = new Array(n);
     let start = 0;
@@ -418,7 +427,6 @@ export class TranscriptFlowModel {
       };
       start += size;
     }
-    this.cachedMeasurements = items;
     return items;
   }
 

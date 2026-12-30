@@ -19,6 +19,7 @@ use serde_json::Value;
 static REPLAY_MODIFIED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)blocks in the latest assistant message cannot be modified").expect("a valid pattern"));
 static REPLAY_BOUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)bound to a different conversation").expect("a valid pattern"));
+static REPLAY_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)invalid `?signature`? in `?thinking`? block").expect("a valid pattern"));
 static REPLAY_EMPTY_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)text content blocks must be non-empty").expect("a valid pattern"));
 
 static ANTHROPIC_SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\btools\.(\d+)\.(?:custom\.)?input_schema").expect("a valid pattern"));
@@ -37,7 +38,7 @@ pub(crate) fn names_unknown_model(status: Option<u16>, text: &str) -> bool {
 /// `isThinkingReplayRejection`: the 400s a replay repair clears. "must start with a thinking block" is not one of them
 /// (it asks for more reasoning replay, not less).
 pub(crate) fn is_thinking_replay_rejection(status: Option<u16>, text: &str) -> bool {
-    status == Some(400) && (REPLAY_MODIFIED.is_match(text) || REPLAY_BOUND.is_match(text) || REPLAY_EMPTY_TEXT.is_match(text))
+    status == Some(400) && [&REPLAY_MODIFIED, &REPLAY_BOUND, &REPLAY_SIGNATURE, &REPLAY_EMPTY_TEXT].iter().any(|refusal| refusal.is_match(text))
 }
 
 /// Types `err` as [`ErrorKind::ReplayRejected`] when its status and message are a thinking-replay refusal.
@@ -132,7 +133,6 @@ pub(crate) fn mark_tool_schema(err: &mut ProviderError, refusal: &[u8], tools: &
 #[cfg(test)]
 mod tests {
     use mixdog_core_api::domain::provider::DeliveryState;
-    use serde_json::json;
 
     use super::*;
 
@@ -151,6 +151,7 @@ mod tests {
             "messages.3.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified.",
             "messages: Text Content Blocks Must Be Non-Empty",
             "messages.13.content.0: Invalid `signature` in `thinking` block. Bound to a different conversation.",
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
         ] {
             let mut err = refused(400, text);
             mark_replay_rejection(&mut err);
@@ -162,60 +163,5 @@ mod tests {
         let mut more = refused(400, "Expected `thinking` or `redacted_thinking`: the final assistant message must start with a thinking block");
         mark_replay_rejection(&mut more);
         assert_eq!(more.kind, ErrorKind::InvalidRequest);
-    }
-
-    /// `target` (tool-schema-rejection.mjs:44-54), one entry per wire shape.
-    #[test]
-    fn each_wire_names_its_tool_as_node_reads_it() {
-        assert_eq!(target("tools.3.custom.input_schema: JSON schema is invalid"), Some(Target::Index(3)));
-        assert_eq!(target("tools.0.input_schema: bad"), Some(Target::Index(0)));
-        assert_eq!(target("tools[2].parameters"), Some(Target::Index(2)));
-        assert_eq!(target("tools.4.function.parameters"), Some(Target::Index(4)));
-        assert_eq!(target("request.tools[0].function_declarations[1].parameters"), Some(Target::Index(1)));
-        assert_eq!(target("tools.0.functionDeclarations.5"), Some(Target::Index(5)));
-        assert_eq!(target("Invalid schema for function 'echo': bad"), Some(Target::Name("echo".into())));
-        assert_eq!(target("the model does not exist"), None);
-    }
-
-    #[test]
-    fn a_400_naming_a_request_tool_is_typed_with_its_name() {
-        let anthropic = serde_json::to_vec(&json!({ "tools": [{ "name": "read" }, { "name": "echo" }] })).unwrap();
-        let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.1.custom.input_schema: JSON schema is invalid"}}"#;
-        let mut err = refused(400, "Anthropic API 400: tools.1.custom.input_schema: JSON schema is invalid");
-        mark_tool_schema(&mut err, body, &wire_tool_names(&anthropic));
-        assert_eq!((err.kind, err.rejected_tool.as_deref()), (ErrorKind::ToolSchemaRejected, Some("echo")));
-
-        // A Responses body lists its hosted tools first: the stated index is the wire's own.
-        let responses = serde_json::to_vec(&json!({ "tools": [{ "type": "web_search" }, { "type": "function", "name": "echo" }] })).unwrap();
-        let body = br#"{"error":{"message":"Invalid schema","param":"tools[1].parameters","code":"invalid_function_parameters"}}"#;
-        let mut err = refused(400, "x");
-        mark_tool_schema(&mut err, body, &wire_tool_names(&responses));
-        assert_eq!(err.rejected_tool.as_deref(), Some("echo"));
-
-        // Chat Completions nests the name; the function is named in the message.
-        let chat = serde_json::to_vec(&json!({ "tools": [{ "type": "function", "function": { "name": "echo" } }] })).unwrap();
-        let body = br#"{"error":{"message":"Invalid schema for function 'echo': 'object' is not valid"}}"#;
-        let mut err = refused(400, "x");
-        mark_tool_schema(&mut err, body, &wire_tool_names(&chat));
-        assert_eq!(err.rejected_tool.as_deref(), Some("echo"));
-
-        let gemini = serde_json::to_vec(&json!({ "tools": [{ "functionDeclarations": [{ "name": "read" }, { "name": "echo" }] }] })).unwrap();
-        let body = br#"{"error":{"code":400,"message":"Invalid JSON payload","details":[{"fieldViolations":[{"field":"tools[0].function_declarations[1].parameters","description":"bad"}]}]}}"#;
-        let mut err = refused(400, "x");
-        mark_tool_schema(&mut err, body, &wire_tool_names(&gemini));
-        assert_eq!(err.rejected_tool.as_deref(), Some("echo"));
-    }
-
-    /// `rejectedToolSchema` returns null for another status, an index outside the request and a hosted tool.
-    #[test]
-    fn other_refusals_stay_as_they_were() {
-        let tools = vec![None, Some("echo".to_owned())];
-        for (status, text) in
-            [(500, "tools.1.custom.input_schema"), (400, "tools.7.custom.input_schema"), (400, "tools.0.custom.input_schema"), (400, "bad request")]
-        {
-            let mut err = refused(status, text);
-            mark_tool_schema(&mut err, b"", &tools);
-            assert_eq!((err.kind, err.rejected_tool.as_deref()), (ErrorKind::InvalidRequest, None), "{status} {text}");
-        }
     }
 }

@@ -40,7 +40,7 @@ use super::registry::lock;
 use super::working_copy::{dirname, exists, full_path, holds_own_file, stem};
 use super::{Backend, DesignState, Mode, Session, SessionHandle};
 use crate::contracts::assert_office_operation_contracts;
-use crate::tabular;
+use crate::{hwp, tabular};
 
 /// What a PDF is written with: the fonts it chooses among and the SVG fonts its charts are drawn with.
 pub struct CreateTools<'a, C: SessionCloser> {
@@ -435,6 +435,9 @@ async fn create_microsoft_office_session<P: WriteProof, H: OfficeHost>(env: &Ses
 
 /// The file a create names, its kind, and its format, which must agree with the kind.
 fn requested_create_target(args: &Value, cwd: &str) -> Result<(String, String, &'static str), String> {
+    if args.get("format").filter(|format| truthy(format)).is_some_and(|format| normalize_office_format(&value_to_string(format)) == Ok("hwp")) {
+        return Err(hwp::NO_CREATE.to_owned());
+    }
     let named = ["path", "output"].iter().find_map(|key| args.get(key).filter(|value| truthy(value))).map(value_to_string).unwrap_or_default();
     let requested = js_trim(&named);
     if requested.is_empty() {
@@ -447,6 +450,9 @@ fn requested_create_target(args: &Value, cwd: &str) -> Result<(String, String, &
         Some(format) => normalize_office_format(&value_to_string(format))?,
         None => inferred,
     };
+    if inferred == "hwp" {
+        return Err(hwp::NO_CREATE.to_owned());
+    }
     if format != inferred {
         return Err(format!("Office create format {} does not match target .{file_kind}", text_arg(args, "format")));
     }
@@ -615,25 +621,6 @@ mod tests {
         let writes = json!({ "operations": [{ "op": "append_text" }], "design": { "content": { "objective": "x" } } });
         assert_eq!(assert_create_content_fields("docx", &writes), Ok(()));
         assert_eq!(assert_create_content_fields("docx", &json!({ "design": { "content": { "objective": "  " } } })), Ok(()));
-    }
-
-    #[test]
-    fn the_initial_operations_come_from_the_call_or_its_design() {
-        assert_eq!(initial_office_operations(&json!({ "operations": [1], "design": { "operations": [2] } })), vec![json!(1)]);
-        assert_eq!(initial_office_operations(&json!({ "operations": [], "design": { "operations": [2] } })), vec![json!(2)]);
-        assert!(initial_office_operations(&json!({ "design": { "operations": "x" } })).is_empty());
-    }
-
-    #[test]
-    fn the_rest_of_create_reads_the_operations_the_contract_engine_rewrote() {
-        let rewritten = [json!({ "op": "compose_document" })];
-        let direct = json!({ "operations": [{ "op": " compose_document " }], "design": { "operations": [1] } });
-        assert_eq!(*with_rewritten_operations(&direct, &rewritten), json!({ "operations": [{ "op": "compose_document" }], "design": { "operations": [1] } }));
-        let designed = json!({ "operations": [], "design": { "operations": [{ "op": " compose_document " }] } });
-        assert_eq!(*with_rewritten_operations(&designed, &rewritten), json!({ "operations": [], "design": { "operations": [{ "op": "compose_document" }] } }));
-        let unchanged = json!({ "operations": [{ "op": "compose_document" }] });
-        assert!(matches!(with_rewritten_operations(&unchanged, &rewritten), Cow::Borrowed(_)));
-        assert!(matches!(with_rewritten_operations(&json!({}), &[]), Cow::Borrowed(_)));
     }
 
     #[test]

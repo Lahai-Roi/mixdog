@@ -16,7 +16,9 @@ use mixdog_ai::broker::{AttemptSink, ModelProxyTransport, SendError};
 use mixdog_ai::registry::providers::ProviderBuilder;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
 use mixdog_app_protocol::v2::model_proxy as w;
+use mixdog_core_api::ClientEpoch;
 use mixdog_core_api::domain::keepalive::{KeepaliveSchedule, TransportKind};
+use mixdog_core_api::domain::media_input::{MediaInputs, MediaWire};
 use mixdog_core_api::domain::provider as p;
 use mixdog_core_api::domain::retry::RetryPolicy;
 use mixdog_protocol::ProviderId;
@@ -24,18 +26,20 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::model_proxy::{ProxyListing, ask_pc, budget_in, pc_left, remote_send, transient};
+use super::model_proxy::{ListedMedia, ProxyListing, ask_pc, budget_in, pc_left, remote_send, transient};
 
 /// The registry's builder in the client mode: every name the PC reports is a [`ProxiedAdapter`] with the traits the PC
 /// reported for it (`createModelProxyProvider(name, cfg)`).
 pub struct ProxiedBuilder {
     transport: Arc<dyn ModelProxyTransport>,
     attachments: Arc<dyn AttachmentReader>,
+    media: Arc<ListedMedia>,
 }
 
 impl ProxiedBuilder {
-    pub fn new(transport: Arc<dyn ModelProxyTransport>, attachments: Arc<dyn AttachmentReader>) -> Self {
-        Self { transport, attachments }
+    /// `epoch` tells when the PC behind `transport` may be another one.
+    pub fn new(transport: Arc<dyn ModelProxyTransport>, attachments: Arc<dyn AttachmentReader>, epoch: Arc<dyn ClientEpoch>) -> Self {
+        Self { transport, attachments, media: Arc::new(ListedMedia::new(epoch)) }
     }
 }
 
@@ -44,7 +48,7 @@ impl ProviderBuilder for ProxiedBuilder {
     async fn build(&self, name: &str, config: &Value) -> Result<Arc<dyn p::ProviderAdapter>, String> {
         let traits =
             config.get("modelProxy").cloned().map(serde_json::from_value::<w::ProxyTraits>).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
-        Ok(Arc::new(ProxiedAdapter::new(name, traits, self.transport.clone(), self.attachments.clone())))
+        Ok(Arc::new(ProxiedAdapter::listing_to(self.media.clone(), name, traits, self.transport.clone(), self.attachments.clone())))
     }
 
     /// A custom provider's keys are the PC's roster.
@@ -60,6 +64,10 @@ impl ProviderBuilder for ProxiedBuilder {
     /// This server holds no credential: a provider is registered only from what the PC reports.
     async fn oauth_credentials_usable(&self, _: &str) -> Result<bool, String> {
         Ok(false)
+    }
+
+    fn media_inputs(&self, name: &str, model: &str) -> MediaInputs {
+        self.media.of(name, model).0
     }
 }
 
@@ -78,11 +86,23 @@ pub struct ProxiedAdapter {
 }
 
 impl ProxiedAdapter {
+    #[cfg(test)]
     pub fn new(name: &str, traits: w::ProxyTraits, transport: Arc<dyn ModelProxyTransport>, attachments: Arc<dyn AttachmentReader>) -> Self {
+        Self::listing_to(Arc::default(), name, traits, transport, attachments)
+    }
+
+    /// The stand-in whose listings are kept in `media`.
+    fn listing_to(
+        media: Arc<ListedMedia>,
+        name: &str,
+        traits: w::ProxyTraits,
+        transport: Arc<dyn ModelProxyTransport>,
+        attachments: Arc<dyn AttachmentReader>,
+    ) -> Self {
         Self {
             id: ProviderId::from(name),
             traits,
-            listing: ProxyListing::new(transport.clone(), name.to_owned()),
+            listing: ProxyListing::new(transport.clone(), name.to_owned(), media),
             routing: ProxyRouting { transport: transport.clone(), provider: name.to_owned(), single: Mutex::default() },
             transport,
             attachments,
@@ -172,6 +192,30 @@ impl p::ProviderAdapter for ProxiedAdapter {
         self.traits.takes_images != Some(false)
     }
 
+    /// What the PC's listing states for the model. A PC that predates it states none, so its audio and video are refused here
+    /// rather than handed to a core that would lose them.
+    async fn media_wire(&self, request: &p::ModelRequest) -> MediaWire {
+        if !self.listing.media.knows(self.id.as_str(), &request.model) {
+            return MediaWire::Unlisted;
+        }
+        self.listing.media.of(self.id.as_str(), &request.model).1
+    }
+
+    /// Asks the PC connected now for its models while it has not told of `request`'s: a start or a reconnect alone lists none.
+    async fn learn_media(&self, request: &p::ModelRequest) -> Result<(), p::ProviderError> {
+        // What the PC has listed already, and only when that leaves the model open a listing of its providers.
+        for refresh in [false, true] {
+            if self.listing.media.knows(self.id.as_str(), &request.model) {
+                break;
+            }
+            self.listing.ask(refresh, None).await.map_err(final_failure)?;
+        }
+        if self.listing.media.of(self.id.as_str(), &request.model).1 == MediaWire::Unlearned {
+            self.listing.ask(false, Some(&request.model)).await.map_err(final_failure)?;
+        }
+        Ok(())
+    }
+
     /// The PC catalog's figure for `model`, else the PC adapter's own (`firstResponseBudget`).
     fn first_response_budget(&self, model: &str, _: Option<&Value>) -> Option<p::FirstResponseBudget> {
         self.listing.budget(model).or_else(|| budget_in(self.traits.first_response_budget?))
@@ -246,6 +290,8 @@ struct Held {
     events: Vec<p::StreamEvent>,
     /// The PC's attempt has shown output: its broker no longer retries it.
     shown: bool,
+    /// Hidden thinking of the PC's attempt was handed out as counted, which a discard takes back.
+    counted: bool,
 }
 
 struct ProxiedStream {
@@ -279,6 +325,9 @@ fn folds(event: &p::StreamEvent) -> bool {
         E::TextDelta(_)
         | E::ReasoningDelta(_)
         | E::ProgressDelta(_)
+        | E::ThinkingTokens(_)
+        | E::ReasoningHeld(_)
+        | E::ReasoningRedacted
         | E::ToolCallStart { .. }
         | E::ToolCallIdRenamed { .. }
         | E::ToolCallArgsDelta { .. }
@@ -342,9 +391,16 @@ impl ProxiedStream {
                     self.attempt.shown = true;
                     self.out.extend(self.attempt.events.drain(..));
                 }
+                if let p::StreamEvent::ThinkingTokens(tokens) = &event {
+                    self.attempt.counted = *tokens > 0;
+                }
                 self.out.push_back(event);
             }
-            Heard::Discard => self.attempt = Held::default(),
+            Heard::Discard => {
+                if std::mem::take(&mut self.attempt).counted {
+                    self.out.push_back(p::StreamEvent::ThinkingTokens(0));
+                }
+            }
             Heard::End(sent) => {
                 self.out.extend(self.attempt.events.drain(..));
                 self.end = Some(sent.map(drop).map_err(failure));

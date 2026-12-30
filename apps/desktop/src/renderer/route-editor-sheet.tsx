@@ -1,12 +1,13 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import type { CSSProperties, MutableRefObject, ReactNode, RefObject } from 'react';
+import type { ComponentProps, CSSProperties, MutableRefObject, ReactNode, RefObject } from 'react';
 import type { DesktopModelOption } from '../shared/contract';
 import { t } from './i18n';
+import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immediate-overlay';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import type { RouteSpeed } from './model-route-utils';
 import { PersistentLabel } from './persistent-effort';
 import { PhoneSheetHead } from './phone-sheet';
-import { DAYBREAK_PARAMETER_ID } from './provider-display';
+import { DAYBREAK_PARAMETER_ID, ModelRouteLabel } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
 import { type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
@@ -18,10 +19,10 @@ import {
   type RouteSessionChoice,
   routeSpeedClassName,
 } from './route-editor-panes';
-import { RouteTrigger } from './route-editor-trigger';
+import { RouteTrigger as RoutePill } from './route-editor-trigger';
 import type { Submenu, SubmenuItemProps } from './submenu';
-
-export { RouteTrigger };
+import type { ControlSize } from './ui/field';
+import { PickerTrigger } from './ui/select';
 
 /** One row of the route sheet; it opens its pane as a submenu (useSubmenu). */
 export function RouteRow({
@@ -61,6 +62,60 @@ export function RouteRow({
       <span className="route-sheet-value">{value}</span>
       <ChevronRight size={14} aria-hidden="true" />
     </button>
+  );
+}
+
+/** The pill that opens the sheet, or a form's field that does (`field`, named by `fieldLabel` or by its `Row`). */
+export function RouteTrigger({
+  field,
+  fieldLabel,
+  ...pill
+}: ComponentProps<typeof RoutePill> & { field?: ControlSize; fieldLabel?: string }) {
+  const clickGuard = useImmediateOverlayClickGuard();
+  if (!field) return <RoutePill {...pill} />;
+  const { triggerModel, triggerProvider = '', visible, onShow, onToggle } = pill;
+  // The label hides the visible text; with a sign-in label the name must carry it, or two rows of one model sound the
+  // same.
+  let label = fieldLabel;
+  if (fieldLabel !== undefined && triggerProvider) label = `${fieldLabel}, ${triggerModel}, ${triggerProvider}`;
+  return (
+    <PickerTrigger
+      ref={pill.triggerRef}
+      size={field}
+      label={label}
+      open={visible}
+      disabled={pill.disabled}
+      aria-haspopup="menu"
+      aria-controls={visible ? `route-sheet-${pill.sheetId}` : undefined}
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        event.preventDefault();
+        onShow(event.key === 'ArrowDown' ? 'first' : 'last');
+      }}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        clickGuard.markPointerActivation();
+        commitImmediateOverlay(onToggle);
+      }}
+      onClick={(event) => {
+        if (clickGuard.consumePointerClick()) return;
+        if (event.detail !== 0) return;
+        commitImmediateOverlay(onToggle);
+      }}
+      onPointerCancel={clickGuard.clearPointerActivation}
+    >
+      <span className="route-trigger-copy">
+        <ModelRouteLabel
+          model={triggerModel}
+          provider={triggerProvider}
+          effort={pill.effort}
+          fast={pill.fast}
+          ultra={pill.ultra}
+          blue={pill.blue}
+          effortLabel={pill.effortLabel}
+        />
+      </span>
+    </PickerTrigger>
   );
 }
 

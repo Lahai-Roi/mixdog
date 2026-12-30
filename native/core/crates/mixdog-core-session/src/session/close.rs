@@ -173,10 +173,11 @@ pub const IDLE_SWEEP_REASON: &str = "idle-sweep";
 /// What a close does to a thread's work: the shells it owns are cancelled
 /// (`cancelOwnedShellProcesses`, before the runtime entry is cleared so a close cannot orphan a
 /// tree; the kills are not awaited), the running turn ends with `closeSession`'s abort text, the
-/// queued input goes (`_dropPendingMessageState`) and its read caches are released
+/// queued input goes (`_dropPendingMessageState`) unless `waiting` keeps it, and its read caches are released
 /// (`releaseSessionReadCaches`: pure caches a resumed turn rebuilds; the stored snapshots stay).
 /// The queue goes before the abort: an aborted turn that settled before the drop would start the
-/// next queued entry. `stopped` hears only the abort this close won, before another turn can start.
+/// next queued entry (kept, it stays: nothing starts in a core that stops). `stopped` hears only the abort this close won, before
+/// another turn can start.
 pub(crate) async fn stop_session_work(
     directory: &SessionDirectory,
     shells: &dyn OwnedShells,
@@ -184,10 +185,11 @@ pub(crate) async fn stop_session_work(
     thread: &ThreadId,
     reason: &str,
     caller: &'static str,
+    waiting: Waiting,
     stopped: impl FnOnce(&TurnId),
 ) -> bool {
     shells.cancel_owned(thread);
-    let aborted = abort_and_drop(directory, thread, reason, caller, stopped).await;
+    let aborted = abort_and_drop(directory, thread, reason, caller, waiting, stopped).await;
     read_state.release_session(thread.as_str());
     aborted
 }
@@ -222,7 +224,14 @@ pub(crate) fn stop_idle_work(
     stopped.is_some()
 }
 
-async fn abort_and_drop(directory: &SessionDirectory, thread: &ThreadId, reason: &str, caller: &'static str, stopped: impl FnOnce(&TurnId)) -> bool {
+async fn abort_and_drop(
+    directory: &SessionDirectory,
+    thread: &ThreadId,
+    reason: &str,
+    caller: &'static str,
+    waiting: Waiting,
+    stopped: impl FnOnce(&TurnId),
+) -> bool {
     let handle = match directory.handle(thread) {
         Some(handle) => handle,
         None if directory.let_go_of_unloaded(thread).await => return false,
@@ -236,7 +245,7 @@ async fn abort_and_drop(directory: &SessionDirectory, thread: &ThreadId, reason:
         },
     };
     handle.cell.abort_compaction(&mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason));
-    let queued: Vec<String> = handle.cell.queued.load().iter().cloned().collect();
+    let queued: Vec<String> = handle.cell.queue.load().iter().filter(|queued| waiting.drops(&queued.entry)).map(|queued| queued.qid.clone()).collect();
     drop_queued(&handle, thread, queued, caller, "close").await;
     abort_running(&handle, None, reason, stopped)
 }
@@ -310,7 +319,7 @@ impl SessionClose {
                 return false;
             }
         }
-        self.teardown(&thread, reason, crate::session::turn_ops::SideEnd::Tombstone).await;
+        self.teardown(&thread, reason, crate::session::turn_ops::SideEnd::Tombstone, Waiting::Dropped).await;
         // A closed conversation ends its "Allow for this session" grants.
         self.directory.deps().session_grants.forget(session_id);
         self.directory.deps().deletion.session_ended(session_id);
@@ -321,6 +330,10 @@ impl SessionClose {
     /// (`bumpSessionGenerationAttempt`), then the work stops as in a tombstoning close. The record stays open and
     /// resumable. True once the bump landed, or when there is no such session; false when it was not written.
     pub async fn detach(&self, session_id: &str, reason: &str, owner_close: bool) -> bool {
+        self.detach_with(session_id, reason, owner_close, Waiting::Dropped).await
+    }
+
+    async fn detach_with(&self, session_id: &str, reason: &str, owner_close: bool, waiting: Waiting) -> bool {
         if session_id.is_empty() {
             return false;
         }
@@ -333,14 +346,14 @@ impl SessionClose {
                 return false;
             }
         }
-        self.teardown(&thread, reason, crate::session::turn_ops::SideEnd::Detach).await;
+        self.teardown(&thread, reason, crate::session::turn_ops::SideEnd::Detach, waiting).await;
         true
     }
 
     /// What a landed close (`end`: a tombstone or a detach) does to the runtime: its work stops, its side checkouts and
     /// provider connections go and the actor learns the thread is closed.
-    async fn teardown(&self, thread: &ThreadId, reason: &str, end: crate::session::turn_ops::SideEnd) {
-        stop_session_work(&self.directory, &*self.shells, &self.read_state, thread, reason, "session-close", |_| {}).await;
+    async fn teardown(&self, thread: &ThreadId, reason: &str, end: crate::session::turn_ops::SideEnd, waiting: Waiting) {
+        stop_session_work(&self.directory, &*self.shells, &self.read_state, thread, reason, "session-close", waiting, |_| {}).await;
         self.directory.deps().side.forget(thread, end);
         self.providers.release_session(thread.as_str());
         self.directory.deps().deletion.release_mcp_scope(thread.as_str());
@@ -351,6 +364,21 @@ impl SessionClose {
                 let _ = took.await;
             }
         }
+    }
+}
+
+/// What becomes of the queued input of a session that is closed or let go of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    Dropped,
+    /// The process ends and the session does not: the next start finds the queue as after a crash. Only what an active Goal
+    /// queued by itself goes: anything queued keeps the Goal from going on by itself there.
+    Kept,
+}
+
+impl Waiting {
+    fn drops(self, entry: &Value) -> bool {
+        self == Self::Dropped || super::goal_lane::decided_again(entry)
     }
 }
 
@@ -585,7 +613,8 @@ pub(crate) async fn close_idle(
 }
 
 /// Teardown's `closeOwnSession` (`teardown/session-close.mjs:42-60`): the session a runtime holds is closed with the
-/// stop's reason, tombstoned while it is an empty scratch session and detached otherwise. A worker session is not
+/// stop's reason, tombstoned while it is an empty scratch session and detached otherwise, with what waits in its queue left
+/// for the next start. A scratch session in which a user's message waits is not empty. A worker session is not
 /// the runtime's own: the agents' close already detached it, and it gets no second bump.
 #[async_trait::async_trait]
 impl super::directory::ExitClose for SessionClose {
@@ -615,11 +644,13 @@ impl super::directory::ExitClose for SessionClose {
             let ended = tokio::spawn(async move { hooks.session_end(&ended_thread, &header, end_reason).await });
             let _ = mixdog_rt::time::timeout(super::lifecycle_hooks::SESSION_END_WAIT, ended).await;
         }
-        let live: Vec<Value> = self.directory.handle(thread).map(|handle| handle.turn_messages_snapshot()).unwrap_or_default();
-        let closed = if super::thread_switches::is_scratch(thread.as_str(), &committed, &live) {
+        let handle = self.directory.handle(thread);
+        let live: Vec<Value> = handle.as_ref().map(|handle| handle.turn_messages_snapshot()).unwrap_or_default();
+        let message_waits = handle.is_some_and(|handle| handle.cell.queue.load().iter().any(|queued| super::control::is_user_prompt_entry(&queued.entry)));
+        let closed = if !message_waits && super::thread_switches::is_scratch(thread.as_str(), &committed, &live) {
             self.close(thread.as_str(), reason).await
         } else {
-            self.detach(thread.as_str(), reason, false).await
+            self.detach_with(thread.as_str(), reason, false, Waiting::Kept).await
         };
         if !closed {
             tracing::warn!("[session-close] {thread}: not closed at exit (reason={reason})");

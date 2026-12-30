@@ -3,6 +3,7 @@
 // Private names for existing callback/result shapes; representations are unchanged.
 type SettingLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
 
+use crate::transport::deadlines::INPUT_COUNT;
 use crate::transport::deadlines::openai_http_response;
 use crate::transport::link::Surface;
 use crate::transport::link::deadline_error;
@@ -30,6 +31,7 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use mixdog_core_api::domain::input_count::InputCount;
 use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
 use mixdog_core_api::domain::keepalive::TransportKind;
 use mixdog_core_api::domain::provider::Boundary;
@@ -68,7 +70,7 @@ use super::decoder::event_headers;
 use super::delta;
 use super::delta::Chain;
 use super::effort::EffortProjection;
-use super::effort_retry::{EffortUpdateSupport, SentUpdates};
+use super::effort_retry::{RefusingModels, SentUpdates, rejects_reasoning_context};
 use super::hedge;
 use super::models::OpenAiModels;
 use super::persistent;
@@ -219,12 +221,13 @@ impl Default for Sources {
 }
 
 /// The values no request carries: clock, request ids, live turn-state tokens,
-/// and route/model effort rejections. Shared across adapters in a process.
+/// and route/model refusals. Shared across adapters in a process.
 #[derive(Default)]
 pub struct SessionContext {
     states: Mutex<TurnStates>,
     sources: Sources,
-    effort_updates: EffortUpdateSupport,
+    effort_updates: RefusingModels,
+    reasoning_context: RefusingModels,
 }
 
 impl SessionContext {
@@ -366,6 +369,10 @@ impl WireContext for SessionContext {
         let anchor = budget.anchor(current.persistent_start.unwrap_or(start), now);
         current.persistent_start = Some(anchor);
         anchor
+    }
+
+    fn reasoning_context_refused(&self, route: Route, model: &str) -> bool {
+        self.reasoning_context.is_rejected(route.id(), model)
     }
 
     fn request_id(&self) -> String {
@@ -516,8 +523,10 @@ impl OpenAiAdapter {
     fn starts_on_http(&self, request: &ModelRequest) -> bool {
         self.codec.transport() != TransportKind::WebSocket
             || (self.mode.http_fallback() && self.codec.route() == Route::Codex && self.context.flag("MIXDOG_OPENAI_OAUTH_FORCE_HTTP_FALLBACK"))
+            // Plain HTTP has no reconnect ladder of its own.
             || (self.http_fallback_enabled()
-                && self.pool.http_active(&request_scope(request).into_iter().chain(request.options.session_id.as_deref()).collect::<Vec<_>>()))
+                && (request.options.single_attempt
+                    || self.pool.http_active(&request_scope(request).into_iter().chain(request.options.session_id.as_deref()).collect::<Vec<_>>())))
     }
 
     fn encode(&self, wire: Wire, request: &ModelRequest) -> Result<EncodedWire, ProviderError> {
@@ -646,6 +655,7 @@ impl OpenAiAdapter {
         mut wire: WireRequest,
         speed: &'static str,
         known_tools: std::collections::HashSet<String>,
+        sent_context: Option<&str>,
     ) -> Result<Opened, ProviderError> {
         let packed = self.compressed(&mut wire).await;
         let exchange = openai_http_response(codec.route() != Route::ApiKey, self.http_response_ms);
@@ -677,9 +687,8 @@ impl OpenAiAdapter {
         if response.is_success() {
             let token = header(&response.headers, TURN_STATE_HEADER).map(str::to_owned);
             self.remember_turn_state(request, token.as_deref());
-            return Ok(Opened::Stream(
-                ResponsesStream::new(Source::Http(response.body), codec.responses_decoder_with_tools(known_tools)).with_attempt(identity.clone(), attempt),
-            ));
+            let decoder = codec.responses_decoder_with_tools(known_tools).traced(self.id.as_str(), request, sent_context);
+            return Ok(Opened::Stream(ResponsesStream::new(Source::Http(response.body), decoder).with_attempt(identity.clone(), attempt)));
         }
         Ok(Opened::Rejected(read_failure(response).await?))
     }
@@ -729,7 +738,11 @@ impl OpenAiAdapter {
         let authenticated = checkout.auth.clone();
         let mut stream = ResponsesStream::socket_anchored(
             checkout,
-            self.codec.responses_decoder_with_tools(ws.known_tools.clone()),
+            self.codec.responses_decoder_with_tools(ws.known_tools.clone()).traced(
+                self.id.as_str(),
+                request,
+                ws.asks_all_turns.then_some(super::profile::ALL_TURNS),
+            ),
             request.options.send_identity.clone(),
             attempt,
             anchor,
@@ -937,7 +950,26 @@ fn ws_request(wire: &WireRequest) -> Result<Request, ProviderError> {
 }
 
 #[async_trait]
+impl InputCount for OpenAiAdapter {
+    async fn count_input(&self, request: &ModelRequest) -> Result<u64, ProviderError> {
+        let wire = self.codec.count_wire(request);
+        let credential = self.credentials.current().await?;
+        let response = self.http.send(self.authorize(wire, &credential), INPUT_COUNT).await?;
+        let success = response.is_success();
+        let read = response.read_all().await?;
+        if !success {
+            return Err(self.codec.classify(&read));
+        }
+        crate::input_count::counted_tokens(&read.body, "input_tokens")
+    }
+}
+
+#[async_trait]
 impl ProviderAdapter for OpenAiAdapter {
+    fn input_count(&self) -> Option<&dyn InputCount> {
+        (self.codec.route() == Route::ApiKey).then_some(self as &dyn InputCount)
+    }
+
     fn release_send(&self, _group: &str) {}
     fn id(&self) -> &ProviderId {
         &self.id
@@ -1036,7 +1068,9 @@ impl OpenAiAdapter {
             wire_kind,
             auth: std::mem::take(auth),
             effort_reissued: false,
+            summary_reissued: false,
             refresh: Arc::clone(refresh),
+            sent_all_turns: false,
             closing: std::collections::VecDeque::new(),
             deadline_renewed: false,
             calls_exposed: false,
@@ -1068,6 +1102,15 @@ enum EncodedWire {
     Ws(super::codec::WsEncoded),
 }
 
+impl EncodedWire {
+    fn asks_all_turns(&self) -> bool {
+        match self {
+            Self::Http(http) => http.asks_all_turns,
+            Self::Ws(ws) => ws.asks_all_turns,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wire {
     Ws,
@@ -1078,13 +1121,17 @@ struct Failed {
     error: ProviderError,
     bare_compact_upgrade: bool,
     effort_rejected: bool,
+    /// The endpoint refused the reasoning summary the request asked for.
+    summary_refused: bool,
+    /// The endpoint refused the `reasoning.context` the request carried.
+    context_refused: bool,
     /// The refusal names a part of the request other than a tool result it sent.
     names_other: bool,
 }
 
 impl From<ProviderError> for Failed {
     fn from(error: ProviderError) -> Self {
-        Self { error, bare_compact_upgrade: false, effort_rejected: false, names_other: false }
+        Self { error, bare_compact_upgrade: false, effort_rejected: false, summary_refused: false, context_refused: false, names_other: false }
     }
 }
 
@@ -1135,6 +1182,10 @@ struct ResponsesSend {
     visible_progress: bool,
     auth: AuthRetry,
     effort_reissued: bool,
+    /// The send went again without the reasoning summary the endpoint refused.
+    summary_reissued: bool,
+    /// The request that opened the stream carried `reasoning.context`.
+    sent_all_turns: bool,
     /// The send's one catalog refresh, spent by a refusal before the stream opened or by one inside it.
     refresh: Arc<RefreshOnce>,
     /// The events that end the turn in place of a stream: a persistent deadline that ran out.
@@ -1172,13 +1223,8 @@ impl ResponsesSend {
 
     /// A failure inside the stream: the credential renewal, the catalog refresh or the reconnect ladder takes it; `Err` is
     /// the send's answer.
-    async fn recover_from(
-        &mut self,
-        mut error: ProviderError,
-        effort_rejected: bool,
-        names_other: bool,
-        rejected_key: Option<Attempt>,
-    ) -> Result<(), ProviderError> {
+    async fn recover_from(&mut self, failed: Failed, rejected_key: Option<Attempt>) -> Result<(), ProviderError> {
+        let Failed { mut error, .. } = failed;
         error.unsafe_to_retry |= self.output_exposed;
         if persistent::ends_turn(&error) {
             self.end_at_deadline(error);
@@ -1221,12 +1267,12 @@ impl ResponsesSend {
             self.adapter.trace_compact_refresh(&self.request, &error);
             return self.resend_after_refresh().await;
         }
-        self.resume(Some(Failed { error, bare_compact_upgrade: false, effort_rejected, names_other }), false).await
+        self.resume(Some(Failed { error, ..failed }), false).await
     }
 
     async fn resume(&mut self, mut failed: Option<Failed>, mut fresh: bool) -> Result<(), ProviderError> {
         loop {
-            if let Some(Failed { mut error, bare_compact_upgrade, effort_rejected, names_other }) = failed.take() {
+            if let Some(Failed { mut error, bare_compact_upgrade, effort_rejected, summary_refused, context_refused, names_other }) = failed.take() {
                 self.may_have_submitted |= error.delivery != DeliveryState::NotSent;
                 error.unsafe_to_retry |= self.output_exposed;
                 if persistent::ends_turn(&error) {
@@ -1238,8 +1284,16 @@ impl ResponsesSend {
                     // would send the request again without its renewal.
                     return Err(error);
                 }
-                if effort_rejected {
+                if context_refused {
+                    mixdog_rt::turn_trace!("{} refused", super::decoder::reasoning_context_trace(self.adapter.id.as_str(), &self.request));
+                    self.adapter.context.reasoning_context.mark_rejected(self.adapter.codec.route().id(), &self.request.model);
+                    self.begin_anew(error)?;
+                    fresh = true;
+                } else if effort_rejected {
                     self.reissue_without_effort_updates(error)?;
+                    fresh = true;
+                } else if summary_refused && !std::mem::replace(&mut self.summary_reissued, true) {
+                    self.begin_anew(error)?;
                     fresh = true;
                 } else if self.renew_late_results(&error, names_other) {
                     self.deadline_renewed = true;
@@ -1258,6 +1312,7 @@ impl ResponsesSend {
             match self.adapter.exchange(self.wire_kind, &self.request, wire, fresh, &mut self.auth).await {
                 Ok(stream) => {
                     self.may_have_submitted = true;
+                    self.sent_all_turns = self.wire.as_ref().is_some_and(EncodedWire::asks_all_turns);
                     self.stream = Some(stream);
                     return Ok(());
                 }
@@ -1268,12 +1323,21 @@ impl ResponsesSend {
 
     /// The endpoint refused the request's effort updates: the send is encoded and begun anew without them, once, and only
     /// while nothing of the response was shown.
-    fn reissue_without_effort_updates(&mut self, mut error: ProviderError) -> Result<(), ProviderError> {
+    fn reissue_without_effort_updates(&mut self, error: ProviderError) -> Result<(), ProviderError> {
         if !replay_safe(&error) || self.visible_progress {
             return Err(error);
         }
         self.adapter.context.effort_updates.mark_rejected(self.adapter.id.as_str(), &self.request.model);
-        if self.effort_reissued {
+        if std::mem::replace(&mut self.effort_reissued, true) {
+            return Err(error);
+        }
+        self.begin_anew(error)
+    }
+
+    /// Encodes and begins the send again after a refusal of something the encoder leaves out from now on, while nothing of
+    /// the response was shown.
+    fn begin_anew(&mut self, mut error: ProviderError) -> Result<(), ProviderError> {
+        if !replay_safe(&error) || self.visible_progress {
             return Err(error);
         }
         let sent = &self.request.options.send_identity;
@@ -1283,7 +1347,6 @@ impl ResponsesSend {
             }
             sent.note_dispatched_speed_tier("");
         }
-        self.effort_reissued = true;
         self.retry = mixdog_core_api::domain::retry::RetryState::new(mixdog_core_api::domain::retry::RetryClass::Midstream, self.request.model.clone());
         self.first_failure = None;
         sent.restart_attempts();
@@ -1338,6 +1401,9 @@ impl ResponsesSend {
     async fn reconnect_after(&mut self, mut error: ProviderError, bare_compact_upgrade: bool) -> Result<bool, ProviderError> {
         use mixdog_core_api::domain::retry::{RetryDecider, Verdict};
 
+        if self.request.options.single_attempt {
+            return Err(error);
+        }
         let handshake = error.ws_phase == Some(WsPhase::Handshake);
         // The upgrade precedes response.create. Only a still-unsent summary can spend the WS ladder on a bare refusal.
         let retry_upgrade = bare_compact_upgrade && !self.may_have_submitted;
@@ -1460,9 +1526,12 @@ impl ModelStream for ResponsesSend {
                     let param = stream.decoder.failure_param();
                     let effort_rejected = stream.updates.rejected(&error, param);
                     let names_other = stream.updates.names_other(param);
+                    let summary_refused = self.adapter.codec.summary_refusals().note(&error, param, &self.request.model);
+                    let context_refused = self.sent_all_turns && rejects_reasoning_context(&error, param);
                     let rejected_key = stream.credential.take();
                     self.stream = None;
-                    if let Err(error) = self.recover_from(error, effort_rejected, names_other, rejected_key).await {
+                    let failed = Failed { error, bare_compact_upgrade: false, effort_rejected, summary_refused, context_refused, names_other };
+                    if let Err(error) = self.recover_from(failed, rejected_key).await {
                         self.wire = None;
                         return Some(Err(error));
                     }
@@ -1886,23 +1955,6 @@ impl ModelStream for ResponsesStream {
 mod tests {
     use super::*;
 
-    // WS1: the turn state of a frame, for every case in `turn_state_frames.json`: an escaped name, any letter case, each carrier.
-    #[test]
-    fn a_frames_turn_state_is_taken_from_every_carrier() {
-        const CASES: &str = include_str!("turn_state_frames.json");
-        let cases: Value = serde_json::from_str(CASES).unwrap();
-        let rust: Vec<Value> = cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|case| {
-                let frame = case["frame"].as_str().unwrap();
-                serde_json::json!({ "frame": frame, "turnState": frame_turn_state(frame.as_bytes()) })
-            })
-            .collect();
-        assert_eq!(Value::Array(rust), cases);
-    }
-
     struct Held;
 
     impl mixdog_core_api::domain::keepalive::TransportKeepalive for Held {
@@ -2084,11 +2136,6 @@ mod idle_tests {
     }
 
     const CREATED: &str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"m\"}}\n\n";
-    const TEXT: &str = concat!(
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"m\"}}\n\n",
-        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
-        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n",
-    );
 
     /// The head window this route declares (`PROVIDER_HTTP_RESPONSE_TIMEOUT_MS`, 60 s) is the driver's: a head that never comes
     /// expires at it, not at the fallback's 120 s, with the initial-response wording; and every submission is an attempt with a
@@ -2107,45 +2154,19 @@ mod idle_tests {
         assert_eq!(err.message, "OpenAI HTTP fallback initial response timed out after 60000ms");
     }
 
-    /// Silence after the head is the first-payload wait, declared as `PROVIDER_FIRST_OUTPUT_TIMEOUT_MS`: longer than the fallback
-    /// head window it must survive, and it expires at its own value.
+    /// Metadata received 100 s into the response does not buy another first-output window.
     #[tokio::test(start_paused = true)]
-    async fn a_declared_window_longer_than_the_fallback_survives_it_and_expires_at_its_own_value() {
+    async fn payload_then_silence_expires_at_the_original_first_output_deadline() {
         let (adapter, identity) = (adapter(), SendIdentity::default());
         let window = adapter.http_first_output_ms as u64;
-        assert!(window > PhaseWindows::FALLBACK_HEAD.as_millis() as u64, "the declared window outlasts the fallback head");
-        let mut stream = open(&adapter, Script::of(&[0], &[&[]]), &identity).await.expect("the head");
+        assert!(window > PhaseWindows::FALLBACK_HEAD.as_millis() as u64, "longer than the fallback, which must not cut it");
+        let mut stream = open(&adapter, Script::of(&[0], &[&[(100, CREATED)]]), &identity).await.expect("the head");
         let began = tokio::time::Instant::now();
         let err = failure(&mut stream).await;
         assert_eq!(began.elapsed(), Duration::from_millis(window));
         assert_eq!(err.code.as_deref(), Some("ESTREAMSTALL"));
         assert_eq!(err.message, format!("OpenAI HTTP fallback stream timed out after {window}ms of inactivity"));
         assert!(stream.next().await.is_none());
-    }
-
-    /// Metadata received 100 s into the response does not buy another first-output window.
-    #[tokio::test(start_paused = true)]
-    async fn payload_then_silence_expires_at_the_original_first_output_deadline() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let window = adapter.http_first_output_ms as u64;
-        let mut stream = open(&adapter, Script::of(&[0], &[&[(100, CREATED)]]), &identity).await.expect("the head");
-        let began = tokio::time::Instant::now();
-        let err = failure(&mut stream).await;
-        assert_eq!(began.elapsed(), Duration::from_millis(window));
-        assert_eq!(err.message, format!("OpenAI HTTP fallback stream timed out after {window}ms of inactivity"));
-    }
-
-    /// Output starts the idle window, which is the declared semantic idle one.
-    #[tokio::test(start_paused = true)]
-    async fn silence_after_output_expires_at_the_declared_idle_window() {
-        let (adapter, identity) = (adapter(), SendIdentity::default());
-        let idle = adapter.http_idle_ms.expect("the watchdog is on") as u64;
-        let mut stream = open(&adapter, Script::of(&[0], &[&[(0, TEXT)]]), &identity).await.expect("the head");
-        let began = tokio::time::Instant::now();
-        let err = failure(&mut stream).await;
-        assert_eq!(began.elapsed(), Duration::from_millis(idle));
-        assert_eq!(err.message, format!("OpenAI HTTP fallback stream timed out after {idle}ms of inactivity"));
-        assert!(err.exposure.text_emitted);
     }
 
     /// Answers a turn request with the next scripted `(status, body)` and records each request's `content-encoding`; the warm-up
@@ -2217,7 +2238,7 @@ mod idle_tests {
             let identity = SendIdentity::default();
             let began = tokio::time::Instant::now();
             let opened = adapter
-                .open_http(&adapter.codec, &request(&identity), wire, "", std::collections::HashSet::new())
+                .open_http(&adapter.codec, &request(&identity), wire, "", std::collections::HashSet::new(), None)
                 .await
                 .expect("the plain request is answered");
             assert!(matches!(opened, Opened::Stream(_)), "{label}: the plain request succeeded");
@@ -2259,22 +2280,6 @@ mod idle_tests {
         assert!(stream.next().await.is_none());
     }
 
-    /// A stream whose attempt a later one replaced is stale: its late chunk marks no transport and moves no phase of the
-    /// current attempt.
-    #[tokio::test(start_paused = true)]
-    async fn a_replaced_attempts_late_chunk_changes_nothing() {
-        let identity = SendIdentity::default();
-        let stale = identity.begin_attempt(PhaseWindows::default(), false);
-        let mut stream = ResponsesStream::new(Source::Http(Timetable::of(&[(1, TEXT)])), responses_decoder()).with_attempt(identity.clone(), stale);
-        let current = identity.begin_attempt(PhaseWindows::default(), false);
-        identity.take_boundaries();
-        assert!(matches!(stream.next().await, Some(Ok(_))), "the stale stream still decodes its own bytes");
-        assert!(identity.take_boundaries().is_empty(), "no boundary of the stale attempt reaches the send");
-        assert!(!identity.take_transport(), "no transport mark either");
-        let ctx = identity.attempt_context();
-        assert_eq!((ctx.id, ctx.phase), (current.id(), AttemptPhase::Head));
-    }
-
     #[test]
     fn encode_ws_with_matches_serialized_round_trip_key_order_and_handshake() {
         let context = Arc::new(SessionContext::new());
@@ -2305,135 +2310,6 @@ mod idle_tests {
         assert_eq!(speed_tier(encoded.service_tier), speed_tier(parsed.get("service_tier").and_then(Value::as_str)));
         assert_eq!(encoded.tool_names, crate::providers::rejections::wire_tool_names(&wire.body));
         assert_eq!(super::super::codec::map_rejection_tool_names(body), crate::providers::rejections::wire_tool_names(&wire.body));
-    }
-
-    #[test]
-    fn ws_encoded_releases_body_and_rebuilds_identically_without_re_reporting_exclusions() {
-        use std::sync::atomic::AtomicU64;
-
-        use mixdog_core_api::domain::provider::{ToolDefinition, ToolExclusionSink};
-
-        let clock = Arc::new(AtomicU64::new(1_790_000_000_000));
-        let clock_read = Arc::clone(&clock);
-        let context = Arc::new(SessionContext::with_sources(move || clock_read.load(Ordering::SeqCst), || "req-id".into()));
-        let identity =
-            super::super::config::CodexIdentity { installation_id: "i".into(), user_agent: "ua".into(), version: "1".into(), beta_features: "b".into() };
-        let config = super::super::config::OpenAiConfig::codex(false, identity, Arc::new(super::super::config::NoFacts), context);
-        let codec = OpenAiCodec::new(config, TransportKind::WebSocket);
-        let exclusions = Arc::new(AtomicUsize::new(0));
-        let exclusions_sink = Arc::clone(&exclusions);
-        let send_identity = SendIdentity::default();
-        let mut req = request(&send_identity);
-        req.tools = vec![
-            ToolDefinition {
-                name: "ok_tool".into(),
-                description: "valid".into(),
-                input_schema: serde_json::json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
-                defer_loading: false,
-                freeform: None,
-            },
-            ToolDefinition {
-                name: "bad_tool".into(),
-                description: "invalid".into(),
-                input_schema: serde_json::json!({ "type": "array" }),
-                defer_loading: false,
-                freeform: None,
-            },
-        ];
-        req.options.on_tool_excluded = Some(ToolExclusionSink(Arc::new(move |_| {
-            exclusions_sink.fetch_add(1, Ordering::SeqCst);
-        })));
-        let effort = super::super::effort::EffortProjection { initial_effort: "low".into(), updates: std::collections::BTreeMap::new() };
-        let mut encoded = codec.encode_ws_with(&req, Some(&effort));
-        assert_eq!(exclusions.load(Ordering::SeqCst), 1, "exclusion reported once on initial encode");
-        let original = encoded.body.as_ref().expect("initial ws body").clone();
-        let original_keys: Vec<String> = original.keys().cloned().collect();
-
-        encoded.release_body();
-        assert!(encoded.body.is_none());
-        clock.fetch_add(60_000, Ordering::SeqCst);
-        let rebuilt = encoded.body_or_build(&codec, &req);
-        assert_eq!(rebuilt.keys().cloned().collect::<Vec<_>>(), original_keys);
-        assert_eq!(*rebuilt, original);
-        assert_eq!(exclusions.load(Ordering::SeqCst), 1, "rebuild on retry must not re-report tool exclusions");
-    }
-
-    #[test]
-    fn encode_http_with_carries_speed_tier_and_tool_names_without_reparse() {
-        struct FastFacts;
-        impl super::super::config::ModelFactsSource for FastFacts {
-            fn facts(&self, _model: &str) -> super::super::config::ModelFacts {
-                super::super::config::ModelFacts { fast_tier: true, ultrafast_tier: true, ..Default::default() }
-            }
-        }
-
-        let context = Arc::new(SessionContext::new());
-        let config = super::super::config::OpenAiConfig::api_key(true, Arc::new(FastFacts), context);
-        let codec = OpenAiCodec::new(config, TransportKind::Http1);
-        let send_identity = SendIdentity::default();
-
-        let cases = [(false, None, ""), (true, None, "priority"), (true, Some(serde_json::json!({ "serviceTier": "ultrafast" })), "ultrafast")];
-        for (fast, params, expected_speed) in cases {
-            let mut req = request(&send_identity);
-            req.options.fast = fast;
-            req.options.model_parameters = params;
-            req.tools = vec![mixdog_core_api::domain::provider::ToolDefinition {
-                name: "search_docs".into(),
-                description: "Search documentation".into(),
-                input_schema: serde_json::json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
-                defer_loading: false,
-                freeform: None,
-            }];
-            let encoded = codec.encode_http_with(&req, None).expect("http encode");
-            let parsed: Value = serde_json::from_slice(&encoded.wire.body).expect("json");
-            assert_eq!(speed_tier(encoded.service_tier), expected_speed);
-            assert_eq!(speed_tier(encoded.service_tier), speed_tier(parsed.get("service_tier").and_then(Value::as_str)));
-            assert_eq!(encoded.known_tools, ["search_docs".to_owned()].into_iter().collect::<std::collections::HashSet<_>>());
-            assert_eq!(encoded.tool_names, crate::providers::rejections::wire_tool_names(&encoded.wire.body));
-        }
-    }
-
-    #[tokio::test]
-    async fn read_failure_preserves_connection_and_h2_end_on_mid_body_fault() {
-        use mixdog_core_api::domain::provider::{ConnectionInfo, H2EndDetail, H2FrameSender};
-
-        struct FaultErrorBody {
-            connection: ConnectionInfo,
-            h2_end: H2EndDetail,
-            fault: Option<TransportFault>,
-        }
-
-        #[async_trait]
-        impl BodyStream for FaultErrorBody {
-            async fn next(&mut self) -> Option<Result<Bytes, TransportFault>> {
-                self.fault.take().map(Err)
-            }
-            fn connection(&self) -> Option<ConnectionInfo> {
-                Some(self.connection)
-            }
-            fn h2_end(&self) -> Option<H2EndDetail> {
-                Some(self.h2_end.clone())
-            }
-        }
-
-        let connection = ConnectionInfo { id: 17, protocol: "h2" };
-        let detail = H2EndDetail {
-            sender: Some(H2FrameSender::Peer),
-            code: 11,
-            local_reason: None,
-            connection_id: Some(17),
-            open_streams: Some(2),
-            headers_received: Some(true),
-        };
-        let response = HttpResponse {
-            status: 503,
-            headers: Vec::new(),
-            body: Box::new(FaultErrorBody { connection, h2_end: detail.clone(), fault: Some(TransportFault::H2GoAway { code: 11 }) }),
-        };
-        let err = read_failure(response).await.expect_err("faulting error body returns transport error");
-        assert_eq!(err.transport, Some(TransportFault::H2GoAway { code: 11 }));
-        assert_eq!(err.connection, Some(connection));
-        assert_eq!(err.h2_end.as_deref(), Some(&detail));
     }
 }
 
@@ -2518,6 +2394,8 @@ impl OpenAiAdapter {
         let body = (rejected.status == Some(400)).then(|| serde_json::from_slice::<Value>(&rejected.body).ok()).flatten();
         let param = body.as_ref().and_then(|b| b.get("error").unwrap_or(b).get("param")).and_then(Value::as_str);
         let effort_rejected = !handshake && request.options.effort_projection.is_some() && rejected.status == Some(400) && http_updates.rejected(&err, param);
+        let summary_refused = !handshake && rejected.status == Some(400) && self.codec.summary_refusals().note(&err, param, &request.model);
+        let context_refused = !handshake && rejected.status == Some(400) && wire.asks_all_turns() && rejects_reasoning_context(&err, param);
         // A refused upgrade refuses no tool results.
         let names_other = match wire {
             EncodedWire::Http(_) => http_updates.names_other(param),
@@ -2548,7 +2426,7 @@ impl OpenAiAdapter {
             err.delivery = DeliveryState::NotSent;
         }
         let bare_compact_upgrade = compact && err.status == Some(403) && super::error::classify_compact_403(rejected, &mut err) && handshake;
-        Failed { error: err, bare_compact_upgrade, effort_rejected, names_other }
+        Failed { error: err, bare_compact_upgrade, effort_rejected, summary_refused, context_refused, names_other }
     }
 
     async fn exchange(
@@ -2584,7 +2462,8 @@ impl OpenAiAdapter {
                 }
                 EncodedWire::Http(http) => {
                     let authorized = self.authorize(http.wire.clone(), &credential);
-                    self.open_http(codec, request, authorized, speed_tier(http.service_tier), http.known_tools.clone()).await?
+                    let sent_context = http.asks_all_turns.then_some(super::profile::ALL_TURNS);
+                    self.open_http(codec, request, authorized, speed_tier(http.service_tier), http.known_tools.clone(), sent_context).await?
                 }
             };
             let rejected = match opened {

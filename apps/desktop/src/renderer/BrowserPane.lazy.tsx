@@ -58,6 +58,7 @@ import { BrowserZoomPill } from './BrowserZoomPill';
 import { useZoomBarVisible, zoomBarAction } from './zoom-bar-pref';
 import { useSessionTabMode } from './session-tab-mode';
 import { BrowserTabStrip } from './BrowserTabStrip';
+import { useTabsHere } from './separate/out-parts';
 import {
   type BorrowedBrowserTab,
   borrowedStripTabs,
@@ -169,7 +170,7 @@ function browserAddressField({
 
 /** Stored-credential affordance: one suggestion fills straight away, several
  *  open a menu, and the button itself reports the outcome of the last fill. */
-export function browserHeaderActions({
+function browserHeaderActions({
   currentUrl,
   viewportPresetId,
   selectViewportPreset,
@@ -344,7 +345,8 @@ function DesktopBrowserPane({
   // A streaming phone sizes the page meanwhile; the pane's preset returns after.
   const remoteDriving = useBrowserRemoteDriving(sessionId);
   useEscapeRestore(active && expanded && !importOpen, onToggleExpanded);
-  const pageFullscreen = useBrowserFullscreen(sessionId);
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const pageFullscreen = useBrowserFullscreen(sessionId, paneRef);
   const [guestBook] = useState(newBrowserGuestBook);
   const { agentViewport, agentViewports, setAgentViewport } = useAgentViewport(sessionId, webviewRef, guestBook);
   const frameWidth = agentViewport?.width ?? viewportPreset.width;
@@ -385,7 +387,8 @@ function DesktopBrowserPane({
   const painted = useGuestPainted(webviewRef);
 
   const activeTabTitle = tabs.find((tab) => tab.active)?.title ?? '';
-  const stripTabs = borrowed ? borrowedStripTabs(tabs, borrowed) : tabs;
+  const ownTabs = useTabsHere('browser', sessionId, tabs);
+  const stripTabs = borrowed ? borrowedStripTabs(tabs, borrowed) : ownTabs;
   useBorrowedPageGone(webviewRef, Boolean(borrowed), stripTabs.length, paneSessionId);
   useMainTabPageReport(mainTab, currentUrl, activeTabTitle, onPageChange);
 
@@ -421,6 +424,7 @@ function DesktopBrowserPane({
     : undefined;
   return (
     <div
+      ref={paneRef}
       className={`browser-pane${pageFullscreen ? ' is-page-fullscreen' : ''}`}
       data-pane-instance={paneSessionId}
       data-browser-mode={mode}
@@ -428,6 +432,7 @@ function DesktopBrowserPane({
     >
       {!mainTab && (
         <DockHeaderRow
+          part={borrowed ? undefined : { kind: 'browser', sessionId }}
           expanded={expanded}
           onToggleExpanded={onToggleExpanded}
           expandLabel={t('Expand browser')}
@@ -556,7 +561,7 @@ function DesktopBrowserPane({
             // A load failure only covers the page: the display keeps reading
             // it, so a navigation from anywhere else clears the failure.
             active={active && !importOpen}
-            native={!fixedViewport}
+            native={!fixedViewport && !remoteDriving && !pageFailure && painted && Boolean(currentUrl)}
           />
           <BrowserPageOverlays
             painted={painted}

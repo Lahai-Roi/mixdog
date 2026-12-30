@@ -59,13 +59,15 @@ const READS: [&str; 6] = [
     "project/previewWorktreeCleanup",
 ];
 
-const MUTATIONS: [&str; 9] = [
+const MUTATIONS: [&str; 11] = [
     "project/selectProjectBranch",
     "project/mergeProjectBranch",
     "project/manageProjectBranch",
     "project/removeWorktree",
     "project/pruneWorktrees",
     "project/deleteWorktree",
+    "project/restoreWorktree",
+    "project/keepWorktree",
     "project/setArchivedSessionWorktrees",
     "project/setProjectConnectorEnabled",
     "project/clearProjectUndoSnapshots",
@@ -200,7 +202,7 @@ impl ProjectService {
     }
 
     /// A Project's branch menu with no session: the project folder's workspace and the real
-    /// occupancy (current / session / external / free).
+    /// occupancy (current / session / external / free). `acceptsNewWorktree`: this core reads `newWorktree` of a new task's draft.
     async fn branch_menu(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         let input = fields(input, "projectPath")?;
         let path = self.registered_project(input.get("projectPath")).await?;
@@ -209,16 +211,17 @@ impl ProjectService {
             Ok(facts) => self.worktrees.branch_occupancy(project, None, cancel).await.map(|menu| (facts, menu)),
             Err(failure) => Err(failure),
         };
-        let (facts, menu) = match inspected {
+        let (facts, mut menu) = match inspected {
             Ok(found) => found,
             // A folder with no usable repository has no branches: an answer, not a failure the
             // menu would retry.
             Err(failure) if failure.code() == Some(errors::WORKTREE_UNSUPPORTED_REPO) => {
                 let workspace = Workspace::project(&path, &path).to_value();
-                return Ok(json!({ "workspace": workspace, "branches": [], "occupancy": [], "retainedWorktree": null }));
+                return Ok(json!({ "workspace": workspace, "branches": [], "occupancy": [], "retainedWorktree": null, "acceptsNewWorktree": true }));
             }
             Err(failure) => return Err(failure),
         };
+        self.workspaces.mark_in_use(&mut menu["occupancy"], cancel).await?;
         let mut workspace = Workspace::project(&path, &path);
         workspace.repo_common_dir = Some(path_text(&facts.common_dir));
         workspace.branch = facts.current_branch.clone();
@@ -234,6 +237,7 @@ impl ProjectService {
             "branches": branch_menu_entries(&names, &occupancy, &menu["committedAt"]),
             "occupancy": occupancy,
             "retainedWorktree": null,
+            "acceptsNewWorktree": true,
         }))
     }
 
@@ -348,26 +352,67 @@ impl ProjectService {
         self.worktrees.run_worktree_cleanup(&self.sessions, &self.cleanup_options(input, true), cancel).await
     }
 
-    /// Delete managed worktree `entryId` from the worktree list, whoever owns it: a live owner or a
-    /// session or background command working in the folder refuses; dirty or unmerged work needs
+    /// The managed worktrees, or entry `only` of them, with every reason to keep one and what git says of it
+    /// ([`Worktrees::inspected`]), snapshots included.
+    pub async fn inspected_worktrees(&self, only: Option<&str>, chosen: bool, cancel: &CancellationToken) -> Result<Vec<Value>, ScmFailure> {
+        self.worktrees.inspected(only, chosen, &self.sessions, &(self.live)(), cancel).await
+    }
+
+    /// Deletes the managed worktree `id` chosen on the storage page, with the work whose stamp is `agreed`
+    /// ([`Worktrees::remove_chosen`]).
+    pub async fn delete_chosen_worktree(
+        &self,
+        id: &str,
+        agreed: Option<String>,
+        ours: &Arc<dyn Fn() -> bool + Send + Sync>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ScmFailure> {
+        self.worktrees.remove_chosen(id, agreed, &self.sessions, &self.live, ours, cancel).await
+    }
+
+    /// Delete managed worktree `entryId` from the worktree list, whoever owns it: an owner that has it open or
+    /// whatever works in the folder refuses; dirty or unmerged work needs
     /// `force`, or `confirmedFound`: the `found` of the refusal the person answered.
-    async fn delete_worktree(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
+    pub async fn delete_worktree(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         let input = fields(input, "entryId")?;
         let entry_id = text_of(&input, "entryId");
         let live = (self.live)();
         let retained = self.sessions.stored_session_ids().await?;
         let rows = without_snapshots(self.worktrees.list_managed(&live, &retained, false, false, cancel).await?);
+        if let Some(id) = entry_id.as_deref()
+            && rows.iter().all(|row| row["id"].as_str() != Some(id))
+            && let Some(retired) = self.worktrees.retired_entry_of(id, cancel).await?
+        {
+            // Its folder went already: it is only no longer made again, and its branch stays.
+            self.worktrees.forget_retired(&retired, false, cancel).await?;
+            return Ok(json!({ "removed": { "removed": true }, "entryId": entry_id, "path": retired.record.path }));
+        }
         let row = rows
             .iter()
             .find(|row| entry_id.is_some() && row["id"].as_str() == entry_id.as_deref())
             .ok_or_else(|| errors::missing(entry_id.clone(), None, None))?;
         let folder = row["path"].as_str().unwrap_or_default().to_owned();
-        let _admitted = self.workspaces.folder_admission(None).admit(&[PathBuf::from(&folder)], false).await?;
+        let _admitted = self.workspaces.folder_admission(None).admit(&[PathBuf::from(&folder)], true).await?;
         // The scope is read again under the admission, as the callback of `withManagementFolders` does.
         let live = (self.live)();
-        let retained = self.sessions.stored_session_ids().await?;
-        let removed = self.worktrees.remove_orphaned(entry_id.as_deref().unwrap_or_default(), consent_of(&input), &live, &retained, true, cancel).await?;
+        let removed = self.worktrees.remove_orphaned(entry_id.as_deref().unwrap_or_default(), consent_of(&input), &live, &self.sessions, true, cancel).await?;
         Ok(json!({ "removed": removed, "entryId": entry_id, "path": folder }))
+    }
+
+    /// Make the retired worktree `entryId` again now.
+    async fn restore_worktree(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
+        let input = fields(input, "entryId")?;
+        let made = self.workspaces.restore_worktree(&require_text(input.get("entryId"), "entryId")?, cancel).await?;
+        Ok(json!({ "restored": true, "entryId": made.id, "path": made.path }))
+    }
+
+    /// Keep managed worktree `entryId` from every automatic removal, or give it back to them (`kept: false`).
+    async fn keep_worktree(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
+        let input = fields(input, "entryId")?;
+        let entry_id = require_text(input.get("entryId"), "entryId")?;
+        let kept = input.get("kept") != Some(&Value::Bool(false));
+        self.worktrees.set_pinned(&entry_id, kept, cancel).await?;
+        Ok(json!({ "entryId": entry_id, "kept": kept }))
     }
 
     /// Archived (or restored) sessions: autoCleanup and cleanupArchived decide whether their
@@ -488,6 +533,14 @@ impl ProjectService {
                 let params: p::ProjectDeleteWorktreeParams = decode(req)?;
                 self.delete_worktree(&params.input, cancel).await.map_err(wire)
             }
+            "project/restoreWorktree" => {
+                let params: p::ProjectRestoreWorktreeParams = decode(req)?;
+                self.restore_worktree(&params.input, cancel).await.map_err(wire)
+            }
+            "project/keepWorktree" => {
+                let params: p::ProjectKeepWorktreeParams = decode(req)?;
+                self.keep_worktree(&params.input, cancel).await.map_err(wire)
+            }
             "project/setArchivedSessionWorktrees" => {
                 let params: p::ProjectSetArchivedSessionWorktreesParams = decode(req)?;
                 self.set_archived(&params.input, cancel).await.map_err(wire)
@@ -525,6 +578,8 @@ impl DomainService for ProjectService {
             "project/removeWorktree",
             "project/pruneWorktrees",
             "project/deleteWorktree",
+            "project/restoreWorktree",
+            "project/keepWorktree",
             "project/setArchivedSessionWorktrees",
             "project/setProjectConnectorEnabled",
             "project/clearProjectUndoSnapshots",

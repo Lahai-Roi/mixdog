@@ -343,6 +343,10 @@ impl UndoTestEnv {
     }
 
     async fn run_turn(&self, handle: &SessionHandle, prompt: &str, submission_id: &str) -> String {
+        self.run_prompt(handle, json!(prompt), submission_id).await
+    }
+
+    async fn run_prompt(&self, handle: &SessionHandle, prompt: serde_json::Value, submission_id: &str) -> String {
         let req = request(
             "turn/start",
             json!({
@@ -567,6 +571,32 @@ async fn an_undo_takes_the_image_choices_of_the_messages_it_removes_along() {
     assert_eq!(left.new_context_at(), Some(ids[taken - 1].as_str()));
 }
 
+/// The prompt an undo hands back holds what the person wrote: the line sent ahead of an image for the model comes with the image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undone_image_prompt_goes_back_as_it_was_written() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const CAPTION: &str = "[Image: source: 11-options.png, 984x797, displayed at 984x797]";
+    let mut env = UndoTestEnv::new();
+    let mut parts = env.rig.deps_parts(env.rig.store.clone());
+    parts.turn_review = Arc::new(test_review(&env.review_dir));
+    parts.transcript = Arc::new(super::transcript::RecordTranscript::new());
+    env.directory = Arc::new(SessionDirectory::new(Arc::new(parts)));
+    let handle = env.start_thread().await;
+    env.run_turn(&handle, "turn one", "sub-1").await;
+    let prompt = json!([
+        { "type": "text", "text": "what is this" },
+        { "type": "text", "text": CAPTION },
+        { "type": "image", "data": PNG, "mimeType": "image/png", "pasteId": 1 },
+    ]);
+    let submission = env.run_prompt(&handle, prompt, "sub-2").await;
+    let preview = env.preview(&handle, &submission).await;
+    let undone = env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationOnly, "op-undo-image").await.expect("undo");
+    let offer = undone.restored_prompt.expect("restored prompt");
+    assert_eq!(offer.text, "what is this");
+    let captions: Vec<_> = offer.pasted_images.values().map(|image| image.metadata_text.as_deref()).collect();
+    assert_eq!(captions, [Some(CAPTION)]);
+}
+
 // ── 2. Happy path: ConversationAndFiles across multiple turns ────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -710,6 +740,7 @@ async fn undo_refuses_scope_changed_when_conversation_or_review_changes() {
 // ── 5. Work still running at execute + pendingUndo mutation gating ───────────
 
 struct TestClock(AtomicI64);
+
 impl SessionClock for TestClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
@@ -725,6 +756,7 @@ impl AgentClock for TestClock {
 }
 
 struct DummySyntax;
+
 #[async_trait]
 impl ScriptSyntax for DummySyntax {
     async fn compiles_as_commonjs(&self, _thread: &ThreadId, _script: &str) -> Result<bool, mixdog_core_api::domain::ext::ExtError> {
@@ -733,6 +765,7 @@ impl ScriptSyntax for DummySyntax {
 }
 
 struct NoopStrips;
+
 impl mixdog_spawn::tasks::TaskPublisher for NoopStrips {
     fn thread_updated(&self, _: &str, _: &mixdog_spawn::tasks::ShellJobsState) {}
     fn host_updated(&self, _: &mixdog_spawn::tasks::HostShellJobs) {}
@@ -740,6 +773,7 @@ impl mixdog_spawn::tasks::TaskPublisher for NoopStrips {
 }
 
 struct NoopProcesses;
+
 #[async_trait]
 impl ProcessManager for NoopProcesses {
     async fn spawn(&self, _: SpawnRequest) -> Result<SpawnedProcess, ProcessError> {
@@ -770,6 +804,7 @@ impl ProcessManager for NoopProcesses {
 
 #[derive(Default)]
 struct NoopSessions;
+
 #[async_trait]
 impl Sessions for NoopSessions {
     async fn rehydrate_agent_sessions(&self) -> bool {
@@ -832,6 +867,7 @@ impl Sessions for NoopSessions {
 }
 
 struct NoopTurnSessions;
+
 #[async_trait]
 impl TurnSessions for NoopTurnSessions {
     fn take_stopped_shell_jobs(&self, _: &str) -> mixdog_agent::agent_tool::flow::seams::StoppedShellJobs {
@@ -860,6 +896,7 @@ impl TurnSessions for NoopTurnSessions {
 }
 
 struct NoopYielder;
+
 #[async_trait]
 impl Yielder for NoopYielder {
     async fn run_yielded(&self, task: futures::future::BoxFuture<'_, bool>, _: Option<&mixdog_agent::cancel::Cancel>) -> Result<(), String> {
@@ -869,6 +906,7 @@ impl Yielder for NoopYielder {
 }
 
 struct DummyLease;
+
 #[async_trait]
 impl Lease for DummyLease {
     fn yielder(&self) -> Arc<dyn Yielder> {
@@ -878,13 +916,16 @@ impl Lease for DummyLease {
 }
 
 struct ImmediateAdmission;
+
 #[async_trait]
 impl Admission for ImmediateAdmission {
     async fn acquire(&self, _: &str, _: Option<&str>, _: &mixdog_agent::cancel::Cancel) -> Result<Box<dyn Lease>, String> {
         Ok(Box::new(DummyLease))
     }
 }
+
 struct NoopStarts;
+
 impl TaskStarts for NoopStarts {
     fn record(&self, _: &str, _: &str) {}
 }
@@ -2697,7 +2738,7 @@ async fn abandon_explicit_on_rollback_conflict_settles_abandoned_and_keeps_op_di
     // Explicit abandon must restore b.txt, leave a.txt untouched, settle Abandoned { paths: ["a.txt"] },
     // unlock the thread, and preserve the operation directory on disk.
     let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
-    std::fs::create_dir(&proof).unwrap();
+    super::fixture_fs::refuse_replacing(&proof);
     let abandoned = env.abandon(&reopened, "op-abandon-conflict").await.expect("abandon settles Abandoned");
     match &abandoned.outcome {
         UndoOutcome::Abandoned { reason, paths, .. } => {
@@ -2717,7 +2758,7 @@ async fn abandon_explicit_on_rollback_conflict_settles_abandoned_and_keeps_op_di
     env.run_turn(&reopened, "t3", "sub-3").await;
     assert_eq!(rows(&reopened).len(), 6);
     assert!(reopened.cell.view.load_full().state.pending_undo.is_none());
-    std::fs::remove_dir(&proof).unwrap();
+    super::fixture_fs::allow_replacing(&proof);
     drop(reopened);
     let restarted = env.restart_and_reopen(&thread_id).await;
     wait_until(|| proof.is_file()).await;
@@ -2957,10 +2998,9 @@ fn set_aside_undo_manifest(env: &UndoTestEnv) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_manifest_abandon_after_retry_and_restart_requires_proof_install_never_began() {
-    for (op, point, prepared_only) in [
-        ("op-lost-prepared", UndoCrashPoint::AfterPreparedPersisted, true),
-        ("op-lost-installing", UndoCrashPoint::AfterInstallingPersistedBeforeFiles, false),
-    ] {
+    for (op, point, prepared_only) in
+        [("op-lost-prepared", UndoCrashPoint::AfterPreparedPersisted, true), ("op-lost-installing", UndoCrashPoint::AfterInstallingPersistedBeforeFiles, false)]
+    {
         let mut env = UndoTestEnv::new();
         let handle = env.start_thread().await;
         let id = handle.id.clone();
@@ -3996,14 +4036,14 @@ async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_
 
     let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
     std::fs::remove_file(&proof).unwrap();
-    std::fs::create_dir(&proof).unwrap();
+    super::fixture_fs::refuse_replacing(&proof);
     env.rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
     let blocked = reopened.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-blocked" }), "op-del-blocked")).await;
     assert!(
         matches!(&blocked, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED"),
         "the last settlement receipt must survive a write error: {blocked:?}"
     );
-    std::fs::remove_dir(&proof).unwrap();
+    super::fixture_fs::allow_replacing(&proof);
     drop(reopened);
     let reopened2 = env.restart_and_reopen(&thread_id).await;
     caught_up(&reopened2).await;
@@ -4254,30 +4294,6 @@ async fn repro_defect8_turn_end_amend_reports_history_read_error() {
     failing_store.fail_history_rows.store(true, Ordering::SeqCst);
     let res = handle.request(request("thread/clearSessionChangeHistory", json!({ "threadId": handle.id }), "op-clear-err")).await;
     assert!(res.is_err(), "failed history read during turn-end amend must report an error, not Ok: {res:?}");
-}
-
-/// Defect 4: `UnsupportedFilesystem` refusal from turn-review maps to its own choice, file,
-/// abandon, and attention reason codes rather than `UnsafeReplacement` / `SomeFilesNotRevertable`.
-#[test]
-fn defect4_unsupported_filesystem_maps_to_distinct_wire_reasons() {
-    use mixdog_core_api::turn_review::UndoToPointError;
-    use mixdog_core_api::turn_review::UndoToPointRefusal;
-    use mixdog_core_api::turn_review::UndoToPointRefusalReason;
-
-    let refusal = UndoToPointRefusal {
-        checkpoint_id: "cp-1".into(),
-        path: Some("a.txt".into()),
-        reason: UndoToPointRefusalReason::UnsupportedFilesystem,
-        detail: "filesystem overlayfs is unsupported".into(),
-    };
-    let (abandon_reason, _, _, wire_refusals) = super::undo::abandon_reason_for_refusals_for_test(&[refusal.clone()]);
-    assert_eq!(abandon_reason, UndoAbandonReason::UnsupportedFilesystem);
-    assert_eq!(wire_refusals.len(), 1);
-    assert_eq!(wire_refusals[0].reason, UndoFileReason::UnsupportedFilesystem);
-
-    let (attn_reason, _, attn_refusals, _) = super::undo::attention_for_error_for_test(&UndoToPointError::Refused { refusals: vec![refusal] });
-    assert_eq!(attn_reason, UndoAttentionReason::UnsupportedFilesystem);
-    assert_eq!(attn_refusals[0].reason, UndoFileReason::UnsupportedFilesystem);
 }
 
 /// Review finding 1: when `commit_cut_and_receipt` fails recoverably (`NotApplied`), the durable

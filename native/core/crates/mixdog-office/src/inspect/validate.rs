@@ -19,6 +19,7 @@ use mixdog_ooxml::xlsx_assertions::evaluate_xlsx_assertions;
 use serde_json::{Map, Value, json};
 
 use super::{Facts, InspectContext, failure_text, list_of, spread, text_arg};
+use crate::hwp;
 use crate::session::{Mode, SessionHandle};
 use crate::snapshot::{ComHost, snapshot};
 use crate::tabular::{self, Format};
@@ -69,6 +70,7 @@ fn package_validation<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, facts: &F
             let format = Format::from_name(&facts.format).ok_or_else(|| format!("Unsupported delimited format: {}", facts.format))?;
             tabular::validate(cx.lane(), path, format)
         }
+        "hwp" => hwp::validate(cx.lane(), path),
         format => {
             let (audit_profile, author) = (text_arg(args, "auditProfile"), text_arg(args, "author"));
             let original = if facts.source == facts.target { "" } else { facts.source.as_str() };
@@ -133,6 +135,10 @@ async fn assertion_validation<P: WriteProof, H: ComHost>(
 pub async fn validate<P: WriteProof, H: ComHost>(cx: &InspectContext<'_, P, H>, handle: &SessionHandle, args: &Value) -> Result<Value, String> {
     let facts = Facts::of(handle);
     let native = native_validation(cx, &facts, args).await?;
+    // Microsoft Office saves the document before it reads it back.
+    if native.is_some() && (is_true(args.get("__postSave")) || facts.mode == Mode::Background) {
+        crate::session::registry::lock(handle).wrote_document = true;
+    }
     let package = package_validation(cx, &facts, args)?;
     let schema = schema_validation(cx, &facts, args);
     let assertions = assertion_validation(cx, handle, &facts, args).await?;

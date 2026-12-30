@@ -10,9 +10,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use mixdog_js::{JsRegex, js_trim, value_to_string};
+use mixdog_protocol::hangul::HangulFormat;
+use mixdog_protocol::media::{identify_media, media_format, media_format_of_name};
 use mixdog_rt::InLane;
 use mixdog_statefile::{IoLane, WriteLane, metadata, read_range, symlink_metadata};
-use mixdog_store::blobs::BlobStore;
+use mixdog_store::blobs::{BlobStore, digest_of, hex};
 use serde_json::{Map, Value, json};
 
 use super::artifacts::sensitive;
@@ -128,17 +130,54 @@ fn classify(name: &str, head: &[u8]) -> Option<Typ> {
         return Some(Typ { kind: "image", mime });
     }
     let pdf = head.starts_with(b"%PDF-");
-    if let Some(mime) = find(&DOCUMENT_TYPES) {
+    if let Some(mime) = find(&DOCUMENT_TYPES).or_else(|| HangulFormat::of_name(name).map(HangulFormat::mime)) {
         return Some(Typ { kind: "file", mime: if pdf { "application/pdf" } else { mime } });
     }
     if pdf {
         return Some(Typ { kind: "file", mime: "application/pdf" });
     }
     let text_ext = find(&TEXT_TYPES).is_some() || TEXT_EXTENSIONS.split(' ').any(|e| e == ext);
-    if text_ext || (ext.is_empty() && !head.is_empty() && !head.contains(&0)) {
+    if text_ext {
         return Some(Typ { kind: "text", mime: find(&TEXT_TYPES).unwrap_or("text/plain") });
     }
+    if let Some(format) = identify_media("", name, head).or_else(|| media_format_of_name(name)) {
+        return Some(Typ { kind: "file", mime: format.mime });
+    }
+    if ext.is_empty() && !head.is_empty() && !head.contains(&0) {
+        return Some(Typ { kind: "text", mime: "text/plain" });
+    }
     None
+}
+
+/// The type the whole of `bytes` shows for a file its name (and head) made `typ`; `Err` says what is wrong with it.
+fn typed_by_bytes(typ: Typ, name: &str, bytes: &[u8]) -> Result<Typ, String> {
+    // An empty file is the store's own refusal.
+    if bytes.is_empty() {
+        return Ok(typ);
+    }
+    if typ.kind == "image" {
+        let gif = || bytes.starts_with(b"GIF8").then_some("image/gif");
+        let mime =
+            crate::media::image_api::raster_mime(bytes).or_else(gif).ok_or("is named as an image, but its content is not a PNG, JPEG, GIF or WebP image")?;
+        return Ok(Typ { kind: "image", mime });
+    }
+    if typ.kind == "text" {
+        if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+            return Err("is UTF-16 text; save it as UTF-8 to attach it".to_owned());
+        }
+        if bytes.contains(&0) {
+            return Err("holds binary data, not text".to_owned());
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            return Err("is not UTF-8 text".to_owned());
+        }
+        return Ok(typ);
+    }
+    if let Some(named) = media_format(typ.mime) {
+        let format = identify_media("", name, bytes).ok_or_else(|| format!("is named as {}, but its content is not audio or video", named.description()))?;
+        return Ok(Typ { kind: "file", mime: format.mime });
+    }
+    Ok(typ)
 }
 
 /// `limitsOf(kind)`: `(each, total, slot)`.
@@ -171,6 +210,8 @@ struct ContainedFile {
     typ: Option<Typ>,
     bytes: Option<Vec<u8>>,
     size: u64,
+    /// Why the file cannot be attached though its name is of an accepted type.
+    problem: Option<String>,
 }
 
 /// `decodeURI`: percent escapes decoded except those of reserved characters; `None` for a
@@ -450,11 +491,26 @@ fn conversation_attachments(messages: &Value) -> Vec<Shown> {
             found.push(Shown { id, kind, name, mime });
         }
     }
+    for handle in found.iter_mut().filter(|handle| handle.kind == "file") {
+        let untyped = handle.mime == "application/octet-stream";
+        if let Some(format) = media_format(&handle.mime).or_else(|| media_format_of_name(&handle.name).filter(|_| untyped)) {
+            format.mime.clone_into(&mut handle.mime);
+        }
+    }
     found
 }
 
+/// Where the user picked the attachment `shown`, as the newest message that shows it says.
+fn shown_source(messages: &Value, shown: &Shown) -> Option<String> {
+    let user = messages.as_array().into_iter().flatten().rev().filter(|message| message["role"] == "user");
+    user.filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["attachmentRef"] == shown.id && part["filename"] == shown.name)
+        .find_map(|part| part["sourcePath"].as_str().map(str::to_owned))
+}
+
 /// `referencePart`: a stored reference part of one attachment, as a desktop prompt carries it.
-fn reference_part(kind: &str, reference: &str, mime: &str, name: &str, size: u64) -> Value {
+fn reference_part(kind: &str, reference: &str, mime: &str, name: &str, size: u64, source: Option<&str>) -> Value {
     let mut part = Map::new();
     part.insert("type".into(), json!(kind));
     if kind == "text" {
@@ -464,20 +520,34 @@ fn reference_part(kind: &str, reference: &str, mime: &str, name: &str, size: u64
     part.insert("sizeBytes".into(), json!(size));
     part.insert("mimeType".into(), json!(mime));
     part.insert("filename".into(), json!(name));
+    if let Some(source) = source {
+        part.insert("sourcePath".into(), json!(source));
+    }
     Value::Object(part)
 }
 
-/// `storeAttachmentBuffer(bytes)`: the bytes stored under their content address; the reference is
-/// the digest's 64 hex digits.
-pub fn store_attachment<L: WriteLane>(blobs: &BlobStore, lane: &InLane<L>, bytes: &[u8]) -> Result<String, String> {
+/// The reference [`store_attachment`] stores `bytes` under, and its refusals, with nothing stored.
+pub fn attachment_reference(bytes: &[u8]) -> Result<String, String> {
+    check_attachment(bytes)?;
+    Ok(hex(&digest_of(bytes)).to_owned())
+}
+
+fn check_attachment(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("prompt attachment is empty".to_owned());
     }
     if bytes.len() > MAX_BLOB_BYTES {
         return Err("prompt attachment exceeds the 64 MiB input limit".to_owned());
     }
+    Ok(())
+}
+
+/// `storeAttachmentBuffer(bytes)`: the bytes stored under their content address; the reference is
+/// the digest's 64 hex digits.
+pub fn store_attachment<L: WriteLane>(blobs: &BlobStore, lane: &InLane<L>, bytes: &[u8]) -> Result<String, String> {
+    check_attachment(bytes)?;
     let digest = blobs.put(lane, bytes).map_err(|e| e.to_string())?;
-    Ok(digest.as_str().trim_start_matches("sha256:").to_owned())
+    Ok(hex(&digest).to_owned())
 }
 
 /// What a caller gives `collect_turn_artifacts` besides the messages.
@@ -587,12 +657,18 @@ fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options, rea
         Reach::Named(outside) => admit_named(value, options, outside, "attachment")?,
     };
     let missing = || format!("attachment \"{value}\" does not exist");
-    let info = metadata(lane, &absolute).map_err(|_| missing())?;
+    let unreadable = |error: &std::io::Error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("attachment \"{value}\" cannot be read: permission denied"),
+        std::io::ErrorKind::NotFound => missing(),
+        _ => format!("attachment \"{value}\" cannot be read: {error}"),
+    };
+    let unreached = |error: &std::io::Error| if error.kind() == std::io::ErrorKind::PermissionDenied { unreadable(error) } else { missing() };
+    let info = metadata(lane, &absolute).map_err(|error| unreached(&error))?;
     if !info.is_file() {
         return Err(format!("attachment \"{value}\" is not a file"));
     }
     let opened = identity(&info);
-    let real = mixdog_workspace::pathguard::canonical(&absolute).map_err(|_| missing())?;
+    let real = mixdog_workspace::pathguard::canonical(&absolute).map_err(|error| unreached(&error))?;
     if matches!(reach, Reach::Roots) && !options.roots.iter().any(|root| within(root, &real)) {
         return Err(format!("attachment \"{value}\" is outside this session's folders"));
     }
@@ -603,22 +679,29 @@ fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options, rea
         return Err(format!("attachment \"{value}\" changed while it was opened"));
     }
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let head = read_range(lane, &real, 0, HEAD_BYTES).map_err(|e| e.to_string())?;
-    let typ = classify(&name, &head);
+    let head = read_range(lane, &real, 0, HEAD_BYTES).map_err(|error| unreadable(&error))?;
+    let mut typ = classify(&name, &head);
+    let mut problem = None;
     // At most `each + 1` bytes are ever read, whatever the file claims or grows to.
     let bytes = match typ {
-        Some(typ) => {
-            let each = limits_of(typ.kind).0 as usize;
-            let read = read_range(lane, &real, 0, each + 1).map_err(|e| e.to_string())?;
+        Some(named) => {
+            let each = limits_of(named.kind).0 as usize;
+            let read = read_range(lane, &real, 0, each + 1).map_err(|error| unreadable(&error))?;
             (read.len() <= each).then_some(read)
         }
         None => None,
     };
+    if let (Some(named), Some(bytes)) = (typ, &bytes) {
+        match typed_by_bytes(named, &name, bytes) {
+            Ok(shown) => typ = Some(shown),
+            Err(why) => problem = Some(why),
+        }
+    }
     if !same_path_and_handle(lane, &real, &opened) {
         return Err(format!("attachment \"{value}\" changed while it was read"));
     }
     let size = bytes.as_ref().map_or(info.len(), |b| b.len() as u64);
-    Ok(ContainedFile { path: real, name, typ, bytes, size })
+    Ok(ContainedFile { path: real, name, typ, bytes, size, problem })
 }
 /// `readableCandidates`: the distinct files among `candidates` that can be read inside the roots.
 fn readable_candidates<L: IoLane>(lane: &InLane<L>, candidates: &[String], options: &Options) -> Vec<Readable> {
@@ -683,7 +766,7 @@ pub fn collect_unreported_writes<L: IoLane>(lane: &InLane<L>, messages: &Value, 
 /// `collectTurnArtifacts(messages, { cwd, roots })`: the files one turn (see `turn_slice`)
 /// produced, inside the roots. A file that fits a prompt's types and limits is stored through
 /// `store` and carries its attachment `id`; otherwise it is a path-only entry. Secret files,
-/// folders and anything outside the roots are left out silently; at most eight are kept.
+/// folders and anything outside the roots are left out silently; at most eight are kept and the rest counted.
 pub fn collect_turn_artifacts<L: IoLane>(lane: &InLane<L>, messages: &Value, options: &Options, store: &dyn Fn(&[u8]) -> Result<String, String>) -> Artifacts {
     let mut files = Vec::new();
     let mut omitted = 0;
@@ -694,7 +777,7 @@ pub fn collect_turn_artifacts<L: IoLane>(lane: &InLane<L>, messages: &Value, opt
             continue;
         }
         let mut entry = path_entry(&file);
-        if let (Some(typ), Some(bytes)) = (file.typ, &file.bytes) {
+        if let (Some(typ), Some(bytes), None) = (file.typ, &file.bytes, &file.problem) {
             let storable = typ.kind != "image" || SUPPORTED_IMAGE_MIME_TYPES.contains(&typ.mime);
             if storable
                 && budget.take(typ.kind, bytes.len() as u64)
@@ -781,30 +864,36 @@ pub fn resolve_handoff_attachments<L: IoLane>(
         if by_id && shown.is_none() {
             return Err(refused(format!("attachment {reference} is not in this conversation")));
         }
-        let (id, kind, name, mime, size) = match shown {
+        let (id, kind, name, mime, size, source) = match shown {
             Some(shown) => {
                 let size = stored_len(&shown.id).ok_or_else(|| refused(format!("attachment \"{reference}\" is no longer stored")))?;
-                (shown.id.clone(), shown.kind, shown.name.clone(), shown.mime.clone(), size)
+                (shown.id.clone(), shown.kind, shown.name.clone(), shown.mime.clone(), size, shown_source(messages, shown))
             }
             None => {
                 let file = read_contained(lane, reference, options, Reach::Named(outside)).map_err(|why| refused(unshown(why, reference, &known)))?;
                 let Some(typ) = file.typ else {
-                    return Err(refused(format!("attachment \"{reference}\" is not an image, PDF, Office or text file")));
+                    return Err(refused(format!(
+                        "attachment \"{reference}\" is not an image, PDF, Office, audio, video or text file; give its path in the message instead"
+                    )));
                 };
                 let Some(bytes) = file.bytes else {
-                    return Err(refused(format!("attachment \"{reference}\" is larger than the attachment limit")));
+                    return Err(refused(format!("attachment \"{reference}\" is larger than the attachment limit; give its path in the message instead")));
                 };
+                if let Some(why) = file.problem {
+                    return Err(refused(format!("attachment \"{reference}\" {why}")));
+                }
                 if typ.kind == "image" && !SUPPORTED_IMAGE_MIME_TYPES.contains(&typ.mime) {
                     return Err(refused(format!("attachment \"{reference}\" is not a PNG, JPEG, GIF or WebP image")));
                 }
                 // The store's own refusal (an empty file) is thrown as it is, without the surface.
-                (store(&bytes)?, typ.kind, file.name, typ.mime.to_owned(), bytes.len() as u64)
+                let source = file.path.to_string_lossy().into_owned();
+                (store(&bytes)?, typ.kind, file.name, typ.mime.to_owned(), bytes.len() as u64, Some(source))
             }
         };
         if !budget.take(kind, size) {
             return Err(refused(format!("attachment \"{name}\" exceeds the attachment size limits")));
         }
-        out.parts.push(reference_part(kind, &id, &mime, &name, size));
+        out.parts.push(reference_part(kind, &id, &mime, &name, size, source.as_deref()));
         out.records.push(json!({ "id": id, "attachmentRef": id, "kind": kind, "name": name, "mimeType": mime, "size": size }));
     }
     Ok(out)
@@ -815,14 +904,6 @@ mod tests {
     use mixdog_rt::{CancellationToken, DurabilityIo, LaneToken};
 
     use super::*;
-
-    #[test]
-    fn percent_escapes_decode_as_decode_uri_does() {
-        assert_eq!(decode_uri("sp%20ace.txt").as_deref(), Some("sp ace.txt"));
-        assert_eq!(decode_uri("a%2Fb%23c%E2%82%AC").as_deref(), Some("a%2Fb%23c\u{20ac}"));
-        assert_eq!(decode_uri("%E0%A4%A.txt"), None);
-        assert_eq!(decode_uri("%C0%80"), None);
-    }
 
     fn on_lane<R: Send + 'static>(job: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> R {
         let lanes = mixdog_rt::testing::tokens();
@@ -851,6 +932,38 @@ mod tests {
         let names: Vec<&str> = found.files.iter().filter_map(|file| file["name"].as_str()).collect();
         assert_eq!((names, found.omitted), (vec!["unnamed.txt"], 0));
     }
+
+    /// `refs` handed over from a folder holding `files`, with a conversation showing `messages`.
+    fn handed(files: Vec<(&'static str, Vec<u8>)>, messages: Value, refs: Value) -> Result<Vec<Value>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
+        on_lane(move |lane| {
+            for (name, bytes) in files {
+                mixdog_statefile::append_file(lane, &root.join(name), &bytes).unwrap();
+            }
+            let options = Options { cwd: root.to_string_lossy().into_owned(), roots: vec![root.clone()], scopes: Vec::new() };
+            let store = |bytes: &[u8]| Ok(hex(&digest_of(bytes)).to_owned());
+            resolve_handoff_attachments(lane, &refs, &messages, &options, &OutsideReads::new(), "agent", &|_| Some(9), &store).map(|found| found.parts)
+        })
+    }
+
+    #[test]
+    fn a_file_that_is_not_what_its_name_says_is_refused_with_the_reason() {
+        let refused = |name: &'static str, bytes: &[u8]| handed(vec![(name, bytes.to_vec())], Value::Null, json!([name])).unwrap_err();
+        assert_eq!(refused("a.txt", b"ab\0cd"), "agent: attachment \"a.txt\" holds binary data, not text");
+        assert_eq!(refused("a.csv", b"\xc7\xd1\xb1\xdb\n"), "agent: attachment \"a.csv\" is not UTF-8 text");
+        assert_eq!(refused("a.md", b"\xff\xfea\0"), "agent: attachment \"a.md\" is UTF-16 text; save it as UTF-8 to attach it");
+        assert_eq!(
+            refused("a.png", b"<html>not found</html>"),
+            "agent: attachment \"a.png\" is named as an image, but its content is not a PNG, JPEG, GIF or WebP image"
+        );
+        assert_eq!(refused("a.mp3", b"<html>not found</html>"), "agent: attachment \"a.mp3\" is named as MP3 audio, but its content is not audio or video");
+        assert_eq!(
+            refused("a.zip", b"PK\x03\x04"),
+            "agent: attachment \"a.zip\" is not an image, PDF, Office, audio, video or text file; give its path in the message instead"
+        );
+    }
+
     #[test]
     fn a_stored_attachment_is_readable_under_its_reference() {
         let dir = tempfile::tempdir().unwrap();

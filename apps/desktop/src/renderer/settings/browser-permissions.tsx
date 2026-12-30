@@ -15,10 +15,12 @@ import {
 import type { DesktopApi } from '../../shared/contract';
 import { ErrorNotice } from '../ErrorNotice';
 import { t } from '../i18n';
-import { ActionButton, Group, SelectRow } from './capability-controls';
-import { OpenSelect } from '../OpenSelect';
+import { SelectRow } from './capability-controls';
 import { writeDesktopStatus } from './desktop-status-cache';
 import { useDesktopStatus } from './use-desktop-status';
+import { Group } from '../ui/group';
+import { Button } from '../ui/primitives';
+import { Select } from '../ui/select';
 
 type PermissionsApi = Partial<Pick<DesktopApi, 'readSettings' | 'setBrowserPermissions' | 'subscribeSettingsChanged'>>;
 
@@ -81,7 +83,7 @@ export function BrowserPermissionsGroup({ api, active }: { api: PermissionsApi; 
   const options = settingOptions();
 
   return (
-    <Group title={t('Site permissions')} description={t('Set default permissions; per-site overrides appear below.')}>
+    <Group title={t('Site permissions')}>
       {BROWSER_PERMISSION_KINDS.map((kind) => (
         <SelectRow
           key={kind}
@@ -103,9 +105,8 @@ export function BrowserPermissionsGroup({ api, active }: { api: PermissionsApi; 
                 </span>
               </div>
               <div className="settings-row-control">
-                <OpenSelect
-                  className="settings-select"
-                  ariaLabel={`${withoutScheme(rule.origin)} ${browserPermissionKindLabel(rule.permission)}`}
+                <Select
+                  label={`${withoutScheme(rule.origin)} ${browserPermissionKindLabel(rule.permission)}`}
                   value={rule.setting}
                   options={options}
                   onChange={(value) => {
@@ -117,9 +118,7 @@ export function BrowserPermissionsGroup({ api, active }: { api: PermissionsApi; 
                     if (next) save(next);
                   }}
                 />
-                <ActionButton onClick={() => save(withoutBrowserPermissionSite(policy, rule))}>
-                  {t('Remove')}
-                </ActionButton>
+                <Button onClick={() => save(withoutBrowserPermissionSite(policy, rule))}>{t('Remove')}</Button>
               </div>
             </li>
           ))}

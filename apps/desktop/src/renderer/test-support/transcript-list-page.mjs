@@ -5,93 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { appStyles } from './app-styles.mjs';
 import { build } from './cached-build.mjs';
 import { pageAssets } from './page-assets.mjs';
-import { freshPage } from './shared-chrome.mjs';
+import { warmPage } from './shared-chrome.mjs';
 
 const HARNESS = `
-  import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
   import { createRoot } from 'react-dom/client';
   import { flushSync } from 'react-dom';
-  import { SurfaceActiveContext } from './surface-activity';
-  import { SteerContext } from './steer-actions';
-  import { TranscriptList } from './TranscriptList';
-  import { TurnChangesContext } from './TurnChangesCard';
-  import { useConversationLinkSurfaces } from './use-conversation-link-surfaces';
-  import { useConversationRowRenderer } from './use-conversation-row-renderer';
-  import { useTranscriptRows } from './use-conversation-rows';
-  import { useTranscriptFollow } from './use-transcript-follow';
-  import { useTranscriptReveal } from './use-transcript-reveal';
-
-  window.mixdogDesktop = { invokeCapability: async () => ({ value: null }), perfLog() {} };
-  const steer = { actions: { sendNow() {}, cancel() {}, retry() {} }, draft: { current: null }, canSendNow: true };
-  const noop = () => {};
-  const session = 'work';
-  // nudges: by row key, a box put at the end of what the row draws.
-  let state = { items: [], busy: true, liveItem: null, nudges: {}, active: true, visit: 0, dock: 0 };
-  const listeners = new Set();
-  const store = {
-    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
-    get: () => state,
-  };
-  const pane = {};
-
-  function Shell() {
-    const { items, busy, liveItem, nudges, active, visit, dock } = useSyncExternalStore(store.subscribe, store.get);
-    const viewport = useRef(null);
-    const content = useRef(null);
-    const scrollToEndRef = useRef(noop);
-    const setAnchorBottomRef = useRef(noop);
-    const follow = useTranscriptFollow({ viewport, content, sessionKey: session, scrollToEndRef, setAnchorBottomRef });
-    pane.follow = follow;
-    const { transcriptRows, settledTurnKeys } = useTranscriptRows({
-      identity: session, sessionKey: session, settledItems: items, settledRowItems: items, failedTurnKeys: [],
-      precomputedTurnKeys: null, pendingItems: [], steerItems: [], liveItem, busy, commandBusy: false,
-      commandActivityVisible: false, commandActivityStartedAt: 0, optimisticActivityStartedAt: 0,
-    });
-    pane.rows = transcriptRows;
-    const links = useConversationLinkSurfaces({}, {
-      turnChangesSessionId: session, turnChangesBusy: busy, turnChangesRunning: false, runningTurnKey: '',
-    });
-    const { renderTranscriptRow } = useConversationRowRenderer({
-      snapshot: { sessionId: session, busy }, disclosureScope: session, readOnly: false, transitioning: false,
-      onOpenSettings: noop, settledItems: items, settledTurnKeys, optimisticActivityStartedAt: 0,
-      submit: async () => true, questionCard: null, agentMode: false,
-    });
-    const renderRow = useCallback((row, index, rows) => {
-      const node = renderTranscriptRow(row, index, rows);
-      const nudge = nudges[row.key];
-      if (!nudge) return node;
-      const height = 'calc(' + nudge.px + 'px + var(--late-' + nudge.name + ', 0px))';
-      return <>{node}<i className="nudge" style={{ display: 'block', height }}>
-        {nudge.pending && <span hidden data-transcript-pending="" />}
-      </i></>;
-    }, [nudges, renderTranscriptRow]);
-    const revealed = useTranscriptReveal({
-      identity: session, visit, enabled: active, draft: false, viewport, content,
-      hasScrollGesture: follow.hasScrollGesture, pinned: follow.following,
-    });
-    useLayoutEffect(() => { if (revealed) pane.onReveal?.(); }, [revealed, visit]);
-    return <SurfaceActiveContext.Provider value={active}><SteerContext.Provider value={steer}>
-      <TurnChangesContext.Provider value={links.turnChangesSurface}>
-        <section className="conversation">
-          <div className="transcript-shell">
-            <div className="transcript" ref={viewport} role="log" tabIndex={0} onScroll={follow.handleScroll}
-              onWheel={follow.handleWheel} style={revealed ? undefined : { visibility: 'hidden' }}>
-              <div className="thread">
-                <TranscriptList sessionKey={session} rows={transcriptRows} viewport={viewport} content={content}
-                  shouldAnchorBottom={follow.following} scrollToEndRef={scrollToEndRef}
-                  setAnchorBottomRef={setAnchorBottomRef} markProgrammaticScroll={follow.markProgrammaticScroll}
-                  hasScrollGesture={follow.hasScrollGesture} hasTouchScroll={follow.holdsScrollCorrections}
-                  touchHoldsCorrections={follow.touchHoldsCorrections}
-                  onSelectionAutoScroll={follow.handleSelectionAutoScroll}
-                  onSelectionHold={follow.handleSelectionHold} renderRow={renderRow} />
-              </div>
-            </div>
-          </div>
-          {dock > 0 && <div className="composer-region" style={{ height: dock }} />}
-        </section>
-      </TurnChangesContext.Provider>
-    </SteerContext.Provider></SurfaceActiveContext.Provider>;
-  }
+  import { setHistoryPositions } from '../../../../packages/protocol-client/src/rows.ts';
+  import { wantsMarkdownParse } from './markdown-worker-client';
+  import { saveReplyStyle } from './reply-style-store';
+  import { Conversation, conversationState, pane, session, setConversation as set } from './test-support/conversation';
+  import { settledReplyText } from './transcript-list-markdown-prefetch';
+  import { openReaderPlace } from './transcript-list-reader-place';
+  import { toggleToolActivityExpandAll } from './tool-activity-expansion';
+  import { wholeRows } from './turn-fold';
 
   const view = () => document.querySelector('.transcript');
   const frame = () => new Promise(requestAnimationFrame);
@@ -106,10 +32,6 @@ const HARNESS = `
       still = next === last ? still + 1 : 0;
       last = next;
     }
-  };
-  const set = next => {
-    state = { ...state, ...next };
-    flushSync(() => listeners.forEach(listener => listener()));
   };
   const rowsShown = () => document.querySelectorAll('.transcript-virtual-row').length;
   const rowOf = key => document.querySelector('.transcript-virtual-row[data-timeline-key="' + CSS.escape(key) + '"]');
@@ -130,18 +52,43 @@ const HARNESS = `
     port.scrollTop = at;
     return px;
   };
+  /** How much of the view, in px, stands without what its replies say: rows not mounted, a reply still to parse, blocks out
+   *  of the page. */
+  const unshown = () => {
+    const port = view().getBoundingClientRect();
+    const inView = box => Math.max(0, Math.min(box.bottom, port.bottom) - Math.max(box.top, port.top));
+    let px = blank();
+    for (const row of document.querySelectorAll('.transcript-virtual-row')) {
+      if (inView(row.getBoundingClientRect()) === 0) continue;
+      const waits = row.querySelector('.markdown > [data-transcript-pending]:only-child');
+      if (waits) px += inView(row.getBoundingClientRect());
+      else for (const box of row.querySelectorAll('[data-md-parked]')) px += inView(box.getBoundingClientRect());
+    }
+    return Math.round(px);
+  };
+  const topOf = box => box.getBoundingClientRect().top;
+  /** The block of a reply, or the row, in the middle of the view: the next one down where that is between two. */
+  const underEye = () => {
+    const port = view().getBoundingClientRect();
+    let box = null;
+    for (let y = port.top + port.height / 2; !box; y += 4) {
+      const line = document.elementFromPoint(port.left + port.width / 2, y);
+      box = line.closest('[data-md-unit]') ?? line.closest('.transcript-virtual-row');
+    }
+    return { box, top: topOf(box) };
+  };
   const rowsInView = () => {
     const port = view().getBoundingClientRect();
     return [...document.querySelectorAll('.transcript-virtual-row')].filter(row => {
       const box = row.getBoundingClientRect();
       return box.bottom > port.top && box.top < port.bottom;
-    }).length;
+    });
   };
 
   window.fixture = {
     /** A conversation of \`rows\` rows at its followed end, its last reply streaming. */
-    async open(rows) {
-      const items = [];
+    async open(rows, given = []) {
+      const items = given.map(item => setHistoryPositions(item, item.id, item.id));
       for (let turn = 0, count = 0; count < rows; turn += 1) {
         const at = 1000 + turn * 100;
         items.push({ kind: 'user', id: 'u' + turn, text: 'Prompt ' + turn, at });
@@ -153,11 +100,11 @@ const HARNESS = `
         count += 11;
       }
       items.push({ kind: 'user', id: 'live-prompt', text: 'Write the reply', at: 9_000_000 });
-      state = { ...state, items, liveItem: { kind: 'assistant', id: 'live', text: 'The reply streams in with a first paragraph.', at: 9_000_100, streaming: true } };
-      flushSync(() => createRoot(document.getElementById('root')).render(<Shell />));
+      set({ items, liveItem: { kind: 'assistant', id: 'live', text: 'The reply streams in with a first paragraph.', at: 9_000_100, streaming: true } });
+      flushSync(() => createRoot(document.getElementById('root')).render(<Conversation />));
       await document.fonts.ready;
       await settle();
-      return pane.rows.length;
+      return wholeRows(pane.rows).length;
     },
     /** What \`act\` costs until the page stands again; \`mounted\` is the most rows standing at one time. */
     async cost(act, ...args) {
@@ -169,7 +116,7 @@ const HARNESS = `
       await settle();
       watch.disconnect();
       const { measured, reads, forced, changes, rendered } = window.work;
-      return { measured: measured.size, reads, forced, changes, rendered, mounted, inView: rowsInView() };
+      return { measured: measured.size, reads, forced, changes, rendered, mounted, inView: rowsInView().length };
     },
     /** One frame of a fade: the text on the page changes and no row's height. */
     fade() {
@@ -179,13 +126,14 @@ const HARNESS = `
       text.appendData(' more');
     },
     piece() {
-      set({ liveItem: { ...state.liveItem, text: state.liveItem.text + ' More words come in for the reply.' } });
+      const { liveItem } = conversationState();
+      set({ liveItem: { ...liveItem, text: liveItem.text + ' More words come in for the reply.' } });
     },
     /** A tool call is recorded: the text so far settles and the next one begins under it. */
     tool() {
-      const { id, text, at } = state.liveItem;
+      const { items, liveItem: { id, text, at } } = conversationState();
       set({
-        items: [...state.items,
+        items: [...items,
           { kind: 'assistant', id, text, at },
           { kind: 'tool', id: 'call-' + at, name: 'read', args: { path: 'src/x.ts' }, result: 'ok', completedAt: at + 1 }],
         liveItem: { kind: 'assistant', id: 'live-' + at, text: 'And on with the next part.', at: at + 2, streaming: true },
@@ -196,16 +144,19 @@ const HARNESS = `
     wheel(sign) { view().dispatchEvent(new WheelEvent('wheel', { deltaY: sign * 120, bubbles: true })); },
     pause() { pane.follow.pause(); },
     /** Each scroll of \`by\` px, one a frame: what is blank as it is painted unheard, and once it was heard. */
-    async blankAfter(steps, wheel = false) {
-      pane.follow.pause();
+    async blankAfter(steps, wheel = false, look = blank) {
       const unheard = [];
       const heard = [];
       for (const by of steps) {
+        // As a reader's scroll reaches the page: before its frame, not from within one.
+        await new Promise(resolve => setTimeout(resolve));
+        // A frame between the two would find the view at the end and take follow back.
+        pane.follow.pause();
         if (wheel) window.fixture.wheel(Math.sign(by));
         window.fixture.scroll(by);
-        unheard.push(blank());
+        unheard.push(look());
         await frame();
-        heard.push(blank());
+        heard.push(look());
       }
       return { unheard, heard };
     },
@@ -223,8 +174,63 @@ const HARNESS = `
       await settle();
     },
     follow() { flushSync(() => pane.follow.resume()); },
+    style(next) { flushSync(() => void saveReplyStyle(next)); },
+    /** Each scroll of \`by\` px, one a frame: what is unshown as it is painted unheard, and once it was heard; and how far,
+     *  in px, the line under the eye moved but for the scroll: in the scroll's frame and in the frames after it. */
+    async unshownAfter(steps, { wheel = false, each = () => {} } = {}) {
+      const away = (line, to) => (line.box.isConnected && line.box.getClientRects().length > 0 ? Math.abs(topOf(line.box) - to) : 0);
+      const steady = { unheard: [], heard: [], moved: [] };
+      for (const by of steps) {
+        each();
+        const before = underEye();
+        const { unheard, heard } = await window.fixture.blankAfter([by], wheel, unshown);
+        const after = underEye();
+        const inFrame = away(before, before.top - by);
+        await frame();
+        await frame();
+        steady.unheard.push(...unheard);
+        steady.heard.push(...heard);
+        steady.moved.push(Math.round(Math.max(inFrame, away(after, after.top))));
+      }
+      return steady;
+    },
+    unshown,
+    /** At least \`count\` of the replies too long to be parsed in a scroll have a parse. */
+    async parsedAhead(count) {
+      const long = pane.rows.map(settledReplyText).filter(text => text.length > 4096);
+      while (long.filter(text => !wantsMarkdownParse(text)).length < count) await frame();
+      await settle();
+    },
+    /** How far from the view, in px, the farthest block of a reply stands that could be out of the page, and the nearest
+     *  that is. */
+    blocks() {
+      const port = view().getBoundingClientRect();
+      const away = box => Math.max(0, port.top - box.bottom, box.top - port.bottom);
+      const inner = [...document.querySelectorAll('.markdown > [data-md-unit]')].filter(box => box.previousElementSibling && box.nextElementSibling);
+      const distances = boxes => boxes.map(box => Math.round(away(box.getBoundingClientRect())));
+      return {
+        mounted: Math.max(0, ...distances(inner)),
+        parked: Math.min(Infinity, ...distances([...document.querySelectorAll('.markdown > [data-md-parked]')])),
+      };
+    },
+    /** The view is taken to the record \`id\`, as from the list of prompts or a find (\`place\`): what is unshown in each
+     *  frame after, and what the rows in view say in the end. */
+    async jumpTo(id, place) {
+      await new Promise(resolve => setTimeout(resolve));
+      pane.follow.pause();
+      openReaderPlace('pane', session, { position: id, top: 0, ...place });
+      const frames = [];
+      for (let at = 0; at < 30; at += 1) {
+        await frame();
+        frames.push(unshown());
+      }
+      await settle();
+      return { frames, says: rowsInView().map(row => row.textContent).join(' ') };
+    },
+    /** All that a tool call says is opened, or shut again. */
+    expandAll() { flushSync(toggleToolActivityExpandAll); },
     set, settle, frame, view, rowOf, pane,
-    state: () => state,
+    state: conversationState,
     mounted: () => [...document.querySelectorAll('.transcript-virtual-row')].map(row => row.dataset.timelineKey),
   };
 `;
@@ -339,18 +345,21 @@ const bundle = () =>
   ));
 
 /** A conversation of `rows` rows at its followed end, its last reply streaming. `launch` starts the file's Chrome
- *  (freshPage); at a `ratio` of 0 the page has that Chrome's own. */
-export async function openedList(t, rows, { launch, ratio = 1 } = {}) {
-  const page = await freshPage(t, { launch });
+ *  (warmPage); at a `ratio` of 0 the page has that Chrome's own. */
+export async function openedList(t, rows, { launch, ratio = 1, items = [], style = 'full' } = {}) {
+  const page = await warmPage(t, { launch, replyStyle: style });
   const errors = [];
   page.on('pageerror', (error) => errors.push(String(error.stack ?? error)));
   t.after(() => assert.deepEqual(errors, []));
   await page.setViewport({ width: 1100, height: 900, deviceScaleFactor: ratio });
   await page.setContent(
-    '<!doctype html><html><head><style>html,body,#root{height:100%;margin:0}.conversation{height:100vh}</style></head><body><div id="root"></div></body></html>'
+    '<!doctype html><html><head><style>html,body,#root{height:100%;margin:0}</style></head><body><div id="root"></div></body></html>'
   );
   await page.evaluate(PROBE);
   await (await bundle())(page);
-  assert.ok((await page.evaluate((count) => window.fixture.open(count), rows)) >= rows, 'every row is loaded');
+  assert.ok(
+    (await page.evaluate((count, given) => window.fixture.open(count, given), rows, items)) >= rows,
+    'every row is loaded'
+  );
   return page;
 }

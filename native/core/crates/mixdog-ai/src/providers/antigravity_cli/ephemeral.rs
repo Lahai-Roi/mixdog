@@ -40,12 +40,16 @@ use super::acp_wire::TrailingNoticeEnd;
 use super::acp_wire::TrailingNoticeHold;
 use super::acp_wire::classify_acp_error;
 use super::acp_wire::exit_reason;
+use super::acp_wire::keeps_program_default;
 use super::acp_wire::resolve_model_and_effort;
+use super::acp_wire::strip_effort_suffix;
 use super::acp_wire::write_agent_definition_on_lane;
 use super::binary;
 use super::credentials;
+use super::credentials::APP_DATA_DIR;
 use super::host::SILENCE_LIMIT;
 use super::reconcile::AcpContentBlock;
+use super::session_files::ProcessFiles;
 
 pub const IMAGE_MODEL_ID: &str = "antigravity-image";
 pub const IMAGE_MODEL_LABEL: &str = "Antigravity Image";
@@ -230,7 +234,7 @@ impl EphemeralFiles {
             let _ = mixdog_fsio::remove_dir_all(proof, &dir);
         }
         if let Some(session) = self.session {
-            remove_session_files(proof, &session.gemini_dir, &session.session_id);
+            remove_session_files(proof, &session.gemini_dir, APP_DATA_DIR, &session.session_id);
         }
     }
 
@@ -413,24 +417,53 @@ async fn set_model_with_fallback(
     session_id: &str,
     model_id: &str,
     cancel: &CancellationToken,
-) -> Result<Result<(), AcpRpcError>, AgyEphemeralError> {
+) -> Result<Result<Value, AcpRpcError>, AgyEphemeralError> {
     let res = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(AgyEphemeralError::Cancelled("operation cancelled".to_owned())),
         res = client.set_model(session_id, model_id, CONFIG_TIMEOUT) => res,
     };
     match res {
-        Ok(_) => Ok(Ok(())),
+        Ok(reply) => Ok(Ok(reply)),
         Err(AcpRpcError::Rpc { code: METHOD_NOT_FOUND_CODE, .. }) => {
             let fallback = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(AgyEphemeralError::Cancelled("operation cancelled".to_owned())),
                 res = client.set_config_option(session_id, "model", model_id, CONFIG_TIMEOUT) => res,
             };
-            Ok(fallback.map(|_| ()))
+            Ok(fallback)
         }
         Err(err) => Ok(Err(err)),
     }
+}
+
+/// `cfg` on `model`, just selected, with the levels that model offers: as `reply` to the selection tells them, else asked for.
+async fn selected_config(
+    client: &impl SessionConfigClient,
+    cfg: &AgySessionConfig,
+    model: &str,
+    reply: &Value,
+    cancel: &CancellationToken,
+) -> Result<AgySessionConfig, AgyEphemeralError> {
+    let options_of = |reply: &Value| reply.get("configOptions").and_then(Value::as_array).cloned();
+    let options = match options_of(reply) {
+        Some(options) => options,
+        None => {
+            let asked = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(AgyEphemeralError::Cancelled("operation cancelled".to_owned())),
+                res = client.set_config_option(&cfg.session_id, "model", model, CONFIG_TIMEOUT) => res,
+            };
+            if let Err(err) = &asked {
+                let error = credentials::sanitize_diagnostic(&err.to_string());
+                tracing::debug!(target: "mixdog_ai::antigravity_cli", %model, %error, "effort levels of the selected model unknown");
+            }
+            asked.ok().as_ref().and_then(options_of).unwrap_or_default()
+        }
+    };
+    let mut selected = AgySessionConfig { active_model: Some(model.to_owned()), ..cfg.clone() };
+    selected.update_thought_options(&options);
+    Ok(selected)
 }
 
 async fn apply_model_selection(
@@ -445,8 +478,9 @@ async fn apply_model_selection(
     let normalized_effort = requested_effort.map(str::trim).filter(|e| !e.is_empty());
 
     let mut active = session_cfg.active_model.clone();
+    let mut selected_cfg = session_cfg.clone();
     let resolved_effort = if let Some(model_req) = explicit_model {
-        let (resolved_model, resolved_effort) = resolve_model_and_effort(session_cfg, model_req, normalized_effort);
+        let (resolved_model, mut resolved_effort) = resolve_model_and_effort(session_cfg, model_req, normalized_effort);
         let advertised = session_cfg.models.iter().any(|m| m.id == resolved_model);
         if !advertised {
             return match mode {
@@ -457,7 +491,13 @@ async fn apply_model_selection(
 
         if active.as_deref() != Some(resolved_model.as_str()) {
             match set_model_with_fallback(client, &session_cfg.session_id, &resolved_model, cancel).await? {
-                Ok(()) => active = Some(resolved_model),
+                Ok(reply) => {
+                    if normalized_effort.is_none() && !keeps_program_default(&resolved_model) && strip_effort_suffix(&resolved_model).is_none() {
+                        selected_cfg = selected_config(client, session_cfg, &resolved_model, &reply, cancel).await?;
+                        resolved_effort = resolve_model_and_effort(&selected_cfg, &resolved_model, None).1;
+                    }
+                    active = Some(resolved_model);
+                }
                 Err(err) => match mode {
                     ModelSelectionMode::Explicit => return Err(map_rpc_error(err)),
                     ModelSelectionMode::Optional => {
@@ -478,7 +518,7 @@ async fn apply_model_selection(
             let (resolved_model, resolved_effort) = resolve_model_and_effort(session_cfg, &active_model, Some(effort));
             if resolved_model != active_model && session_cfg.models.iter().any(|m| m.id == resolved_model) {
                 match set_model_with_fallback(client, &session_cfg.session_id, &resolved_model, cancel).await? {
-                    Ok(()) => active = Some(resolved_model),
+                    Ok(_) => active = Some(resolved_model),
                     Err(err) => match mode {
                         ModelSelectionMode::Explicit => return Err(map_rpc_error(err)),
                         ModelSelectionMode::Optional => {
@@ -498,19 +538,19 @@ async fn apply_model_selection(
             Some(effort.to_owned())
         }
     } else {
-        None
+        resolve_model_and_effort(session_cfg, "default", None).1
     };
 
     if let Some(effort) = resolved_effort.as_deref()
-        && (session_cfg.thought_level_option_id.is_some() || !session_cfg.thought_levels.is_empty())
+        && (selected_cfg.thought_level_option_id.is_some() || !selected_cfg.thought_levels.is_empty())
     {
-        let matched_effort = if session_cfg.thought_levels.is_empty() {
+        let matched_effort = if selected_cfg.thought_levels.is_empty() {
             Some(effort)
         } else {
-            session_cfg.thought_levels.iter().find(|level| level.eq_ignore_ascii_case(effort)).map(String::as_str)
+            selected_cfg.thought_levels.iter().find(|level| level.eq_ignore_ascii_case(effort)).map(String::as_str)
         };
         if let Some(effort_value) = matched_effort {
-            let config_id = session_cfg.thought_level_option_id.as_deref().unwrap_or("thought_level");
+            let config_id = selected_cfg.thought_level_option_id.as_deref().unwrap_or("thought_level");
             let res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(AgyEphemeralError::Cancelled("operation cancelled".to_owned())),
@@ -549,6 +589,7 @@ struct EphemeralAgent<'a> {
     client: AcpClient,
     incoming: tokio::sync::mpsc::UnboundedReceiver<AcpIncoming>,
     launch: AcpLaunchConfig,
+    files: Arc<ProcessFiles>,
     cancel: &'a CancellationToken,
 }
 
@@ -602,7 +643,7 @@ impl<'a> EphemeralAgent<'a> {
             extra_args: Vec::new(),
         };
         let (client, incoming) = AcpClient::spawn(&launch).map_err(map_rpc_error)?;
-        Ok(Self { client, incoming, launch, cancel })
+        Ok(Self { client, incoming, launch, files: ProcessFiles::new(&runtime.gemini_dir, Some(io)), cancel })
     }
 
     async fn initialize(&self, guard: &mut TempDirGuard) -> Result<AgySessionConfig, AgyEphemeralError> {
@@ -617,6 +658,10 @@ impl<'a> EphemeralAgent<'a> {
             res = self.client.new_session(&self.launch.cwd, Vec::new(), SESSION_TIMEOUT) => res.map_err(map_rpc_error)?,
         };
         guard.set_session(&self.launch.gemini_dir, &session_cfg.session_id);
+        self.files
+            .claim(&session_cfg.session_id)
+            .await
+            .map_err(|err| AgyEphemeralError::Unavailable(format!("Antigravity CLI could not claim its conversation's files: {err}")))?;
         Ok(session_cfg)
     }
 
@@ -1936,15 +1981,25 @@ fn session_brain_dir(gemini_dir: &Path, session_id: &str) -> Option<PathBuf> {
     if !is_single_normal_component(trimmed) {
         return None;
     }
-    Some(gemini_dir.join("antigravity-cli").join("brain").join(trimmed))
+    Some(gemini_dir.join(APP_DATA_DIR).join("brain").join(trimmed))
 }
 
-/// Removes everything `agy` keeps for a session: its brain folder, its conversation store and its annotation.
-fn remove_session_files(proof: &impl WriteProof, gemini_dir: &Path, session_id: &str) {
-    if let Some(brain_dir) = session_brain_dir(gemini_dir, session_id) {
-        remove_safe_brain_dir_with_proof(proof, gemini_dir, &brain_dir);
+/// Removes everything the program keeps for a session in its own folder `folder` of `gemini_dir`. Where a process still has
+/// the conversation store open Windows refuses, and nothing beside it is touched.
+pub(super) fn remove_session_files(proof: &impl WriteProof, gemini_dir: &Path, folder: &str, session_id: &str) {
+    if !is_single_normal_component(session_id) {
+        return;
     }
-    remove_ephemeral_conversation_files_with_proof(proof, gemini_dir, session_id);
+    let [store, beside @ .., brain] = session_paths(&gemini_dir.join(folder), session_id);
+    if is_linked(proof, gemini_dir, &store) || mixdog_fsio::remove_file(proof, &store).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound) {
+        return;
+    }
+    for path in beside {
+        if !is_linked(proof, gemini_dir, &path) {
+            let _ = mixdog_fsio::remove_file(proof, &path);
+        }
+    }
+    remove_safe_brain_dir_with_proof(proof, gemini_dir, &brain);
 }
 
 /// Whether `path` or a folder above it, up to the one `gemini_dir` is in, is a link (a symlink or a Windows junction), or
@@ -1973,18 +2028,14 @@ fn remove_safe_brain_dir_with_proof(proof: &impl WriteProof, gemini_dir: &Path, 
     }
 }
 
-fn remove_ephemeral_conversation_files_with_proof(proof: &impl WriteProof, gemini_dir: &Path, session_id: &str) {
-    if !is_single_normal_component(session_id) {
-        return;
-    }
-    let app_dir = gemini_dir.join("antigravity-cli");
-    let conv_dir = app_dir.join("conversations");
-    let store = ["", "-wal", "-shm", ".checkpoints"].map(|suffix| conv_dir.join(format!("{session_id}.db{suffix}")));
-    for path in store.into_iter().chain([app_dir.join("annotations").join(format!("{session_id}.pbtxt"))]) {
-        if !is_linked(proof, gemini_dir, &path) {
-            let _ = mixdog_fsio::remove_file(proof, &path);
-        }
-    }
+/// Everything the program whose own folder is `app_dir` keeps for a session: its conversation store first, its brain folder
+/// last.
+pub(super) fn session_paths(app_dir: &Path, session_id: &str) -> [PathBuf; 8] {
+    let (conversations, annotations, brain) = (app_dir.join("conversations"), app_dir.join("annotations"), app_dir.join("brain"));
+    let [store, wal, shm, journal, checkpoints] =
+        ["", "-wal", "-shm", "-journal", ".checkpoints"].map(|suffix| conversations.join(format!("{session_id}.db{suffix}")));
+    let (meta, annotation) = (conversations.join(format!("{session_id}.meta")), annotations.join(format!("{session_id}.pbtxt")));
+    [store, wal, shm, journal, checkpoints, meta, annotation, brain.join(session_id)]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2001,7 +2052,7 @@ fn collect_generated_images(
     let sandbox_root = mixdog_fsio::canonicalize(proof, sandbox_dir).ok();
     let refs_root = mixdog_fsio::canonicalize(proof, sandbox_dir.join(REFS_SUBDIR)).ok();
     let brain_root = session_id.and_then(|id| session_brain_dir(gemini_dir, id)).and_then(|dir| {
-        let canonical_brain_parent = mixdog_fsio::canonicalize(proof, gemini_dir.join("antigravity-cli").join("brain")).ok()?;
+        let canonical_brain_parent = mixdog_fsio::canonicalize(proof, gemini_dir.join(APP_DATA_DIR).join("brain")).ok()?;
         let canonical_dir = mixdog_fsio::canonicalize(proof, &dir).ok()?;
         (is_path_within_dir(&canonical_dir, &canonical_brain_parent) && canonical_dir != canonical_brain_parent).then_some(canonical_dir)
     });
@@ -2985,7 +3036,7 @@ Also bare http://example.org/news?a=1 and [Example News](http://example.org/news
         };
         let (client, incoming) = AcpClient::spawn(&launch).expect("the process starts");
         let cancel = CancellationToken::new();
-        let mut agent = EphemeralAgent { client, incoming, launch, cancel: &cancel };
+        let mut agent = EphemeralAgent { client, incoming, launch, files: ProcessFiles::new(folder.path(), None), cancel: &cancel };
         let mut state = SearchStreamState::new("query".to_owned());
         {
             let mut prompt = std::pin::pin!(agent.prompt("s", "query".to_owned(), PromptStream::Search(&mut state)));
@@ -3184,6 +3235,44 @@ Also bare http://example.org/news?a=1 and [Example News](http://example.org/news
             .expect("optional unadvertised model should preserve default");
         assert_eq!(served_opt.as_deref(), Some("gemini-3-flash"));
         assert!(client_optional.model_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gemini_model_nobody_chose_an_effort_for_runs_at_high_and_claude_at_the_programs_own() {
+        let cancel = CancellationToken::new();
+        let options = |levels: &[&str]| {
+            let levels: Vec<Value> = levels.iter().map(|level| json!({ "value": level })).collect();
+            json!({ "configOptions": [{ "id": "thought_level", "currentValue": "low", "options": levels }] })
+        };
+        let cfg = |active: &str| AgySessionConfig {
+            session_id: "sess-unchosen".to_owned(),
+            models: vec![model_info("gemini-4-carbon", false), model_info("claude-opus-5-5", true)],
+            active_model: Some(active.to_owned()),
+            default_thought_level: Some("low".to_owned()),
+            thought_level_option_id: Some("thought_level".to_owned()),
+            thought_levels: vec!["low".to_owned(), "high".to_owned()],
+            plan_name: None,
+        };
+        let config_calls = async |active: &str, model: Option<&str>, set_model: Value, set_config: Value| {
+            let client = FakeConfigClient::with_errors(Ok(set_model), Ok(set_config));
+            apply_model_selection(&client, &cfg(active), model, None, ModelSelectionMode::Explicit, &cancel).await.expect("selected");
+            client.config_calls()
+        };
+        let level = |level: &str| ("thought_level".to_owned(), level.to_owned());
+        let asked = ("model".to_owned(), "gemini-4-carbon".to_owned());
+        let full = options(&["low", "medium", "high"]);
+
+        // The model switched to is asked for its own levels where the switch does not tell them.
+        assert_eq!(config_calls("claude-opus-5-5", Some("gemini-4-carbon"), full.clone(), json!({})).await, [level("high")]);
+        assert_eq!(config_calls("claude-opus-5-5", Some("gemini-4-carbon"), json!({}), full).await, [asked.clone(), level("high")]);
+        assert_eq!(config_calls("claude-opus-5-5", Some("gemini-4-carbon"), json!({}), options(&["low", "medium"])).await, [asked, level("medium")]);
+        // The model the session is already on.
+        assert_eq!(config_calls("gemini-4-carbon", Some("gemini-4-carbon"), json!({}), json!({})).await, [level("high")]);
+        assert_eq!(config_calls("gemini-4-carbon", None, json!({}), json!({})).await, [level("high")]);
+        for model in [Some("claude-opus-5-5"), None] {
+            assert!(config_calls("claude-opus-5-5", model, json!({}), json!({})).await.is_empty());
+        }
+        assert!(config_calls("gemini-4-carbon", Some("claude-opus-5-5"), json!({}), json!({})).await.is_empty());
     }
 
     #[test]

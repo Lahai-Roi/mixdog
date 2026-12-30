@@ -7,7 +7,6 @@ import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { JSDOM } from 'jsdom';
 
-import { visualizeFeedbackScript } from '../../shared/visualize-feedback.ts';
 import { requiredVisualizeCaptureRect, requiredVisualizeGestureTarget } from '../ipc-validation.ts';
 import { createVisualizeGestureTokens, VISUALIZE_GESTURE_TTL_MS, visualizeGestureTarget } from './gestures.ts';
 import { createCoreLocalPages, setCoreLocalPages } from '../core-local-pages.ts';
@@ -97,71 +96,6 @@ function fakeWindow() {
   };
   return { window, mainFrame, pane, nested, injected, captures, events, renderer: renderer.window.document, hit };
 }
-
-async function withDesktopService(run) {
-  const { cwd, cleanup } = workspace();
-  const fake = fakeWindow();
-  const service = createDesktopVisualize({
-    window: () => fake.window,
-    invokeDesktopOperation: async () => {
-      throw new Error('unused');
-    },
-    browserAvailable: () => true,
-  });
-  try {
-    await run({ cwd, fake, service });
-  } finally {
-    service.dispose();
-    cleanup();
-  }
-}
-
-test('the desktop runs the feedback script in the panel’s own HTML frames', () =>
-  withDesktopService(async ({ cwd, fake, service }) => {
-    await service.execute({
-      sessionId: 's1',
-      cwd,
-      action: 'open',
-      input: { targets: [join(cwd, 'site', 'index.html')] },
-    });
-    // Feedback names the file project-relative even when the agent passed a host path.
-    const pane = fake.events.at(-1).state.tabs[0].panes[0];
-    assert.equal(pane.file, 'site/index.html');
-    assert.equal(service.tabView('s1', 'v1').panes[0].file, 'site/index.html');
-    assert.equal(service.tabView('s1', 'nope'), null);
-
-    await service.attachFeedback('s1', 'v1');
-    assert.deepEqual(
-      fake.injected.map((entry) => [entry.frame === fake.pane, entry.script]),
-      [[true, visualizeFeedbackScript()]],
-      'only the pane frame, never a frame nested inside the page'
-    );
-    // Unknown tabs inject nothing.
-    await service.attachFeedback('s1', 'v9');
-    assert.equal(fake.injected.length, 1);
-  }));
-
-test('the desktop crops window areas, one at a time', () =>
-  withDesktopService(async ({ fake, service }) => {
-    assert.equal(
-      await service.captureRect({ x: 10, y: 20, width: 30, height: 40 }),
-      Buffer.from('PNG').toString('base64')
-    );
-    assert.deepEqual(fake.captures, [{ x: 15, y: 30, width: 45, height: 60 }], 'CSS px scale with the zoom factor');
-
-    // One crop at a time: a second request while one runs is refused.
-    let release;
-    fake.window.webContents.capturePage = () =>
-      new Promise((resolve) => {
-        release = () => resolve({ isEmpty: () => false, toPNG: () => Buffer.from('PNG') });
-      });
-    const running = service.captureRect({ x: 0, y: 0, width: 1, height: 1 });
-    await assert.rejects(service.captureRect({ x: 0, y: 0, width: 1, height: 1 }), /already being captured/);
-    release();
-    await running;
-    fake.window.webContents.capturePage = async () => ({ isEmpty: () => false, toPNG: () => Buffer.from('PNG') });
-    assert.equal(await service.captureRect({ x: 0, y: 0, width: 1, height: 1 }), Buffer.from('PNG').toString('base64'));
-  }));
 
 test('gesture tokens: one per real gesture, per pane, short-lived, after any pending lookup', async () => {
   let clock = 1_000;

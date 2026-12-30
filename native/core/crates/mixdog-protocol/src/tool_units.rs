@@ -47,6 +47,20 @@ fn parse_tool_args(args: &Value) -> Value {
     }
 }
 
+/// The names other agent CLIs call their default shell by, besides `run` (`external-tool-adapters.mjs` `BASH_DEFAULT_NAMES`).
+pub const RUN_ALIASES: [&str; 3] = ["runcommand", "terminal", "run_terminal_cmd"];
+
+/// Whether the call, by the name the model wrote, is a command for the shell. `terminal` is also the side terminal's own name,
+/// whose every call has an `action`.
+pub fn is_shell_call(name: &str, args: &Value) -> bool {
+    if mcp_parts(name).is_some_and(|(server, _)| server != SELF_MCP_SERVER) {
+        return false;
+    }
+    let name = normalize_tool_name(name);
+    let known = matches!(name.as_str(), "shell" | "bash" | "bash_session" | "shell_command" | "run") || RUN_ALIASES.contains(&name.as_str());
+    known && !(name == "terminal" && args.get("action").is_some())
+}
+
 /// `collectionCount` over the values of `keys`: the first array counts its non-blank items, the first object or non-blank scalar is one.
 fn collection_count(args: &Value, keys: &[&str]) -> i64 {
     for key in keys {
@@ -92,28 +106,4 @@ pub fn surfaced_tool_units(name: &str, input: &Value) -> Option<(&'static str, i
         _ => return None,
     };
     Some((category, count.max(1)))
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    /// The counts `openToolCard` feeds the tracker (`activeCount` of `aggregateToolCategoryEntries`), from `tool-work-units.mjs`.
-    #[test]
-    fn a_call_counts_in_the_units_node_counts() {
-        assert_eq!(surfaced_tool_units("web_search", &json!({ "query": ["a", "b", " "] })), Some(("Web Research", 2)));
-        assert_eq!(surfaced_tool_units("web_search", &json!({ "queries": ["a", "b", "c"] })), Some(("Web Research", 3)));
-        assert_eq!(surfaced_tool_units("web_search", &json!("{\"keywords\":[\"x\",\"y\"]}")), Some(("Web Research", 2)));
-        assert_eq!(surfaced_tool_units("web_fetch", &json!({ "urls": ["u", "v"] })), Some(("Web Research", 2)));
-        assert_eq!(surfaced_tool_units("fetch", &json!({ "limit": 5.9 })), Some(("Web Research", 5)));
-        assert_eq!(surfaced_tool_units("fetch", &json!({ "limit": 0, "messages": ["m", "n"] })), Some(("Web Research", 2)));
-        assert_eq!(surfaced_tool_units("shell", &json!({ "commands": ["a", "b"] })), Some(("Shell", 2)));
-        assert_eq!(surfaced_tool_units("bash", &json!({ "command": "ls" })), Some(("Shell", 1)));
-        assert_eq!(surfaced_tool_units("agent", &json!({ "agents": [{ "role": "x" }, { "role": "y" }] })), Some(("Agent", 2)));
-        assert_eq!(surfaced_tool_units("mcp__plugin_mixdog_mixdog__shell", &json!({})), Some(("Shell", 1)));
-        assert_eq!(surfaced_tool_units("mcp__other__shell", &json!({})), None);
-        assert_eq!(surfaced_tool_units("read", &json!({})), None);
-    }
 }

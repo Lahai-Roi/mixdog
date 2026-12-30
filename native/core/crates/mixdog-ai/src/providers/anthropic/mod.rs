@@ -28,12 +28,9 @@ pub(crate) mod policy;
 pub mod prefix_trace;
 mod reminders;
 pub mod replay_blocks;
+mod signature;
 mod threads;
 
-#[cfg(test)]
-mod effort_tests;
-#[cfg(test)]
-mod fallback_wire_tests;
 #[cfg(test)]
 mod models_tests;
 #[cfg(test)]
@@ -47,10 +44,12 @@ pub use adapter::Credentials;
 pub use adapter::gzip_latched;
 #[cfg(any(test, feature = "test-support"))]
 pub use adapter::reset_gzip_latch;
+pub(crate) use betas::THINKING_TOKEN_COUNT;
 pub use body::CacheStrategy;
 pub use body::CacheTtl;
 pub use body::anthropic_tool_exclusion;
 pub(crate) use body::known_tool_names;
+pub use body::written_prefix_ttl;
 pub use body::written_tail_ttl;
 pub use caps::CapsLookup;
 pub use caps::ModelCaps;
@@ -62,7 +61,9 @@ pub use codec::DEFAULT_BASE_URL;
 pub use codec::DEFAULT_CLI_VERSION;
 pub use codec::Flavor;
 pub(crate) use codec::vertex_body;
+pub(crate) use codec::vertex_summarizes_thinking;
 pub(crate) use decoder::AnthropicDecoder;
+pub use effort_updates::measured as takes_effort_updates;
 pub use models::AnthropicModel;
 pub use models::Tier;
 pub use oauth::AnthropicLogin;

@@ -21,6 +21,7 @@
 
 mod actor;
 pub use actor::STOP_NOT_SAVED;
+pub use actor::continues_work;
 pub mod agent_activity;
 #[cfg(test)]
 mod agent_activity_tests;
@@ -42,6 +43,8 @@ mod completion_card_tests;
 pub mod completion_holders;
 mod completions;
 mod control;
+#[cfg(test)]
+mod core_stop_tests;
 pub mod delegation;
 pub mod delete;
 pub mod delivered;
@@ -58,6 +61,8 @@ mod frames;
 pub mod gateway_routes;
 pub mod goal_lane;
 pub mod goal_reminder;
+#[cfg(test)]
+mod handed_question_tests;
 mod handle;
 pub mod heartbeat_catalog;
 pub mod heartbeat_host;
@@ -84,8 +89,6 @@ pub mod pending_read;
 pub use mixdog_core_session_input::pending_resume;
 mod phone_frame;
 pub mod prewarm_signals;
-#[cfg(test)]
-mod prewarm_signals_tests;
 pub mod prompt_notice;
 pub mod purge;
 pub mod reminders;
@@ -101,8 +104,6 @@ pub mod room_log;
 #[cfg(test)]
 mod room_questions_tests;
 #[cfg(test)]
-mod room_view_tests;
-#[cfg(test)]
 mod route_config_tests;
 mod route_exclusions;
 pub mod route_session;
@@ -114,6 +115,7 @@ pub mod secret_input;
 pub mod setup_facts;
 pub mod setup_ui;
 pub mod shell_jobs;
+pub mod shell_prompts;
 pub mod skill_grants;
 mod spinner;
 #[cfg(test)]
@@ -133,8 +135,6 @@ mod thread_list_overlay_tests;
 pub mod thread_ops;
 pub mod thread_settings;
 pub mod thread_switches;
-#[cfg(test)]
-mod toast_tests;
 mod tool_args_preview;
 pub mod tool_events;
 pub(crate) mod undo;
@@ -255,8 +255,6 @@ mod sensitive_record_tests;
 #[cfg(test)]
 mod session_grants_tests;
 #[cfg(test)]
-mod session_title_tests;
-#[cfg(test)]
 mod stop_race_tests;
 #[cfg(test)]
 mod store_burst_tests;
@@ -287,12 +285,14 @@ pub use self::directory::DurabilitySettling;
 pub use self::directory::RowWrites;
 pub use self::directory::SessionDirectory;
 pub use self::directory::is_process_exit_reason;
+pub use self::directory::turn_ended_at;
 pub use self::handle::SessionHandle;
 pub use self::model_switch::record_model_switch;
 pub use self::prompt_history::Appended;
 pub use self::prompt_history::FilePromptHistory;
 pub use self::prompt_history::PromptHistoryStore;
 pub use self::reads::transcript_row;
+pub use self::reads::user_text_for_model;
 pub use self::residency::SessionResidencySnapshot;
 pub use self::run::CompactUsageReport;
 pub use self::run::ItemCommit;
@@ -355,19 +355,27 @@ use mixdog_core_base::approvals::ApprovalIds;
 use mixdog_core_base::approvals::Devices;
 
 pub use mixdog_core_session_input::AdmitAll;
+pub use mixdog_core_session_input::IntakeRefusal;
 pub use mixdog_core_session_input::PromptIntake;
 
 pub use mixdog_core_api::StartHold;
 
 /// A turn of any origin started on a thread (`session-activity-signal.mjs`
 /// `onSessionTurnStart`): the worker index clears the owner's release mark, and a Lead's pool row
-/// reads running, and a worker's row counts the turn `turn`; and it settled (`turn-settle.mjs:105`): a Lead's pool row
+/// reads running, and a worker's row counts the turn `turn`; it is ending
+/// while its run is still held: a worker's row takes the turn's end; and it settled (`turn-settle.mjs:105`): a Lead's pool row
 /// reads idle. A person's own message accepted on a thread (started or queued) is told too: an agent home's round trips
 /// start over on it.
 pub trait TurnStarts: Send + Sync {
     fn turn_started(&self, thread: &mixdog_core_api::ids::ThreadId, turn: &mixdog_core_api::ids::TurnId);
+    fn turn_ending(&self, _thread: &mixdog_core_api::ids::ThreadId) {}
     fn turn_settled(&self, _thread: &mixdog_core_api::ids::ThreadId) {}
     fn person_typed(&self, _thread: &mixdog_core_api::ids::ThreadId) {}
+    /// What must land in the thread before its next turn takes its prompt (`session-turn-prelude.mjs`), `None` with
+    /// nothing owed: the start waits for it, and drops it when the start is stopped, so it can end at any of its awaits.
+    fn before_turn(&self, _thread: &mixdog_core_api::ids::ThreadId) -> Option<futures::future::BoxFuture<'static, ()>> {
+        None
+    }
 }
 
 /// The core lifecycle's count of the sessions' running work (Node's `busySessions`, `daemon.mjs:452`, `busy.mjs` `sessionTurnBusy`):
@@ -380,8 +388,8 @@ pub trait CoreWork: Send + Sync {
 
 /// A busy session's hold on the core ([`CoreWork::busy`]).
 pub trait BusyHold: Send + Sync {
-    /// The run under way: a confirmed stop's abort cancels it through `cancel`, until the returned registration drops.
-    fn run(&self, cancel: &mixdog_rt::CancellationToken) -> Box<dyn Send + Sync>;
+    /// Work under way: a confirmed stop runs `abort`, which carries the reason the work ends by, until the returned registration drops.
+    fn run(&self, abort: Box<dyn Fn() + Send + Sync>) -> Box<dyn Send + Sync>;
 }
 
 /// [`CoreWork`] of a core with no lifecycle: nothing is counted.
@@ -394,7 +402,7 @@ impl CoreWork for NoCoreWork {
 }
 
 impl BusyHold for NoCoreWork {
-    fn run(&self, _: &mixdog_rt::CancellationToken) -> Box<dyn Send + Sync> {
+    fn run(&self, _: Box<dyn Fn() + Send + Sync>) -> Box<dyn Send + Sync> {
         Box::new(())
     }
 }
@@ -418,6 +426,12 @@ impl TurnStarts for LateTurnStarts {
         }
     }
 
+    fn turn_ending(&self, thread: &mixdog_core_api::ids::ThreadId) {
+        if let Some(listener) = self.0.get() {
+            listener.turn_ending(thread);
+        }
+    }
+
     fn turn_settled(&self, thread: &mixdog_core_api::ids::ThreadId) {
         if let Some(listener) = self.0.get() {
             listener.turn_settled(thread);
@@ -428,6 +442,10 @@ impl TurnStarts for LateTurnStarts {
         if let Some(listener) = self.0.get() {
             listener.person_typed(thread);
         }
+    }
+
+    fn before_turn(&self, thread: &mixdog_core_api::ids::ThreadId) -> Option<futures::future::BoxFuture<'static, ()>> {
+        self.0.get()?.before_turn(thread)
     }
 }
 
@@ -571,8 +589,7 @@ pub struct SessionDeps {
     pub room_members: Arc<dyn RoomMemberEvents>,
     /// The rooms' side of the listing: `thread/read` of a room's log carries the room as its list row does.
     pub rooms: Arc<dyn thread_list::ListRooms>,
-    /// Released on user input or a deliverable notification, ending a passive `task wait` or
-    /// shell hold of the thread as today.
+    /// Released on user input, ending a passive shell hold of the thread.
     pub wakes: Arc<mixdog_tools::exec::WakeHub>,
     /// The session-search copy, written once per completed turn.
     pub search: Arc<dyn TurnIngest>,

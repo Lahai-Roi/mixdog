@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use mixdog_core_api::domain::media_input::MediaInputs;
 use mixdog_protocol::JsonValue;
 
 use super::profile::Wire;
@@ -63,6 +64,8 @@ pub struct CompatModelInfo {
     /// What the model can emit (`text`, `audio`, `image`, …) as the listing or
     /// the catalog (models.dev `modalities.output`) states it; `None` = not said.
     pub output_modalities: Option<Vec<String>>,
+    /// Whether the model reads audio and video, as the listing states its input modalities.
+    pub inputs: MediaInputs,
 }
 
 /// `Number(a ?? b ?? c)` kept when positive: the first key a row states
@@ -158,6 +161,15 @@ fn output_modalities(item: &JsonValue) -> Option<Vec<String>> {
     Some(list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect())
 }
 
+/// `architecture.input_modalities` (OpenRouter) or `modalities.input`; an empty list states nothing.
+pub(super) fn media_inputs(item: &JsonValue) -> MediaInputs {
+    let stated = item.pointer("/architecture/input_modalities").or_else(|| item.pointer("/modalities/input"));
+    match stated.and_then(JsonValue::as_array).filter(|list| !list.is_empty()) {
+        Some(list) => MediaInputs::of_modalities(list.iter().filter_map(JsonValue::as_str)),
+        None => MediaInputs::default(),
+    }
+}
+
 /// Rows of a `/models` body: `{data:[…]}` or a bare array.
 pub fn parse_models(body: &JsonValue) -> Vec<CompatModelInfo> {
     let rows = body.get("data").and_then(JsonValue::as_array).or_else(|| body.as_array());
@@ -201,22 +213,13 @@ pub fn parse_models(body: &JsonValue) -> Vec<CompatModelInfo> {
                 supports_reasoning,
                 endpoints: declared_wires(item),
                 output_modalities: output_modalities(item),
+                inputs: media_inputs(item),
             })
         })
         .collect()
 }
 
 impl CompatModelInfo {
-    /// Whether the model can serve a text chat turn. A listing that states no
-    /// kind says nothing against it.
-    pub fn serves_chat(&self) -> bool {
-        // A model that cannot emit text serves no text turn.
-        if self.output_modalities.as_ref().is_some_and(|m| !m.is_empty() && !m.iter().any(|x| x == "text")) {
-            return false;
-        }
-        !self.mode.as_deref().is_some_and(|mode| mode == "non_chat" || NON_CHAT_KINDS.contains(&mode))
-    }
-
     /// Fills what this row does not state from `seed` (catalog data the
     /// provider's listing lacks).
     pub(super) fn fill_from(&mut self, seed: &SeedModel) {
@@ -281,24 +284,6 @@ impl ModelTable {
         self.rows.store(Arc::new(rows));
     }
 
-    /// Records what the metadata catalog states a model can emit, for listed
-    /// rows whose own listing says nothing (the catalog fills gaps only).
-    pub fn fill_output_modalities(&self, catalog: impl Fn(&str) -> Option<Vec<String>>) {
-        let rows = self
-            .rows
-            .load()
-            .iter()
-            .map(|(id, row)| {
-                let mut row = (**row).clone();
-                if row.output_modalities.is_none() {
-                    row.output_modalities = catalog(id);
-                }
-                (id.clone(), Arc::new(row))
-            })
-            .collect();
-        self.rows.store(Arc::new(rows));
-    }
-
     /// The listed row; a seeded model the listing lacks is still known.
     pub fn get(&self, id: &str) -> Option<Arc<CompatModelInfo>> {
         if let Some(row) = self.rows.load().get(id) {
@@ -309,13 +294,6 @@ impl ModelTable {
             row.fill_from(seed);
             Arc::new(row)
         })
-    }
-
-    /// The listed models that can serve a chat turn, sorted by id.
-    pub fn chat_models(&self) -> Vec<Arc<CompatModelInfo>> {
-        let mut rows: Vec<_> = self.rows.load().values().filter(|row| row.serves_chat()).cloned().collect();
-        rows.sort_by(|a, b| a.id.cmp(&b.id));
-        rows
     }
 }
 
@@ -341,14 +319,5 @@ mod tests {
         assert_eq!(rows[1].endpoints, Some(vec![Wire::Messages, Wire::Chat]));
         assert_eq!(rows[1].display_name.as_deref(), Some("B"));
         assert_eq!(rows[1].supports_reasoning, None);
-    }
-
-    #[test]
-    fn table_replaces_whole() {
-        let table = ModelTable::default();
-        table.replace(parse_models(&json!([{"id":"m","max_output_tokens":9}])));
-        assert_eq!(table.get("m").unwrap().output_tokens, Some(9));
-        table.replace(Vec::new());
-        assert!(table.get("m").is_none());
     }
 }

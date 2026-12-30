@@ -6,8 +6,9 @@
 #                               .github/actions/stage-mixdogd action lays the artifacts out that way). The npm package
 #                               takes both from the same artifact.
 #   mixdog                      the terminal program (crate mixdog-entry): the mixdog-entry-<target> artifact, for the npm
-#                               platform packages (scripts/stage-npm-native.mjs). Its name does not match mixdogd-*, so the
-#                               desktop jobs do not download it.
+#                               platform packages. Its name does not match mixdogd-*, so the
+#                               desktop jobs do not download it; no artifact but mixdogd-<target> may match a pattern of the
+#                               stage-mixdogd action (scripts/ci/server-cores-signing.test.mjs).
 #   mixdog-relay                the relay server (a program of its own that is not staged into any package), built on the
 #                               Linux x64 leg only, in the same container and target directory as the core so the crates they
 #                               share compile once, and uploaded as mixdog-relay-x86_64-unknown-linux-gnu after a smoke start.
@@ -52,6 +53,11 @@ on:
       # compiles only what changed since; the legs never take a hosted runner and upload nothing.
       warm:
         description: "Only build into the own runners' kept build folders: no hosted fallback, no artifact"
+        required: false
+        type: boolean
+        default: false
+      released:
+        description: "These are the programs people get: the core knows the statistics server (shared_stats/mod.rs)"
         required: false
         type: boolean
         default: false
@@ -110,6 +116,8 @@ jobs:
     env: &build-env
       MIXDOG_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.MIXDOG_GOOGLE_OAUTH_CLIENT_ID }}
       MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET }}
+      # A warm build is the release's next one, and leaves the machine for nobody.
+      MIXDOG_STATS_RELEASE: ${{ (inputs.released || inputs.warm) && '1' || '' }}
     steps: &build-steps
       # As in release-gate.yml (core-build-linux): without a ref on the kept commit the PC fetches the whole tree again (20 to 38 s).
       - name: Name the kept checkout's commit (the project's own PC)
@@ -295,7 +303,7 @@ jobs:
             jobs=(-e CARGO_BUILD_JOBS=5)
           fi
           mkdir -p out "$keep/cargo-registry" "$keep/cargo-git"
-          docker run --rm -e MIXDOG_GOOGLE_OAUTH_CLIENT_ID -e MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET \
+          docker run --rm -e MIXDOG_GOOGLE_OAUTH_CLIENT_ID -e MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET -e MIXDOG_STATS_RELEASE \
             -e MIXDOG_BUILD_RELAY=${{ matrix.relay && '1' || '' }} "${jobs[@]}" \
             -v "$PWD:/w" -v "$keep/cargo-registry:/root/.cargo/registry" -v "$keep/cargo-git:/root/.cargo/git" "${target[@]}" \
             "$IMAGE" bash /w/apps/desktop/scripts/linux-build-core-old-glibc.sh 2>&1 | tee out/build.log

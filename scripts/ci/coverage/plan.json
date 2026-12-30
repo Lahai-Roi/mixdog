@@ -151,7 +151,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/1of7",
+      "id": "linux/desktop-slow/1of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -172,7 +172,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/2of7",
+      "id": "linux/desktop-slow/2of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -184,7 +184,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/3of7",
+      "id": "linux/desktop-slow/3of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -196,7 +196,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/4of7",
+      "id": "linux/desktop-slow/4of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -208,7 +208,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/5of7",
+      "id": "linux/desktop-slow/5of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -220,19 +220,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/6of7",
-      "os": "linux",
-      "workflow": "release-gate.yml",
-      "job": "desktop-slow",
-      "slots": [
-        {
-          "id": "root",
-          "producer": "node"
-        }
-      ]
-    },
-    {
-      "id": "linux/desktop-slow/7of7",
+      "id": "linux/desktop-slow/6of6",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -925,13 +913,12 @@
       "requires": [
         {
           "anyOf": [
-            "linux/desktop-slow/1of7#root",
-            "linux/desktop-slow/2of7#root",
-            "linux/desktop-slow/3of7#root",
-            "linux/desktop-slow/4of7#root",
-            "linux/desktop-slow/5of7#root",
-            "linux/desktop-slow/6of7#root",
-            "linux/desktop-slow/7of7#root"
+            "linux/desktop-slow/1of6#root",
+            "linux/desktop-slow/2of6#root",
+            "linux/desktop-slow/3of6#root",
+            "linux/desktop-slow/4of6#root",
+            "linux/desktop-slow/5of6#root",
+            "linux/desktop-slow/6of6#root"
           ]
         }
       ]
@@ -943,7 +930,7 @@
       "include": ["apps/desktop/src/main/web-push-electron-runtime.slow.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-slow/1of7#desktop-slow-web-push"]
+          "anyOf": ["linux/desktop-slow/1of6#desktop-slow-web-push"]
         }
       ]
     },
@@ -954,7 +941,7 @@
       "include": ["apps/relay/lib/web-push.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-slow/1of7#child:apps/relay/lib/web-push.test.mjs"]
+          "anyOf": ["linux/desktop-slow/1of6#child:apps/relay/lib/web-push.test.mjs"]
         }
       ]
     },
@@ -966,31 +953,6 @@
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/2of2#computer-slow"]
-        }
-      ]
-    },
-    {
-      "name": "desktop-computer-compact-chrome",
-      "family": "node",
-      "owner": "release-engineering",
-      "include": ["apps/desktop/src/renderer/compact-chrome-layout.slow.test.mjs"],
-      "requires": [
-        {
-          "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
-        }
-      ]
-    },
-    {
-      "name": "desktop-computer-live-activity",
-      "family": "node",
-      "owner": "release-engineering",
-      "include": [
-        "apps/desktop/src/renderer/live-activity-layout.slow.test.mjs",
-        "apps/desktop/src/renderer/workspace-tab-motion.slow.test.mjs"
-      ],
-      "requires": [
-        {
-          "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
         }
       ]
     },
@@ -1203,8 +1165,8 @@
       "family": "node",
       "owner": "release-engineering",
       "include": [
-        "apps/desktop/src/main/crash-handler-watch.slow.test.mjs",
         "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
+        "apps/desktop/scripts/deploy-core-prebuild.slow.test.mjs",
         "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs",
         "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs"
       ],
@@ -1330,33 +1292,15 @@
       "owner": "release-engineering"
     },
     {
-      "glob": "apps/desktop/src/renderer/utilities-gating.test.mjs",
-      "class": "helper",
-      "reason": "declares no test: it imports browser-feature-install.test.mjs, whose cases are reported under that file",
-      "owner": "release-engineering"
-    },
-    {
-      "glob": "apps/desktop/src/main/computer/backend/window-graphics-capture.electron.test.mjs",
-      "class": "not-run-in-ci",
-      "reason": "its one case needs Windows.Graphics.Capture, which the hosted Windows runner's compositor refuses (exceptions.json); the computer-electron slot still runs it and its skip must match that tuple",
+      "glob": "native/core/vendor/tokio/**",
+      "class": "vendor",
+      "reason": "third-party crate vendored for a [patch]; its upstream suite is not Mixdog's and no workspace member depends on running it",
       "owner": "release-engineering"
     },
     {
       "glob": "native/mixdog-computer/tests/windows_backend.rs",
       "class": "not-run-in-ci",
       "reason": "live: every test is #[ignore] and creates windows and injects input on a Windows desktop (MIXDOG_COMPUTER_LIVE_TESTS=1); a hosted runner has none",
-      "owner": "release-engineering"
-    },
-    {
-      "glob": "apps/desktop/src/main/computer/backend/cursor-theme.live.test.mjs",
-      "class": "not-run-in-ci",
-      "reason": "live: changes and restores the real Windows cursor theme on an interactive desktop; a hosted runner has none",
-      "owner": "release-engineering"
-    },
-    {
-      "glob": "apps/desktop/src/main/computer/host/clipboard.live.test.mjs",
-      "class": "not-run-in-ci",
-      "reason": "live: writes and restores the real user clipboard on an interactive desktop; a hosted runner has none",
       "owner": "release-engineering"
     },
     {

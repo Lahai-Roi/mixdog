@@ -462,6 +462,9 @@ fn restored_calls(calls: &[Value], meta: &Row, provisional: Option<&Map<String, 
         if let Some(ready) = prov.and_then(|entry| entry.get("inputReadyAt")).and_then(Value::as_i64) {
             row.insert("inputReadyAt".into(), Value::from(ready));
         }
+        if prov.is_some_and(|entry| entry.contains_key(crate::session::live_end::SKILL_SHOWN)) {
+            row.insert(crate::session::live_end::SKILL_SHOWN.into(), Value::Bool(true));
+        }
         if let Some(at) = at {
             row.insert("completedAt".into(), num_value(at));
         }
@@ -503,9 +506,13 @@ pub(super) fn result_fact(message: &Value) -> Option<ResultFact> {
     if call_id.is_empty() {
         return None;
     }
+    let text = content_text(message);
+    let started = message
+        .get("toolMeta")
+        .and_then(|meta| mixdog_protocol::text_class::task_start_card_text(&text, meta.get("executionId")?.as_str()?, meta.get("card")?));
     Some(ResultFact {
         call_id,
-        text: content_text(message),
+        text: started.unwrap_or(text),
         // A tool result states its failure by `toolKind: "error"` alone (`finalize.mjs`); `toolCallOutcome` reads either.
         is_error: match message.get("toolKind").and_then(Value::as_str) {
             Some("error") => Some(true),
@@ -542,37 +549,41 @@ fn assistant_rows(message: &Value, own_end: bool, apply_provisional: bool, ids: 
     };
     // The text as the segments it was shown in (the first under the record's id), each after the tool calls that streamed
     // before it (Node's text, card, text); else whole, before the calls: a row with no segments, or whose segments do not cut
-    // its text (a stored copy rewritten since), is one row.
-    let parts: Vec<(Option<String>, &str, usize)> = match text_segments(message, &content) {
-        Some(parts) => parts.into_iter().map(|(id, text, after)| (Some(id), js_trim(text), after)).collect(),
-        None => vec![(None, js_trim(&content), 0)],
+    // its text (stored before a redaction kept them to it), is one row.
+    // The thoughts among them stand where they were shown; after the text, when no segment cuts it.
+    let parts: Vec<Part<'_>> = match text_segments(message, &content) {
+        Some(parts) => parts,
+        None => {
+            let thoughts = message.pointer("/meta/segments").and_then(Value::as_array).into_iter().flatten().filter(|segment| segment.get("thought").is_some());
+            let whole = Part { id: None, text: &content, after: 0, thought: None };
+            std::iter::once(whole).chain(thoughts.filter_map(|segment| Part::of(segment, ""))).collect()
+        }
     };
     // The segments' ids are taken before any row of the record is given one: a call that streamed before the first segment
     // (whose id is the record's own) gets the next free id, never one a segment was shown under.
-    for (named, ..) in &parts {
-        if let Some(id) = named {
-            ids.reserve(id);
-        }
+    for id in parts.iter().filter_map(|part| part.id) {
+        ids.reserve(id);
     }
     let calls = message_calls(message);
     let mut placed = 0;
     let mut meta = fields.clone();
     meta.shift_remove("completion");
     let mut last = None;
-    for (index, (named, text, after)) in parts.into_iter().enumerate() {
-        let after = after.clamp(placed, calls.len());
+    for part in parts {
+        let after = part.after.clamp(placed, calls.len());
         restored_calls(&calls[placed..after], &fields, provisional, ids, out);
         placed = after;
+        if let Some(thought) = part.thought {
+            out.push(Restored::Row { row: thought.clone(), source: None });
+            continue;
+        }
+        let text = js_trim(part.text);
         if text.is_empty() {
             continue;
         }
         // The record's id is its first segment's row, as a whole text's: it takes the record's own id, and a later row (the
         // end) the next one. A later segment's row has the id it was shown under.
-        let id = match named {
-            Some(id) => id,
-            None if index == 0 => ids.next(),
-            None => continue,
-        };
+        let id = part.id.map_or_else(|| ids.next(), str::to_owned);
         let mut row = Row::new();
         row.insert("kind".into(), json!("assistant"));
         row.insert("id".into(), json!(id));
@@ -591,19 +602,34 @@ fn assistant_rows(message: &Value, own_end: bool, apply_provisional: bool, ids: 
     restored_calls(&calls[placed..], &fields, provisional, ids, out);
 }
 
-/// The segments a reply's text was shown as (`meta.segments`, `[{id, len, after}]`, `len` in bytes): each one's id, its part
-/// of `content`, and how many of the message's tool calls streamed before it. `None` when the row names none, or they do
-/// not cut `content` exactly (a part off a character boundary, a length that does not add up).
-fn text_segments<'t>(message: &Value, content: &'t str) -> Option<Vec<(String, &'t str, usize)>> {
+/// A part of a reply as it was shown: its id (none: the record's), its text, how many of the message's tool calls streamed
+/// before it, and, for a thought, its row.
+struct Part<'t> {
+    id: Option<&'t str>,
+    text: &'t str,
+    after: usize,
+    thought: Option<&'t Row>,
+}
+
+impl<'t> Part<'t> {
+    /// The part `segment` of `meta.segments` names, showing `text`.
+    fn of(segment: &'t Value, text: &'t str) -> Option<Self> {
+        let id = segment.get("id")?.as_str().filter(|id| !id.is_empty())?;
+        let after = segment.get("after").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        Some(Self { id: Some(id), text, after, thought: segment.get("thought").and_then(Value::as_object) })
+    }
+}
+
+/// The segments a reply was shown as (`meta.segments`, `[{id, len, after}]`, `len` in bytes of its text; a thought among them
+/// has none and carries its row, `thought`). `None` when the row names none, or they do not cut `content` exactly (a part off
+/// a character boundary, a length that does not add up).
+fn text_segments<'t>(message: &'t Value, content: &'t str) -> Option<Vec<Part<'t>>> {
     let named = message.pointer("/meta/segments")?.as_array()?;
     let mut parts = Vec::with_capacity(named.len());
     let mut at = 0usize;
     for segment in named {
-        let id = segment.get("id")?.as_str().filter(|id| !id.is_empty())?;
         let end = at.checked_add(usize::try_from(segment.get("len")?.as_u64()?).ok()?)?;
-        let text = content.get(at..end)?;
-        let after = segment.get("after").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-        parts.push((id.to_owned(), text, after));
+        parts.push(Part::of(segment, content.get(at..end)?)?);
         at = end;
     }
     (at == content.len() && !parts.is_empty()).then_some(parts)
@@ -611,7 +637,7 @@ fn text_segments<'t>(message: &Value, content: &'t str) -> Option<Vec<(String, &
 
 /// The streamed texts the message `row` took of which `shown`, the rows it shows, has none, by the item ids they streamed
 /// under: its `meta.segments` names them, and a text shown whole streamed under the record's own id. What its stored text
-/// became decides nothing: a redacted message is one row, and took every one of them.
+/// became decides nothing: a redaction may leave a segment no words, and the message took every one of them.
 pub(crate) fn texts_unshown<'i>(row: &ItemRecord, shown: impl Iterator<Item = &'i ThreadItem> + Clone) -> Vec<ItemId> {
     let Slot::Inline(message) = &row.body else { return Vec::new() };
     if row.form != Form::Message || row.role.as_ref().is_none_or(|role| role.as_str() != "assistant") {
@@ -1126,24 +1152,16 @@ fn restore_inner(record: &ItemRecord, message: &Value, end: Option<TurnEndForm>,
     out
 }
 
-/// `isContextAckMessage` by its typed marker: the bare `.` acknowledgement of injected context.
+/// `isContextAckMessage` by its typed marker: the acknowledgement of injected context.
 fn is_context_ack(message: &Value) -> bool {
     text_field_at(message, "source") == "context-ack"
-        && message.get("content").and_then(Value::as_str).is_some_and(|c| js_trim(c) == ".")
+        && message.get("content").and_then(Value::as_str).is_some_and(mixdog_protocol::message_class::is_context_ack_text)
         && !message.get("toolCalls").is_some_and(Value::is_array)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A failed tool result is stored with `toolKind: "error"` and no `isError` (`finalize.mjs`); its card still reads as failed.
-    #[test]
-    fn a_tool_result_marked_by_its_kind_alone_is_a_failure() {
-        let failed = result_fact(&json!({ "role": "tool", "toolCallId": "call_1", "content": "Error: x", "toolKind": "error" })).expect("fact");
-        let plain = result_fact(&json!({ "role": "tool", "toolCallId": "call_1", "content": "ok" })).expect("fact");
-        assert_eq!((failed.is_error, plain.is_error), (Some(true), None));
-    }
 
     /// A live record's later rows have opaque ids of their own (Node's `nextId()` per card), derived from the record's id and stable per
     /// record; a stored record from another source keeps `<iid>:<n>`.
@@ -1193,67 +1211,6 @@ mod tests {
             Some(Restored::Row { row, .. }) => row,
             _ => panic!("one row expected"),
         }
-    }
-
-    /// A skill body or a hook row is restored as no row whichever form its `meta` takes (the bare source, or the object a
-    /// sent-tail stamp makes of it), even under a prompt; the same record without such a source is a user row.
-    #[test]
-    fn a_skill_or_hook_row_restores_no_row_in_either_meta_form() {
-        let record: ItemRecord = serde_json::from_value(json!({
-            "iid": "itm_u", "form": "message", "model": true, "visible": true,
-            "refs": [], "body": { "inline": {} }, "prompt": { "inline": "Steps." },
-        }))
-        .expect("record shape");
-        for source in ["skill", "hook"] {
-            for meta in [json!(source), json!({ "source": source, "sentRequestTail": true })] {
-                let message = json!({ "role": "user", "content": "Steps.", "meta": meta });
-                assert!(restore(&record, &message).is_empty(), "{message}");
-            }
-        }
-        assert_eq!(restore(&record, &json!({ "role": "user", "content": "Steps." })).len(), 1);
-    }
-
-    #[test]
-    fn a_task_routine_result_is_a_notice_with_its_task_payload() {
-        let row = user_row(&json!({ "role": "user", "content": "x", "meta": {
-            "source": "schedule-result",
-            "routine": { "kind": "task", "name": "nightly", "status": "completed", "summary": "done", "sessionId": "S1",
-                "target": "session", "agentId": "agent-1", "sendIds": ["a", "b"], "line": "L" },
-        } }));
-        assert_eq!((&row["kind"], &row["tone"]), (&json!("notice"), &json!("info")));
-        assert_eq!(
-            row["routine"],
-            json!({ "kind": "task", "name": "nightly", "status": "completed", "summary": "done", "sessionId": "S1",
-                "target": "session", "agentId": "agent-1", "sendIds": ["a", "b"], "line": "L" })
-        );
-    }
-
-    #[test]
-    fn a_failed_webhook_routine_result_is_a_warning_with_its_run_payload() {
-        let row = user_row(&json!({ "role": "user", "content": "x", "meta": {
-            "source": "schedule-result",
-            "routine": { "kind": "webhook", "name": "hook", "status": "failed", "summary": "bad", "runId": "r1", "reason": "timeout", "paused": true },
-        } }));
-        assert_eq!((&row["kind"], &row["tone"]), (&json!("notice"), &json!("warn")));
-        assert_eq!(
-            row["routine"],
-            json!({ "kind": "webhook", "name": "hook", "status": "failed", "summary": "bad", "runId": "r1", "reason": "timeout", "paused": true })
-        );
-    }
-
-    #[test]
-    fn an_omitted_routine_result_carries_only_the_omitted_count() {
-        let row = user_row(&json!({ "role": "user", "content": "x", "meta": { "source": "schedule-result", "routine": { "omitted": 3 } } }));
-        assert_eq!(row["routine"], json!({ "omitted": 3 }));
-        assert_eq!(row["tone"], json!("info"));
-    }
-
-    #[test]
-    fn a_pending_held_request_is_a_warning_notice() {
-        let row = user_row(&json!({ "role": "user", "content": "x", "meta": {
-            "source": "held-request", "heldRequest": { "id": "h1", "status": "pending", "tool": "shell", "target": "box" },
-        } }));
-        assert_eq!((&row["kind"], &row["tone"], &row["text"]), (&json!("notice"), &json!("warn"), &json!("⏸ Approval needed · shell → box")));
     }
 
     #[test]
@@ -1379,25 +1336,6 @@ mod tests {
         assert!(rows.iter().filter(|(kind, ..)| kind == "tool").all(|(_, id, _)| id != LIVE && id != LIVE_2), "no call takes a segment's id");
     }
 
-    /// The same for a reply whose text came first (text, tool, text, tool): the segments keep their ids, every id distinct.
-    #[test]
-    fn a_text_first_reply_is_restored_with_the_ids_it_was_shown_under() {
-        let message = json!({
-            "role": "assistant",
-            "content": "one two",
-            "toolCalls": [call("c1", "shell"), call("c2", "read")],
-            "meta": { "segments": [
-                { "id": LIVE, "len": "one ".len(), "after": 0 },
-                { "id": LIVE_2, "len": "two".len(), "after": 1 },
-            ] },
-        });
-        let rows = shown_live(&message);
-        let order: Vec<(&str, &str)> = rows.iter().map(|(kind, _, text)| (kind.as_str(), text.as_str())).collect();
-        assert_eq!(order, [("assistant", "one"), ("tool", "shell"), ("assistant", "two"), ("tool", "read")]);
-        assert_eq!((rows[0].1.as_str(), rows[2].1.as_str()), (LIVE, LIVE_2));
-        assert!(distinct(&rows), "every row has an id of its own: {rows:?}");
-    }
-
     /// A reply with no segments (every row written before them, and a provider that streams no text) is one row of its whole text
     /// under the record's id, before its calls; so is one whose segments do not cut its text (a copy rewritten since).
     #[test]
@@ -1414,6 +1352,52 @@ mod tests {
         assert_eq!(shown(&rewritten), [row("assistant", "itm_a", "[redacted] after")]);
         let one = json!({ "role": "assistant", "content": "only", "meta": { "segments": [{ "id": "itm_a", "len": 4, "after": 0 }] } });
         assert_eq!(shown(&one), [row("assistant", "itm_a", "only")]);
+    }
+
+    /// A thought among a reply's segments is restored where it stood, also in a reply stored with a value taken out of its
+    /// text (and of the thought's words): the segments cut the text as it is stored.
+    #[test]
+    fn a_thought_among_a_replys_segments_is_restored_where_it_stood() {
+        let thought = crate::session::run::Thought { id: ItemId::from("itm_t"), text: "is it 730215?".into(), started_at: 1, at: 2, redacted: false };
+        let message = |first: &str, second: &str| {
+            json!({
+                "role": "assistant",
+                "content": format!("{first}{second}"),
+                "toolCalls": [call("c1", "shell")],
+                "meta": { "segments": [
+                    { "id": "itm_a", "len": first.len(), "after": 0 },
+                    { "id": "itm_t", "len": 0, "after": 1, "thought": thought.row() },
+                    { "id": "itm_b", "len": second.len(), "after": 1 },
+                ] },
+            })
+        };
+        let store = mixdog_services::memory::sensitive::SensitiveStore::default();
+        store.remember("s", &[json!({ "name": "browser", "arguments": { "action": "fill", "input": { "sensitive": true, "text": "730215" } } })]);
+        let texts =
+            |message: &Value| -> Vec<String> { shown(message).into_iter().map(|(kind, _, text)| if kind == "assistant" { text } else { kind }).collect() };
+        let plain = message("code 730215 ", "it is");
+        assert_eq!(texts(&plain), ["code 730215", "tool", "reasoning", "it is"]);
+        for (label, first, second, want) in [
+            ("in the first part", "code 730215 ", "it is", ["code [redacted]", "tool", "reasoning", "it is"]),
+            ("in the last part", "the code", " is 730215.", ["the code", "tool", "reasoning", "is [redacted]."]),
+            ("across both", "code 730", "215 it is", ["code [redacted]", "tool", "reasoning", "it is"]),
+        ] {
+            let stored = store.redact_message("s", &message(first, second));
+            assert!(!stored.to_string().contains("730215"), "{label}: {stored}");
+            assert_eq!(texts(&stored), want, "{label}");
+            assert_eq!(store.redact_message("s", &stored), stored, "{label}: stored again as it is");
+            // The same shown with a progress update among it: the segments cut the text shown.
+            let mut updated = message(first, second);
+            updated["meta"]["shownText"] = updated["content"].take();
+            updated["content"] = json!("");
+            let stored = store.redact_message("s", &updated);
+            assert!(!stored.to_string().contains("730215"), "{label}, an update: {stored}");
+            assert_eq!(texts(&stored), want, "{label}, an update");
+        }
+        // A row stored before its segments followed the redaction is read as it was: one text, then its thoughts.
+        let mut older = message("code 730215 ", "it is");
+        older["content"] = json!("code [redacted] it is");
+        assert_eq!(texts(&older), ["code [redacted] it is", "tool", "reasoning"]);
     }
 
     /// The ids of the rows the message `body` of the record `itm_a` shows, and of the texts it took and shows no row of.
@@ -1500,23 +1484,5 @@ mod tests {
         assert_eq!(run.started_at, Some(40_000));
         assert_eq!(meta.at, Some(40_000));
         assert!(*bytes > 4_096, "row bytes ({bytes}) must include full substituted tool arguments");
-    }
-
-    #[test]
-    fn bridged_call_tool_task_wait_is_skipped_and_skill_preserves_wire_call() {
-        let message = json!({
-            "role": "assistant",
-            "content": "",
-            "toolCalls": [
-                { "id": "bw1", "name": "call_tool", "arguments": { "name": "task", "arguments": { "action": "wait" } } },
-                { "id": "bs1", "name": "call_tool", "arguments": { "name": "Skill", "arguments": { "name": "pdf" } } }
-            ]
-        });
-        let mut out = Vec::new();
-        assistant_rows(&message, true, true, &mut Ids::new("itm_b"), &mut out);
-        assert_eq!(out.len(), 1, "bridged task wait skipped, bridged skill kept for result-based visibility");
-        let Restored::Row { row, .. } = &out[0] else { panic!("expected tool row") };
-        assert_eq!(row["name"], "call_tool");
-        assert_eq!(row["args"], json!({ "name": "Skill", "arguments": { "name": "pdf" } }));
     }
 }

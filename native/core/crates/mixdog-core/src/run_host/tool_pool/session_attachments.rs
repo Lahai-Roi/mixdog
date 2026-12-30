@@ -1,9 +1,13 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_session::session::SessionDirectory;
 use mixdog_js::js_trim;
@@ -13,14 +17,17 @@ use mixdog_rt::LaneToken;
 use mixdog_services::task_reports::collect::Options;
 use mixdog_services::task_reports::collect::OutsideReads;
 use mixdog_services::task_reports::collect::admit_named;
+use mixdog_services::task_reports::collect::attachment_reference;
 use mixdog_services::task_reports::collect::handoff_paths;
 use mixdog_services::task_reports::collect::resolve_handoff_attachments;
 use mixdog_services::task_reports::collect::session_roots;
-use mixdog_services::task_reports::collect::store_attachment;
 use mixdog_store::blobs::BlobStore;
 use mixdog_store::schema::bounded::Digest;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
+
+use crate::run_host::attachment_placement::ReadAccess;
+use crate::run_host::recipient_media::HELD_BYTES;
 
 /// `rt.session.messages` of the calling session: its model messages, the prompt of the turn the call runs in included
 /// (Node commits the user turn to the session before the provider call, `precommitUserTurn`).
@@ -42,8 +49,9 @@ impl CallerMessages for SessionDirectory {
 pub trait CallerReads: Send + Sync {
     /// The folders the session's record names ([`session_folders`]); none for a session that is not running.
     async fn folders(&self, thread: &ThreadId) -> Vec<String>;
-    /// `Ok` when the session's `read` would open `path` from `cwd` without asking anyone; `Err` is why not.
-    async fn read_unasked(&self, thread: &ThreadId, cwd: &Path, path: &str) -> Result<(), String>;
+    /// `Ok` when the session's `read` would open `path` from `cwd` without asking anyone; `Err` is why not. `None` while the
+    /// session is not running: nothing is known of its `read` yet.
+    async fn read_unasked(&self, thread: &ThreadId, cwd: &Path, path: &str) -> Option<Result<(), String>>;
 }
 
 /// `sessionRoots`' candidates the session's record names after the call's own folder: its cwd, project and worktree.
@@ -69,6 +77,11 @@ pub struct HandoffAttachments {
 }
 
 impl HandoffAttachments {
+    /// [`CallerReads::read_unasked`] of the session a call runs in; one that is not running reads nothing for it.
+    async fn caller_reads(&self, thread: &ThreadId, cwd: &Path, path: &str) -> Result<(), String> {
+        self.reads.read_unasked(thread, cwd, path).await.unwrap_or_else(|| Err(format!("session {} is not running", thread.as_str())))
+    }
+
     /// The calling session's folders with `cwd` first (`sessionRoots`' candidates), and for each file of `named`
     /// whether its `read` opens it unasked.
     async fn judged(&self, thread: &ThreadId, cwd: &str, named: Vec<String>) -> (Vec<String>, OutsideReads) {
@@ -76,7 +89,7 @@ impl HandoffAttachments {
         candidates.extend(self.reads.folders(thread).await);
         let mut outside = OutsideReads::new();
         for path in named {
-            let verdict = self.reads.read_unasked(thread, Path::new(cwd), &path).await;
+            let verdict = self.caller_reads(thread, Path::new(cwd), &path).await;
             outside.insert(path, verdict);
         }
         (candidates, outside)
@@ -84,7 +97,8 @@ impl HandoffAttachments {
 
     /// `resolveHandoffAttachments(refs, { messages, roots: sessionRoots(session, callerCwd), cwd: callerCwd, surface })
     /// .parts` for the calling session; a named file outside its folders is read only where the session's `read` opens
-    /// it unasked. `Err` is the text Node throws.
+    /// it unasked. A file read here is not stored yet: its part holds its bytes ([`HELD_BYTES`]) until the recipient is known
+    /// to take it (`RecipientCheck::admit`). `Err` is the text Node throws.
     pub async fn resolve(&self, thread: &ThreadId, refs: &Value, cwd: &str, surface: &str) -> Result<Vec<Value>, String> {
         if refs.is_null() {
             return Ok(Vec::new());
@@ -92,19 +106,29 @@ impl HandoffAttachments {
         let messages = Value::Array(self.messages.messages(thread).await?);
         let (candidates, outside) = self.judged(thread, cwd, handoff_paths(refs, &messages)).await;
         let (data_dir, scopes, cwd, refs, surface) = (self.data_dir.clone(), self.scopes.clone(), cwd.to_owned(), refs.clone(), surface.to_owned());
-        let found = self
-            .lane
+        self.lane
             .submit(&CancellationToken::new(), move |lane| {
                 let options = Options { cwd, roots: session_roots(&candidates), scopes };
                 let blobs = BlobStore::new(&data_dir);
                 // `readAttachmentBuffer(id).length`: the stored bytes, verified against their address.
                 let stored_len = |id: &str| blobs.read(lane, &Digest::try_from(format!("sha256:{id}")).ok()?).ok().map(|bytes| bytes.len() as u64);
-                resolve_handoff_attachments(lane, &refs, &messages, &options, &outside, &surface, &stored_len, &|bytes| store_attachment(&blobs, lane, bytes))
+                let held: RefCell<HashMap<String, String>> = RefCell::default();
+                let hold = |bytes: &[u8]| {
+                    let reference = attachment_reference(bytes)?;
+                    held.borrow_mut().insert(reference.clone(), STANDARD.encode(bytes));
+                    Ok(reference)
+                };
+                let mut parts = resolve_handoff_attachments(lane, &refs, &messages, &options, &outside, &surface, &stored_len, &hold)?.parts;
+                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                    if let Some(data) = part.get("attachmentRef").and_then(Value::as_str).and_then(|id| held.borrow().get(id).cloned()) {
+                        part.insert(HELD_BYTES.into(), Value::String(data));
+                    }
+                }
+                Ok(parts)
             })
             .map_err(|error| format!("{error:?}"))?
             .await
-            .map_err(|error| format!("{error:?}"))??;
-        Ok(found.parts)
+            .map_err(|error| format!("{error:?}"))?
     }
 
     /// Where the calling session's file `raw`, named from `cwd` as `what`, is read ([`admit_named`] against its folders).
@@ -117,7 +141,7 @@ impl HandoffAttachments {
         let home = value == "~" || value.starts_with("~/") || value.starts_with("~\\");
         let path = if home { value.to_owned() } else { Path::new(cwd).join(value).to_string_lossy().into_owned() };
         let own = candidates.first().cloned().unwrap_or_default();
-        let verdict = self.reads.read_unasked(thread, Path::new(&own), &path).await;
+        let verdict = self.caller_reads(thread, Path::new(&own), &path).await;
         let outside = OutsideReads::from([(path.clone(), verdict)]);
         let (scopes, what) = (self.scopes.clone(), what.to_owned());
         self.lane
@@ -143,6 +167,17 @@ impl LateAttachments {
     }
 }
 
+/// A session reads an attachment by its path where its own `read` opens it unasked; nothing is known before the binding, or
+/// of a session that is not running.
+#[async_trait]
+impl ReadAccess for LateAttachments {
+    async fn may_read(&self, thread: &ThreadId, path: &str) -> Option<bool> {
+        let attachments = self.get()?;
+        let own = attachments.reads.folders(thread).await.into_iter().find(|folder| !folder.is_empty()).unwrap_or_default();
+        Some(attachments.reads.read_unasked(thread, Path::new(&own), path).await?.is_ok())
+    }
+}
+
 impl crate::run_host::late::Bound for LateAttachments {
     fn cell(&self) -> &'static str {
         "handoff attachments"
@@ -155,6 +190,8 @@ impl crate::run_host::late::Bound for LateAttachments {
 
 #[cfg(test)]
 mod tests {
+    use mixdog_services::task_reports::collect::store_attachment;
+    use mixdog_store::blobs::{digest_of, hex};
     use serde_json::json;
 
     use super::*;
@@ -181,7 +218,7 @@ mod tests {
                 mixdog_statefile::create_private_dir_all(lane, &a).unwrap();
                 mixdog_statefile::create_private_dir_all(lane, &b).unwrap();
                 mixdog_statefile::append_file(lane, &a.join("notes.md"), b"# notes\nhello\n").unwrap();
-                mixdog_statefile::append_file(lane, &a.join("shot.png"), &[0x89, b'P', b'N', b'G']).unwrap();
+                mixdog_statefile::append_file(lane, &a.join("shot.png"), PNG).unwrap();
                 mixdog_statefile::append_file(lane, &b.join("outside.md"), b"outside\n").unwrap();
                 mixdog_statefile::append_file(lane, &b.join(".npmrc"), b"//registry/:_authToken=x\n").unwrap();
                 mixdog_statefile::append_file(lane, &a.join(".npmrc"), b"//registry/:_authToken=x\n").unwrap();
@@ -192,6 +229,8 @@ mod tests {
         job.await.unwrap();
         (dir, root, other)
     }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     /// A file the project holds under a folder named `~`; the home folder holds none of that name.
     const TILDE_NOTE: &str = "mixdog-handoff-tilde-3f9c.md";
@@ -209,8 +248,8 @@ mod tests {
             self.folders.clone()
         }
 
-        async fn read_unasked(&self, _: &ThreadId, _: &Path, _: &str) -> Result<(), String> {
-            self.verdict.clone()
+        async fn read_unasked(&self, _: &ThreadId, _: &Path, _: &str) -> Option<Result<(), String>> {
+            Some(self.verdict.clone())
         }
     }
 
@@ -238,30 +277,34 @@ mod tests {
         }
     }
 
-    /// A file of the caller's folder is stored and comes back as the reference part Node's `referencePart` builds; the
-    /// stored bytes are the file's, under their content address in the attachment store.
+    /// A file of the caller's folder comes back as the reference part Node's `referencePart` builds, holding its bytes; it is
+    /// stored only once the recipient is known to take it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_file_in_the_callers_folder_becomes_a_stored_reference_part() {
+    async fn a_file_in_the_callers_folder_becomes_a_reference_part_that_holds_its_bytes() {
         let (dir, root, _) = tree().await;
         let data = dir.path().join("data");
         let attachments = resolver(data.clone(), Vec::new());
         let cwd = root.to_string_lossy().into_owned();
         let parts = attachments.resolve(&ThreadId::from("sess_a"), &json!(["notes.md", "shot.png"]), &cwd, "session").await.unwrap();
-        let notes = mixdog_store::blobs::digest_of(b"# notes\nhello\n").as_str().trim_start_matches("sha256:").to_owned();
-        let shot = mixdog_store::blobs::digest_of(&[0x89, b'P', b'N', b'G']).as_str().trim_start_matches("sha256:").to_owned();
+        let notes = hex(&digest_of(b"# notes\nhello\n")).to_owned();
+        let shot = hex(&digest_of(PNG)).to_owned();
+        let at = |name: &str| root.join(name).to_string_lossy().into_owned();
         assert_eq!(
             parts,
             vec![
-                json!({ "type": "text", "textKind": "file", "attachmentRef": notes, "sizeBytes": 14, "mimeType": "text/markdown", "filename": "notes.md" }),
-                json!({ "type": "image", "attachmentRef": shot, "sizeBytes": 4, "mimeType": "image/png", "filename": "shot.png" }),
+                json!({ "type": "text", "textKind": "file", "attachmentRef": notes, "sizeBytes": 14, "mimeType": "text/markdown", "filename": "notes.md", "sourcePath": at("notes.md"), "data": STANDARD.encode(b"# notes\nhello\n") }),
+                json!({ "type": "image", "attachmentRef": shot, "sizeBytes": 8, "mimeType": "image/png", "filename": "shot.png", "sourcePath": at("shot.png"), "data": STANDARD.encode(PNG) }),
             ]
         );
-        let stored = data.join(mixdog_store::schema::blob::BLOB_DIR).join(&notes[..2]).join(&notes);
-        assert_eq!(mixdog_statefile::read_content(&stored).unwrap().unwrap(), b"# notes\nhello\n");
-        // What the forwarded prompt carries (`handoffContent`): the text, then the parts as they are.
+        assert!(!data.join(mixdog_store::schema::blob::BLOB_DIR).exists(), "nothing is stored");
+        // What the forwarded prompt carries (`handoffContent`): the text, then the references alone.
         let content = mixdog_agent::agent_tool::flow::handoff::handoff_content("look", &parts);
         assert_eq!(content[0], json!({ "type": "text", "text": "look" }));
-        assert_eq!(content.as_array().unwrap()[1..], parts[..]);
+        let mut references = parts;
+        for part in &mut references {
+            part.as_object_mut().unwrap().shift_remove(HELD_BYTES);
+        }
+        assert_eq!(content.as_array().unwrap()[1..], references[..]);
     }
 
     /// Where the session's `read` runs unasked, a file beside its folders is attached; where it would ask first, that
@@ -301,6 +344,19 @@ mod tests {
         );
     }
 
+    /// An attached file goes by its path only to a session whose `read` opens it unasked, once that can be told.
+    #[tokio::test]
+    async fn an_attachments_path_is_told_only_where_read_runs_unasked() {
+        let thread = ThreadId::from("sess_a");
+        let late = LateAttachments::default();
+        assert_eq!(late.may_read(&thread, "/d/files/a.log").await, None, "before anything is bound");
+        for (reads, may) in [(free(), true), (asking(vec!["/proj".to_owned()]), false)] {
+            let late = LateAttachments::default();
+            late.bind(Arc::new(resolver_with(PathBuf::from("/d"), Vec::new(), reads))).unwrap();
+            assert_eq!(late.may_read(&thread, "/d/files/a.log").await, Some(may));
+        }
+    }
+
     /// A session's `read` that remembers what it was asked about, and from where.
     struct Recorded {
         reads: Reads,
@@ -313,7 +369,7 @@ mod tests {
             self.reads.folders(thread).await
         }
 
-        async fn read_unasked(&self, thread: &ThreadId, cwd: &Path, path: &str) -> Result<(), String> {
+        async fn read_unasked(&self, thread: &ThreadId, cwd: &Path, path: &str) -> Option<Result<(), String>> {
             self.asked.lock().unwrap().push((cwd.to_path_buf(), path.to_owned()));
             self.reads.read_unasked(thread, cwd, path).await
         }

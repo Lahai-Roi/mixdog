@@ -234,6 +234,11 @@ pub(super) enum Command {
         dirty: DirtyMark,
         ack: Option<Ack>,
     },
+    /// The first row of a fork with its edge ([`SqliteStore::create_fork`]). Refused when its base is gone or free to purge.
+    CreateFork {
+        head: Box<CatalogHead>,
+        ack: Ack,
+    },
     /// Refused when the index holds no row of `session` for the log `log_id`: nothing was marked. The mark names
     /// `activation` ([`mark_key`]).
     MarkDirty {
@@ -263,14 +268,17 @@ pub(super) enum Command {
         retirement: Retirement,
         ack: Ack,
     },
-    Labels {
-        labels: PlaceholderLabels,
-        ack: Ack,
-    },
     OffloadScan {
         session: String,
         ordinal: i64,
         sources: Vec<String>,
+        ack: Ack,
+    },
+    /// Aliases an earlier build's projection did not write ([`SqliteStore::write_names`]).
+    Names {
+        session: String,
+        below: u64,
+        names: Vec<(u64, Vec<String>)>,
         ack: Ack,
     },
     /// Backfills `acp_sessions` for existing sessions that lacked a row before the sidecar table existed.
@@ -325,6 +333,12 @@ pub(super) enum Command {
         op_id: String,
         ack: Ack,
     },
+    /// Test support: `session`'s aliases removed ([`SqliteStore::forget_names`]).
+    #[cfg(any(test, feature = "test-support"))]
+    ForgetNames {
+        session: String,
+        ack: Ack,
+    },
     /// Test support: how long each statement of the writer waits for a foreign lock from here on, in place of [`LOCK_WAIT`].
     #[cfg(test)]
     LockWait {
@@ -370,6 +384,39 @@ impl CatalogCheckAck {
             Self::Sync(tx) => {
                 let _ = tx.send(value);
             }
+        }
+    }
+}
+
+impl Command {
+    /// The answer a small command waits for ([`apply_small`]).
+    fn into_small_ack(self) -> Ack {
+        match self {
+            Command::CreateFork { ack, .. }
+            | Command::MarkDirty { ack, .. }
+            | Command::Status { ack, .. }
+            | Command::Delete { ack, .. }
+            | Command::OffloadScan { ack, .. }
+            | Command::Names { ack, .. }
+            | Command::BackfillAcpSessions { ack, .. }
+            | Command::Arrived { ack, .. }
+            | Command::Pending { ack, .. }
+            | Command::Archive { ack, .. }
+            | Command::Withhold { ack, .. }
+            | Command::Release { ack, .. } => ack,
+            #[cfg(any(test, feature = "test-support"))]
+            Command::ClearAcpSessions { ack, .. } | Command::ForgetThreadOp { ack, .. } | Command::ForgetNames { ack, .. } => ack,
+            #[cfg(test)]
+            Command::LockWait { ack, .. } => ack,
+            Command::Close
+            | Command::Drain
+            | Command::CatalogCheck { .. }
+            | Command::CatalogPublish { .. }
+            | Command::Upsert { .. }
+            | Command::Project { .. }
+            | Command::Retire { .. }
+            | Command::Purge { .. }
+            | Command::Repair { .. } => unreachable!("no small command"),
         }
     }
 }
@@ -685,19 +732,10 @@ pub(super) struct SmallEnv<'a> {
     pub(super) watch: bool,
 }
 
-/// What the small commands of one append transaction leave for its commit: the acks to send, the requests it answers
-/// with a refusal of their own, and the rows they changed.
-pub(super) struct SmallOut<'a> {
-    pub(super) acks: &'a mut Vec<Ack>,
-    pub(super) refused: &'a mut Vec<(Ack, String)>,
-    pub(super) edges: &'a mut Vec<RowEdge>,
-}
-
-/// What every session of one [`Writer::replay_whole`] transaction is written with: the labels, whether a sink watches, and
-/// the archive snapshot.
+/// What every session of one [`Writer::replay_whole`] transaction is written with: whether a sink watches, and the archive
+/// snapshot.
 #[derive(Clone, Copy)]
 pub(super) struct WholeEnv<'a> {
-    pub(super) labels: &'a PlaceholderLabels,
     pub(super) watch: bool,
     pub(super) archive: Option<&'a ArchiveSnapshot>,
 }
@@ -714,20 +752,20 @@ pub(super) fn whole_on(
     edges: &mut Vec<RowEdge>,
     budget: &mut Budget,
 ) -> rusqlite::Result<bool> {
-    let WholeEnv { labels, watch, archive } = env;
+    let WholeEnv { watch, archive } = env;
     if !budget.reserve(ROW_ROOM + usize::from(replay.start.is_some())) {
         return Ok(false);
     }
     let watch = watch && !withheld::is_withheld_in(tx, &replay.session)?;
     let started = match &replay.start {
-        Some(start) => upsert_edge(tx, start, DirtyMark::Set, labels, watch, archive)?.1,
+        Some(start) => upsert_edge(tx, start, DirtyMark::Set, watch, archive)?.1,
         None => None,
     };
     let (mut next, mut part) = (0, 0);
     if !apply_frames(tx, &replay.frames_session, &replay.frames, &mut next, &mut part, budget)? {
         return Ok(false);
     }
-    let (written, finished) = upsert_edge(tx, &finish.head, DirtyMark::Clear, labels, watch, archive)?;
+    let (written, finished) = upsert_edge(tx, &finish.head, DirtyMark::Clear, watch, archive)?;
     if written > budget.bytes {
         return Ok(false);
     }
@@ -776,86 +814,69 @@ pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, 
     Ok(true)
 }
 
-/// Applies one small command inside the append transaction: its ack joins `acks`, a row it changed joins `edges`.
-pub(super) fn apply_small(
-    tx: &Transaction<'_>,
-    cmd: Command,
-    env: &SmallEnv<'_>,
-    current_labels: &mut PlaceholderLabels,
-    refold: &mut bool,
-    out: SmallOut<'_>,
-) -> rusqlite::Result<()> {
+/// Applies one small command inside the append transaction: a row it changed joins `edges`. The command stays queued until the
+/// transaction is answered; `Some`: the refusal it is answered with then.
+pub(super) fn apply_small(tx: &Transaction<'_>, cmd: &Command, env: &SmallEnv<'_>, edges: &mut Vec<RowEdge>) -> rusqlite::Result<Option<String>> {
     let SmallEnv { archive, read_seq, watch } = *env;
-    let SmallOut { acks, refused, edges } = out;
     match cmd {
-        Command::MarkDirty { session, log_id, activation, ack } => {
-            let marked = tx.prepare_cached("UPDATE sessions SET dirty = 1 WHERE id = ?1 AND log_id = ?2")?.execute([&session, &log_id])?;
-            if marked == 0 {
-                refused.push((ack, format!("{session}: the index holds no row of its log {log_id} to mark dirty")));
-            } else {
-                // The mark is this activation's from here: a retirement of any other no longer clears it.
-                tx.prepare_cached("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
-                    .execute(params![mark_key(&session), activation.to_string()])?;
-                acks.push(ack);
+        Command::CreateFork { head, .. } => {
+            // A deleted base is still one while another fork holds it.
+            let held = tx
+                .prepare_cached(
+                    "INSERT INTO fork_edges (base, child) SELECT id, ?2 FROM sessions WHERE id = ?1
+                     AND (deleted = 0 OR EXISTS (SELECT 1 FROM fork_edges e WHERE e.base = ?1))",
+                )?
+                .execute([&head.base_session, &Some(head.session.clone())])?;
+            if held == 0 {
+                return Ok(Some(format!("{}: the session it continues is deleted", head.session)));
             }
+            edges.extend(upsert_edge(tx, head, DirtyMark::Set, watch, archive)?.1);
         }
-        Command::Status { session, status, damage, ack } => {
-            set_status_on(tx, &session, status, damage.as_deref())?;
-            acks.push(ack);
+        Command::MarkDirty { session, log_id, activation, .. } => {
+            let marked = tx.prepare_cached("UPDATE sessions SET dirty = 1 WHERE id = ?1 AND log_id = ?2")?.execute([session, log_id])?;
+            if marked == 0 {
+                return Ok(Some(format!("{session}: the index holds no row of its log {log_id} to mark dirty")));
+            }
+            // The mark is this activation's from here: a retirement of any other no longer clears it.
+            tx.prepare_cached("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
+                .execute(params![mark_key(session), activation.to_string()])?;
         }
-        Command::Delete { session, ack } => {
-            tx.prepare_cached("UPDATE sessions SET deleted = 1, dirty = 0 WHERE id = ?1 AND (deleted = 0 OR dirty = 1)")?.execute([&session])?;
-            acks.push(ack);
+        Command::Status { session, status, damage, .. } => set_status_on(tx, session, *status, damage.as_deref())?,
+        Command::Delete { session, .. } => {
+            tx.prepare_cached("UPDATE sessions SET deleted = 1, dirty = 0 WHERE id = ?1 AND (deleted = 0 OR dirty = 1)")?.execute([session])?;
         }
-        Command::Labels { labels, ack } => {
-            let json = serde_json::to_string(&[&labels.image, &labels.video, &labels.file]).expect("labels encode");
-            let mut meta = tx.prepare_cached("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?;
-            meta.execute([LABELS_KEY, json.as_str()])?;
-            meta.execute([REFOLD_JOB, "0"])?;
-            *current_labels = labels;
-            *refold = true;
-            acks.push(ack);
-        }
-        Command::OffloadScan { session, ordinal, sources, ack } => {
-            record_offload_scan(tx, &session, ordinal, &sources)?;
-            acks.push(ack);
-        }
-        Command::BackfillAcpSessions { entries, ack } => {
-            acp_sessions::backfill_acp_sessions_on(tx, &entries)?;
-            acks.push(ack);
-        }
+        Command::OffloadScan { session, ordinal, sources, .. } => record_offload_scan(tx, session, *ordinal, sources)?,
+        Command::Names { session, below, names, .. } => write_names_on(tx, session, *below as i64, names)?,
+        Command::BackfillAcpSessions { entries, .. } => acp_sessions::backfill_acp_sessions_on(tx, entries)?,
         #[cfg(any(test, feature = "test-support"))]
-        Command::ClearAcpSessions { session, ack } => {
+        Command::ClearAcpSessions { session, .. } => {
             match session {
                 Some(id) => tx.prepare_cached("DELETE FROM acp_sessions WHERE session = ?1")?.execute([id])?,
                 None => tx.prepare_cached("DELETE FROM acp_sessions")?.execute([])?,
             };
-            acks.push(ack);
         }
-        Command::Arrived { session, log_id, base_session, ack } => {
+        Command::Arrived { session, log_id, base_session, .. } => {
             tx.prepare_cached("UPDATE sessions SET log_id = ?2, base_session = ?3, dirty = 1 WHERE id = ?1 AND log_id = ?4")?.execute(params![
                 session,
                 log_id,
                 base_session,
                 PENDING_LOG_ID
             ])?;
-            acks.push(ack);
         }
-        Command::Pending { sessions, ack } => {
+        Command::Pending { sessions, .. } => {
             // One transaction for them all: they are listed once, before the first client reads the list.
-            for (head, stats) in &sessions {
+            for (head, stats) in sessions {
                 // A row there is (taken in already, or listed by an earlier start) is left as it is.
                 if !tx.prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?.exists([&head.session])? {
                     let mut row = crate::summary::catalog_row(head, stats, now_ms());
                     resolve_archive(&mut row, archive);
-                    write_row(tx, &row, DirtyMark::Clear, current_labels)?;
+                    write_row(tx, &row, DirtyMark::Clear)?;
                 }
             }
-            acks.push(ack);
         }
-        Command::Archive { sessions, read, ack } => {
+        Command::Archive { sessions, read, .. } => {
             read.store(read_seq, std::sync::atomic::Ordering::SeqCst);
-            for session in &sessions {
+            for session in sessions {
                 let Some(entry) = archive.and_then(|archive| archive.entry(session)) else { continue };
                 let archived_at = entry.archived_at();
                 let before = stored_row(tx, session)?;
@@ -872,29 +893,21 @@ pub(super) fn apply_small(
                     edges.push(RowEdge { id: session.clone(), before: Some(before), after });
                 }
             }
-            acks.push(ack);
         }
-        Command::Withhold { sessions, ack } => {
-            Writer::withhold_on(tx, &sessions)?;
-            acks.push(ack);
-        }
-        Command::Release { session, ack } => {
-            edges.extend(Writer::release_on(tx, &session, watch)?);
-            acks.push(ack);
-        }
+        Command::Withhold { sessions, .. } => Writer::withhold_on(tx, sessions)?,
+        Command::Release { session, .. } => edges.extend(Writer::release_on(tx, session, watch)?),
         #[cfg(any(test, feature = "test-support"))]
-        Command::ForgetThreadOp { session, op_id, ack } => {
-            if tx.prepare_cached("DELETE FROM thread_ops WHERE session = ?1 AND op_id = ?2")?.execute([&session, &op_id])? == 0 {
-                refused.push((ack, format!("{session}: the index holds no row of the op {op_id}")));
-            } else {
-                acks.push(ack);
+        Command::ForgetThreadOp { session, op_id, .. } => {
+            if tx.prepare_cached("DELETE FROM thread_ops WHERE session = ?1 AND op_id = ?2")?.execute([session, op_id])? == 0 {
+                return Ok(Some(format!("{session}: the index holds no row of the op {op_id}")));
             }
         }
-        #[cfg(test)]
-        Command::LockWait { wait, ack } => {
-            tx.busy_timeout(wait)?;
-            acks.push(ack);
+        #[cfg(any(test, feature = "test-support"))]
+        Command::ForgetNames { session, .. } => {
+            tx.prepare_cached("DELETE FROM history_alias WHERE session = ?1")?.execute([session])?;
         }
+        #[cfg(test)]
+        Command::LockWait { wait, .. } => tx.busy_timeout(*wait)?,
         Command::Close | Command::Drain | Command::CatalogCheck { .. } | Command::CatalogPublish { .. } => {
             unreachable!("handled directly by writer loop")
         }
@@ -902,20 +915,35 @@ pub(super) fn apply_small(
             unreachable!("queued separately")
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A catalog row to write: its head, the dirty mark, the acks to answer, and the arrival
 /// order of the head.
 pub(super) type Upsert = (Arc<CatalogHead>, DirtyMark, Vec<Ack>, u64);
 
+/// Whether it made room on the full disk the writer met.
+pub(super) type RoomCell = Arc<std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>>;
+
+/// A failure of the disk under the index, and no fault of what was written.
+fn is_unwritable(code: rusqlite::ErrorCode) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(code, ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+}
+
+/// The answer of a step that failed on `error`.
+fn step_failed(error: &rusqlite::Error, why: String) -> DbError {
+    match error {
+        rusqlite::Error::SqliteFailure(e, _) if is_unwritable(e.code) => DbError::Unwritable(why),
+        _ => DbError::Write(why),
+    }
+}
+
 pub(super) struct Writer {
     pub(super) conn: Connection,
-    pub(super) labels: PlaceholderLabels,
     pub(super) upserts: HashMap<String, Upsert>,
     pub(super) small: VecDeque<Command>,
     pub(super) projections: VecDeque<Pending>,
-    pub(super) refold: bool,
     /// Sessions whose row waits for an inherited state still being computed, with the head
     /// the row is to be built from and its arrival order.
     pub(super) waiting: HashMap<String, (Arc<CatalogHead>, u64)>,
@@ -957,10 +985,9 @@ pub(super) struct Writer {
     pub(super) commit_gen: u64,
     /// `PRAGMA data_version`-validated per-session & sidecar-table hot state for zero-read-back writes.
     pub(super) hot: super::hot::WriterHotState,
+    /// What makes room on a full disk ([`SqliteStore::make_room_with`]).
+    pub(super) room: RoomCell,
 }
-
-pub(super) const LABELS_KEY: &str = "ui:placeholder_labels";
-pub(super) const REFOLD_JOB: &str = "job:refold_titles";
 
 /// The row of `session` a listing reads, as the connection's transaction holds it.
 pub(super) fn stored_row(c: &Connection, session: &str) -> rusqlite::Result<Option<StoredRow>> {
@@ -987,24 +1014,13 @@ pub(super) fn commit_told(sink: &RowSinkCell, tx: Transaction<'_>, edge: Option<
 impl Writer {
     pub(super) fn start(path: &Path) -> Result<Writer, DbError> {
         let conn = open_writer(path, None)?;
-        let stored: Option<String> = conn.query_row("SELECT value FROM meta WHERE key = ?1", [LABELS_KEY], |r| r.get(0)).optional()?;
-        let labels = match stored {
-            Some(json) => {
-                let [image, video, file]: [String; 3] = serde_json::from_str(&json).map_err(|e| DbError::Rebuild(e.to_string()))?;
-                PlaceholderLabels { image, video, file }
-            }
-            None => PlaceholderLabels::default(),
-        };
-        let refold: bool = conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [REFOLD_JOB], |_| Ok(())).optional()?.is_some();
         let views: bool = conn.query_row("SELECT 1 FROM message_views WHERE state = 'pending' LIMIT 1", [], |_| Ok(())).optional()?.is_some();
         let dv: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
         Ok(Writer {
             conn,
-            labels,
             upserts: HashMap::new(),
             small: VecDeque::new(),
             projections: VecDeque::new(),
-            refold,
             waiting: HashMap::new(),
             views,
             purges: VecDeque::new(),
@@ -1026,6 +1042,7 @@ impl Writer {
             catalog: super::catalog_view::SharedCatalog::default(),
             commit_gen: 0,
             hot: super::hot::WriterHotState::with_pending_views(dv, views),
+            room: RoomCell::default(),
         })
     }
 
@@ -1167,7 +1184,7 @@ impl Writer {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.repairs.is_empty() && !self.serving_queued() && !self.refold && !self.views && self.purges.is_empty()
+        self.repairs.is_empty() && !self.serving_queued() && !self.views && self.purges.is_empty()
     }
 
     /// One transaction of the repairs' work: the best-ranked piece (a requested session's and what it needs first, then a
@@ -1238,7 +1255,7 @@ impl Writer {
                 }
             }
             Err(e) => {
-                let _ = ack.send(Err(DbError::Write(e.to_string())));
+                let _ = ack.send(Err(step_failed(&e, e.to_string())));
             }
         }
     }
@@ -1256,7 +1273,7 @@ impl Writer {
         let mut edges: Vec<RowEdge> = Vec::new();
         let mut told = 0usize;
         let mut budget = Budget::new(self.append_rows);
-        let (conn, queue, labels, sink) = (&mut self.conn, &mut self.repairs, &self.labels, &self.sink);
+        let (conn, queue, sink) = (&mut self.conn, &mut self.repairs, &self.sink);
         let result = (|| -> rusqlite::Result<()> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut next = Some((first, ack));
@@ -1265,7 +1282,7 @@ impl Writer {
                 tx.execute_batch("SAVEPOINT whole")?;
                 let mut changed = Vec::new();
                 let mut left = budget;
-                let env = WholeEnv { labels, watch, archive: archive.as_deref() };
+                let env = WholeEnv { watch, archive: archive.as_deref() };
                 let fits = whole_on(&tx, &replay, &finish, env, &mut changed, &mut left);
                 replay.finish = Some(finish);
                 match fits {
@@ -1343,7 +1360,7 @@ impl Writer {
         let archive = bound_archive(&self.archive);
         let mut budget = Budget::new(self.append_rows);
         let (mut next, mut part) = (replay.next, replay.part);
-        let (conn, labels) = (&mut self.conn, &self.labels);
+        let conn = &mut self.conn;
         #[cfg(test)]
         let seam = &self.seam;
         let step = (|| -> rusqlite::Result<(bool, Option<Option<StoredRow>>)> {
@@ -1361,9 +1378,11 @@ impl Writer {
             if let Some(start) = &replay.start {
                 budget.reserve(1);
                 before = Some(stored_row(&tx, &replay.session)?);
-                upsert(&tx, start, DirtyMark::Set, labels, archive.as_deref())?;
+                upsert(&tx, start, DirtyMark::Set, archive.as_deref())?;
             }
             let done = apply_frames(&tx, &replay.frames_session, &replay.frames, &mut next, &mut part, &mut budget)?;
+            #[cfg(test)]
+            reconcile_seam::disk_fault(seam)?;
             tx.commit()?;
             Ok((done, before))
         })();
@@ -1387,7 +1406,7 @@ impl Writer {
                 }
             }
             Err(e) => {
-                let _ = ack.send(Err(DbError::Write(format!("{}: {e}", replay.session))));
+                let _ = ack.send(Err(step_failed(&e, format!("{}: {e}", replay.session))));
             }
         }
     }
@@ -1412,14 +1431,14 @@ impl Writer {
         let archive = bound_archive(&self.archive);
         let session = finish.session.as_str();
         let before = self.replaced.get(session).cloned();
-        let (conn, labels, sink) = (&mut self.conn, &self.labels, &self.sink);
+        let (conn, sink) = (&mut self.conn, &self.sink);
         // `Ok(None)`: the row waits for its view.
         let step = (|| -> rusqlite::Result<Option<bool>> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // A listing may have answered the row from before the repair: the sink is told of the change, as of any other
             // row write. A session of the withheld set is told by its release, from the blank row.
             let watch = finish.recovery && sink.get().is_some() && !withheld::is_withheld_in(&tx, session)?;
-            let (written, edge) = upsert_edge(&tx, &finish.head, finish.dirty, labels, watch, archive.as_deref())?;
+            let (written, edge) = upsert_edge(&tx, &finish.head, finish.dirty, watch, archive.as_deref())?;
             if written == 0 && finish.recovery {
                 return Ok(None);
             }
@@ -1470,7 +1489,7 @@ impl Writer {
             }
             Err(e) => {
                 self.replaced.remove(session);
-                let _ = ack.send(Err(DbError::Write(format!("{session}: {e}"))));
+                let _ = ack.send(Err(step_failed(&e, format!("{session}: {e}"))));
             }
         }
     }
@@ -1504,7 +1523,6 @@ impl Writer {
     pub(super) fn reproject_before_serving(&mut self, rewrite: &Rewritten) -> Result<(), String> {
         let Rewritten { data, session, dirty } = rewrite;
         let (data, session, dirty) = (data.as_path(), session.as_str(), *dirty);
-        let labels = self.labels.clone();
         let rows = (|| -> Result<(), String> {
             self.conn.execute("INSERT INTO meta (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING", [hole_key(session)]).map_err(|e| e.to_string())?;
             // The fork edge stays: a fork under rebuild still reads its base, which no purge may take meanwhile.
@@ -1517,7 +1535,7 @@ impl Writer {
             let head = fold.as_ref().map_or_else(|| unreadable_head(session), CatalogHead::of);
             let archive = bound_archive(&self.archive);
             let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-            upsert(&tx, &head, dirty, &labels, archive.as_deref()).map_err(|e| e.to_string())?;
+            upsert(&tx, &head, dirty, archive.as_deref()).map_err(|e| e.to_string())?;
             if let Some(damage) = damage {
                 set_status_on(&tx, session, SessionStatus::Damaged, Some(&damage)).map_err(|e| e.to_string())?;
             }
@@ -1606,6 +1624,16 @@ impl Writer {
     }
 
     pub(super) fn boot_purge(&mut self, lane: &InLane<MaintenanceIo>, data: &Path, incomplete: &[String]) -> Result<(), DbError> {
+        // A crash may have come between the delete mark and the handoff to the memory service: every marked session is handed
+        // over again, a fork's base that stays included.
+        let mut skipped = HashSet::new();
+        let marked: Vec<String> =
+            self.conn.prepare_cached("SELECT id FROM sessions WHERE deleted = 1")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for session in marked {
+            if crate::deleted_conversations::hand_off(lane, data, &session).is_err() {
+                skipped.insert(session);
+            }
+        }
         // Never emit a checkpoint-purge marker here: a real mid-purge crash already published its
         // marker before unlinking `log.000000`, and a missing first log must not grant permission
         // (especially before owed fork projections are checked below).
@@ -1619,7 +1647,6 @@ impl Writer {
         if !owed_repairs(&self.conn)?.is_empty() {
             return Ok(());
         }
-        let mut skipped = HashSet::new();
         loop {
             let Some((session, authorized, log_id)) = next_purgeable(&self.conn, PURGEABLE_SQL, &skipped)? else {
                 return Ok(());
@@ -1785,8 +1812,8 @@ impl Writer {
 
     /// The answers of an append transaction go out after the drain that follows it: a request sent in reply to one is
     /// taken only after the next transaction is chosen, whichever thread runs first once the answer wakes its sender.
-    /// With nothing else queued or due, that next transaction is the first step of what the answered one made due (the
-    /// title refold, a fork view); a request another caller had already sent, another due step, or a later step of the
+    /// With nothing else queued or due, that next transaction is the first step of what the answered one made due (a fork
+    /// view); a request another caller had already sent, another due step, or a later step of the
     /// same work can still run on either side of the reply.
     pub(super) fn run(mut self, rx: mpsc::Receiver<Command>) {
         let mut draining = false;
@@ -1818,7 +1845,8 @@ impl Writer {
                 }
             }
             self.answer();
-            if !draining && let Some(wait) = self.held(appended, Instant::now()) {
+            let wait = self.held(appended, Instant::now());
+            if !draining && let Some(wait) = wait {
                 match rx.recv_timeout(wait) {
                     Ok(Command::Close) => break 'serve,
                     Ok(Command::Drain) | Err(mpsc::RecvTimeoutError::Disconnected) => draining = true,
@@ -1864,15 +1892,15 @@ impl Writer {
     /// One transaction, after which [`Self::run`] takes what arrived meanwhile and decides again. What the serving core
     /// queued goes first: a write queued when a step of the work behind it is chosen is committed before another such
     /// step, and one that arrives just after waits behind that one transaction and no more. With nothing of the serving
-    /// core queued, one step of the work behind it: the fork views, the purges, the title refold and the repairs, each
+    /// core queued, one step of the work behind it: the fork views, the purges and the repairs, each
     /// kind in its turn.
     pub(super) fn dispatch(&mut self, draining: bool) {
         if self.serving_queued() {
             self.append_transaction(draining);
             return;
         }
-        for _ in 0..4 {
-            self.turn = (self.turn + 1) % 4;
+        for _ in 0..3 {
+            self.turn = (self.turn + 1) % 3;
             let ran = match self.turn {
                 0 if self.views => {
                     self.view_step();
@@ -1882,11 +1910,7 @@ impl Writer {
                     self.purge_step();
                     true
                 }
-                2 if self.refold => {
-                    self.maintenance_step(draining);
-                    true
-                }
-                3 if !self.repairs.is_empty() => {
+                2 if !self.repairs.is_empty() => {
                     self.repair_step();
                     true
                 }
@@ -1906,6 +1930,9 @@ impl Writer {
         let mut acks = Vec::new();
         // Requests the committed transaction answers with a refusal of their own.
         let mut refused: Vec<(Ack, String)> = Vec::new();
+        // How many small commands, from the front, it ran, and which of them it answers so.
+        let mut ran = 0usize;
+        let mut declined: Vec<(usize, String)> = Vec::new();
         let mut done_projections = 0usize;
         // How many projections, from the front, this transaction applied frames of.
         let mut reached = 0usize;
@@ -1943,9 +1970,9 @@ impl Writer {
             failing = Failing::Small;
             // Small commands (dirty marks, status): one row each.
             while rows < self.append_rows
-                && let Some(cmd) = self.small.pop_front()
+                && let Some(cmd) = self.small.get(ran)
             {
-                match &cmd {
+                match cmd {
                     Command::MarkDirty { session, .. } | Command::Status { session, .. } => {
                         self.hot.drop_session(session);
                         sql_refresh_ids.push(session.clone());
@@ -1971,9 +1998,9 @@ impl Writer {
                         self.hot.clear();
                         sql_refresh_ids.extend(sessions.iter().map(|(h, _)| h.session.clone()));
                     }
-                    Command::Labels { .. } => {
-                        self.hot.clear_rows();
-                        invalidate_catalog = true;
+                    Command::CreateFork { head, .. } => {
+                        self.hot.clear();
+                        sql_refresh_ids.push(head.session.clone());
                     }
                     Command::OffloadScan { .. } => {
                         self.hot.invalidate_offload_known_null();
@@ -1988,8 +2015,10 @@ impl Writer {
                     _ => {}
                 }
                 rows += 1;
-                let out = SmallOut { acks: &mut acks, refused: &mut refused, edges: &mut edges };
-                apply_small(&tx, cmd, &env, &mut self.labels, &mut self.refold, out)?;
+                ran += 1;
+                if let Some(why) = apply_small(&tx, cmd, &env, &mut edges)? {
+                    declined.push((ran - 1, why));
+                }
             }
             // Defer `sessions` cursor column updates across frames so `frame_tail` + `write_row` merge into one UPDATE.
             let mut deferred_cursors: HashMap<String, apply::CursorPatch> = HashMap::new();
@@ -2143,7 +2172,7 @@ impl Writer {
                     tx.prepare_cached("DELETE FROM meta WHERE key = ?1")?.execute([mark_key(&id)])?;
                 }
                 let (written, edge, raw_row) =
-                    catalog::upsert_edge_hot(&tx, &row.upsert.0, dirty, &self.labels, watch, archive.as_deref(), cursor_patch, Some(&mut self.hot))?;
+                    catalog::upsert_edge_hot(&tx, &row.upsert.0, dirty, watch, archive.as_deref(), cursor_patch, Some(&mut self.hot))?;
                 edges.extend(edge);
                 row.written = written;
                 if let Some(raw) = raw_row {
@@ -2179,6 +2208,12 @@ impl Writer {
         // Still locked after SQLite's own wait: the lock is a foreign connection's, and no fault of what is queued.
         let locked =
             matches!(failing, Failing::Begin) && matches!(&result, Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::DatabaseBusy);
+        let code = match &result {
+            Err(rusqlite::Error::SqliteFailure(e, _)) => Some(e.code),
+            _ => None,
+        };
+        let unwritable = code.is_some_and(is_unwritable);
+        let made_room = code == Some(rusqlite::ErrorCode::DiskFull) && self.room.get().is_some_and(|make_room| make_room());
         #[cfg(test)]
         let injected = matches!(&result, Err(rusqlite::Error::SqliteFailure(_, Some(why))) if why == reconcile_seam::INJECTED);
         #[cfg(not(test))]
@@ -2192,9 +2227,9 @@ impl Writer {
         {
             sink.dropped(told);
         }
-        // The only failure a test build lets by is the lock of a foreign connection (and one a test injected): any other
-        // is a defect of what the transaction wrote.
-        debug_assert!(result.is_ok() || locked || injected, "append transaction failed: {result:?}");
+        // The only failures a test build lets by are the lock of a foreign connection and a disk that takes no writes (and
+        // one a test injected): any other is a defect of what the transaction wrote.
+        debug_assert!(result.is_ok() || locked || unwritable || injected, "append transaction failed: {result:?}");
         #[cfg(test)]
         if result.is_ok() {
             self.trace("serving", "", rows);
@@ -2213,6 +2248,13 @@ impl Writer {
                     self.note_catalog_direct(direct, &sql_refresh_ids);
                 } else {
                     self.note_catalog_noop();
+                }
+            }
+            for (at, cmd) in self.small.drain(..ran).enumerate() {
+                let ack = cmd.into_small_ack();
+                match declined.iter().position(|(declined, _)| *declined == at) {
+                    Some(at) => refused.push((ack, declined.swap_remove(at).1)),
+                    None => acks.push(ack),
                 }
             }
             for (at, older) in retired {
@@ -2242,15 +2284,23 @@ impl Writer {
             // is queued as it was and goes in with that one. A projection dropped here leaves its session with a later
             // one past its cursor: that one is applied, the session is noted as holed, and the next start purges its rows
             // and replays its log from the first frame, behind the serving core.
+            // A disk that takes no writes refuses everything queued, answered here and kept nowhere: the logs hold what a
+            // projection carries, and its sender brings the session up to them again ([`SqliteStore::catch_up`]). When room
+            // was made on a full disk nothing is answered yet: all of it is tried once more.
             // During last-handle drain, a foreign lock past `LOCK_WAIT` fails the queued batch rather than retrying forever.
-            let unbegun = matches!(failing, Failing::Begin) && (!locked || draining);
+            let unbegun = !made_room && (unwritable || matches!(failing, Failing::Begin) && (!locked || draining));
             let mut failed: std::collections::HashSet<String> = match &failing {
+                _ if made_room => std::collections::HashSet::new(),
                 Failing::Begin | Failing::Small => std::collections::HashSet::new(),
                 Failing::Session(session) => std::collections::HashSet::from([session.clone()]),
                 Failing::Commit => self.projections.iter().take(reached.max(done_projections)).map(|p| p.projection.session.clone()).collect(),
             };
-            if matches!(failing, Failing::Commit) {
+            if matches!(failing, Failing::Commit) && !made_room {
                 failed.extend(wrote.iter().map(|row| row.id.clone()));
+            }
+            // The small commands that ran are answered with the failure, their own refusals among them.
+            if !made_room {
+                acks.extend(self.small.drain(..ran).map(Command::into_small_ack));
             }
             for row in wrote.into_iter().rev() {
                 if let Some(retiring) = row.retiring {
@@ -2291,8 +2341,6 @@ impl Writer {
                 acks.extend(self.upserts.remove(session).into_iter().flat_map(|upsert| upsert.2));
                 acks.extend(self.retires.remove(session).map(|retiring| retiring.ack));
             }
-            // The small commands that ran are answered with the failure, their own refusals among them.
-            acks.extend(refused.drain(..).map(|(ack, _)| ack));
             let (dropped, kept): (VecDeque<Pending>, VecDeque<Pending>) = self.projections.drain(..).partition(|p| failed.contains(&p.projection.session));
             self.projections = kept;
             dropped.into()
@@ -2321,38 +2369,7 @@ impl Writer {
                 }
             }
         }
-        self.answers.extend(acks.into_iter().map(|ack| (ack, result.clone().map_err(DbError::Write))));
-    }
-
-    /// One refold step: placeholder titles take the current labels' folds.
-    pub(super) fn maintenance_step(&mut self, draining: bool) {
-        let labels = self.labels.clone();
-        let result = (|| -> rusqlite::Result<bool> {
-            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let mut budget = self.step_rows;
-            for kind in [TitleKind::Image, TitleKind::Video, TitleKind::File] {
-                let folded = fold(labels.label(kind));
-                let changed = tx
-                    .prepare_cached(
-                        "UPDATE sessions SET title_fold = ?1 WHERE sid IN (SELECT sid FROM sessions
-                         WHERE title_kind = ?2 AND title_fold <> ?1 LIMIT ?3)",
-                    )?
-                    .execute(params![folded, kind.as_str(), budget as i64])?;
-                budget -= changed;
-                if budget == 0 {
-                    tx.commit()?;
-                    return Ok(false);
-                }
-            }
-            tx.execute("DELETE FROM meta WHERE key = ?1", [REFOLD_JOB])?;
-            tx.commit()?;
-            Ok(true)
-        })();
-        // A failed step is retried at the next turn of the loop unless draining (when `REFOLD_JOB` stays for the next start).
-        if matches!(result, Ok(true)) || (draining && result.is_err()) {
-            self.refold = false;
-        }
-        self.hot.clear();
-        self.note_catalog_invalidate();
+        self.answers
+            .extend(acks.into_iter().map(|ack| (ack, result.clone().map_err(|why| if unwritable { DbError::Unwritable(why) } else { DbError::Write(why) }))));
     }
 }

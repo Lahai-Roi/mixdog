@@ -15,7 +15,7 @@ use mixdog_core_base::support::testing::scopes;
 use mixdog_core_ports::ports::threads::ThreadState;
 use mixdog_scm::engine::Scm;
 use mixdog_scm::error::ScmFailure;
-use mixdog_scm::worktree::maintenance::SessionActivity;
+use mixdog_scm::worktree::maintenance::SessionPlace;
 use mixdog_scm::worktree::maintenance::SessionSource;
 use mixdog_scm::worktree::maintenance::ShellJob;
 use mixdog_scm::worktree::manager::Worktrees;
@@ -45,6 +45,7 @@ use super::worktree::LeadActivity;
 use super::worktree::LiveSession;
 use super::worktree::SessionWorkspaceHost;
 use super::worktree::SessionWorkspaces;
+use super::worktree::TerminalFolder;
 use super::worktree::Undo;
 use super::worktree::WorkspaceContext;
 use super::worktree::WorktreeMaintenance;
@@ -130,8 +131,8 @@ impl SessionSource for NoSessions {
     async fn archived(&self) -> Option<HashSet<String>> {
         None
     }
-    async fn activity(&self, _: &[String]) -> HashMap<String, SessionActivity> {
-        HashMap::new()
+    async fn places(&self) -> Result<Vec<SessionPlace>, ScmFailure> {
+        Ok(Vec::new())
     }
     async fn running_jobs(&self) -> Result<Vec<ShellJob>, ScmFailure> {
         Ok(Vec::new())
@@ -250,6 +251,9 @@ impl HostRuntime for Runtime {
         Ok(Vec::new())
     }
     async fn running_jobs(&self) -> Vec<JobCwd> {
+        Vec::new()
+    }
+    async fn terminal_folders(&self) -> Vec<TerminalFolder> {
         Vec::new()
     }
     async fn shell_job_count(&self, _: &[String]) -> u64 {

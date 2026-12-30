@@ -23,11 +23,12 @@ export const NATIVE_NETWORK_CHANGE_EVENT = 'mixdognativenetwork';
 /** Fired on `window` by the Android shell while a dictation take records (`NativeDictationEvent` detail). */
 export const NATIVE_DICTATION_EVENT = 'mixdognativedictation';
 
-/** Fired on `window` by the Android shell for an image the user handed the page from outside it: the one the keyboard
- *  offers from the clipboard, a drop, or the clipboard's on `pasteClipboardImage` (`NativeImageEvent` detail). */
+/** Fired on `window` by the Android shell for an image, sound or video the user handed the page from outside it: the one
+ *  the keyboard offers from the clipboard, a drop, or the clipboard's on `pasteClipboardImage` (`NativeImageEvent`
+ *  detail). */
 export const NATIVE_IMAGE_EVENT = 'mixdognativeimage';
 
-/** One image: its bytes in base64, its MIME type and a file name of that type. */
+/** One file: its bytes in base64, its MIME type and a name for it. */
 export interface NativeImageEvent {
   name: string;
   type: string;
@@ -101,6 +102,13 @@ export interface NativeAppUpdateState {
   lastCheckAt?: number;
 }
 
+/** Wall-clock ms, each answered once: absent when taken already. */
+export interface NativeLaunchTimes {
+  processStartedAt?: number;
+  /** When the bundled PC picker last opened a page. */
+  pickerLeftAt?: number;
+}
+
 export interface MixdogNativeCalls extends NativeFileSaveCalls {
   /** Android only. Older shells answer `null` (or never answer): no update feature. */
   getAppUpdate: [{ check?: boolean }, NativeAppUpdateState | null];
@@ -128,6 +136,16 @@ export interface MixdogNativeCalls extends NativeFileSaveCalls {
   peekPendingActions: [{ hostId: string }, NativeNotificationAction[]];
   ackPendingAction: [{ id: string }, boolean];
   openHostPicker: [undefined, boolean];
+  /** Bundled pairing screen only: it opens a PC's page now. */
+  pickerLeft: [undefined, boolean | null];
+  /** Bundled pairing screen only: the PC a launch opens by itself, '' for one the user chose. Kept until that PC connects,
+   *  so a launch after one that never did shows the PC list. */
+  setPendingLaunch: [{ hostId: string }, boolean | null];
+  getPendingLaunch: [undefined, string | null];
+  /** This page's PC connected; older shells answer `null`. */
+  pcConnected: [{ hostId: string }, boolean | null];
+  /** Older shells answer `null`. */
+  takeLaunchTimes: [undefined, NativeLaunchTimes | null];
   /** Android only: capture starts now; false without the mic permission or a mic, `null` from older shells. */
   startDictation: [{ take: number }, boolean | null];
   /** The take's audio, or `null` when it captured none. */
@@ -137,8 +155,15 @@ export interface MixdogNativeCalls extends NativeFileSaveCalls {
   hasClipboardImage: [undefined, boolean | null];
   /** Android only: the clipboard's images arrive as `mixdognativeimage` events; false when it holds none. */
   pasteClipboardImage: [undefined, boolean | null];
-  /** Bundled pairing screen only: the relay origins the WebView may load. */
-  setAllowedOrigins: [{ origins: string[] }, boolean];
+  /** Bundled pairing screen only: the relay origins the WebView may load, the saved PCs' device ids (a notification from any
+   *  other PC is not shown; on iOS, not its text), and the saved PCs' links, whose origin alone may use the PC's stored-view key. */
+  setAllowedOrigins: [{ origins: string[]; hostIds: string[]; pcs: string[] }, boolean];
+  /** The key of a PC saved with this page's own origin, for the view this phone stores of it (remote-stored-view-vault.ts): 32
+   *  random bytes in base64, made on the first call and kept by the system's key store. It goes when the PC leaves the saved list.
+   *  `null` for a PC not saved with this origin, without a usable key store, and from older shells: nothing is stored then. */
+  getStoredViewKey: [{ hostId: string }, string | null];
+  /** False for a PC not saved with this page's own origin. */
+  dropStoredViewKey: [{ hostId: string }, boolean | null];
 }
 
 export interface MixdogNativeInfo {

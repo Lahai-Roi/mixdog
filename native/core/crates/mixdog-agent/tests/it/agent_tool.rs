@@ -14,7 +14,6 @@ use mixdog_agent::agent_tool::host::*;
 use mixdog_agent::agent_tool::model_select::ListOptions as ModelListOptions;
 use mixdog_agent::agent_tool::model_select::ModelCatalog;
 use mixdog_agent::agent_tool::model_select::ModelRow;
-use mixdog_agent::agent_tool::resume::resolve_prompt;
 use mixdog_agent::agent_tool::scope::Caller;
 use mixdog_agent::agent_tool::scope::Owner;
 use mixdog_agent::agent_tool::scope::Scope;
@@ -527,16 +526,6 @@ fn names(trace: &[Value], op: &str) -> bool {
     trace.iter().any(|entry| entry[0] == op)
 }
 
-/// An idle worker reused by a spawn that names a model runs on it from this turn: the reply says so, as a fresh spawn's does.
-#[tokio::test]
-async fn a_spawn_naming_a_model_on_an_idle_live_tag_says_what_it_runs_on() {
-    let live = json!({ "dispatchTask": true, "live": { "s1": { "id": "s1", "agent": "worker", "cwd": "/work", "parentSessionId": "lead1" } } });
-    let world = world_with(live, &[("w1", "s1")]);
-    let (answer, trace) = spawn_on(&world, json!({ "prompt": "again", "tag": "w1", "provider": "xai", "model": "grok" })).await;
-    assert!(names(&trace, "dispatch") && !names(&trace, "startSpawn"), "the live worker is reused");
-    assert!(answer.contains("note: runs on xai/grok"), "{answer}");
-}
-
 /// A spawn reuses an existing session only if the request fits it (same agent, same cwd where given): the live path
 /// and the resume path ask the same question (`TagResume::request_fits`). A decided departure from Node, whose live
 /// path never asked.
@@ -644,21 +633,6 @@ async fn a_spawn_on_a_reaped_tag_whose_record_cannot_be_read_starts_nothing() {
     assert!(!names(&trace, "dispatch") && !names(&trace, "startSpawn"), "nothing is resumed or started: {trace:?}");
 }
 
-/// A send whose prompt is a file, to a tag whose session is gone, respawns the tag with the text it read: the spawn is
-/// handed that prompt alone, so reading its prompt does not also find the file.
-#[tokio::test]
-async fn a_send_from_a_file_to_a_dead_tag_respawns_with_the_text_it_read() {
-    let mut json = json!({
-        "lastSessions": { "w1": { "tag": "w1", "sessionId": "sx", "agent": "worker", "cwd": "/work", "parentSessionId": "lead1" } },
-    });
-    json["files"][resolve_path("/work", "brief.md").as_str()] = json!("the brief");
-    let dead = json!({ "err": "agent send: tag \"w1\" not found" });
-    let world = Arc::new(World { json, prepare: Mutex::new(VecDeque::from([dead.clone(), dead])), ..World::default() });
-    let (answer, trace) = spawn_on(&world, json!({ "type": "send", "tag": "w1", "file": "brief.md" })).await;
-    let spawned = trace.iter().find(|entry| entry[0] == "startSpawn").unwrap_or_else(|| panic!("the tag is respawned: {answer} {trace:?}"));
-    assert_eq!(resolve_prompt(&spawned[1], "lead1", "/work", &Fakes(Arc::clone(&world))).await, Ok("the brief".to_owned()), "{spawned}");
-}
-
 /// Closing an agent whose session was deleted cancels the jobs bound to it, as closing a live one does.
 #[tokio::test]
 async fn closing_an_agent_whose_session_is_gone_cancels_its_jobs() {
@@ -698,6 +672,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 build_dir: format!("/iso/build-{idx}"),
                 worker_session_id: None,
                 cleanup_on_failure: true,
+                setup_failures: Vec::new(),
             })
         }
         async fn integrate(&self, worker_id: &str, _: &str, _: Option<&str>, _: &CancellationToken) -> Result<IntegrateView, IsolationFailure> {
@@ -719,6 +694,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 build_dir: "/iso/build-existing".into(),
                 worker_session_id: None,
                 cleanup_on_failure: false,
+                setup_failures: Vec::new(),
             })
         }
         async fn worker_for_session(&self, session_id: &str, _: &CancellationToken) -> Option<IsolatedWorkerInfo> {
@@ -730,6 +706,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 build_dir: "/iso/build-saved".into(),
                 worker_session_id: Some(session_id.to_owned()),
                 cleanup_on_failure: false,
+                setup_failures: Vec::new(),
             })
         }
         async fn remove_worker(&self, _: &str, _: &CancellationToken) -> Result<(), IsolationFailure> {
@@ -901,6 +878,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 build_dir: "/iso/build-new".into(),
                 worker_session_id: None,
                 cleanup_on_failure: true,
+                setup_failures: Vec::new(),
             })
         }
         async fn integrate(&self, worker_id: &str, _: &str, _: Option<&str>, _: &CancellationToken) -> Result<IntegrateView, IsolationFailure> {
@@ -936,6 +914,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,
+                setup_failures: Vec::new(),
             })
         }
         async fn worker_for_session(&self, session_id: &str, _: &CancellationToken) -> Option<IsolatedWorkerInfo> {
@@ -947,6 +926,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,
+                setup_failures: Vec::new(),
             })
         }
         async fn worker_for_tag(&self, _: &str, tag: &str, lead_cwd: &str, _: &CancellationToken) -> Option<IsolatedWorkerInfo> {
@@ -958,6 +938,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,
+                setup_failures: Vec::new(),
             })
         }
         async fn remove_build_for_session(&self, session_id: &str, _: &CancellationToken) -> Result<(), IsolationFailure> {

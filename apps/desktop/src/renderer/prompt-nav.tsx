@@ -73,7 +73,7 @@ const COLUMN_ROWS = ['AssistantPart', 'UserMessage']
 const GUTTER_ATTRIBUTES = ['data-mixdog-skin', 'data-mixdog-mobile-tabs', 'style'];
 
 /** Alt+Up / Alt+Down (Cmd+Option on macOS): the previous or next prompt. */
-export function promptStepOf(event: KeyboardEvent, isMac = IS_MAC): -1 | 0 | 1 {
+function promptStepOf(event: KeyboardEvent, isMac = IS_MAC): -1 | 0 | 1 {
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return 0;
   if (!event.altKey || event.shiftKey || event.ctrlKey || event.metaKey !== isMac) return 0;
   const target = event.target as Partial<Element> | null;
@@ -530,6 +530,24 @@ function PromptRail(props: PromptNavProps) {
     };
   }, [sessionKey, shown, viewport]);
 
+  // The heights the rail and its list are placed by (prompt-nav.css), written only as they change: as container units they
+  // had the whole navigator laid out again at every key typed below the transcript.
+  useLayoutEffect(() => {
+    const nav = zoneRef.current;
+    const pane = viewport.current && paneOf(viewport.current);
+    if (!shown || !nav || !pane) return undefined;
+    const observer = new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries)
+        nav.style.setProperty(
+          target === nav ? '--prompt-nav-shell-height' : '--prompt-nav-pane-height',
+          `${contentRect.height}px`
+        );
+    });
+    observer.observe(pane);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [shown, viewport]);
+
   const clearHoverOpen = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
       window.clearTimeout(hoverOpenTimerRef.current);
@@ -638,7 +656,11 @@ function PromptRail(props: PromptNavProps) {
       data-gutter={fit}
       style={gutter === null ? undefined : ({ '--prompt-nav-gutter': `${gutter}px` } as CSSProperties)}
     >
-      <nav className="prompt-nav-rail" aria-label={t('My messages')} style={{ height: promptRailHeight(marks) }}>
+      <nav
+        className="prompt-nav-rail"
+        aria-label={t('My messages')}
+        style={{ '--prompt-nav-rail-height': `${promptRailHeight(marks)}px` } as CSSProperties}
+      >
         <button
           type="button"
           ref={hitRef}

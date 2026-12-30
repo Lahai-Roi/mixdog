@@ -311,6 +311,11 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
      phases when a fast wheel ramp collides with the bottom boundary. */
   contain: layout style;
 }
+/* A held scrollbar takes the view past every mounted row between two frames, and Chromium moves the view before the page
+   hears of it. Over a background fixed to the window it waits for the page to paint each step, so the rows are there. */
+.transcript[data-bar-held] .transcript-virtual-space {
+  background: linear-gradient(transparent, transparent) fixed;
+}
 .transcript-virtual-spacer-top,
 .transcript-virtual-spacer-bottom {
   flex: 0 0 auto;
@@ -325,6 +330,11 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
    0px row and the band would jump when the first line lands. */
 .transcript-live-part[data-streaming-tail="true"] {
   min-height: 24px;
+}
+/* Words that take the place of others while the turn works stand as tall as those did (transcript-list-flow-row.tsx), so
+   the rows over them do not go up and down with each. Four lines at most: longer ones would leave the place empty. */
+.transcript-virtual-row-content[data-words-held="true"] .transcript-live-part {
+  min-height: max(24px, min(var(--words-held, 0px), 4 * var(--mx-line-prose)));
 }
 .transcript-virtual-row {
   position: relative;
@@ -356,6 +366,11 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   overflow-x: visible;
   overflow-y: clip;
 }
+/* Words that newer ones take the place of run out at their foot as they shut: the edge would cut through a line. */
+.transcript-virtual-row[data-leaving="AssistantPart"] {
+  -webkit-mask-image: linear-gradient(to top, transparent, #000 var(--mx-line-prose));
+  mask-image: linear-gradient(to top, transparent, #000 var(--mx-line-prose));
+}
 /* The lead grows above an existing status line, not across its text. */
 .transcript-virtual-row[data-disclosure-animating]:has(> [data-tag="Thinking"]) {
   display: flex;
@@ -363,21 +378,20 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   justify-content: flex-end;
 }
 .transcript-virtual-row-content[data-tag="Thinking"] {
+  /* Moved down as an end line is (.response-footer). */
+  position: relative;
   flex: none;
 }
 /* Nothing runs: the row keeps the band's room for the next turn's start or the reply's end, on its way. */
 .transcript-virtual-row-content[data-band-idle="true"] {
   visibility: hidden;
 }
-.transcript-virtual-row:has(.live-activity-reasoning) {
-  overflow: visible;
-  z-index: 2;
-}
 /* Within a turn, parts use a compact measured step. Turn boundaries are their
    own rows, so no flex gap or negative margin can disagree with geometry. */
 .transcript-virtual-row-content[data-tag="UserMessage"],
 .transcript-virtual-row-content[data-tag="AssistantPart"],
 .transcript-virtual-row-content[data-tag="ToolActivity"],
+.transcript-virtual-row-content[data-tag="TurnWork"],
 .transcript-virtual-row-content[data-tag="Thinking"],
 .transcript-virtual-row-content[data-tag="Error"] {
   width: 100%;
@@ -390,7 +404,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   padding-bottom: 8px;
 }
 /* Questions get a line and a half of breathing room before the answer; parts
-   within the same answer use the smaller 8px step above. */
+   within the same answer use the smaller step below. */
 .transcript-virtual-row-content[data-tag="UserMessage"] {
   padding-bottom: 36px;
 }
@@ -401,35 +415,107 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   padding-bottom: 12px;
 }
 /* A reply part, tool card or error never pads its own bottom: the row after
-   it takes the 8px step (data-step-before), so appending that row leaves the
+   it takes the step (data-step-before), so appending that row leaves the
    rows above it the size they were measured at. */
 .transcript-virtual-row-content[data-tag="AssistantPart"],
 .transcript-virtual-row-content[data-tag="ToolActivity"],
+.transcript-virtual-row-content[data-tag="TurnWork"],
 .transcript-virtual-row-content[data-tag="Error"],
 .transcript-virtual-row-content[data-turn-end="true"]:not([data-tag="UserMessage"]) {
   padding-bottom: 0;
 }
+/* Every part stands as far under what is over it (transcript-virtual-cache.ts TRANSCRIPT_PART_STEP_PX); the working band
+   (data-band-lead below) and the end line that takes its place a little further (TRANSCRIPT_BAND_STEP_PX). */
+:root {
+  --transcript-step: 12px;
+  --transcript-band-step: 16px;
+  --transcript-line-step: 20px;
+  --transcript-under-line-step: 4px;
+}
 .transcript-virtual-row-content[data-step-before="true"] {
+  padding-top: var(--transcript-step);
+}
+/* The line of a turn's work stands by the text under it, away from the one over it (TRANSCRIPT_LINE_STEP_PX). */
+.transcript-virtual-row-content[data-under-line="true"] {
+  padding-top: var(--transcript-under-line-step);
+}
+/* In the work opened under a turn's line the calls stand closer to what led to them. */
+.transcript-virtual-row-content[data-inside][data-step-before="true"] {
   padding-top: 8px;
 }
-/* After a turn's changed-files card (the last of its turn-end stack), the
-   next row keeps the turn gap (.transcript-turn-gap) even within one turn. */
+/* After a turn's changed-files card (the last of its turn-end stack), and between the stretches of the work opened under a
+   turn's line, the next row keeps the turn gap (.transcript-turn-gap) even within one turn. */
 .transcript-virtual-row-content[data-after-changes="true"] {
   padding-top: 20px;
 }
-/* The live band under a reply part or tool card is a 40px slot: the row above
-   it takes no step, the band leads in 16px over its 24px row. Under a prompt it keeps the prompt's
-   own 36px breathing room instead. A turn end or error that takes the band's place leads in the same 16px. */
+/* The work opened under a turn's line, its text under the working line's words: each stretch begins at a sign of what it
+   did, and a hairline joins the signs. */
+.transcript-virtual-row-content[data-inside] {
+  --sign-top: 8px;
+  --sign-line: var(--mx-line-body);
+  --rail-over: transparent;
+  --rail-under: transparent;
+  position: relative;
+  padding-left: calc(var(--pane-inset) + var(--transcript-text-inset) + 24px);
+}
+.transcript-virtual-row-content[data-inside][data-after-changes="true"] {
+  --sign-top: 20px;
+  padding-top: 20px;
+}
+/* The last of it stands a little further from the text than its line did (TRANSCRIPT_OPENED_FOOT_PX). */
+.transcript-virtual-row-content[data-inside][data-over-text="true"] {
+  padding-bottom: 8px;
+}
+/* The first line of the row: a call's or a thought's own height (13-tool-cards.css). */
+.transcript-virtual-row-content[data-inside][data-tag="ToolActivity"] {
+  --sign-line: 28px;
+}
+.transcript-virtual-row-content[data-rail~="over"] {
+  --rail-over: var(--mx-border);
+}
+.transcript-virtual-row-content[data-rail~="under"] {
+  --rail-under: var(--mx-border);
+}
+.transcript-virtual-row-content[data-inside]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: calc(var(--pane-inset) + var(--transcript-text-inset) + 7.5px);
+  width: 1px;
+  background: var(--rail-under);
+  pointer-events: none;
+}
+.transcript-virtual-row-content[data-inside="head"]::before {
+  background: linear-gradient(
+    to bottom,
+    var(--rail-over) calc(var(--sign-top) - 2px),
+    transparent 0 calc(var(--sign-top) + var(--sign-line)),
+    var(--rail-under) 0
+  );
+}
+.turn-work-sign {
+  position: absolute;
+  top: var(--sign-top);
+  left: calc(var(--pane-inset) + var(--transcript-text-inset));
+  height: var(--sign-line);
+  display: flex;
+  align-items: center;
+  color: var(--mx-text-muted);
+}
+/* The live band under a reply part or tool card is one slot: the row above it takes no step, the band leads in over its
+   24px row by a step of its own. Under a prompt it keeps the prompt's own 36px breathing room instead. A turn end
+   or error that takes the band's place leads in as it did. */
 .transcript-virtual-row-content[data-band-lead="true"] {
-  padding-top: 16px;
+  padding-top: var(--transcript-band-step);
+}
+.transcript-virtual-row-content[data-tag="TurnWork"]:is([data-band-lead="true"], [data-step-before="true"]) {
+  padding-top: var(--transcript-line-step);
 }
 /* A divider (a compaction's, or a session-level change's) stands in the band's seat (data-band-seat): the band's
    own 24px row with nothing of its own around it. */
 .transcript-virtual-row-content[data-band-seat="true"] .compaction-divider {
   min-height: 24px;
   padding-block: 0;
-  font-size: var(--mx-font-ui);
-  line-height: var(--mx-line-ui);
 }
 /* It splits the thread, so the row under it stands a full 24px away (data-divider-step) where a part steps 8px,
    and a turn gap under it grows to the same 24px. Above, it stands as the band stood (16px lead): with the room
@@ -574,10 +660,8 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message-body p {
   margin: 0 0 14px;
 }
-/* Turn rhythm: the LAST paragraph's bottom margin stacked on the thread's
-   16px row gap and read as a two-line hole between turns — collapse
-   it so turn-to-turn spacing is the single 16px gap. A reply's paragraph is
-   alone in its `.markdown-unit`, so only the reply's last one is reset
+/* The LAST paragraph has no margin under it: the space to the row below is that row's own step or the turn gap. A
+   reply's paragraph is alone in its `.markdown-unit`, so only the reply's last one is reset
    (22-markdown.css). */
 .message-body p:last-child:not(.markdown-unit > p) {
   margin-bottom: 0;
@@ -585,8 +669,7 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message {
   position: relative;
 }
-/* Hover meta overlays float over the 16px gap; lift the hovered message (and
-   its virtual row) above the next sibling so the actions stay clickable. */
+/* The hovered or focused message, and its virtual row, stand above the rows after them. */
 .message:hover,
 .message:focus-within {
   z-index: 1;
@@ -594,11 +677,6 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .transcript-virtual-row:hover,
 .transcript-virtual-row:focus-within {
   z-index: 1;
-}
-.message:focus-visible {
-  border-radius: var(--mx-radius-md);
-  outline: 2px solid var(--mx-focus);
-  outline-offset: 4px;
 }
 /* No content-visibility on settled rows: the transcript is already
    virtualized, and the 88px intrinsic placeholder made off-screen rows paint
@@ -643,12 +721,9 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   outline: 2px solid var(--mx-focus);
   outline-offset: 2px;
 }
-.message-actions[data-copied="true"],
-.message-actions.copied {
+.message-actions[data-copied="true"] {
   color: var(--mx-text);
 }
-/* A user prompt carries NO footer (see TranscriptView): the clock + copy row
-   below the bubble is gone, so no .message-meta-line grammar lives here. */
 .response-footer {
   /* The list moves it down by the part of a device pixel its reply ends short of one (transcript-list-geometry.ts). */
   position: relative;
@@ -665,16 +740,16 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   gap: 6px;
   color: var(--mx-text-faint);
 }
-/* A status phrase ("Worked for", what the turn waits on) stands where the working line stood: 16px under the text, in the
-   live band's 40px slot. The end time alone sits flush under the text, like a user prompt's foot line. */
+/* A status phrase ("Worked for", what the turn waits on) stands where the working line stood, as far under the text, in the
+   live band's slot. The end time alone sits flush under the text, like a user prompt's foot line. */
 .response-footer:has(> .turn-status) {
-  margin-top: 16px;
+  margin-top: var(--transcript-band-step);
 }
 /* A phrase gave way to the time over a row that is not the live end's (transcript-row.tsx): its room stays, under the
    line. */
 .response-footer[data-keeps-room] {
   box-sizing: content-box;
-  padding-bottom: 16px;
+  padding-bottom: var(--transcript-band-step);
 }
 /* The footer stays one line. The status takes the room the others leave, up to its whole phrase, so it gives way
    first, cut with an ellipsis down to its 16px mark; then the changes pill cuts its label; the time and copy keep
@@ -691,9 +766,10 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The turn's end time: the sent message's time (.message.user .message-time), the size the status beside it takes
-   too; after the status it takes the status detail's quiet middot. */
-.response-time {
+/* The turn's end time: the sent message's time (.message.user .message-time), the size a detail of the status beside it
+   takes; after the status it takes that detail's quiet middot too. */
+.response-time,
+.reply-time {
   flex: none;
   color: var(--mx-text-time);
   font-size: var(--mx-font-micro);
@@ -707,6 +783,31 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   /* 4px each side of the dot: the row's 6px gap less 2px before it, 4px after it. */
   margin: 0 4px 0 -2px;
   color: var(--mx-text-faint);
+}
+/* The time of a reply its run went on past, a line of its own under the text. */
+.reply-time {
+  width: max-content;
+  display: block;
+  margin-top: 4px;
+}
+/* A turn's end with no reply to close, in the live band's seat: its status is the row's height, and gives way to the time as
+   a footer's does. */
+.turn-end-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.turn-end-line > .turn-status {
+  min-width: 16px;
+}
+.turn-end-line > .turn-status.failed {
+  width: auto;
+}
+.turn-end-line > .turn-status:not(.failed) > span:not(.turn-status-dots) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .turn-changes-footer-pill {
   height: 24px;
@@ -759,12 +860,28 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 }
 .message.assistant:hover .response-footer .message-actions,
 .message.assistant:focus-within .response-footer .message-actions,
-.transcript-live-part:hover ~ [data-height-seat] .response-footer-trailing .message-actions,
-.transcript-live-part:focus-within ~ [data-height-seat] .response-footer-trailing .message-actions,
 .response-footer-trailing:hover .message-actions,
 .response-footer-trailing:focus-within .message-actions,
 .message.assistant .response-footer .message-actions:hover,
 .message.assistant .response-footer .message-actions:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.row-overflow:has(> .message-actions) {
+  margin-left: 0;
+}
+.message-actions.row-overflow-trigger {
+  width: 24px;
+  height: 24px;
+}
+/* The glyph of the actions beside it, over a phone's ⋯ size too. */
+.row-overflow > .message-actions.row-overflow-trigger > svg {
+  width: 14px;
+  height: 14px;
+}
+.message .response-footer .message-actions.row-overflow-trigger[aria-expanded="true"],
+.response-footer-trailing .message-actions.row-overflow-trigger[aria-expanded="true"],
+.message-actions.row-overflow-trigger[aria-expanded="true"] {
   opacity: 1;
   pointer-events: auto;
 }
@@ -817,24 +934,23 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   font-size: var(--mx-font-micro);
   text-align: end;
 }
-/* The date above the first message of a local day (transcript-message-time.tsx): the bot chat's day pill
-   (agent-chat.css .mx-chat-day). It is part of that message's row, so the row is measured, pinned and anchored
-   with it. */
+/* The date above the first message of a local day (transcript-message-time.tsx), on the thread's dividing line
+   (14-live-activity.css .compaction-divider). It is part of that message's row, so the row is measured, pinned and
+   anchored with it. */
 .transcript-day-divider {
   display: flex;
-  justify-content: center;
+  align-items: center;
+  gap: 12px;
   padding: 4px 0 14px;
   user-select: none;
 }
 .transcript-day-divider > time {
-  padding: 3px 12px;
-  border-radius: var(--mx-radius-pill);
+  padding-block: 1px;
   color: var(--mx-text-muted);
-  background: color-mix(in srgb, var(--mx-text) 7%, transparent);
-  font-size: var(--mx-font-micro);
-  line-height: var(--mx-line-meta);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
 }
-/* A prompt's send time in its foot line, always shown, on the bot chat's time ink (.mx-chat-time). */
+/* A prompt's send time in its foot line: it always stands. */
 .message.user .message-time {
   flex: none;
   color: var(--mx-text-time);
@@ -887,7 +1003,7 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   line-height: var(--mx-line-meta);
 }
 /* With no time between them the steer line follows the actions directly: the foot's 6px gap becomes the actions' 2px. */
-.message.user .message-user-actions + .message-steer:not([data-steer="read"]) {
+.message.user .message-user-actions + .message-steer {
   margin-inline-start: -4px;
 }
 .message-steer-note {
@@ -911,11 +1027,6 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message-steer[data-touch] .message-steer-slot {
   width: 28px;
   height: 44px;
-}
-/* The ✓ is no tap target: its slot is the glyph's own 14px, so the glyph ends flush with the bubble's right edge
-   (as a reply's status ✓ starts flush with its left) and sits one gap from the actions. */
-.message.user .message-steer[data-steer="read"] .message-steer-slot {
-  width: 14px;
 }
 .message-steer[data-steer="failed"] .message-steer-note {
   color: var(--mx-danger);
@@ -983,11 +1094,6 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row:has(:is(.message-user-foot
 .message-steer-action:disabled {
   opacity: var(--mx-op-disabled);
   cursor: default;
-}
-.message.user .message-steer-read {
-  display: inline-flex;
-  color: var(--mx-icon-muted);
-  opacity: 0.7;
 }
 .message-steer[data-touch] .message-steer-action {
   min-height: 44px;

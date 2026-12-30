@@ -225,10 +225,10 @@ test('size sliders and the ligature switch apply live; reset restores fonts and 
   const { document, root, fontSettings, setValue, button, pickFile } = await mountPanel(t);
   const html = document.documentElement;
   const uiSize = document.querySelector('input[type="range"][aria-label="UI size"]');
-  assert.deepEqual([uiSize.min, uiSize.max, uiSize.step, uiSize.value], ['85', '150', '5', '100']);
-  await setValue(uiSize, 110);
-  assert.equal(html.style.getPropertyValue('--mx-ui-scale'), '1.1');
-  assert.equal(uiSize.getAttribute('aria-valuetext'), '110%');
+  assert.deepEqual([uiSize.min, uiSize.max, uiSize.step, uiSize.value], ['12', '21', '0.5', '14']);
+  await setValue(uiSize, 15.5);
+  assert.equal(html.style.getPropertyValue('--mx-ui-scale'), '1.1071');
+  assert.equal(uiSize.getAttribute('aria-valuetext'), '15.5px');
   const codeSize = document.querySelector('input[type="range"][aria-label="Code size"]');
   await setValue(codeSize, 16);
   assert.equal(fontSettings.getFontSettings().codeSize, 16);
@@ -241,7 +241,7 @@ test('size sliders and the ligature switch apply live; reset restores fonts and 
   assert.equal(html.style.getPropertyValue('--mx-ui-scale'), '');
   assert.equal(html.dataset.mixdogMonoLigatures, undefined);
   assert.ok(html.dataset.mixdogUserTheme, 'the theme file stays on');
-  assert.equal(uiSize.value, '100');
+  assert.equal(uiSize.value, '14');
   await act(async () => root.render(null));
 });
 

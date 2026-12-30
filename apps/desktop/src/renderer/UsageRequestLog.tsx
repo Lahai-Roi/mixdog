@@ -10,7 +10,7 @@ import { OpenSelect } from './OpenSelect';
 import { modelDisplayName } from './provider-display';
 import { record, rows } from './record-utils';
 import { type SidebarReferenceKey, useSidebarReferences } from './sidebar-reference-cache';
-import { usageMoney, usageNumber, usageProviderLabel } from './usage-format';
+import { formatHitPercent, usageMoney, usageNumber, usageProviderLabel } from './usage-format';
 import {
   localDayKey,
   periodLabel,
@@ -48,7 +48,7 @@ const COLUMNS = [
   { key: 'session', label: 'Session' },
   { key: 'model', label: 'Model' },
   { key: 'tokens', label: 'Tokens', numeric: true },
-  { key: 'cost', label: 'Cost', numeric: true },
+  { key: 'cost', label: 'API value', numeric: true },
   { key: 'duration', label: 'Time taken', numeric: true },
   { key: 'status', label: 'Status' },
 ] as const;
@@ -61,6 +61,7 @@ function internalKindLabel(kind: string): string {
   if (kind === 'cache-warm') return t('Cache warm-up');
   if (kind === 'exec') return t('Heartbeat or exec run');
   if (kind === 'session-title') return t('Session title');
+  if (kind === 'effort-judge') return t('Judge model');
   return t('Background task');
 }
 
@@ -84,7 +85,7 @@ function RequestTokens({ row }: { row: Row }) {
   const read = usageNumber(row.cacheRead);
   const write = usageNumber(row.cacheWrite);
   const prompt = input !== null && read !== null && write !== null ? input + read + write : null;
-  const hit = read !== null && prompt !== null && prompt > 0 ? `${Math.round((read / prompt) * 100)}%` : '—';
+  const hit = read !== null && prompt !== null && prompt > 0 ? formatHitPercent(read / prompt) : '—';
   const output = `${t('Output')}: ${statsTokens(row.output)}`;
   const detail = [
     `${t('Input')}: ${statsTokens(row.input)}`,
@@ -184,7 +185,7 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
         className="request-log-num"
         title={
           subscription
-            ? `${t('Est. value')} — ${t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}`
+            ? `${t('API value')} — ${t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}`
             : undefined
         }
       >

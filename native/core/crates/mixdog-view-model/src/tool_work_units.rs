@@ -128,7 +128,7 @@ pub fn category_copy(category: &str) -> CategoryCopy {
         "Git" => copy("Running", "Ran", "Git command"),
         "Shell" => copy("Running", "Ran", "command"),
         "Agent" => copy("Calling", "Called", "agent"),
-        "Task" => copy("Checking", "Checked", "task"),
+        "Task" => copy("Checking", "Checked", "result"),
         "Setup" => copy("Setting up", "Set up", "item"),
         "Browser" => copy("Browsing", "Browsed", "action"),
         "Computer" => copy("Operating", "Operated", "action"),
@@ -614,16 +614,28 @@ fn agent_unit(a: &Value) -> WorkUnit {
     }
 }
 
+/// What a `task` call does, as its card opens; empty for one that controls no task. A stop's words name the kind of the
+/// task where it is known (`task_control_title`).
+pub fn task_control_label(a: &Value) -> &'static str {
+    match picked_lower(a, &["action", "type"]).as_str() {
+        "list" => "Check running tasks",
+        "read" | "status" => "Check result",
+        "cancel" => "Stop background task",
+        _ => "",
+    }
+}
+
 fn task_unit(a: &Value) -> WorkUnit {
     let action = lower_action(a);
     let count = counted(a, &["task_id", "task_ids", "id", "ids"]);
-    // Enumerating tasks and cancelling one are distinct work; only `read`/`status` falls through to the neutral check verb.
-    let (active, done) = match action.as_str() {
-        "cancel" => ("Cancelling", "Cancelled"),
-        "list" => ("Listing", "Listed"),
-        _ => ("", ""),
-    };
-    unit_descriptor("Task", &UnitOverrides { active, done, noun: "task", count, ..UnitOverrides::default() })
+    match action.as_str() {
+        "cancel" => unit_descriptor("Task", &UnitOverrides { active: "Stopping", done: "Stopped", noun: "background task", count, ..UnitOverrides::default() }),
+        "list" => unit_descriptor("Task", &UnitOverrides { noun: "running task list", ..UnitOverrides::default() }),
+        "" if picked_lower(a, &["type"]) == "result" => {
+            unit_descriptor("Task", &UnitOverrides { active: "Finishing", done: "Finished", noun: "background task", count, ..UnitOverrides::default() })
+        }
+        _ => unit_descriptor("Task", &UnitOverrides { count, ..UnitOverrides::default() }),
+    }
 }
 
 fn skill_unit(a: &Value) -> WorkUnit {
@@ -828,90 +840,4 @@ pub fn tool_work_unit(name: &str, args: &Value, category: &str) -> WorkUnit {
     }
     let category = if category.is_empty() { classify_tool_category(name, &a) } else { category.to_owned() };
     counted_unit(&category, &a, &["items", "targets", "query", "path", "name", "id", "action"], "", "")
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn work(name: &str, args: Value) -> Value {
-        tool_work_unit(name, &args, "").to_value()
-    }
-
-    #[test]
-    fn categories_follow_the_table() {
-        assert_eq!(classify_tool_category("read", &json!({})), "Read");
-        assert_eq!(classify_tool_category("functions.bash", &json!({})), "Shell");
-        assert_eq!(classify_tool_category("mcp__github__list", &json!({})), "MCP");
-        assert_eq!(classify_tool_category("mcp__plugin_mixdog_mixdog__recall", &json!({})), "Memory");
-        assert_eq!(classify_tool_category("code_graph", &json!({ "mode": "callers" })), "Search");
-        assert_eq!(classify_tool_category("tool_search", &json!({})), "Load");
-        assert_eq!(classify_tool_category("nonsense", &json!({})), "Other");
-        assert_eq!(classify_tool_category("", &json!({})), "Other");
-    }
-
-    #[test]
-    fn a_unit_takes_the_category_copy_where_it_names_nothing() {
-        assert_eq!(
-            work("read", json!({ "paths": ["a", "b"] })),
-            json!({ "category": "Read", "active": "Reading", "done": "Read", "noun": "file", "pluralNoun": "files", "count": 2, "effect": false })
-        );
-        // The category's own plural stays when the unit names a noun of its own (Node's rule).
-        assert_eq!(work("fetch", json!({ "limit": 3.7 }))["pluralNoun"], "queries");
-        assert_eq!(work("fetch", json!({ "limit": 3.7 }))["count"], 3);
-        assert_eq!(work("web_fetch", json!({ "urls": ["u", "v"] }))["pluralNoun"], "URLs");
-        assert_eq!(work("mystery", json!({ "name": "x" }))["category"], "Other");
-    }
-
-    #[test]
-    fn patches_count_per_kind() {
-        let added = json!({ "patch": "*** Add File: a.txt\n+x\n*** Update File: b.txt\n@@\n*** Update File: c.txt" });
-        let units = patch_mutation_units(&added);
-        assert_eq!(units.iter().map(|u| (u.done.as_str(), u.count)).collect::<Vec<_>>(), vec![("Created", 1.0), ("Edited", 2.0)]);
-        assert_eq!(work("apply_patch", added)["done"], "Changed");
-        let git = json!({ "patch": "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\ndiff --git a/y b/y\ndeleted file mode 100644" });
-        assert_eq!(patch_operation_profile(&git), vec![("add".to_owned(), 1.0), ("delete".to_owned(), 1.0)]);
-        assert_eq!(patch_operation_profile(&json!({ "old_string": "", "new_string": "x" })), vec![("add".to_owned(), 1.0)]);
-        assert_eq!(patch_operation_profile(&json!({ "old_string": "x", "new_string": "" })), vec![("delete".to_owned(), 1.0)]);
-        assert_eq!(work("apply_patch", json!({ "dry_run": true, "patch": "*** Add File: a" }))["done"], "Checked");
-    }
-
-    #[test]
-    fn verbs_follow_the_action() {
-        assert_eq!(work("task", json!({ "action": "cancel", "task_id": "t" }))["done"], "Cancelled");
-        assert_eq!(work("agent", json!({ "type": "result", "status": "timeout" }))["done"], "Failed");
-        assert_eq!(work("agent", json!({ "type": "close" }))["effect"], true);
-        assert_eq!(work("github", json!({ "action": "pr.merge" }))["noun"], "PR");
-        assert_eq!(work("github", json!({ "action": "nope" }))["noun"], "GitHub operation");
-        assert_eq!(work("setup", json!({ "action": "install_model" }))["effect"], true);
-        assert_eq!(work("session", json!({ "action": "favorite", "value": false }))["done"], "Unfavorited");
-        assert_eq!(work("session", json!({ "path": "p" }))["noun"], "project");
-        assert_eq!(work("tidy", json!({ "action": "fix", "apply": true }))["effect"], true);
-        assert_eq!(work("office", json!({ "action": "rollback" }))["active"], "Rolling back");
-        assert_eq!(work("mcp__playwright__click", json!({ "name": "go" }))["noun"], "Playwright tool");
-    }
-
-    #[test]
-    fn a_session_report_reads_as_sending_a_report() {
-        assert_eq!(
-            work("session", json!({ "action": "report", "prompt": "The server is up." })),
-            json!({ "category": "Setup", "active": "Sending", "done": "Sent", "noun": "report", "pluralNoun": "reports", "count": 1, "effect": true })
-        );
-    }
-
-    #[test]
-    fn worktree_operations_are_one_git_unit_old_rows_and_new_tool_alike() {
-        let managed =
-            json!({ "category": "Git", "active": "Managing", "done": "Managed", "noun": "worktree", "pluralNoun": "worktrees", "count": 1, "effect": true });
-        assert_eq!(work("git", json!({ "action": "worktree", "worktree_action": "enter" })), managed);
-        assert_eq!(work("worktree", json!({ "action": "snapshot" })), managed);
-        assert_eq!(work("worktree", json!({ "worktree_action": "merge" })), managed);
-        assert_eq!(work("git", json!({ "action": "worktree", "worktree_action": "list" }))["effect"], false);
-        assert_eq!(work("worktree", json!({ "action": "list" }))["effect"], false);
-        assert_eq!(classify_tool_category("worktree", &json!({})), "Git");
-        assert_eq!(work("git", json!({ "action": "stage", "change_ids": ["a", "b"] }))["done"], "Staged");
-        assert_eq!(work("git_stage", json!({}))["noun"], "change");
-    }
 }

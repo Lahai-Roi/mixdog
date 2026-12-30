@@ -23,7 +23,7 @@ export function bindAppFrameSideFileGuard({
 }: {
   sideFileGuardRef: Parameters<typeof bindSideFileGuard>[0];
   paneSideDocks: ReturnType<typeof useAppSideDocks>['paneSideDocks'];
-  paneWorkspace: ReturnType<typeof usePaneWorkspace>;
+  paneWorkspace: Pick<ReturnType<typeof usePaneWorkspace>, 'leaves'>;
   dirtyFileKeys: ReadonlySet<string>;
   handleFileDirty(key: string, dirty: boolean): void;
   confirmSideFileExit: SideFileGuardDeps['confirm'];
@@ -57,6 +57,7 @@ export function bindAppFrameSideFileGuard({
     confirm: confirmSideFileExit,
     dockOpenFile: paneSideDocks.openFile,
     dockCloseFile: paneSideDocks.closeFile,
+    dockActivateFile: paneSideDocks.activateFile,
     openMainTab: openFileTabRaw,
     linkPreview: getLinkPreview,
     singleTabLeaf,

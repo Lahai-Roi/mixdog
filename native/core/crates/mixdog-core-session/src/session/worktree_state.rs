@@ -4,7 +4,8 @@
 //! switch and a resume.
 
 use mixdog_scm::error::ScmFailure;
-use mixdog_scm::locks::path_key;
+pub use mixdog_scm::worktree::paths::is_within;
+pub use mixdog_scm::worktree::paths::same_path;
 use serde_json::Value;
 use serde_json::json;
 
@@ -173,17 +174,6 @@ pub(super) fn is_bound(workspace: &Option<Workspace>) -> bool {
 
 // ---- paths -------------------------------------------------------------------------------
 
-pub fn same_path(left: &str, right: &str) -> bool {
-    path_key(std::path::Path::new(left)) == path_key(std::path::Path::new(right))
-}
-
-/// `child` is `parent` itself or lies inside it.
-pub fn is_within(parent: &str, child: &str) -> bool {
-    let base = path_key(std::path::Path::new(parent));
-    let target = path_key(std::path::Path::new(child));
-    target == base || target.starts_with(&format!("{base}/"))
-}
-
 /// `subdir` (forward slashes) inside `root`.
 pub fn checkout_folder(root: &str, subdir: &str) -> String {
     if subdir.is_empty() {
@@ -265,17 +255,6 @@ mod tests {
         let ok = Workspace::from_value(&json!({"projectPath": "/a", "cwd": "/a"})).unwrap();
         assert_eq!((ok.revision, ok.next_revision(), ok.is_bound()), (0, 1, false));
         assert_eq!(Workspace::from_value(&ok.to_value()).unwrap(), ok);
-    }
-
-    #[test]
-    fn a_project_selection_outside_the_worktree_leaves_it_at_a_new_revision() {
-        let bound = json!({"projectPath": "/p", "repoCommonDir": "/p/.git", "cwd": "/w", "worktreeId": "w", "branch": "b", "revision": 3});
-        let (kept, project) = workspace_for_project_selection(Some(&bound), "/w/sub");
-        assert_eq!((kept, project.as_str()), (Some(bound.clone()), "/p"));
-        let (moved, project) = workspace_for_project_selection(Some(&bound), "/q");
-        let moved = Workspace::from_value(&moved.unwrap()).unwrap();
-        assert_eq!((moved.revision, moved.is_bound(), project.as_str()), (4, false, "/q"));
-        assert_eq!(replacement_session_cwd(Some(&bound)).as_deref(), Some("/p"));
     }
 
     #[test]

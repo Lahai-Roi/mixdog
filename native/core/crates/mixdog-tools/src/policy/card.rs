@@ -23,6 +23,10 @@ const DETAIL_LIMIT: usize = 200;
 const MCP_PREFIX: &str = "mcp__";
 /// The detail a shell call's card carries its command under.
 pub const COMMAND_DETAIL: &str = "command";
+/// The detail that says a card's effect was read from the command alone: what and how much it deletes, and where, is not known,
+/// so the card carries no `count` and no target. Its value is [`EFFECT_UNVERIFIED`].
+pub const EFFECT_DETAIL: &str = "effect";
+pub const EFFECT_UNVERIFIED: &str = "unverified";
 
 /// The command a card's `details` carry under [`COMMAND_DETAIL`], exactly as it will run (newlines and quotes kept), at most
 /// the card's limit: what every surface that shows the card passes on in place of its one-line detail text.
@@ -38,7 +42,10 @@ pub fn detail_limit(name: &str) -> usize {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OutboundCard {
+    /// What the call is judged by: its permission, its grants, what a run may do.
     pub category: ActionKind,
+    /// What the card asks (`Tool::outbound_question`) where that is not `category`; the wire's `category`.
+    pub asks: Option<ActionKind>,
     pub tool: String,
     pub target: String,
     pub account: String,
@@ -52,13 +59,13 @@ impl OutboundCard {
         // Node's detail lines come in `DETAIL_FIELDS` order (`requests.mjs`): mail headers, the payment, the delete, the
         // trash card's messages and their remainder; a shell command's line comes first.
         const ORDER: [&str; 13] =
-            ["command", "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
+            ["command", "effect", "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
         let rank = |name: &str| ORDER.iter().position(|known| *known == name).unwrap_or(ORDER.len());
         let mut details: Vec<(&String, &String)> = self.details.iter().collect();
         details.sort_by_key(|(name, _)| rank(name));
         let details: Map<String, Value> = details.into_iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
         json!({
-            "category": kind_name(self.category),
+            "category": kind_name(self.asks.unwrap_or(self.category)),
             "target": self.target,
             "account": self.account,
             "payload": self.payload,
@@ -81,20 +88,25 @@ impl OutboundCard {
 
     fn builtin(tool: &str, input: &Map<String, Value>, category: ActionKind) -> Self {
         let action = input.get("action").and_then(Value::as_str);
-        let repo = truthy_text(input.get("repo")).unwrap_or_else(|| "(current project)".into());
         // A shell command (`gh` in the shell) shows the command it runs as a read-only detail, approved as written: never edited
-        // on the card, where an edit would run unclassified.
+        // on the card, where an edit would run unclassified. The repository it acts on is only in that command.
         if let Some(command) = input.get("command").and_then(Value::as_str) {
+            let mut details = BTreeMap::from([(COMMAND_DETAIL.to_owned(), slice_utf16(command, PAYLOAD_LIMIT))]);
+            if category == ActionKind::Delete {
+                details.insert(EFFECT_DETAIL.to_owned(), EFFECT_UNVERIFIED.to_owned());
+            }
             return Self {
                 category,
+                asks: None,
                 tool: tool.to_owned(),
-                target: repo,
+                target: String::new(),
                 account: "github.com".into(),
                 payload: String::new(),
                 editable: Vec::new(),
-                details: BTreeMap::from([(COMMAND_DETAIL.to_owned(), slice_utf16(command, PAYLOAD_LIMIT))]),
+                details,
             };
         }
+        let repo = truthy_text(input.get("repo")).unwrap_or_else(|| "(current project)".into());
         let number = match input.get("number") {
             None | Some(Value::Null) => "?".to_owned(),
             Some(value) => js_string(value),
@@ -102,6 +114,7 @@ impl OutboundCard {
         let (payload, editable) = payload_of(input, &["body"]);
         Self {
             category,
+            asks: None,
             tool: match action {
                 Some(action) => format!("{tool}:{action}"),
                 None => tool.to_owned(),
@@ -120,7 +133,7 @@ impl OutboundCard {
         let target = match category {
             ActionKind::Payment => details.get("merchant").cloned().filter(|v| !v.is_empty()),
             ActionKind::Trash => first_of(input, &["ids"]),
-            ActionKind::Delete => first_of(input, &["path", "name", "folder", "paths", "ids", "file_ids"]),
+            ActionKind::Delete => first_of(input, &["path", "name", "folder", "paths", "ids", "file_ids", "id"]),
             _ => None,
         }
         .unwrap_or_else(|| mcp_target(input, server));
@@ -130,7 +143,7 @@ impl OutboundCard {
         }
         .unwrap_or_else(|| server.to_owned());
         let (payload, editable) = if spends || category == ActionKind::Trash { (String::new(), Vec::new()) } else { payload_of(input, &PAYLOAD_FIELDS) };
-        Self { category, tool: tool.to_owned(), target, account, payload, editable, details }
+        Self { category, asks: None, tool: tool.to_owned(), target, account, payload, editable, details }
     }
 }
 
@@ -280,21 +293,24 @@ mod tests {
     }
 
     /// A `gh` write in the shell is approved as the command it runs: the card carries it as its read-only `command` detail
-    /// (first of the detail lines) and offers nothing to edit.
+    /// (first of the detail lines) and offers nothing to edit. It names no target, and a delete says its effect is unverified
+    /// instead of a count.
     #[test]
     fn a_shell_command_card_shows_the_command_and_cannot_be_edited() {
         let card = OutboundCard::build("shell", &json!({"command": "gh pr comment 7 -b LGTM", "cwd": "repo"}), ActionKind::Comment);
-        assert_eq!((card.tool.as_str(), card.target.as_str(), card.account.as_str()), ("shell", "(current project)", "github.com"));
+        assert_eq!((card.tool.as_str(), card.target.as_str(), card.account.as_str()), ("shell", "", "github.com"));
         assert!(card.editable.is_empty() && card.payload.is_empty());
         assert_eq!(
             card.to_json(),
             json!({
-                "category": "comment", "target": "(current project)", "account": "github.com", "payload": "", "editable": [],
+                "category": "comment", "target": "", "account": "github.com", "payload": "", "editable": [],
                 "details": {"command": "gh pr comment 7 -b LGTM"},
             })
         );
         let edited = BTreeMap::from([("command".to_owned(), "gh repo delete o/r --yes".to_owned())]);
         assert_eq!(apply_edited_args(&json!({"command": "gh pr comment 7 -b LGTM"}), &edited, &card.editable)["command"], "gh pr comment 7 -b LGTM");
+        let delete = OutboundCard::build("shell", &json!({"command": "gh repo delete o/r --yes"}), ActionKind::Delete).to_json();
+        assert_eq!((&delete["target"], &delete["details"]), (&json!(""), &json!({"command": "gh repo delete o/r --yes", "effect": "unverified"})));
     }
 
     #[test]
@@ -346,6 +362,9 @@ mod tests {
         let single = OutboundCard::build("mcp__drive__delete_file", &json!({"permanent": true}), ActionKind::Delete);
         assert_eq!(single.details["count"], "1");
         assert_eq!(single.target, "drive");
+        // Regression: a delete told by its `id` alone named only the connector.
+        let by_id = OutboundCard::build("mcp__board__delete_item", &json!({"id": "card-17"}), ActionKind::Delete);
+        assert_eq!(by_id.target, "card-17");
     }
 
     #[test]

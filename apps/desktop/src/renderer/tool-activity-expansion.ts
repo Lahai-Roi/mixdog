@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import type { TranscriptItem } from './desktop-types';
 import { desktopToolActivitySurface } from './transcript-tool-core';
+import { forgetShutWork } from './chosen-work';
 
-/** How much of a turn's tool activity starts open: nothing, the command runs
- *  and file changes, or every call. Open calls show a short preview first. */
+/** Which groups of a turn's calls start open, as a press on their line opens
+ *  them, each call shut: none, those with command runs or file changes, or all. */
 export type ToolActivityExpansion = 'collapsed' | 'commands' | 'all';
 
 const STORAGE_KEY = 'mixdog.desktop.tool-activity-expansion.v1';
@@ -24,7 +25,8 @@ const EXPANDING_CALLS = new Set([
  *  every Ctrl+O press starts a fresh view, so rows closed by hand in an
  *  earlier one never keep "everything" from opening. */
 export interface ToolActivityView {
-  mode: ToolActivityExpansion;
+  /** `whole`: every call and thought is open, too. */
+  mode: ToolActivityExpansion | 'whole';
   key: string;
 }
 
@@ -42,8 +44,9 @@ export function storedToolActivityExpansion(): ToolActivityExpansion {
   }
 }
 
-/** Stable while nothing changed, so a re-read never re-renders the transcript. */
-function effectiveToolActivityView(): ToolActivityView {
+/** The expansion the transcript renders with, Ctrl+O included. Stable while nothing changed, so a re-read never re-renders
+ *  the transcript. */
+export function effectiveToolActivityView(): ToolActivityView {
   const stored = storedToolActivityExpansion();
   const next = override ?? { mode: stored, key: stored };
   if (currentView?.mode !== next.mode || currentView.key !== next.key) currentView = next;
@@ -51,6 +54,7 @@ function effectiveToolActivityView(): ToolActivityView {
 }
 
 function publish(): void {
+  forgetShutWork();
   window.dispatchEvent(new window.CustomEvent(CHANGE_EVENT));
 }
 
@@ -64,14 +68,10 @@ export function setToolActivityExpansion(value: ToolActivityExpansion): void {
   publish();
 }
 
-/** Everything open, or back to the saved setting (closed when that is already
- *  everything). */
+/** Everything open, or back to the saved setting. */
 export function toggleToolActivityExpandAll(): void {
-  const stored = storedToolActivityExpansion();
-  let next: ToolActivityExpansion = 'all';
-  if (effectiveToolActivityView().mode === 'all') next = stored === 'all' ? 'collapsed' : stored;
   overrideCount += 1;
-  override = next === stored ? null : { mode: next, key: `${next}~${overrideCount}` };
+  override = override ? null : { mode: 'whole', key: `whole~${overrideCount}` };
   publish();
 }
 
@@ -92,7 +92,6 @@ function useExpansionValue<T>(read: () => T): T {
   return value;
 }
 
-/** The expansion the transcript renders with, Ctrl+O included. */
 export function useToolActivityView(): ToolActivityView {
   return useExpansionValue(effectiveToolActivityView);
 }
@@ -102,7 +101,9 @@ export function useStoredToolActivityExpansion(): ToolActivityExpansion {
   return useExpansionValue(storedToolActivityExpansion);
 }
 
-export function toolActivityCallExpands(item: TranscriptItem, mode: ToolActivityExpansion): boolean {
-  if (mode === 'all') return true;
-  return mode === 'commands' && EXPANDING_CALLS.has(desktopToolActivitySurface(item.name, item.args).normalizedName);
+/** Whether a group of these calls starts open; one of thoughts alone holds none. */
+export function toolActivityGroupExpands(calls: readonly TranscriptItem[], mode: ToolActivityView['mode']): boolean {
+  if (mode === 'commands')
+    return calls.some(({ name, args }) => EXPANDING_CALLS.has(desktopToolActivitySurface(name, args).normalizedName));
+  return mode === 'whole' || (mode === 'all' && calls.length > 0);
 }

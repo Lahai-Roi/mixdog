@@ -33,3 +33,4 @@ mod review_dispatch_tests;
 mod testing;
 #[cfg(test)]
 mod user_files_tests;
+mod worktree_cleanup_tests;

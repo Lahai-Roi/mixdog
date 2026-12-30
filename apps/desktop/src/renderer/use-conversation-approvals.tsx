@@ -12,6 +12,7 @@ import {
   retainHeldSettlements,
 } from './approval-state';
 import { approvalRecordLabel, isApprovalSignIn } from './approval-record-label';
+import { takeHandedOver, useHandedOver } from './conversation-handed-over';
 import { LazyBrowserApprovalCard as BrowserApprovalCard, useBrowserApprovals } from './browser-approval-queue';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
 import { useAgentChatSession } from './agent-chat-mode';
@@ -21,6 +22,8 @@ import type { ConversationView } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { approvalInstanceKey } from './renderer-logic.mjs';
+import { ShellPromptCard, ShellPromptNotice } from './ShellPromptCard';
+import { useShellPromptFlash, useShellPrompts } from './shell-prompts';
 import { RETIRED_APPROVAL_MS, type RetiredApproval, useRetiredApproval } from './use-retired-approval';
 import { useRelayedQuestion } from './use-relayed-question';
 import { useUnsentInput } from './use-unsent-input';
@@ -130,6 +133,17 @@ export function useConversationApprovals(
   }, [docked, busy]);
 
   const browserPrompts = useBrowserApprovals(docked ? decidedSessionId : '');
+  const [openedPrompt, setOpenedPrompt] = useState('');
+  const {
+    prompts: shellPrompts,
+    output: shellOutput,
+    maybe: maybePrompt,
+  } = useShellPrompts(docked ? decidedSessionId : '', openedPrompt);
+  const shellPromptFlash = useShellPromptFlash(docked ? decidedSessionId : '', viewerDevice);
+  // The command's question that stands in the dock: what comes after it waits behind it.
+  const dockedShellPrompt = useRef('');
+  const promptsWaiting = browserPrompts.length + shellPrompts.length;
+  const approvalsWaiting = 1 + (Number(snapshot.toolApprovalsWaiting) || 0);
   let approvalDock: ReactNode = null;
   let questionCard: ReactNode = null;
   // Sending a message while a question waits closes the question first.
@@ -145,8 +159,11 @@ export function useConversationApprovals(
   const draftsApprovalId = useRef('');
   if (draftsApprovalId.current !== pendingApprovalId) {
     draftsApprovalId.current = pendingApprovalId;
-    questionDrafts.current = [];
+    questionDrafts.current = takeHandedOver<QuestionDraft[]>(decidedSessionId, `question:${pendingApprovalId}`) ?? [];
   }
+  useHandedOver(decidedSessionId, `question:${pendingApprovalId}`, () =>
+    questionDrafts.current.some(questionDraftAnswered) ? questionDrafts.current : undefined
+  );
   // The approval this device's accepted answer settled and that answer, held
   // only while that same pending instance stays in the snapshot: a render
   // without it (gone, or another id) ends the hold, so a reissued id can be
@@ -259,8 +276,8 @@ export function useConversationApprovals(
     } else {
       // Every request waiting for this dock: the shown one, those queued
       // behind it (this chat's own, and copies of the sessions it delegated or
-      // handed work to), and the browser's.
-      const waiting = 1 + (Number(snapshot.toolApprovalsWaiting) || 0) + browserPrompts.length;
+      // handed work to), the browser's, and the questions of running commands.
+      const waiting = approvalsWaiting + promptsWaiting;
       // Another session's request counts even alone, so the next one reads "1/1".
       const forOther =
         Boolean(pendingApproval.surfaceSessionId) && String(pendingApproval.sessionId || '') !== decidedSessionId;
@@ -282,19 +299,45 @@ export function useConversationApprovals(
     answer: answerQuestion,
     picked: () => questionDrafts.current.some(questionDraftAnswered),
   });
-  if (!approvalDock && browserPrompts.length > 0) {
+  const [shellPrompt] = shellPrompts;
+  const shellStands = Boolean(shellPrompt) && shellPrompt.promptId === dockedShellPrompt.current;
+  if (shellPrompt && shellOutput && (shellStands || !(approvalDock || browserPrompts.length))) {
+    const waiting = promptsWaiting + (approvalDock ? approvalsWaiting : 0);
+    const forOther = Boolean(shellPrompt.originThreadId) && shellPrompt.originThreadId !== decidedSessionId;
+    dockedShellPrompt.current = shellPrompt.promptId;
     approvalDock = (
-      <BrowserApprovalCard
-        key={browserPrompts[0].id}
-        prompt={browserPrompts[0]}
-        queueLabel={browserPrompts.length > 1 ? `1/${browserPrompts.length}` : undefined}
+      <ShellPromptCard
+        key={shellPrompt.promptId}
+        prompt={shellPrompt}
+        output={shellOutput}
+        queue={waiting > 1 || forOther ? `1/${waiting}` : undefined}
+        agentMode={agentMode}
         hostSessionId={decidedSessionId}
       />
     );
+  } else {
+    dockedShellPrompt.current = '';
+    if (!approvalDock && browserPrompts.length > 0) {
+      approvalDock = (
+        <BrowserApprovalCard
+          key={browserPrompts[0].id}
+          prompt={browserPrompts[0]}
+          queueLabel={promptsWaiting > 1 ? `1/${promptsWaiting}` : undefined}
+          hostSessionId={decidedSessionId}
+        />
+      );
+    }
   }
   return {
     approvalDock,
+    /** The notice of a command that may be asking; a docked card, which has the composer's place, goes before it. */
+    commandInput:
+      maybePrompt && !approvalDock ? (
+        <ShellPromptNotice prompt={maybePrompt} onOpen={() => setOpenedPrompt(maybePrompt.promptId)} />
+      ) : null,
     questionCard,
+    /** The question that waits here for the user, the conversation's own or a handed-off session's; '' without one. */
+    questionId: dismissQuestion ? pendingApprovalId : (relay?.id ?? ''),
     dismissQuestion,
     answerQuestion,
     /** The composer's placeholder while a message would answer a question. */
@@ -304,6 +347,7 @@ export function useConversationApprovals(
     wrapSubmit,
     retiredApproval,
     answeredElsewhere,
+    shellPromptFlash,
     viewerDevice,
   };
 }

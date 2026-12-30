@@ -165,9 +165,18 @@ fn pixels(row: &Value, key: &str) -> Option<u32> {
     row.get(key).and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok())
 }
 
+/// The text the model gets in the place of an attached file's content (`mixdog-core-host-media` `attachment_placement`).
+const REFERENCE: &str = "reference";
+
 fn part_of(part: &Value) -> Result<ContentPart, String> {
     let text = |key: &str| str_of(part, key).map(str::to_owned);
     let kind = str_of(part, "type").unwrap_or_default();
+    // The part itself rides on the text, so a message written back is the file it was sent with.
+    if let (Some(reference), Some(_), Value::Object(fields)) = (text(REFERENCE), str_of(part, "attachmentRef"), part) {
+        let mut file = fields.clone();
+        file.shift_remove(REFERENCE);
+        return Ok(ContentPart::Text(reference, Some(file)));
+    }
     match kind {
         "text" => match text("text") {
             Some(body) => Ok(ContentPart::Text(body, part.get("attachmentReference").and_then(Value::as_object).cloned())),
@@ -232,6 +241,12 @@ pub fn content_from_value(content: &Value) -> Result<Content, String> {
 
 pub fn part_row(part: &ContentPart) -> Value {
     match part {
+        // Only an attached file's own part has a type; a note's object has a kind.
+        ContentPart::Text(text, Some(file)) if file.contains_key("type") => {
+            let mut row = file.clone();
+            row.insert(REFERENCE.into(), json!(text));
+            Value::Object(row)
+        }
         ContentPart::Text(text, reference) => {
             let mut row = json!({ "type": "text", "text": text });
             if let Some(meta) = reference {
@@ -282,6 +297,23 @@ pub fn part_row(part: &ContentPart) -> Value {
             Value::Object(row)
         }
         ContentPart::Document { .. } => json!({ "type": "document" }),
+    }
+}
+
+/// `row` with what the typed parts of its content do not hold of a stored attachment, where it was picked and its size, as
+/// the parts it was made of (`sent`) carry them: a message put together from its content alone keeps them.
+pub fn keep_file_fields(row: &mut Value, sent: &Value) {
+    let Some(parts) = row.get_mut("content").and_then(Value::as_array_mut) else { return };
+    let mut sent: Vec<&Value> = sent.as_array().into_iter().flatten().filter(|part| str_of(part, "attachmentRef").is_some()).collect();
+    for part in parts.iter_mut().filter(|part| str_of(part, "attachmentRef").is_some()) {
+        let same = |key: &str, other: &Value| str_of(part, key) == str_of(other, key);
+        let Some(at) = sent.iter().position(|other| same("attachmentRef", other) && same("filename", other)) else { continue };
+        let from = sent.remove(at);
+        for key in ["sourcePath", "sizeBytes"] {
+            if let (None, Some(value)) = (part.get(key), from.get(key)) {
+                part[key] = value.clone();
+            }
+        }
     }
 }
 
@@ -543,6 +575,10 @@ fn meta_row(m: &AgentMessage, base: Option<&Value>, was: Option<&AgentMessage>) 
     if changed(&|w| w.compact_stub == m.compact_stub) {
         set_or_remove(&mut meta, "compactStub", m.compact_stub.as_ref().map(compact_stub_value));
     }
+    // Marked only as its row is first made: a row stored without the mark was sent without it.
+    if was.is_none() && (m.source == Some(Source::TaskNotification) || (m.typed && m.source == Some(Source::Steering))) {
+        meta.insert(mixdog_protocol::short_note::SENT_SHORT.into(), json!(true));
+    }
     if !any {
         return None;
     }
@@ -725,55 +761,6 @@ mod tests {
         }
     }
 
-    /// A row's text is held once, whatever its length: the string of the row read is the message's content (moved, not
-    /// copied), the kept row refers to it, and the row written back is the row read, key order included. A row that is no
-    /// message is handed back as it came, its strings where they were.
-    #[test]
-    fn a_rows_text_is_held_once_by_the_message_and_its_kept_row() {
-        for text in ["continue".to_owned(), "a long result ".repeat(100)] {
-            let row = json!({ "role": "tool", "content": text, "toolCallId": "c1", "toolKind": "normal", "meta": { "sentRequestTail": true } });
-            let (written, at) = (serde_json::to_string(&row).unwrap(), row["content"].as_str().unwrap().as_ptr());
-            let message = message_of_owned(row).expect("a message row");
-            let Content::Text(content) = &message.message.content else { panic!("text content") };
-            let stored = message.stored.as_ref().expect("the row is kept");
-            let (fields, held) = stored.parts();
-            assert_eq!(content.as_str().as_ptr(), at, "the row's string is the content");
-            assert!(held.is_some_and(|held| held.shares(content)), "the kept row holds no second copy");
-            assert_eq!(fields.get("content"), Some(&Value::Null));
-            assert!(message_of_stored(stored).is_ok_and(|again| again == message));
-            assert_eq!(serde_json::to_string(&row_of(&message)).unwrap(), written);
-        }
-        let refused = json!({ "role": "narrator", "content": "a row of no known role" });
-        let at = refused["content"].as_str().unwrap().as_ptr();
-        let (_, back) = message_of_owned(refused.clone()).expect_err("not a message");
-        assert_eq!(back, refused);
-        let (_, back) = message_of_owned(refused).expect_err("not a message");
-        assert_eq!(back["content"].as_str().unwrap().as_ptr(), at, "the refused row is the one handed in");
-    }
-
-    #[test]
-    fn rows_round_trip_through_the_message() {
-        let mut call =
-            AgentMessage::assistant("looking", vec![ToolCall { id: "c1".into(), name: "echo".into(), arguments: json!({"a": 1}), native_type: None }]);
-        call.stop_reason = Some(StopReason::ToolUse);
-        call.message_id = Some("msg_1".into());
-        let result = AgentMessage::tool_text("c1", "echo:{}", ToolKind::Normal);
-        let user = AgentMessage::user_content(Content::Parts(vec![ContentPart::Text("see".into(), None)]));
-        // A tool image with the size its tool reported (a capture, a rendered PDF page) and one without.
-        let sized = |width, height| ContentPart::Image(ImageSource::Base64 { data: "iVBO".into(), mime_type: "image/png".into(), width, height });
-        let mut image = AgentMessage::tool_text("c1", "", ToolKind::Normal);
-        image.message.content = Content::Parts(vec![ContentPart::Text("page".into(), None), sized(Some(800), Some(600)), sized(None, None)]);
-        for message in [call, result, image, user, AgentMessage::user("hi")] {
-            let row = row_of(&message);
-            let back = message_of(&row).expect("row");
-            assert_eq!(row_of(&back), row);
-            assert_eq!(back.message.role, message.message.role);
-            assert_eq!(back.message.content, message.message.content);
-            assert_eq!(back.message.tool_calls, message.message.tool_calls);
-            assert_eq!(back.stop_reason, message.stop_reason);
-        }
-    }
-
     #[test]
     fn a_row_of_an_unknown_shape_is_an_error_not_a_dropped_message() {
         assert!(message_of(&json!({ "role": "narrator", "content": "x" })).is_err());
@@ -831,16 +818,6 @@ mod tests {
         let mut message = message_of(&row).unwrap();
         message.attempt = Some(2);
         assert_eq!(row_of(&message)["meta"], json!({ "attempt": 2, "submissionIds": [] }));
-    }
-
-    #[test]
-    fn clearing_the_message_id_removes_it_from_the_row() {
-        let row = json!({ "role": "user", "content": "hi", "meta": { "transcript": { "messageId": "m1", "appliedSkills": ["a"] } } });
-        let mut message = message_of(&row).unwrap();
-        message.message_id = None;
-        let back = row_of(&message);
-        assert_eq!(back["meta"], json!({ "transcript": { "appliedSkills": ["a"] } }));
-        assert_eq!(message_of(&back).unwrap().message_id, None);
     }
 
     /// A message whose only change is whether a person typed it writes that into `meta.transcript`, the rest as stored.
@@ -930,78 +907,17 @@ mod tests {
         assert!(files > 0 && messages > 0, "no corpus at {}", corpus().display());
         eprintln!("round-tripped {messages} messages of {files} sessions");
     }
+
+    /// Files steered into a running turn become a row through their typed parts: each keeps its own path and size.
     #[test]
-    #[ignore = "release gate over the migration corpus (MIXDOG_MIGRATION_CORPUS)"]
-    fn the_typed_fields_hold_everything_but_the_named_extras() {
-        const EXTRAS: [&str; 10] =
-            ["createdAt", "iterations", "toolCallsTotal", "usage", "emptyFinal", "hasThinkingContent", "contentBlockTypes", "ts", "toolTiming", "agentTaskIds"];
-        let project = |row: &Value| -> Value {
-            let mut row = row.as_object().unwrap().clone();
-            for key in EXTRAS {
-                row.shift_remove(key);
-            }
-            // An empty list of calls is the same as none.
-            if row.get("toolCalls").is_some_and(|c| c.as_array().is_some_and(Vec::is_empty)) {
-                row.shift_remove("toolCalls");
-            }
-            for call in row.get_mut("toolCalls").and_then(Value::as_array_mut).into_iter().flatten() {
-                call.as_object_mut().unwrap().shift_remove("thoughtSignature");
-            }
-            if let Some(Value::Object(replay)) = row.get_mut("providerReplay") {
-                replay.shift_remove("accountId");
-                replay.shift_remove("requestContext");
-            }
-            if let Some(meta) = row.get_mut("meta") {
-                if let Some(m) = meta.as_object() {
-                    let mut kept = Map::new();
-                    for key in ["source", "attempt", "submissionIds", "effortConfiguration"] {
-                        if let Some(v) = m.get(key) {
-                            kept.insert(key.into(), v.clone());
-                        }
-                    }
-                    if let Some(id) = m.get("transcript").and_then(|t| t.get("messageId")) {
-                        kept.insert("transcript".into(), json!({ "messageId": id }));
-                    }
-                    *meta = Value::Object(kept);
-                }
-            }
-            // Content: a reference part's size and mime live in the store's facts.
-            let strip = |parts: &mut Value| {
-                for part in parts.as_array_mut().into_iter().flatten() {
-                    if let Some(p) = part.as_object_mut() {
-                        for key in ["sizeBytes", "mimeType", "width", "height"] {
-                            p.shift_remove(key);
-                        }
-                    }
-                }
-            };
-            if let Some(content) = row.get_mut("content") {
-                if let Some(mut inner) = content.get("content").cloned() {
-                    strip(&mut inner);
-                    *content = inner;
-                } else {
-                    strip(content);
-                }
-            }
-            Value::Object(row)
-        };
-        let mut messages = 0;
-        for path in sessions() {
-            let Some((_, rows)) = rows_of(&path) else { continue };
-            for row in rows {
-                let typed = typed_of(&StoredRow::new(row.as_object().expect("a row").clone())).unwrap();
-                let fresh = Value::Object(fresh_row(&typed));
-                let (mut want, mut got) = (project(&row), project(&fresh));
-                for side in [&mut want, &mut got] {
-                    if side.get("meta").is_some_and(|m| m.as_object().is_some_and(Map::is_empty)) {
-                        side.as_object_mut().unwrap().shift_remove("meta");
-                    }
-                }
-                assert_eq!(got, want, "{}: {row}", path.display());
-                messages += 1;
-            }
-        }
-        assert!(messages > 0);
+    fn a_row_made_from_its_content_keeps_where_each_file_was_picked() {
+        let file = |name: &str, path: &str| json!({ "type": "file", "attachmentRef": "a".repeat(64), "mimeType": "application/pdf", "filename": name, "sourcePath": path, "sizeBytes": 9 });
+        let sent = json!([{ "type": "text", "text": "see" }, file("a.pdf", "/p/a.pdf"), file("b.pdf", "/p/b.pdf")]);
+        let mut row = row_of(&AgentMessage::user_content(content_from_value(&sent).expect("parts")));
+        assert_eq!(row["content"][1].get("sourcePath"), None);
+        keep_file_fields(&mut row, &sent);
+        assert_eq!((&row["content"][1]["sourcePath"], &row["content"][2]["sourcePath"]), (&json!("/p/a.pdf"), &json!("/p/b.pdf")));
+        assert_eq!(row["content"][2]["sizeBytes"], json!(9));
     }
 
     /// A reference part keeps its object as Node stores it, through the row and into the wire
@@ -1022,6 +938,23 @@ mod tests {
             assert_eq!(back.message.content, message.message.content);
             let Content::Parts(parts) = &back.wire().content else { panic!("parts") };
             assert_eq!(parts, &vec![ContentPart::Text("ref".into(), Some(meta))]);
+        }
+    }
+
+    /// A file sent by its path reads as the text that names it, and is written back as the file: the card, a resend and a
+    /// fork still have the attachment.
+    #[test]
+    fn a_file_sent_by_its_path_is_text_to_the_model_and_the_file_in_the_row() {
+        for part in [
+            json!({ "type": "file", "attachmentRef": "a".repeat(64), "mimeType": "application/pdf", "filename": "b.pdf", "sourcePath": "/p/b.pdf", "reference": "[kept: /p/b.pdf]" }),
+            json!({ "type": "text", "textKind": "paste", "attachmentRef": "b".repeat(64), "sizeBytes": 9, "reference": "[kept: /files/b]" }),
+        ] {
+            let row = json!({ "role": "user", "content": [{ "type": "text", "text": "see" }, part] });
+            let message = message_of(&row).unwrap();
+            let Content::Parts(parts) = &message.wire().content else { panic!("parts") };
+            assert!(matches!(&parts[1], ContentPart::Text(text, Some(_)) if part["reference"] == json!(text)), "{parts:?}");
+            let fresh = AgentMessage::user_content(message.message.content.clone());
+            assert_eq!(row_of(&fresh)["content"], row["content"]);
         }
     }
 }

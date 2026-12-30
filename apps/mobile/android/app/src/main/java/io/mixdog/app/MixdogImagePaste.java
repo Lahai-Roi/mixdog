@@ -7,7 +7,9 @@ import android.content.ContentResolver;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
+import android.database.Cursor;
 import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Pair;
 import android.webkit.MimeTypeMap;
@@ -25,22 +27,36 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 /**
- * Images the user hands the page from outside it: the one a keyboard offers from the clipboard, a
- * drop, and the clipboard's image on the page's own request. Each reaches the page as a
- * `mixdognativeimage` window event (shared/native-app.ts `NativeImageEvent`), which the composer
- * attaches like a chosen file. Text goes on to the WebView untouched.
+ * Images, sounds and videos the user hands the page from outside it: the one a keyboard offers from
+ * the clipboard, a drop, and the clipboard's image on the page's own request. Each reaches the page
+ * as a `mixdognativeimage` window event (shared/native-app.ts `NativeImageEvent`), which the
+ * composer attaches like a chosen file. Text goes on to the WebView untouched.
  */
 final class MixdogImagePaste {
   static final String EVENT = "mixdognativeimage";
-  private static final String[] TYPES = {"image/*"};
+  /** Images and every sound and video type of the composer's table (shared/media-formats.ts). */
+  private static final String[] TYPES = {
+    "image/*",
+    "audio/*",
+    "video/*",
+    "application/ogg",
+    "application/mp4",
+    "application/x-matroska"
+  };
+
+  /**
+   * One byte over the largest file the composer takes (MAX_PROMPT_FILE_BYTES): it refuses the file
+   * in its own words, and no more of it is held in memory.
+   */
+  private static final int READ_LIMIT_BYTES = 20 * 1024 * 1024 + 1;
+
   private static final int MAX_CLIP_IMAGES = 10;
   private static final int MAX_QUEUED_IMAGES = 16;
-  private static final int MAX_RAW_BYTES = 20 * 1024 * 1024;
   private static final int DOWNSCALE_TRIGGER_BYTES = 1536 * 1024;
   private static final int MAX_DIMENSION = 2048;
   private static final int JPEG_QUALITY = 85;
 
-  /** Runs a script in the page (MixdogNativeHost.evaluate). */
+  /** Asked right before a script runs: false once the page it was meant for is gone. */
   interface DeliveryGuard {
     boolean allow();
   }
@@ -100,7 +116,7 @@ final class MixdogImagePaste {
     return description != null && description.hasMimeType("image/*");
   }
 
-  /** The clipboard's images go to the page; false when it holds none. */
+  /** The clipboard's files of `TYPES` go to the page; false when it holds none. */
   boolean pasteClipboard() {
     ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
     ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
@@ -108,8 +124,8 @@ final class MixdogImagePaste {
   }
 
   /**
-   * Each image of `clip` is opened here, while the grant that came with it holds, and read off the
-   * UI thread. False when none of its items is an image that opens.
+   * Each file of `clip` is opened here, while the grant that came with it holds, and read off the
+   * UI thread. False when none of its items is one of `TYPES` that opens.
    */
   private boolean deliver(ClipData clip) {
     if (closed) return false;
@@ -125,7 +141,7 @@ final class MixdogImagePaste {
       InputStream stream;
       try {
         type = resolver.getType(uri);
-        if (type == null || !type.startsWith("image/")) continue;
+        if (type == null || !taken(type)) continue;
         if (pending.get() >= MAX_QUEUED_IMAGES) break;
         stream = resolver.openInputStream(uri);
       } catch (Exception e) {
@@ -143,10 +159,11 @@ final class MixdogImagePaste {
       }
       boolean handedOff = false;
       try {
+        String name = type.startsWith("image/") ? null : mediaName(resolver, uri, type);
         reader.execute(
             () -> {
               try {
-                send(stream, type, gen);
+                send(stream, name, type, gen);
               } finally {
                 pending.decrementAndGet();
               }
@@ -163,20 +180,39 @@ final class MixdogImagePaste {
     return any;
   }
 
-  private void send(InputStream stream, String type, long gen) {
+  private static boolean taken(String type) {
+    for (String entry : TYPES) if (ClipDescription.compareMimeTypes(type, entry)) return true;
+    return false;
+  }
+
+  /** The name a sound or video has where it comes from; a nameless one is named by type. */
+  private static String mediaName(ContentResolver resolver, Uri uri, String type) {
+    String[] columns = {OpenableColumns.DISPLAY_NAME};
+    try (Cursor row = resolver.query(uri, columns, null, null, null)) {
+      if (row != null && row.moveToFirst() && !row.isNull(0)) return row.getString(0);
+    } catch (Exception ignored) {
+      // Its provider names no file.
+    }
+    String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+    return extension == null ? "media" : "media." + extension;
+  }
+
+  /** `name` is null for an image, which is named by the type it is sent as. */
+  private void send(InputStream stream, String name, String type, long gen) {
     try (InputStream in = stream) {
       if (closed || generation.get() != gen) return;
       byte[] raw = readBounded(in, gen);
       if (raw == null || raw.length == 0 || closed || generation.get() != gen) return;
 
-      PreparedImage prepared = prepareImage(raw, type);
+      PreparedImage prepared = name == null ? prepareImage(raw, type) : new PreparedImage(raw, type);
       raw = null;
       if (closed || generation.get() != gen) return;
 
       String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(prepared.mimeType);
+      String image = "image." + (extension == null ? "png" : extension);
       JSONObject detail =
           new JSONObject()
-              .put("name", "image." + (extension == null ? "png" : extension))
+              .put("name", name == null ? image : name)
               .put("type", prepared.mimeType)
               .put("data", Base64.encodeToString(prepared.bytes, Base64.NO_WRAP));
       if (closed || generation.get() != gen) return;
@@ -184,28 +220,28 @@ final class MixdogImagePaste {
           "window.dispatchEvent(new CustomEvent('" + EVENT + "',{detail:" + detail + "}))",
           () -> !closed && generation.get() == gen);
     } catch (Exception ignored) {
-      // The image could not be read: nothing is attached.
+      // The file could not be read: nothing is attached.
     }
   }
 
+  /** What `in` holds, up to READ_LIMIT_BYTES of it; null once the page it is for is gone. */
   private byte[] readBounded(InputStream in, long gen) throws IOException {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     byte[] block = new byte[64 * 1024];
-    int total = 0;
+    int left = READ_LIMIT_BYTES;
     int read;
-    while ((read = in.read(block)) != -1) {
+    while (left > 0 && (read = in.read(block, 0, Math.min(block.length, left))) != -1) {
       if (closed || generation.get() != gen) return null;
-      if (read == 0) continue;
-      if (total + read > MAX_RAW_BYTES) return null;
       bytes.write(block, 0, read);
-      total += read;
+      left -= read;
     }
     return bytes.toByteArray();
   }
 
   private static PreparedImage prepareImage(byte[] raw, String originalType) {
     String mime = normalizeMime(originalType);
-    if (!isStaticRasterCandidate(mime, raw)) {
+    // One cut at the read limit is not whole: the composer refuses it by its size.
+    if (raw.length >= READ_LIMIT_BYTES || !isStaticRasterCandidate(mime, raw)) {
       return new PreparedImage(raw, originalType);
     }
     int orientation =

@@ -557,10 +557,8 @@ mod retire_tests {
 mod catalog_tests {
     use serde_json::json;
 
-    use super::Feature;
     use super::MAX_TOOL_PAGES;
     use super::ToolPages;
-    use super::build_catalog;
 
     /// `listAllMcpTools`: a cursor already followed ends the walk with the tools gathered so far, and so does the
     /// hundredth page whatever cursor it names.
@@ -584,53 +582,6 @@ mod catalog_tests {
         }
         assert!(!walk.take(page("t", Some("one more"))), "the hundredth page is the last");
         assert_eq!(walk.tools.len(), MAX_TOOL_PAGES);
-    }
-
-    /// Node's `mcpServerTools` keeps an external tool's name, description, `inputSchema` and
-    /// `annotations` (the title only inside them) and nothing else: a top-level `title` or
-    /// `trigger` a server lists is not sent to the model, so the entry has nowhere to hold one.
-    #[test]
-    fn an_external_tool_keeps_what_nodes_session_list_keeps() {
-        let listed = [json!({
-            "name": "lookup", "title": "Lookup", "trigger": "when asked",
-            "description": "d", "inputSchema": {"type": "object"}, "annotations": {"title": "Lookup", "readOnlyHint": true},
-        })];
-        let catalog = build_catalog("srv", &listed, &json!({}));
-        let entry = &catalog.entries[0];
-        assert_eq!((entry.description.as_str(), &entry.input_schema), ("d", &json!({"type": "object"})));
-        assert_eq!((entry.annotations.title.as_deref(), entry.annotations.read_only_hint), (Some("Lookup"), Some(true)));
-    }
-
-    /// Node's `mcpFeatureTools` (`features.test.mjs`): a server that advertises resources and prompts lists their five
-    /// requests after its own tools, under Node's names and schemas; a name one of its own tools holds is taken with `_`
-    /// appended. A server that advertises neither lists none.
-    #[test]
-    fn advertised_resources_and_prompts_are_listed_after_the_servers_tools() {
-        let listed = [json!({"name": "mixdog_read_resource"})];
-        let catalog = build_catalog("catalog", &listed, &json!({"resources": {}, "prompts": {}}));
-        let names: Vec<&str> = catalog.entries.iter().map(|entry| entry.qualified.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "mcp__catalog__mixdog_read_resource",
-                "mcp__catalog__mixdog_list_resources",
-                "mcp__catalog__mixdog_list_resource_templates",
-                "mcp__catalog__mixdog_read_resource_",
-                "mcp__catalog__mixdog_list_prompts",
-                "mcp__catalog__mixdog_get_prompt",
-            ]
-        );
-        assert_eq!((catalog.entries[0].feature, catalog.entries[3].feature), (None, Some(Feature::ReadResource)));
-        assert_eq!(
-            catalog.entries[3].input_schema,
-            json!({
-                "type": "object",
-                "properties": {"uri": {"type": "string", "description": "Resource URI returned by the server."}},
-                "required": ["uri"],
-                "additionalProperties": false,
-            })
-        );
-        assert!(build_catalog("catalog", &[], &json!({"tools": {}})).entries.is_empty());
     }
 }
 

@@ -16,6 +16,22 @@ let pendingAllSight = false;
 let sightFrame: ReturnType<typeof requestAnimationFrame> | null = null;
 let watchingSight = false;
 let timer = 0;
+/** What the browser last said of each place: told as the layout it makes anyway changes, so a second measures none. */
+const reported = new WeakMap<Element, boolean>();
+let observer: IntersectionObserver | undefined;
+
+function watchPlace(place: Element): () => void {
+  if (typeof IntersectionObserver !== 'function') return () => undefined;
+  observer ??= new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) reported.set(target, isIntersecting);
+    if (entries.some((entry) => entry.isIntersecting)) catchUpClocks();
+  });
+  observer.observe(place);
+  return () => {
+    observer?.unobserve(place);
+    reported.delete(place);
+  };
+}
 
 /** An ancestor's box where it scrolls its content, null where it does not; `fixed` ends the walk up. */
 type Ancestor = { box: DOMRect | null; fixed: boolean };
@@ -50,7 +66,7 @@ function tickInSight(due: Iterable<Ticker>): void {
   const ancestors = new Map<Element, Ancestor>();
   for (const ticker of [...due]) {
     const place = ticker.place?.current;
-    if (place && !inSight(place, ancestors)) {
+    if (place && !((due === tickers ? reported.get(place) : undefined) ?? inSight(place, ancestors))) {
       owed.add(ticker);
     } else {
       owed.delete(ticker);
@@ -138,7 +154,10 @@ function watchSight(): void {
 function subscribeSecond(ticker: Ticker): () => void {
   tickers.add(ticker);
   if (!timer) timer = window.setInterval(() => tickInSight(tickers), 1_000);
+  const place = ticker.place?.current;
+  const unwatch = place ? watchPlace(place) : undefined;
   return () => {
+    unwatch?.();
     tickers.delete(ticker);
     pendingSight.delete(ticker);
     if (owed.delete(ticker)) watchSight();

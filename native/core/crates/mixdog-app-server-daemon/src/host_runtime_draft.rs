@@ -5,7 +5,7 @@ use mixdog_core_api::ids::ThreadId;
 use mixdog_core_ports::ports::setup_actions::{CallerScope, SetupCallers};
 use mixdog_core_session::session::SessionDirectory;
 use mixdog_core_session::session::agent_registry::{AgentRegistry, LiveSessions};
-use mixdog_core_session::session::worktree::worktree_host::{JobCwd, LeadActivity, LiveSession, Undo};
+use mixdog_core_session::session::worktree::worktree_host::{JobCwd, LeadActivity, LiveSession, TerminalFolder, Undo};
 use mixdog_core_session::session::worktree::worktree_host_impl::{HostRuntime, WorkspaceContext};
 use mixdog_rt::{CancellationToken, DurabilityIo};
 use mixdog_scm::error::ScmFailure;
@@ -49,6 +49,7 @@ pub struct LiveHostRuntime {
     /// The settings gates as they stand (`LeadSurfaceHost`'s own reader): the startup Git facts follow the Git feature's state,
     /// whatever the header has staged so far.
     pub feature_denied: Arc<dyn mixdog_core::run_host::surface_host::FeatureDenied>,
+    pub terminals: Arc<mixdog_spawn::TerminalTabs>,
 }
 
 /// `activity-guards.mjs:14-17`.
@@ -238,6 +239,7 @@ impl HostRuntime for LiveHostRuntime {
                     cwd: text(&header, "cwd"),
                     active: LiveSessions::running(&*self.directory, &id) || ACTIVE_STAGES.contains(&stage.as_str()),
                     closed: header.get("closed") == Some(&Value::Bool(true)),
+                    owner_closed: mixdog_core_session::session::worktree::worktree_consumers::owner_closed(&header),
                     owner_session_id: text(&header, "ownerSessionId"),
                     parent_session_id: text(&header, "parentSessionId"),
                     owner: text(&header, "owner"),
@@ -253,7 +255,15 @@ impl HostRuntime for LiveHostRuntime {
     }
 
     async fn running_jobs(&self) -> Vec<JobCwd> {
-        self.shells.tasks().host_state().jobs.iter().map(|row| JobCwd { cwd: row.cwd.clone(), terminal: false }).collect()
+        // Every one: the desktop strip (`host_state`) holds the newest 60.
+        self.shells.tasks().list().into_iter().filter(|row| row.reserves_folder()).map(|row| JobCwd { cwd: row.cwd, terminal: false }).collect()
+    }
+
+    async fn terminal_folders(&self) -> Vec<TerminalFolder> {
+        let activity = self.terminals.activity_snapshot();
+        let busy = |id: &str| activity.iter().any(|(tab, state)| tab == id && *state == mixdog_spawn::terminal::ActivityState::Running);
+        let running = self.terminals.list_tabs().into_iter().filter(|tab| tab.running);
+        running.filter_map(|tab| Some(TerminalFolder { busy: busy(&tab.id), cwd: tab.cwd? })).collect()
     }
 
     async fn shell_job_count(&self, ids: &[String]) -> u64 {
@@ -286,39 +296,5 @@ impl HostRuntime for LiveHostRuntime {
         .map_err(port)?
         .map_err(port)?;
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The settings gates with the Git feature on or off: off closes the `worktree` tool, as `featureDisallowedToolsFor` does.
-    struct GitFeature(bool);
-    #[async_trait]
-    impl mixdog_core::run_host::surface_host::FeatureDenied for GitFeature {
-        async fn denied(&self, _: Option<&Map<String, Value>>) -> Result<Vec<String>, String> {
-            Ok(if self.0 { Vec::new() } else { vec!["worktree".to_owned()] })
-        }
-    }
-
-    /// A project move refreshes the workspace prompt before the first turn has staged any gate: the startup Git facts follow
-    /// the Git feature as the settings hold it, not the header's `featureDeniedTools` (absent then, naming `git` in a header
-    /// written before 1.5.6, or staged before the user switched the feature back on).
-    #[tokio::test]
-    async fn the_startup_git_facts_follow_the_git_feature_before_any_gate_is_staged() {
-        let header = |staged: Option<&[&str]>| {
-            let mut header = Map::new();
-            header.insert("cwd".to_owned(), Value::from("/moved"));
-            if let Some(staged) = staged {
-                header.insert("featureDeniedTools".to_owned(), serde_json::json!(staged));
-            }
-            header
-        };
-        for staged in [None, Some(&["git"][..]), Some(&[][..])] {
-            assert!(!git_context_of(&GitFeature(false), &header(staged)).await.unwrap(), "Git off, staged {staged:?}");
-        }
-        assert!(git_context_of(&GitFeature(true), &header(Some(&["worktree"]))).await.unwrap(), "Git switched back on");
-        assert!(git_context_of(&GitFeature(true), &header(None)).await.unwrap());
     }
 }

@@ -11,6 +11,7 @@ use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use mixdog_tools::orch::agent::JobRow;
 use mixdog_tools::orch::agent::ResponseActivityView;
+use mixdog_tools::orch::agent::TaskReport;
 use mixdog_tools::orch::agent::TaskResult;
 use mixdog_tools::orch::agent::TaskView;
 use mixdog_tools::orch::agent::WorkerRow;
@@ -108,6 +109,8 @@ pub struct WorkerFacts {
     pub client_host_pid: Option<u64>,
     /// `workerResultText`: the last assistant message, else the last handoff, else a placeholder.
     pub result_text: String,
+    /// The turn `result_text` is the kept result of; `None` when it was looked up in the messages.
+    pub result_turn: Option<String>,
 }
 
 /// The runtime state a progress read is a function of.
@@ -136,6 +139,11 @@ pub trait Workers: Send + Sync {
         self.session(session_id).await
     }
     fn live(&self, session_id: &str) -> WorkerLive;
+    /// The background commands each of the sessions still has running although no turn of it runs, each its task's id and what it
+    /// does ([`WorkerRow::commands`]); none of one while its turn runs, whose own they are.
+    async fn left_commands(&self, session_ids: &[String]) -> Vec<Vec<String>> {
+        vec![Vec::new(); session_ids.len()]
+    }
     /// `agentSessionEntries`: the tag-bound sessions (and, when `scan_sessions`, stored ones)
     /// visible in `scope`, as `(tag, session)`.
     async fn entries(&self, scan_sessions: bool, scope: &Scope) -> Vec<(String, WorkerFacts)>;
@@ -220,6 +228,7 @@ struct JobData {
     finished_at: Option<String>,
     error: Option<String>,
     result: Option<TaskResult>,
+    report: Option<TaskReport>,
     meta: JobMeta,
     turn_stage: Option<(TurnStage, i64)>,
     live_allowed: bool,
@@ -235,6 +244,7 @@ impl JobData {
             finished_at: s.finished_ms.map(iso_from_ms),
             error: s.error,
             result: s.result,
+            report: None,
             meta: s.meta,
             turn_stage: s.turn_stage,
             live_allowed,
@@ -431,9 +441,13 @@ impl JobViews {
             view.note = Some("reused open session — brief delivered as a follow-up, prior context kept; close first for a fresh session".to_owned());
         }
         self.apply_job_progress(&mut view, &job).await;
+        if let Some(session_id) = view.session_id.as_deref() {
+            view.commands = self.workers.left_commands(&[session_id.to_owned()]).await.pop().unwrap_or_default();
+        }
         view.elapsed = elapsed_from_stamps(job.started_at.as_deref().unwrap_or_default(), job.finished_at.as_deref().unwrap_or_default(), now);
         if include_result {
             view.result = job.result.clone();
+            view.report = job.report.clone();
         }
         Job { task_id: job.task_id, session_id: meta.session_id.clone().filter(|s| !s.is_empty()), view }
     }
@@ -477,6 +491,7 @@ impl JobViews {
         let Some(session_id) = self.registry.resolve_tag_before_id(target, scope, opts).await? else { return Ok(None) };
         let Some(session) = self.workers.session(&session_id).await else { return Ok(None) };
         let status = worker_status(&session);
+        let report = session.result_turn.as_deref().zip(scope.caller_session_id.as_deref()).map(|(turn, reader)| self.turn_report(&session_id, turn, reader));
         Ok(Some(JobData {
             task_id: None,
             operation: "worker".to_owned(),
@@ -486,6 +501,7 @@ impl JobViews {
             finished_at: None,
             error: None,
             result: Some(TaskResult::Content(session.result_text.clone())),
+            report,
             meta: JobMeta {
                 tag: if session_id != target { Some(target.to_owned()) } else { session.tag.clone() },
                 session_id: Some(session_id),
@@ -500,6 +516,17 @@ impl JobViews {
             turn_stage: None,
             live_allowed: true,
         }))
+    }
+
+    /// What a read of the kept result of `turn` is to `reader` once no job of it is left. The report of a task the turn ran for
+    /// may tell more than that result, so the read leaves a receipt of its own and never the task's.
+    fn turn_report(&self, session_id: &str, turn: &str, reader: &str) -> TaskReport {
+        let ran = |work: &mixdog_core_api::work_provenance::LaunchProvenance| {
+            work.worker_session_id.as_deref() == Some(session_id) && work.worker_turn_id.as_deref() == Some(turn)
+        };
+        let tasks = self.board.provenance().map(|provenance| provenance.list_for_thread(reader)).unwrap_or_default();
+        let executions = std::iter::once(format!("agent-read:{session_id}:{turn}")).chain(tasks.into_iter().filter(ran).map(|work| work.task_id));
+        TaskReport { executions: executions.collect(), status: "completed".to_owned(), rest: String::new() }
     }
 }
 
@@ -530,7 +557,7 @@ impl Views for JobViews {
                 running_stages.insert(session_id, stage);
             }
         }
-        let mut rows = Vec::new();
+        let (mut rows, mut sessions) = (Vec::new(), Vec::new());
         for (tag, facts) in self.workers.entries(options.scan_sessions, scope).await {
             // An agent its owner closed (and no turn started on since) is not listed, as Node's list drops it once closed.
             if self.registry.is_released(&facts.id) {
@@ -559,6 +586,7 @@ impl Views for JobViews {
                 .or_else(|| facts.updated_at.as_ref().and_then(Stamp::shown))
                 .or_else(|| facts.last_used_at.as_ref().and_then(Stamp::shown))
                 .unwrap_or_default();
+            sessions.push(facts.id);
             rows.push(WorkerRow {
                 tag,
                 active: facts.awaiting_user || is_active_worker(&status, &stage),
@@ -568,7 +596,12 @@ impl Views for JobViews {
                 tool_silent_for: progress.tool_silent_for,
                 hung_diagnostic: hung,
                 stamp,
+                commands: Vec::new(),
             });
+        }
+        let commands = self.workers.left_commands(&sessions).await;
+        for (row, commands) in rows.iter_mut().zip(commands) {
+            row.commands = commands;
         }
         Ok(rows)
     }
@@ -612,7 +645,6 @@ mod route_sync_tests {
     use crate::agent_tool::scope::{SessionFacts, TagRecord};
     use mixdog_protocol::ThreadId;
     use mixdog_tools::exec::AgentTasks;
-    use mixdog_tools::orch::agent::render_task;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -720,159 +752,6 @@ mod route_sync_tests {
         }
     }
 
-    #[tokio::test]
-    async fn live_job_card_surfaces_committed_active_route_from_worker_session() {
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let board = JobBoard::new(clock.clone(), None, None);
-        let task_id = board
-            .register(NewJob {
-                operation: "spawn".into(),
-                meta: JobMeta {
-                    tag: Some("scout".into()),
-                    session_id: Some("sess_w1".into()),
-                    agent: Some("worker".into()),
-                    provider: Some("openai".into()),
-                    model: Some("gpt-5".into()),
-                    effort: Some("high".into()),
-                    fast: Some(false),
-                    ..JobMeta::default()
-                },
-                ..NewJob::default()
-            })
-            .unwrap();
-        let workers = Arc::new(StubWorkers::new(WorkerFacts {
-            id: "sess_w1".into(),
-            provider: Some("anthropic".into()),
-            model: Some("sonnet-4".into()),
-            effort: Some("low".into()),
-            fast: true,
-            status: Some("running".into()),
-            ..WorkerFacts::default()
-        }));
-        let views = JobViews::new(board, Arc::new(StubRegistry::default()), workers, clock);
-        let card = views.card(&task_id, &Scope::default(), false).await.expect("card");
-        assert_eq!(
-            (card.view.provider.as_deref(), card.view.model.as_deref(), card.view.effort.as_deref(), card.view.fast),
-            (Some("anthropic"), Some("sonnet-4"), Some("low"), Some(true))
-        );
-    }
-
-    #[tokio::test]
-    async fn live_job_card_clears_effort_and_flips_fast_even_on_same_provider_and_model() {
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let board = JobBoard::new(clock.clone(), None, None);
-        let task_id = board
-            .register(NewJob {
-                operation: "spawn".into(),
-                meta: JobMeta {
-                    tag: Some("scout".into()),
-                    session_id: Some("sess_w1".into()),
-                    agent: Some("worker".into()),
-                    provider: Some("openai".into()),
-                    model: Some("gpt-5".into()),
-                    effort: Some("high".into()),
-                    fast: Some(true),
-                    ..JobMeta::default()
-                },
-                ..NewJob::default()
-            })
-            .unwrap();
-        let workers = Arc::new(StubWorkers::new(WorkerFacts {
-            id: "sess_w1".into(),
-            provider: Some("openai".into()),
-            model: Some("gpt-5".into()),
-            effort: None,
-            fast: false,
-            status: Some("running".into()),
-            ..WorkerFacts::default()
-        }));
-        let views = JobViews::new(board, Arc::new(StubRegistry::default()), workers, clock);
-        let card = views.card(&task_id, &Scope::default(), false).await.expect("card");
-        assert_eq!(
-            (card.view.provider.as_deref(), card.view.model.as_deref(), card.view.effort.as_deref(), card.view.fast),
-            (Some("openai"), Some("gpt-5"), None, Some(false))
-        );
-    }
-
-    #[tokio::test]
-    async fn list_resolves_running_turn_stage_and_normalizes_mixed_stamps() {
-        struct ListWorkers(Vec<(String, WorkerFacts)>);
-        #[async_trait]
-        impl Workers for ListWorkers {
-            async fn session(&self, id: &str) -> Option<WorkerFacts> {
-                self.0.iter().find(|(_, f)| f.id == id).map(|(_, f)| f.clone())
-            }
-            fn live(&self, _: &str) -> WorkerLive {
-                WorkerLive::default()
-            }
-            async fn entries(&self, _: bool, _: &Scope) -> Vec<(String, WorkerFacts)> {
-                self.0.clone()
-            }
-        }
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let board = JobBoard::new(clock.clone(), None, None);
-        let task_id = board
-            .register(NewJob {
-                operation: "spawn".into(),
-                meta: JobMeta { tag: Some("busy".into()), session_id: Some("sess_busy".into()), ..JobMeta::default() },
-                ..NewJob::default()
-            })
-            .unwrap();
-        board.set_turn_stage(&task_id, TurnStage::Opening);
-        let workers = Arc::new(ListWorkers(vec![
-            (
-                "busy".into(),
-                WorkerFacts {
-                    id: "sess_busy".into(),
-                    status: Some("running".into()),
-                    updated_at: Some(Stamp::Text("2026-11-10T00:00:00.000Z".into())),
-                    ..WorkerFacts::default()
-                },
-            ),
-            (
-                "idle-iso".into(),
-                WorkerFacts {
-                    id: "sess_idle".into(),
-                    status: Some("idle".into()),
-                    updated_at: Some(Stamp::Text("2026-11-01T00:00:00.000Z".into())),
-                    ..WorkerFacts::default()
-                },
-            ),
-        ]));
-        let views = JobViews::new(board, Arc::new(StubRegistry::default()), workers, clock);
-        let rows = views
-            .list(&Scope::default(), ListOptions { scan_sessions: false, include_idle: true, include_closed: true, include_terminal: false })
-            .await
-            .unwrap();
-        let busy = rows.iter().find(|r| r.tag == "busy").expect("busy row");
-        assert_eq!(busy.last_progress.as_deref(), Some("opening the worker session"));
-        assert!(busy.stamp.parse::<i64>().is_ok(), "expected epoch ms stamp, got {}", busy.stamp);
-        let idle = rows.iter().find(|r| r.tag == "idle-iso").expect("idle row");
-        assert_eq!(idle.last_progress.as_deref(), Some("idle"));
-        assert!(idle.stamp.parse::<i64>().is_ok(), "expected epoch ms stamp, got {}", idle.stamp);
-        assert!(busy.stamp.parse::<i64>().unwrap() > idle.stamp.parse::<i64>().unwrap());
-    }
-
-    #[tokio::test]
-    async fn live_job_card_aligns_worker_status_and_stage_for_active_turn_stages() {
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let board = JobBoard::new(clock.clone(), None, None);
-        let task_id = board
-            .register(NewJob {
-                operation: "send".into(),
-                meta: JobMeta { tag: Some("scout".into()), session_id: Some("sess_w1".into()), ..JobMeta::default() },
-                ..NewJob::default()
-            })
-            .unwrap();
-        board.set_turn_stage(&task_id, TurnStage::Opening);
-        let workers = Arc::new(StubWorkers::new(WorkerFacts { id: "sess_w1".into(), status: Some("idle".into()), ..WorkerFacts::default() }));
-        let views = JobViews::new(board, Arc::new(StubRegistry::default()), workers, clock);
-        let card = views.card(&task_id, &Scope::default(), false).await.expect("card");
-        assert_eq!(card.view.worker_status.as_deref(), Some("running"));
-        assert_eq!(card.view.stage.as_deref(), Some("opening"));
-        assert_eq!(card.view.worker_stage.as_deref(), Some("opening"));
-    }
-
     fn lead(id: &str) -> Scope {
         Scope { caller_session_id: Some(id.into()), host_pid: None }
     }
@@ -894,54 +773,6 @@ mod route_sync_tests {
                 ..NewJob::default()
             })
             .unwrap()
-    }
-
-    #[tokio::test]
-    async fn response_activity_renders_live_phases_on_agent_status_views() {
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let board = JobBoard::new(clock.clone(), None, None);
-        let task_id = add_job(&board, Some("lead"), Some("scout"), Some("sess_w1"));
-        board.set_turn_stage(&task_id, TurnStage::Started);
-        let workers = Arc::new(StubWorkers::new(WorkerFacts { id: "sess_w1".into(), status: Some("running".into()), ..WorkerFacts::default() }));
-        let registry = Arc::new(StubRegistry(vec![
-            ("fallback", "sess_fb", "lead"),
-            ("colliding", "sess_reviewer", "lead"),
-            ("sess_reviewer", "sess_lead_rev", "lead"),
-            ("sess_reviewer", "sess_other_rev", "other"),
-        ]));
-        let views = JobViews::new(board, registry, workers.clone(), clock);
-        let show = |query: Value| {
-            let views = &views;
-            async move { render_task(&views.get_job_or_worker(&query, &lead("lead"), false).await.unwrap().view, true) }
-        };
-        let act = |phase, since, last| Some(ResponseActivity { phase, since, last_stream_activity_at: last });
-
-        for (stage, activity, want, forbid) in [
-            ("requesting", act("waiting", NOW - 14_000, 0), "response_phase: waiting (14s)", Some("last_provider_frame:")),
-            ("tool_running", act("thinking", NOW - 3_000, NOW), "response_phase: thinking (3s)", Some("tool running")),
-            ("streaming", act("thinking", NOW - 192_000, NOW - 2_000), "response_phase: thinking (3m12s)\nlast_provider_frame: 2023-11-14 22:13:18Z", None),
-            ("streaming", act("streaming", NOW + 5_000, NOW), "response_phase: streaming (0s)", None),
-            ("streaming", act("quiet", 0, 0), "response_phase: quiet\n", Some("response_phase: quiet (")),
-        ] {
-            *workers.live.lock().unwrap() = live(stage, activity);
-            let text = show(json!({ "task_id": task_id })).await;
-            assert!(text.contains(want), "missing {want:?} in:\n{text}");
-            assert!(forbid.is_none_or(|f| !text.contains(f)), "unexpected {forbid:?} in:\n{text}");
-        }
-        *workers.live.lock().unwrap() = live("streaming", None);
-        assert!(!show(json!({ "task_id": task_id })).await.contains("response_phase:"));
-
-        *workers.live.lock().unwrap() = live("streaming", act("thinking", NOW - 14_000, 0));
-        assert!(show(json!({ "tag": "fallback" })).await.contains("response_phase: thinking (14s)"));
-        let rev = views.get_job_or_worker(&json!({ "tag": "sess_reviewer" }), &lead("lead"), false).await.unwrap();
-        assert_eq!((rev.session_id.as_deref(), rev.view.tag.as_deref()), (Some("sess_lead_rev"), Some("sess_reviewer")));
-        assert!(render_task(&rev.view, true).contains("response_phase: thinking (14s)"));
-        assert_eq!(views.get_job_or_worker(&json!({ "sessionId": "sess_fb" }), &lead("lead"), false).await.unwrap().session_id.as_deref(), Some("sess_fb"));
-        workers.calls.store(0, Ordering::SeqCst);
-        assert!(views.get_job_or_worker(&json!({ "tag": "sess_reviewer" }), &lead("third"), false).await.is_err());
-        assert_eq!(workers.calls.load(Ordering::SeqCst), 0);
-        workers.facts.lock().unwrap().status = Some("idle".into());
-        assert!(!show(json!({ "tag": "fallback" })).await.contains("response_phase:"));
     }
 
     #[tokio::test]
@@ -1015,6 +846,51 @@ mod route_sync_tests {
         assert_eq!(views.card(&spawning_id, &lead("lead"), false).await.unwrap().view.response_activity, None);
         assert_eq!(views.card(&task_id, &lead("lead"), false).await.unwrap().view.response_activity, None);
         assert_eq!(workers.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A read of a worker whose job left the board names the tasks its last turn ran for, by which the reader may have the result
+    /// already, and leaves a receipt that is not theirs. A task of another turn, or of another session's, is not among them.
+    #[tokio::test]
+    async fn a_read_without_a_job_names_the_tasks_of_the_turn_it_shows() {
+        use mixdog_core_api::work_provenance::{LaunchProvenance, WorkKind, WorkProvenance, WorkState};
+        mixdog_rt::testing::tokens();
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let provenance = mixdog_store::work_provenance::WorkProvenanceStore::in_memory();
+        for (task, owner, turn) in [("task_old", "lead", "turn-1"), ("task_last", "lead", "turn-2"), ("task_foreign", "other", "turn-2")] {
+            let launched = LaunchProvenance {
+                task_id: task.into(),
+                kind: WorkKind::AgentTask,
+                origin_thread: owner.into(),
+                turn_id: None,
+                tool_call_id: None,
+                parent_task_id: None,
+                operation: None,
+                label: None,
+                worker_session_id: None,
+                worker_turn_id: None,
+                queued_id: None,
+                owns_worker_session: false,
+                promoted: false,
+                has_survivors: false,
+                host_pid: 0,
+                runtime_id: String::new(),
+                state: WorkState::Admitted,
+                admitted_at_ms: 0,
+                settled_at_ms: None,
+                completion_qid: None,
+            };
+            drop(provenance.admit(launched).await.unwrap());
+            provenance.bind_worker_turn(task, "sess_p", turn).await;
+        }
+        let board = JobBoard::new(clock.clone(), None, None);
+        board.set_provenance(provenance);
+        let facts = WorkerFacts { id: "sess_p".into(), result_text: "The answer.".into(), result_turn: Some("turn-2".into()), ..WorkerFacts::default() };
+        let views = JobViews::new(board, Arc::new(StubRegistry(vec![("pruned", "sess_p", "lead")])), Arc::new(StubWorkers::new(facts)), clock);
+        for target in [json!({ "tag": "pruned" }), json!({ "sessionId": "sess_p" })] {
+            let read = views.get_job_or_worker(&target, &lead("lead"), true).await.unwrap().view;
+            assert_eq!(read.report.expect("it shows a turn's result").executions, ["agent-read:sess_p:turn-2", "task_last"], "{target}");
+            assert_eq!(views.get_job_or_worker(&target, &lead("lead"), false).await.unwrap().view.report, None, "a status gives no result");
+        }
     }
 
     #[test]

@@ -25,6 +25,10 @@
   background: #000;
 }
 
+:root[data-page-fullscreen] .topbar {
+  visibility: hidden;
+}
+
 .browser-pane.is-page-fullscreen > :not(.browser-pane-content) {
   display: none;
 }
@@ -159,6 +163,8 @@ html[data-mx-input="pointer"] .browser-pane-address:focus {
 }
 
 .browser-pane-content {
+  /* What floats here (browser-isolated-cover above all) stands over nothing outside. */
+  isolation: isolate;
   position: relative;
   display: flex;
   flex: 1;
@@ -585,18 +591,9 @@ html[data-mx-input="pointer"] .browser-pane-address:focus {
 }
 
 .browser-pane-failure {
-  position: absolute;
-  inset: 0;
   z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: 8px;
-  padding: 24px;
   background: var(--mx-workspace-sheet);
   color: var(--mx-text-muted);
-  text-align: center;
 }
 
 .browser-pane-failure > strong {

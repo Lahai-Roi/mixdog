@@ -24,6 +24,7 @@ import {
 } from './connectors-model';
 import { mcpErrorSummary, mcpErrorWording } from './settings/mcp-editor-dialog';
 import { friendlyCapabilityError } from './settings/remote-capability-guard';
+import { refuseOverStoredView } from './stored-view-refusal';
 
 import { CONNECTORS_CHANGED_EVENT, OPEN_CONNECTORS_EVENT } from './connector-events';
 export { CONNECTORS_CHANGED_EVENT, OPEN_CONNECTORS_EVENT };
@@ -533,6 +534,7 @@ export async function connectCatalogConnector(
   // Neither: the connector's first server, as before.
   { add = false, server: target = '' }: { add?: boolean; server?: string } = {}
 ): Promise<void> {
+  refuseOverStoredView();
   const placeholder = placeholderKey(entry.id);
   let viaOAuth = entry.backend.kind === 'oauth' && !appPassword;
   const starting: ConnectorLoginState = {

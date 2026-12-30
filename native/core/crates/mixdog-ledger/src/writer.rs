@@ -32,6 +32,7 @@ use crate::append::MAX_APPEND_ROWS;
 use crate::append::UsageRecord;
 use crate::append::append_rows;
 use crate::append::encode_usage_id;
+use crate::corrections::Correction;
 use crate::db::Connection;
 use crate::db::TransactionBehavior;
 use crate::error::LedgerError;
@@ -96,6 +97,12 @@ enum Command {
         now_ms: i64,
         reply: ReplyTx<Result<RepairReport>>,
     },
+    /// A step of the corrections; the statistics are told after the `last`.
+    Correct {
+        step: Vec<Correction>,
+        last: bool,
+        reply: ReplyTx<Result<()>>,
+    },
     /// `liveSince` and `importedThrough`.
     HistoryState {
         reply: ReplyTx<Result<HistoryState>>,
@@ -112,6 +119,8 @@ enum Command {
         value: Option<String>,
         reply: ReplyTx<Result<Option<String>>>,
     },
+    /// A step of the shared statistics (`crate::share`), which answers its caller itself.
+    Share(Box<dyn FnOnce(&mut Connection) + Send>),
     /// Resolves once the day sums are complete.
     SumsBuilt {
         reply: ReplyTx<()>,
@@ -129,9 +138,11 @@ impl Command {
             Self::Quota { .. } => "quota",
             Self::Stamp { .. } => "stamp",
             Self::Repair { .. } => "repair",
+            Self::Correct { .. } => "corrections",
             Self::HistoryState { .. } => "history_state",
             Self::History { .. } => "history",
             Self::Note { .. } => "note",
+            Self::Share(_) => "share",
             Self::SumsBuilt { .. } => "sums_built",
             Self::Built(_) => "session_sums",
             Self::Rolled(_) => "rollup_days",
@@ -304,6 +315,8 @@ impl Build {
         match (result, flight) {
             (Ok(snapshot), Some(flight)) if !flight.stale => match apply(conn, &snapshot, &flight.late) {
                 Ok(Applied::Done(true)) => self.finish(),
+                // Another process on this ledger may have built the rest.
+                Ok(Applied::Stale) if sums_complete(conn).unwrap_or(false) => self.finish(),
                 Ok(_) => {}
                 Err(_) => self.blocked = true,
             },
@@ -480,6 +493,17 @@ fn run(mut conn: Connection, commands: mpsc::Receiver<Command>, context: Context
                 }
                 reply.send(applied);
             }
+            Command::Correct { step, last, reply } => {
+                let applied = crate::corrections::apply(&mut conn, &step);
+                if let Some(flight) = build.flight.as_mut() {
+                    flight.stale = true;
+                }
+                if context.changed.is_some() && last {
+                    rollups.unchecked = true;
+                    owner_unaware = true;
+                }
+                reply.send(applied);
+            }
             Command::HistoryState { reply } => reply.send(read_state(&conn)),
             Command::History { write, reply, mark } => {
                 let applied = write.apply(&mut conn);
@@ -500,6 +524,7 @@ fn run(mut conn: Connection, commands: mpsc::Receiver<Command>, context: Context
             Command::Note { key, value, reply } => {
                 reply.send(read_or_write_note(&conn, key, value));
             }
+            Command::Share(step) => step(&mut conn),
             Command::SumsBuilt { reply } => {
                 if build.complete {
                     reply.send(());
@@ -642,6 +667,15 @@ impl UsageWriter {
         async move { queued?.await?.map(drop) }
     }
 
+    /// Runs `step` of the shared statistics behind every write queued before.
+    pub fn share<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + Send + 'static {
+        let queued = self.enqueue(|reply: ReplyTx<Result<T>>| Command::Share(Box::new(move |conn| reply.send(step(conn)))));
+        async move { queued?.await? }
+    }
+
     /// The commit stamp (`changeStamp`): moves when any connection commits to the ledger.
     pub fn commit_stamp(&self) -> impl Future<Output = Result<String>> + Send + 'static + use<> {
         let queued = self.enqueue(|reply| Command::Stamp { reply });
@@ -662,5 +696,30 @@ impl UsageWriter {
             let options = options.clone();
             report = self.enqueue(|reply| Command::Repair { report, changes: step, options, now_ms, reply })?.await??;
         }
+    }
+
+    /// Applies a step of the corrections.
+    pub(crate) fn correct(&self, step: Vec<Correction>, last: bool) -> impl Future<Output = Result<()>> + Send + 'static + use<> {
+        let queued = self.enqueue(|reply| Command::Correct { step, last, reply });
+        async move { queued?.await? }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sums_another_process_finished_end_the_waiting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        prepare(&mut conn).unwrap();
+        conn.execute("UPDATE usage_session_days_state SET complete=0,next=0", []).unwrap();
+        let snapshot = aggregate_batch(&conn, 0, 1).unwrap();
+        while !crate::sums::build_sums_step(&mut conn, 1).unwrap() {}
+        let (waiter, waiting) = reply();
+        let mut build = Build { complete: false, flight: Some(Flight { late: Vec::new(), stale: false }), blocked: false, waiters: vec![waiter] };
+        build.built(&mut conn, Ok(snapshot));
+        assert!(build.complete);
+        waiting.await.unwrap();
     }
 }

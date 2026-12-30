@@ -7,10 +7,10 @@ import type {
   FocusEvent,
   FormEvent,
   CompositionEvent,
-  WheelEvent,
 } from 'react';
 import type { DesktopBrowserPageAction } from '../shared/contract';
 import { remoteBrowserImagePoint } from '../shared/remote-browser';
+import { browserPictureCurrent } from './browser-pixel-presentation';
 import { createSendBar, type SendBarKey } from './remote-send-bar';
 
 /** What typing for the page goes through: the textarea, or a password input while it is a secret. */
@@ -23,6 +23,21 @@ export interface BrowserPageInputClient {
   fire(action: DesktopBrowserPageAction, token?: string): void;
   shortcut(shortcut: string): void;
   inputToken(): string;
+}
+
+/** Scrolling over `surface` is the page's and never the app's. React's own wheel listener is passive and cannot say so. */
+export function usePageWheel(surface: RefObject<HTMLElement | null>, onWheel: (event: WheelEvent) => void): void {
+  const latest = useRef(onWheel);
+  latest.current = onWheel;
+  useEffect(() => {
+    const element = surface.current;
+    if (!element) return undefined;
+    const listener = (event: WheelEvent) => {
+      if (!(event.target as Element).closest('[data-over-page]')) latest.current(event);
+    };
+    element.addEventListener('wheel', listener, { passive: false });
+    return () => element.removeEventListener('wheel', listener);
+  }, [surface]);
 }
 
 const POINTER_BUTTONS: Partial<Record<number, 'middle' | 'right'>> = { 1: 'middle', 2: 'right' };
@@ -87,7 +102,7 @@ export function useBrowserPageInput(
   const pressed = useRef(new Map<number, 'left' | 'middle' | 'right'>());
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
   const point = (x: number, y: number) => {
-    if (image.current?.hidden) return null;
+    if (!browserPictureCurrent(image.current)) return null;
     const frame = client.frame();
     const bounds = image.current?.getBoundingClientRect();
     const pixel = frame && bounds ? remoteBrowserImagePoint(bounds, frame, { x, y }) : null;
@@ -132,7 +147,7 @@ export function useBrowserPageInput(
   };
   /** A key or chord for the page: the browser shortcuts first (reload, zoom,
    *  address, back / forward), else the key itself. */
-  const pressKey = (press: SendBarKey) => {
+  const pressKey = (press: Pick<SendBarKey, 'key' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>) => {
     const command = press.ctrlKey || press.metaKey;
     const key = press.key.toLowerCase();
     if (key === 'f5' || (command && key === 'r')) {
@@ -178,6 +193,7 @@ export function useBrowserPageInput(
     }
   };
   return {
+    pressKey,
     onPointerDown: (event: PointerEvent<HTMLDivElement>) => pointer(event, 'mousePressed'),
     onPointerMove: (event: PointerEvent<HTMLDivElement>) => pointer(event, 'mouseMoved'),
     onPointerUp: (event: PointerEvent<HTMLDivElement>) => pointer(event, 'mouseReleased'),
@@ -192,7 +208,8 @@ export function useBrowserPageInput(
     onKeyUp: () => {
       if (sendAtOnce.current) bar.keyUp();
     },
-    onWheel: (event: WheelEvent<HTMLDivElement>) => {
+    /** For `usePageWheel`. */
+    onWheel: (event: WheelEvent) => {
       const position = point(event.clientX, event.clientY);
       if (!position) return;
       event.preventDefault();
@@ -202,7 +219,7 @@ export function useBrowserPageInput(
       }
       let unit = 1;
       if (event.deltaMode === 1) unit = 16;
-      else if (event.deltaMode === 2) unit = event.currentTarget.clientHeight;
+      else if (event.deltaMode === 2) unit = (event.currentTarget as HTMLElement).clientHeight;
       const frame = client.frame()!;
       const bounds = image.current!.getBoundingClientRect();
       const scale = Math.min(bounds.width / frame.width, bounds.height / frame.height);

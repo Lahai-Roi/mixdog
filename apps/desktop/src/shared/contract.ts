@@ -1,6 +1,9 @@
+import type { ShellPromptAction, ShellPromptReplyResponse } from '../../../../packages/protocol/src/index.ts';
 import type { GithubRequest, GithubResult } from './core-src/runtime/github/contract.mjs';
 import type { FileDownloadApi } from './file-downloads';
+import type { SeparateWindowsApi } from './separate-window';
 import type { DesktopNotice } from './desktop-notice';
+import type { ShownOnce } from './shown-once';
 import type { DesktopSectionsApi } from './contract-sections';
 import type { DesktopRendererProbeApi } from './renderer-probe';
 import type { RendererCacheName } from './renderer-cache';
@@ -16,6 +19,8 @@ import type {
 import type {
   DesktopAbortOptions,
   DesktopAgentPoolRow,
+  DesktopInheritOptions,
+  DesktopInheritResult,
   DesktopSessionContentMatch,
   DesktopModelCatalogOptions,
   DesktopModelOption,
@@ -46,6 +51,9 @@ import type {
   DesktopCapabilityResult,
 } from './contract-capabilities';
 import type { BrowserPermissionPolicy } from './browser-permission-policy';
+import type { BrowserPageDrag } from './browser-drag';
+import type { BrowserPageKey } from './browser-page-key';
+import type { OverPagePlace } from './browser-over-page';
 import type { DesktopSettingKey, DesktopSettings, SessionRetentionSettingKey } from './contract-settings';
 import type {
   DesktopPetAppLayout,
@@ -64,9 +72,11 @@ import type {
   NotificationPreferencesState,
   NotificationTarget,
 } from './contract-notifications';
-import type { ActivityRailPinsState } from './activity-rail-pins';
+import type { ActivityRailLayout, ActivityRailState, ActivityRailWrite } from './activity-rail-layout';
 import type { ProviderModelsChange } from './provider-models';
+import type { ReplyStyle } from './reply-style';
 import type { SettingsChange } from './settings-changed';
+import type { SetupOpenRequest } from './setup-open-request';
 import type { OrchestrationModeChange } from './orchestration-mode';
 import type { HostDisplayPreferences } from './host-display-preferences';
 import type { TerminalSizeOwnerEvent } from './terminal-size-owner';
@@ -201,6 +211,7 @@ export * from './contract-feedback';
 export * from './contract-session';
 export * from './contract-capabilities';
 export * from './contract-settings';
+export * from './activity-rail-layout';
 export * from './activity-rail-pins';
 export * from './provider-models';
 export * from './settings-changed';
@@ -276,6 +287,8 @@ export interface DesktopApi {
   /** The daemon connection this Electron window drives; absent on remote
    *  surfaces (phone, browser, another PC's window). */
   readonly connection?: DesktopConnectionIdentity;
+  /** Parts of the app in windows of their own; absent where the app has none (phone, browser, server windows). */
+  readonly separate?: SeparateWindowsApi;
   /** The host accepts per-route Auto reasoning: `autoEffort` in model
    *  selections and `+noauto` automation model refs. Absent on an older
    *  remote host, which rejects both. */
@@ -298,6 +311,10 @@ export interface DesktopApi {
   writeMarkdownDefaultView?(
     view: DesktopEditorSettings['markdownDefaultView']
   ): Promise<DesktopEditorSettings['markdownDefaultView']>;
+  readReplyStyle?(): Promise<ReplyStyle>;
+  writeReplyStyle?(style: ReplyStyle): Promise<ReplyStyle>;
+  /** The news of a version were closed here, or a question asked once was answered: it leaves every client of this core. */
+  noteShownOnce?<What extends keyof ShownOnce>(what: What, value: ShownOnce[What]): Promise<void>;
   startProject(projectPath: string): Promise<SessionSnapshot>;
   startProjectTask(projectPath: string): Promise<SessionSnapshot>;
   startTask(): Promise<SessionSnapshot>;
@@ -397,7 +414,7 @@ export interface DesktopApi {
     path: string,
     confirmedPath?: string,
     /** Ask before launching whatever its type (see `openFilePath`). */
-    alwaysConfirm?: boolean
+    alwaysConfirm?: boolean | 'link'
   ): Promise<void | FileLaunchConfirmation>;
   /** Server window: whether deleting in this project can use the server's trash. */
   serverTrashInfo?(projectPath: string): Promise<{ available: boolean; path: string }>;
@@ -534,6 +551,8 @@ export interface DesktopApi {
   /** A problem the service or main process detected (sign-in expired, secure
    *  storage failing, a conversation not saved), raised once per condition. */
   subscribeDesktopNotices?(listener: (notice: DesktopNotice) => void): () => void;
+  /** The user put a volume's low-disk notice away: it leaves every client of this core for a day. */
+  dismissDiskNotice?(volume: string): Promise<void>;
   listSessions(): Promise<DesktopSessionSummary[]>;
   /** Persist and fan out a read cursor. `consumedUnread` covers a completion
    *  marker whose message count did not advance. */
@@ -575,6 +594,11 @@ export interface DesktopApi {
     offset?: number,
     waitMs?: number
   ): Promise<DesktopShellJobOutput>;
+  /** One line typed for the command that asks (`shellPrompts` section). */
+  answerShellPrompt?(promptId: string, text: string): Promise<ShellPromptReplyResponse>;
+  /** The same, for an answer nobody else may read. This PC or over SSH only: a paired device has no such call. */
+  provideShellPromptSecret?(promptId: string, secret: string): Promise<ShellPromptReplyResponse>;
+  actOnShellPrompt?(promptId: string, action: ShellPromptAction): Promise<ShellPromptReplyResponse>;
   /** Whether quota-stopped sessions resume by themselves at reset (default true). */
   getQuotaAutoResume(): Promise<boolean>;
   /** The device name this window's own actions are stamped with (the host's
@@ -628,8 +652,8 @@ export interface DesktopApi {
   inheritSession(
     sourceSessionId: string,
     route?: DesktopModelSelection | null,
-    options?: { compact: boolean } | null
-  ): Promise<{ sessionId: string; snapshot: SessionSnapshot | null }>;
+    options?: DesktopInheritOptions | null
+  ): Promise<DesktopInheritResult>;
   /** Settings → Connection: pairing QRs + URLs for the phone remote. Only
    *  the in-process desktop implements it (null while the bridge is off);
    *  the remote shim omits it — a phone never needs its own pairing card.
@@ -640,6 +664,8 @@ export interface DesktopApi {
    *  socket, never a phone): the request id to claim, once per offer (a read is offered again when the window that claimed
    *  it closed). Reads told before the first subscription are handed to it. Desktop windows only. */
   subscribeSetupHostRequests?(listener: (requestId: string) => void): () => void;
+  /** The pages the setup tool asks this app to open for a conversation (`setup/hostRequest` with `open`). */
+  subscribeSetupOpenRequests?(listener: (request: SetupOpenRequest) => void): () => void;
   /** Reads the Connection state when the app feed sends a stub instead of an inline roster. Never activates. */
   getRemoteConnectionState?(): Promise<DesktopRemoteConnectionState>;
   /** Settings → Connection: revoke every paired phone by minting a new
@@ -876,7 +902,7 @@ export interface DesktopApi {
   rendererDiagnostic?(diagnostic: DesktopRendererDiagnostic): void;
   /** First React commit signal — main defers window.show until it lands. */
   rendererReady?(): void;
-  /** The running version's What's new notice was shown (or has no notes): main retires its pending announcement. */
+  /** The running version's banner was closed or followed (or it has no notes): main retires its pending announcement. */
   acknowledgeWhatsNew?(version: string): void;
   /** Reloads this window's interface once its unsaved state is stored (this PC's app windows only). */
   reloadInterface?(): void;
@@ -893,7 +919,7 @@ export interface DesktopApi {
   /** Dock terminal: create or reattach the shared PTY (main-process owned). `size` is the pane's grid a shell this call starts
    *  starts at (the core's default without it); a running shell keeps its own. `spawned`: this call started the shell.
    *  `replayGrids`: the core's `[{at, cols, rows}]`, the grids the replay was written at (read by `terminalReplayGrids`); absent
-   *  from a core that does not record them. */
+   *  from a core that does not record them. `conptyBuild`: the Windows build whose pseudoconsole runs the shell; absent elsewhere. */
   termEnsure?(
     id: string | null,
     cwd?: string | null,
@@ -905,6 +931,7 @@ export interface DesktopApi {
     sizeOwner?: { cols: number; rows: number; own: boolean };
     replayGrids?: unknown;
     spawned?: unknown;
+    conptyBuild?: unknown;
   }>;
   /** Warm-ups: attach to a PTY that is already running (its replay), or null
    *  when it is not running. Never starts or changes a process. */
@@ -913,6 +940,7 @@ export interface DesktopApi {
     replay: string;
     sizeOwner?: { cols: number; rows: number; own: boolean };
     replayGrids?: unknown;
+    conptyBuild?: unknown;
   } | null>;
   /** Detach this window's output feed subscription for a hidden terminal without ending its PTY. */
   termDetach?(id: string): void;
@@ -1026,8 +1054,9 @@ export interface DesktopApi {
     accessToken?: string,
     confirmedPath?: string,
     /** Ask before launching whatever its type: the default-app open offered
-     *  for any file, where a type list cannot know what the OS runs. */
-    alwaysConfirm?: boolean
+     *  for any file, where a type list cannot know what the OS runs. `'link'`:
+     *  a pressed chat link, which asks for more types. */
+    alwaysConfirm?: boolean | 'link'
   ): Promise<void | FileLaunchConfirmation>;
   /** Transcript attachment chip: hand a submitted image to the OS viewer. The
    *  renderer holds those bytes only as a session-lifetime preview data URL, so
@@ -1038,6 +1067,9 @@ export interface DesktopApi {
    *  bounded original for a paired phone; null when missing, unreadable or not
    *  an image. */
   readAttachmentThumbnail?(attachmentRef: string): Promise<string | null>;
+  /** The `size` bytes the PC keeps under a content hash, as base64: a schedule's or webhook's file, which its row names by
+   *  that reference. Null when the PC no longer has them. */
+  readStoredFile?(ref: string, size: number): Promise<string | null>;
   /** An attachment a message of this session carries, by id (the content hash
    *  recorded in the message metadata, or an older image's own reference),
    *  read from the host's attachment store as a `data:` URL. Rejects for an id
@@ -1050,8 +1082,14 @@ export interface DesktopApi {
    *  a staged file on the PC plus a one-file grant scoped to the session
    *  (`accessToken`), like any previewable file row. */
   openSessionAttachment?(sessionId: string, attachmentId: string): Promise<DesktopLocalPathEntry>;
-  /** Any `data:` attachment → OS app, keeping the (safe) extension of `name`. */
-  openAttachmentFile?(dataUrl: string, name: string): Promise<void>;
+  /** Any `data:` attachment → OS app, keeping the (safe) extension of `name`.
+   *  `confirmedPath` and `alwaysConfirm` as in `openFilePath`. */
+  openAttachmentFile?(
+    dataUrl: string,
+    name: string,
+    confirmedPath?: string,
+    alwaysConfirm?: 'link'
+  ): Promise<void | FileLaunchConfirmation>;
   /** Writes a `data:` attachment to the temp dir and returns a one-file access
    *  grant, so the editor pane can open it like a chat file link. */
   stageAttachmentFile?(dataUrl: string, name: string): Promise<DesktopLocalPathEntry>;
@@ -1134,10 +1172,15 @@ export interface DesktopApi {
   subscribeOrchestrationModeChanged?(listener: (change: OrchestrationModeChange) => void): () => void;
   /** Remote clients only: the host window's theme preference and UI language. */
   readHostDisplayPreferences?(): Promise<HostDisplayPreferences | null>;
-  readActivityRailPins(): Promise<ActivityRailPinsState | null>;
+  readActivityRailPins(): Promise<ActivityRailState | null>;
   /** Only Electron seeds a missing shared value from its existing local pins. */
-  updateActivityRailPins(pins: string[], initializeIfMissing?: boolean): Promise<ActivityRailPinsState>;
-  subscribeActivityRailPins(listener: (state: ActivityRailPinsState) => void): () => void;
+  updateActivityRailPins(pins: string[], initializeIfMissing?: boolean): Promise<ActivityRailState>;
+  /** Tells every change of the pins or of the layout beside them. */
+  subscribeActivityRailPins(listener: (state: ActivityRailState) => void): () => void;
+  /** Saves the layout, made from the rail of `revision`, and in the same write the pins an older client reads. */
+  updateActivityRailLayout?(layout: ActivityRailLayout, revision: number): Promise<ActivityRailWrite>;
+  /** Whether the connected core takes `updateActivityRailLayout`. */
+  activityRailMovesAll?(): Promise<boolean>;
   /** Fire-and-forget: tell every window and paired client the provider model list changed. */
   notifyProviderModelsChanged(origin: string): void;
   subscribeProviderModelsChanged(listener: (change: ProviderModelsChange) => void): () => void;
@@ -1206,6 +1249,8 @@ export interface DesktopApi {
   visualizeFeedbackAttach?(sessionId: string, tabId: string): Promise<void>;
   /** Desktop only: base64 PNG of an area of this window (CSS px), a pin's crop. */
   visualizeCaptureRect?(rect: { x: number; y: number; width: number; height: number }): Promise<string>;
+  /** Desktop window: whether anything in this window is heard now. */
+  visualizeSounding?(): Promise<boolean>;
   /** Desktop only: spend one real user gesture main saw inside this pane on
    *  a `data-choice` pick; false when there is none. */
   visualizeConsumeGesture?(target: { sessionId: string; tabId: string; pane: number }): Promise<boolean>;
@@ -1245,8 +1290,17 @@ export interface DesktopApi {
    *  present pages natively; the pane then keeps its pixel display. */
   browserPresentNative?(
     sessionId: string,
-    rect: { x: number; y: number; width: number; height: number } | null
-  ): Promise<{ enabled: boolean; shown: boolean }>;
+    rect: { x: number; y: number; width: number; height: number } | null,
+    /** `focus`: the page takes the keyboard. `over`: the views over the page (shared/browser-over-page.ts). */
+    placement?: { focus?: boolean; over?: OverPagePlace[] }
+  ): Promise<{
+    enabled: boolean;
+    shown: boolean;
+    /** The page that left the window had the keyboard. */
+    focused?: boolean;
+  }>;
+  /** The session's page, if it is in element fullscreen, gives the window back. */
+  browserLeaveFullscreen?(sessionId: string): Promise<void>;
   /** Apply pane-owned device emulation to the exact visible Browser guest. */
   browserConfigureGuestViewport?(
     sessionId: string,
@@ -1264,6 +1318,10 @@ export interface DesktopApi {
   /** A session's shown page entered or left element fullscreen; the window is
    *  fullscreen meanwhile and the pane fills it. */
   onBrowserFullscreenChanged?(listener: (change: DesktopBrowserFullscreenChange) => void): () => void;
+  /** A drag over a page shown in this window (shared/browser-drag.ts). */
+  onBrowserPageDrag?(listener: (drag: BrowserPageDrag) => void): () => void;
+  /** A shortcut taken from a page shown in this window (shared/browser-page-key.ts). */
+  onBrowserPageKey?(listener: (key: BrowserPageKey) => void): () => void;
   /** A Browser Use submit/post/upload awaiting this person's one-time answer
    *  (shown as an in-app card), or `closed` once it is answered or expired. */
   onBrowserApproval?(

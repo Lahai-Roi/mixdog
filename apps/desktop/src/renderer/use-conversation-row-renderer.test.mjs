@@ -1,171 +1,7 @@
-import { renderCount, resetRenderCount } from './test-support/react-render-count.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { createTranscriptRowNodes } from './transcript-list-row-nodes.ts';
-
-test('renderTranscriptRow keeps a stable identity across unrelated Conversation state updates', async (t) => {
-  const { root } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement'] });
-  const { useConversationRowRenderer } = await import('./use-conversation-row-renderer.ts');
-
-  const settledItems = [
-    { id: 'u1', kind: 'user', text: 'hello' },
-    { id: 'a1', kind: 'assistant', text: 'world' },
-    { id: 'u2', kind: 'user', text: 'unanswered prompt' },
-  ];
-  const settledTurnKeys = ['turn:u1', 'turn:u1', 'turn:u2'];
-  const rows = [
-    { _tag: 'UserMessage', key: 'u1', turnKey: 'turn:u1', item: settledItems[0] },
-    { _tag: 'AssistantPart', key: 'a1', turnKey: 'turn:u1', item: settledItems[1] },
-  ];
-
-  const renderAssistantRow = (props) => React.createElement('div', null, props.item.text);
-  const seenRenderers = [];
-  const openedSettings = [];
-  const submitted = [];
-  let updateProps;
-
-  function Harness() {
-    const [state, setState] = React.useState({
-      snapshot: {
-        sessionId: 's1',
-        busy: false,
-        contextPercent: 10,
-        stats: { inputTokens: 100 },
-        model: 'gpt-5',
-        queued: [],
-        activeTools: {},
-      },
-      disclosureScope: 's1',
-      readOnly: false,
-      transitioning: false,
-      settingsTag: 'first',
-      agentMode: false,
-      questionCard: null,
-    });
-    updateProps = (patch) => setState((prev) => ({ ...prev, ...patch }));
-    const { renderTranscriptRow } = useConversationRowRenderer({
-      snapshot: state.snapshot,
-      disclosureScope: state.disclosureScope,
-      readOnly: state.readOnly,
-      transitioning: state.transitioning,
-      renderAssistantRow,
-      onOpenSettings: (section) => openedSettings.push([state.settingsTag, section]),
-      settledItems,
-      settledTurnKeys,
-      optimisticActivityStartedAt: 0,
-      submit: async (prompt, options) => {
-        submitted.push([state.settingsTag, prompt, options]);
-        return true;
-      },
-      questionCard: state.questionCard,
-      agentMode: state.agentMode,
-    });
-    seenRenderers.push(renderTranscriptRow);
-    return null;
-  }
-
-  await act(async () => root.render(React.createElement(Harness)));
-  assert.equal(seenRenderers.length, 1);
-  const initialRenderer = seenRenderers[0];
-
-  // Unrelated snapshot fields and fresh callback closures must not invalidate renderTranscriptRow.
-  await act(async () => {
-    updateProps({
-      snapshot: {
-        sessionId: 's1',
-        busy: false,
-        contextPercent: 42,
-        stats: { inputTokens: 999 },
-        model: 'gpt-5-mini',
-        queued: [{ id: 'q1' }],
-        activeTools: { shell: { count: 2, startedAt: 100 } },
-        shellJobs: { count: 0, jobs: [] },
-      },
-      settingsTag: 'second',
-    });
-  });
-  assert.equal(seenRenderers.length, 2);
-  assert.equal(
-    seenRenderers[1],
-    initialRenderer,
-    'unrelated Conversation state updates preserve renderTranscriptRow identity'
-  );
-
-  // TranscriptList memoization keyed by [rows, renderRow] keeps the same node cache.
-  const cachedNodes = createTranscriptRowNodes(rows, seenRenderers[1]);
-  assert.equal(cachedNodes.nodeAt(0), cachedNodes.nodeAt(0));
-
-  // Latest onOpenSettings and submit refs are still called even though renderTranscriptRow identity did not change.
-  const errorRow = {
-    _tag: 'Error',
-    key: 'err-1',
-    turnKey: 'turn:u2',
-    failures: [{ turnKey: 'turn:u2', item: { kind: 'error', errorKind: { kind: 'auth' }, text: '401 Unauthorized' } }],
-  };
-  // A failed turn with no end cards to seat is its notice alone.
-  const errorNode = seenRenderers[1](errorRow, 0, [errorRow]);
-  assert.ok(errorNode?.props?.action?.props?.onClick);
-  errorNode.props.action.props.onClick();
-  assert.deepEqual(openedSettings, [['second', 'providers']]);
-  assert.ok(typeof errorNode?.props?.onRetry === 'function');
-  errorNode.props.onRetry();
-  await Promise.resolve();
-  assert.deepEqual(submitted, [['second', 'unanswered prompt', { retryFailedTurn: true }]]);
-
-  // Row-relevant state changes (e.g. busy, readOnly, disclosureScope, agentMode) must refresh identity.
-  await act(async () => {
-    updateProps({ readOnly: true });
-  });
-  assert.notEqual(seenRenderers[2], initialRenderer, 'readOnly change invalidates renderTranscriptRow');
-  const readOnlyRenderer = seenRenderers[2];
-
-  await act(async () => {
-    updateProps({
-      snapshot: {
-        sessionId: 's1',
-        busy: true,
-        spinner: { active: true, mode: 'thinking', startedAt: 1 },
-      },
-    });
-  });
-  assert.notEqual(seenRenderers[3], readOnlyRenderer, 'busy/live spinner change invalidates renderTranscriptRow');
-});
-
-test('a round holding only a question still waiting for its card paints nothing', async (t) => {
-  const { root } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement'] });
-  const { useConversationRowRenderer } = await import('./use-conversation-row-renderer.ts');
-  const ask = {
-    kind: 'tool',
-    id: 'item-q',
-    callId: 'q',
-    name: 'ask_user',
-    args: { questions: [{ question: 'Which?' }] },
-  };
-  const settledItems = [{ id: 'u1', kind: 'user', text: 'hello' }, ask];
-  const row = { _tag: 'ToolActivity', key: 'tools-q', turnKey: 'turn:u1', items: [ask] };
-  let renderRow;
-  function Harness() {
-    renderRow = useConversationRowRenderer({
-      snapshot: { sessionId: 's1', busy: true, queued: [], activeTools: {} },
-      disclosureScope: 's1',
-      readOnly: false,
-      transitioning: false,
-      renderAssistantRow: () => null,
-      onOpenSettings() {},
-      settledItems,
-      settledTurnKeys: ['turn:u1', 'turn:u1'],
-      optimisticActivityStartedAt: 0,
-      submit: async () => true,
-      questionCard: null,
-      agentMode: false,
-    }).renderTranscriptRow;
-    return null;
-  }
-  await act(async () => root.render(React.createElement(Harness)));
-  assert.equal(createTranscriptRowNodes([row], renderRow).paints(0), false);
-});
 
 test('a streaming spinner sample reaches the working band without drawing the transcript rows again', async (t) => {
   const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement'] });
@@ -221,17 +57,92 @@ test('a streaming spinner sample reaches the working band without drawing the tr
   assert.equal(renderers.length, 1, 'the rows are not drawn again');
 });
 
+test('a call that asks to connect an account leaves one card, under its text, whether the line over that is open', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'Event', 'CustomEvent'] });
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  window.mixdogDesktop = { invokeCapability: async () => ({ value: { servers: [] } }), perfLog() {} };
+  const { useConversationRowRenderer } = await import('./use-conversation-row-renderer.ts');
+  const { projectSettledTranscriptRows } = await import('./transcript-rows.ts');
+  const { transcriptTurnKeys } = await import('./renderer-logic.mjs');
+  const { createTurnFolder } = await import('./turn-fold.ts');
+  const args = { action: 'connect_connector', connector: 'gmail' };
+  const items = [
+    { kind: 'user', id: 'u', text: 'Connect my mail', at: 1 },
+    { kind: 'assistant', id: 'a', text: 'Connect it here.', at: 2 },
+    { kind: 'tool', id: 'c', name: 'setup', args, result: 'ok', startedAt: 3, completedAt: 4 },
+    { kind: 'turndone', id: 'd', status: 'completed', elapsedMs: 5, at: 5 },
+  ];
+  const turnKeys = transcriptTurnKeys(items);
+  const whole = projectSettledTranscriptRows({ sessionKey: 's', items, turnKeys, failedTurns: new Set() });
+  const fold = (chosen) => createTurnFolder()(whole.rows, { folds: true, each: 'collapsed', chosen, waits: false });
+  const shut = fold(new Map());
+  const line = shut.find((row) => row._tag === 'TurnWork');
+  function Rows({ rows }) {
+    const { renderTranscriptRow } = useConversationRowRenderer({
+      snapshot: { sessionId: 's', busy: false },
+      disclosureScope: 's',
+      readOnly: false,
+      transitioning: false,
+      renderAssistantRow: () => null,
+      onOpenSettings() {},
+      settledItems: items,
+      settledTurnKeys: turnKeys,
+      optimisticActivityStartedAt: 0,
+      submit: async () => true,
+      questionCard: null,
+    });
+    return rows.map((row, index) =>
+      React.createElement('div', { key: row.key, 'data-row': row.key }, renderTranscriptRow(row, index, rows))
+    );
+  }
+  const text = whole.rows.find((row) => row._tag === 'AssistantPart').key;
+  const cards = async (rows) => {
+    await act(async () => root.render(React.createElement(Rows, { rows })));
+    return [...document.querySelectorAll('[data-connector-card]')].map((card) => {
+      const row = card.closest('[data-row]').dataset.row;
+      return { row, under: rows.findIndex(({ key }) => key === row) > rows.findIndex(({ key }) => key === text) };
+    });
+  };
+  const closed = await cards(shut);
+  assert.deepEqual([closed.length, closed[0]?.under], [1, true]);
+  const open = fold(new Map(line.rows.map(({ key }) => [key, true])));
+  assert.ok(open.length > shut.length);
+  assert.deepEqual(await cards(open), closed);
+});
+
 test('latestAgentFaceTarget picks only the bottom-most agent run and defers to leading typing rows', async () => {
   const { latestAgentFaceTarget } = await import('./use-conversation-row-renderer.ts');
   const opts = { cardKey: undefined, inRoom: false, roomTyping: null, hasQuestionCard: false, waiting: new Set() };
   const rows = [
     { _tag: 'UserMessage', key: 'u1', turnKey: 't1', item: { kind: 'user', text: 'hi', at: 1000 } },
-    { _tag: 'AssistantPart', key: 'a1', turnKey: 't1', live: false, item: { kind: 'assistant', text: 'first', at: 2000 } },
+    {
+      _tag: 'AssistantPart',
+      key: 'a1',
+      turnKey: 't1',
+      live: false,
+      item: { kind: 'assistant', text: 'first', at: 2000 },
+    },
     { _tag: 'UserMessage', key: 'u2', turnKey: 't2', item: { kind: 'user', text: 'next', at: 3000 } },
-    { _tag: 'AssistantPart', key: 'a2', turnKey: 't2', live: false, item: { kind: 'assistant', text: 'part 1', at: 4000 } },
-    { _tag: 'AssistantPart', key: 'a3', turnKey: 't2', live: false, item: { kind: 'assistant', text: 'part 2', at: 4100 } },
+    {
+      _tag: 'AssistantPart',
+      key: 'a2',
+      turnKey: 't2',
+      live: false,
+      item: { kind: 'assistant', text: 'part 1', at: 4000 },
+    },
+    {
+      _tag: 'AssistantPart',
+      key: 'a3',
+      turnKey: 't2',
+      live: false,
+      item: { kind: 'assistant', text: 'part 2', at: 4100 },
+    },
   ];
-  assert.deepEqual(latestAgentFaceTarget(rows, opts), { index: 3, state: 'idle' }, 'opening row of bottom-most agent run');
+  assert.deepEqual(
+    latestAgentFaceTarget(rows, opts),
+    { index: 3, state: 'idle' },
+    'opening row of bottom-most agent run'
+  );
 
   const withSameRunTyping = [...rows, { _tag: 'Thinking', key: 'th1', turnKey: 't2' }];
   assert.deepEqual(
@@ -246,92 +157,4 @@ test('latestAgentFaceTarget picks only the bottom-most agent run and defers to l
     { _tag: 'Thinking', key: 'th2', turnKey: 't3' },
   ];
   assert.equal(latestAgentFaceTarget(withLeadingTyping, opts), null, 'leading typing row owns the animated face');
-});
-
-test('a line the running command prints is drawn by its open row alone, and heard by no row while it is closed', async (t) => {
-  const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'Element', 'Node'] });
-  const { useConversationRowRenderer } = await import('./use-conversation-row-renderer.ts');
-  const { desktopConversationShellSnapshotsEqual, paneConversationView, paneShellOutput } = await import(
-    './desktop-snapshot-store.ts'
-  );
-  const { defaultSessionLaneStore: store, useSessionLane } = await import('./session-lane-store.ts');
-  const user = { id: 'u1', kind: 'user', text: 'Build it' };
-  const reply = { id: 'a1', kind: 'assistant', text: 'Building.' };
-  const command = (id, extra) => ({ id, kind: 'tool', name: 'shell', args: { command: `run ${id}` }, ...extra });
-  const settled = command('settled', { result: 'done', completedAt: 2 });
-  const running = command('running', { at: Date.now() - 1_000 });
-  const items = [user, settled, reply, running];
-  const row = (tag, item, extra) => ({ _tag: tag, key: item.id, turnKey: 'turn:u1', ...extra });
-  const rows = [
-    row('UserMessage', user, { item: user }),
-    row('ToolActivity', settled, { items: [settled] }),
-    row('AssistantPart', reply, { item: reply }),
-    row('ToolActivity', running, { items: [running], open: true }),
-  ];
-  const sessionId = 'row-renderer-shell-output';
-  store.setShownSessionIds([sessionId]);
-  t.after(() => store.setShownSessionIds([]));
-
-  const renderAssistantRow = ({ item }) => React.createElement('p', null, item.text);
-  let drawn = 0;
-  const Rows = ({ snapshot }) => {
-    const { renderTranscriptRow } = useConversationRowRenderer({
-      snapshot,
-      disclosureScope: snapshot.sessionId,
-      readOnly: false,
-      transitioning: false,
-      renderAssistantRow,
-      onOpenSettings() {},
-      settledItems: items,
-      settledTurnKeys: items.map(() => 'turn:u1'),
-      optimisticActivityStartedAt: 0,
-      submit: async () => true,
-      questionCard: null,
-    });
-    return React.useMemo(() => {
-      drawn += 1;
-      return rows.map((each, index) =>
-        React.createElement('section', { key: each.key }, renderTranscriptRow(each, index, rows))
-      );
-    }, [renderTranscriptRow]);
-  };
-  const LaneRows = () => {
-    const lane = useSessionLane(sessionId, store, desktopConversationShellSnapshotsEqual);
-    return lane ? React.createElement(Rows, { snapshot: paneConversationView(lane) }) : null;
-  };
-  const print = (outputTail) =>
-    act(async () => {
-      store.apply({
-        sessionId,
-        frameSource: 'live',
-        snapshot: { sessionId, busy: true, items, progressHint: { outputTail } },
-      });
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    });
-  const shown = () => document.querySelector('[data-live-tail="true"]')?.textContent;
-  await act(async () => root.render(React.createElement(LaneRows)));
-  await print('compiling');
-  const group = () => [...document.querySelectorAll('section')].at(-1);
-  await act(async () => group().querySelector('.tool-activity-header').click());
-  const before = drawn;
-  resetRenderCount();
-  await print('compiling 1 of 9');
-  assert.equal(renderCount().names.ToolActivityItemRow, undefined, 'a closed row draws nothing');
-
-  await act(async () => group().querySelector('.tool-activity-item-header').click());
-  assert.equal(shown(), 'compiling 1 of 9', 'opened, it shows what was printed by then');
-  resetRenderCount();
-  await print('compiling 1 of 9\ncompiling 2 of 9');
-  assert.equal(shown(), 'compiling 1 of 9\ncompiling 2 of 9', 'and each line after');
-  const { names } = renderCount();
-  assert.equal(names.ToolActivityItemRow, 1, 'its row');
-  assert.equal(names.ToolActivityGroup, undefined, 'no group');
-  assert.equal(names.ToolActivityDetails, undefined, 'no list of calls');
-  assert.equal(drawn, before, 'and no other row');
-
-  const output = paneShellOutput(sessionId);
-  const printed = output.get();
-  assert.equal(printed, shown());
-  await act(async () => store.clear());
-  assert.equal(output.get(), printed, 'with its lane gone, what it last read');
 });

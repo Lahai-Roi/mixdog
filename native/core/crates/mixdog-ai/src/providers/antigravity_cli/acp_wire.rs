@@ -20,6 +20,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use mixdog_core_api::domain::media_input::MediaWire;
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::ProviderError;
@@ -42,6 +43,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::guess_context_window;
+use crate::client_versions::compare_semver;
+use crate::client_versions::is_semver;
 use crate::oauth::CredentialIo;
 use crate::retry::classify::wording_kind;
 
@@ -246,6 +249,7 @@ pub(super) struct ParsedSessionConfig {
     pub(super) config: AgySessionConfig,
     pub(super) explicit_windows: HashSet<String>,
     pub(super) disabled_models: HashSet<String>,
+    pub(super) tier_id: Option<String>,
 }
 
 impl AgySessionConfig {
@@ -399,8 +403,11 @@ pub(super) fn parse_session_config_detailed(response: &Value) -> Result<ParsedSe
     }
     let mut active_model = raw_active.filter(|id| !is_excluded_model_id(id)).map(str::to_owned);
 
-    let plan_name =
-        response.pointer("/_meta/antigravity/tier/name").or_else(|| response.pointer("/antigravity/tier/name")).and_then(Value::as_str).map(str::to_owned);
+    let of_tier = |key: &str| {
+        let tier = |at: &str| response.pointer(at)?.get(key);
+        tier("/_meta/antigravity/tier").or_else(|| tier("/antigravity/tier")).and_then(Value::as_str).map(str::to_owned)
+    };
+    let (plan_name, tier_id) = (of_tier("name"), of_tier("id"));
 
     let mut models: Vec<AgyModelInfo> = Vec::new();
     let mut seen_indices: HashMap<String, usize> = HashMap::new();
@@ -473,7 +480,7 @@ pub(super) fn parse_session_config_detailed(response: &Value) -> Result<ParsedSe
         }
     }
 
-    Ok(ParsedSessionConfig { config: AgySessionConfig { models, active_model, plan_name, ..config }, explicit_windows, disabled_models: disabled_ids })
+    Ok(ParsedSessionConfig { config: AgySessionConfig { models, active_model, plan_name, ..config }, explicit_windows, disabled_models: disabled_ids, tier_id })
 }
 
 fn initialize_supports_session_capability(init_result: &Value, capability: &str) -> bool {
@@ -494,6 +501,22 @@ pub fn initialize_supports_close(init_result: &Value) -> bool {
     initialize_supports_session_capability(init_result, "close")
 }
 
+/// The first `agy` that takes a video, as an embedded resource (its release notes). The protocol has no flag for video.
+const VIDEO_SINCE: &str = "1.5.27";
+
+/// The audio and video the program takes in a prompt, by its ACP `initialize` result.
+pub fn initialize_media_wire(init_result: &Value) -> MediaWire {
+    let takes = |kind: &str| init_result.pointer("/agentCapabilities/promptCapabilities").and_then(|caps| caps.get(kind)) == Some(&Value::Bool(true));
+    let version = init_result.pointer("/agentInfo/version").and_then(Value::as_str).filter(|version| is_semver(version));
+    if !takes("audio") {
+        MediaWire::None
+    } else if takes("embeddedContext") && version.is_some_and(|version| compare_semver(version, VIDEO_SINCE).is_ge()) {
+        MediaWire::AntigravityAcp
+    } else {
+        MediaWire::AntigravityAcpAudio
+    }
+}
+
 /// Resolves a requested `(model, effort)` pair against the session's advertised catalog.
 ///
 /// Supports both bare model IDs paired with a `thought_level` config option and catalogs
@@ -502,11 +525,20 @@ pub fn resolve_model_and_effort(catalog: &AgySessionConfig, requested_model: &st
     let has_model = |candidate: &str| catalog.models.iter().any(|m| m.id == candidate);
     let normalized_effort = requested_effort.map(str::trim).filter(|s| !s.is_empty());
     let trimmed_model = requested_model.trim();
+    // Only the active model's levels are known here; another's are read once it is selected.
+    let unchosen_effort = |model: &str| {
+        (catalog.active_model.as_deref() == Some(model) && !keeps_program_default(model))
+            .then(|| crate::effort::default_effort_from_options(&catalog.thought_levels))
+            .flatten()
+    };
 
     if trimmed_model.is_empty() || trimmed_model.eq_ignore_ascii_case("default") {
         let active = catalog.active_model.clone().unwrap_or_default();
-        let resolved_effort =
-            if catalog.supports_thought_levels() && strip_effort_suffix(&active).is_none() { normalized_effort.map(str::to_owned) } else { None };
+        let resolved_effort = if catalog.supports_thought_levels() && strip_effort_suffix(&active).is_none() {
+            normalized_effort.map(str::to_owned).or_else(|| unchosen_effort(&active))
+        } else {
+            None
+        };
         return (active, resolved_effort);
     }
 
@@ -523,7 +555,7 @@ pub fn resolve_model_and_effort(catalog: &AgySessionConfig, requested_model: &st
                 return (suffixed, None);
             }
         }
-        return (trimmed_model.to_owned(), normalized_effort.map(str::to_owned));
+        return (trimmed_model.to_owned(), normalized_effort.map(str::to_owned).or_else(|| unchosen_effort(trimmed_model)));
     }
 
     // Requested bare model, catalog may only advertise effort-suffixed variants.
@@ -541,7 +573,10 @@ pub fn resolve_model_and_effort(catalog: &AgySessionConfig, requested_model: &st
         return (base.to_owned(), Some(suffix.to_owned()));
     }
 
-    if let Some(model) = catalog.models.iter().find(|model| model.is_default && strip_effort_suffix(&model.id).is_some_and(|(base, _)| base == trimmed_model)) {
+    if keeps_program_default(trimmed_model)
+        && let Some(model) =
+            catalog.models.iter().find(|model| model.is_default && strip_effort_suffix(&model.id).is_some_and(|(base, _)| base == trimmed_model))
+    {
         return (model.id.clone(), None);
     }
     for tier in effort_preference(trimmed_model) {
@@ -554,8 +589,15 @@ pub fn resolve_model_and_effort(catalog: &AgySessionConfig, requested_model: &st
     (trimmed_model.to_owned(), normalized_effort.map(str::to_owned))
 }
 
+/// Whether the program's own default stands for `model` when nobody chose an effort: Claude models, and those that think
+/// dynamically unless told otherwise. Every other model starts at `high`.
+pub(super) fn keeps_program_default(model: &str) -> bool {
+    model.starts_with("claude-") || crate::providers::google::traits::is_budget_only_model(model)
+}
+
+/// The tiers tried, best first, for a model nobody chose an effort for.
 pub(super) fn effort_preference(model: &str) -> [&'static str; 4] {
-    if model == "gemini-4-neon" { ["high", "medium", "low", "xhigh"] } else { ["medium", "high", "low", "xhigh"] }
+    if model.starts_with("claude-") { ["medium", "high", "low", "xhigh"] } else { ["high", "medium", "xhigh", "low"] }
 }
 
 pub fn strip_effort_suffix(model_id: &str) -> Option<(&str, &str)> {
@@ -2573,7 +2615,7 @@ mod tests {
     fn session_config_parses_models_filters_orchestrator_caps_windows_and_resolves_effort() {
         let response = json!({
             "sessionId": "sess-42",
-            "_meta": { "antigravity": { "tier": { "name": "Google AI Ultra" } } },
+            "_meta": { "antigravity": { "tier": { "name": "Google AI Ultra", "id": "g1-ultra-lite-tier" } } },
             "models": {
                 "currentModelId": "claude-opus-4-6",
                 "availableModels": [
@@ -2611,6 +2653,7 @@ mod tests {
         let cfg = parse_session_config(&response).expect("parse session config");
         assert_eq!(cfg.session_id, "sess-42");
         assert_eq!(cfg.plan_name.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(parse_session_config_detailed(&response).unwrap().tier_id.as_deref(), Some("g1-ultra-lite-tier"));
         assert_eq!(cfg.active_model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(cfg.thought_level_option_id.as_deref(), Some("thought_level"));
         assert_eq!(cfg.thought_levels, vec!["low", "medium", "high", "xhigh"]);
@@ -2635,9 +2678,36 @@ mod tests {
         // Caller asks for bare model when catalog only has suffixed variants
         assert_eq!(resolve_model_and_effort(&cfg, "gemini-4-neon", Some("high")), ("gemini-4-neon-high".to_owned(), None));
         assert_eq!(resolve_model_and_effort(&cfg, "gemini-4-neon", None), ("gemini-4-neon-high".to_owned(), None));
-        let mut advertised_default = cfg.clone();
-        advertised_default.models.iter_mut().find(|m| m.id == "gemini-4-neon-medium").unwrap().is_default = true;
-        assert_eq!(resolve_model_and_effort(&advertised_default, "gemini-4-neon", None), ("gemini-4-neon-medium".to_owned(), None));
+        // The tier the program marks, or is on, is not the user's choice; a Claude model keeps it.
+        let marked = |id: &str| {
+            let mut config = cfg.clone();
+            for tier in ["low", "medium", "high"] {
+                let mut model = config.models[0].clone();
+                model.id = format!("claude-sonnet-5-5-{tier}");
+                config.models.push(model);
+            }
+            for model in &mut config.models {
+                model.is_default = model.id == id;
+            }
+            config
+        };
+        assert_eq!(resolve_model_and_effort(&marked("gemini-4-neon-medium"), "gemini-4-neon", None), ("gemini-4-neon-high".to_owned(), None));
+        assert_eq!(resolve_model_and_effort(&marked("claude-sonnet-5-5-low"), "claude-sonnet-5-5", None), ("claude-sonnet-5-5-low".to_owned(), None));
+
+        // A bare model takes its own levels' `high`, else the nearest; none while its levels are unknown.
+        let bare = |id: &str, levels: &[&str]| {
+            let mut config = cfg.clone();
+            config.models[0].id = id.to_owned();
+            config.active_model = Some(id.to_owned());
+            config.thought_levels = levels.iter().map(|level| (*level).to_owned()).collect();
+            resolve_model_and_effort(&config, id, None)
+        };
+        for (levels, sent) in
+            [(&["low", "medium", "high", "xhigh"][..], Some("high")), (&["low", "medium"], Some("medium")), (&["low", "xhigh"], Some("xhigh")), (&[], None)]
+        {
+            assert_eq!(bare("gemini-4-carbon", levels), ("gemini-4-carbon".to_owned(), sent.map(str::to_owned)));
+            assert_eq!(bare("claude-opus-5-5", levels), ("claude-opus-5-5".to_owned(), None));
+        }
         // Caller asks for explicit suffixed model present in catalog -> no duplicate thought_level
         assert_eq!(resolve_model_and_effort(&cfg, "gemini-4-neon-high", Some("high")), ("gemini-4-neon-high".to_owned(), None));
 
@@ -3406,6 +3476,23 @@ mod tests {
         assert!(!initialize_supports_close(&non_objects));
         assert!(!initialize_supports_fork(&json!({})));
         assert!(!initialize_supports_close(&json!({})));
+    }
+
+    #[test]
+    fn the_programs_own_answer_tells_the_audio_and_video_it_takes() {
+        let takes = |capabilities: Value, version: Value| {
+            initialize_media_wire(&json!({ "agentInfo": { "version": version }, "agentCapabilities": { "promptCapabilities": capabilities } }))
+        };
+        let all = || json!({ "image": true, "audio": true, "embeddedContext": true });
+        for version in ["1.5.27", "1.6.4", "2.0.0"] {
+            assert_eq!(takes(all(), json!(version)), MediaWire::AntigravityAcp, "{version}");
+        }
+        for version in [json!("1.5.2"), json!("1.5.26"), json!("next"), Value::Null] {
+            assert_eq!(takes(all(), version.clone()), MediaWire::AntigravityAcpAudio, "{version}");
+        }
+        assert_eq!(takes(json!({ "audio": true }), json!("1.6.4")), MediaWire::AntigravityAcpAudio);
+        assert_eq!(takes(json!({ "audio": false, "embeddedContext": true }), json!("1.6.4")), MediaWire::None);
+        assert_eq!(initialize_media_wire(&json!({ "protocolVersion": 1, "agentInfo": { "version": "1.6.4" } })), MediaWire::None);
     }
 
     #[tokio::test]

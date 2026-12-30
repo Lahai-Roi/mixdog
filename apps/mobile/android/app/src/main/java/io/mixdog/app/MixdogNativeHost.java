@@ -7,6 +7,8 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
@@ -21,7 +23,9 @@ import com.google.firebase.messaging.FirebaseMessaging;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
@@ -42,6 +46,10 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
   static final String EVENT_DICTATION = "mixdognativedictation";
   static final String EVENT_MEMORY_TRIM = "mixdognativememorytrim";
   private static WeakReference<MixdogNativeHost> current = new WeakReference<>(null);
+  // Handed to the page's start timing (takeLaunchTimes), each once per process; touched on the UI thread only.
+  private static boolean processStartTaken;
+  private static long pickerLeftAt;
+
   private final MainActivity activity;
   private final MixdogAppUpdater updater;
   private final MixdogFileSave fileSave;
@@ -244,6 +252,15 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
             result -> activity.runOnUiThread(() -> reply(replyProxy, id, result)));
         return;
       }
+      if (MixdogViewKeys.handles(method)) {
+        MixdogViewKeys.handle(
+            activity,
+            method,
+            origin,
+            safeArgs.optString("hostId", ""),
+            result -> activity.runOnUiThread(() -> reply(replyProxy, id, result)));
+        return;
+      }
       reply(replyProxy, id, handle(method, safeArgs, OriginPolicy.isBundled(origin)));
     } catch (Exception ignored) {
       // Malformed message: no answer.
@@ -340,6 +357,25 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
     fireEvent();
   }
 
+  private static JSONObject takeLaunchTimes() throws Exception {
+    JSONObject times = new JSONObject();
+    if (!processStartTaken && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      long age = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime();
+      times.put("processStartedAt", System.currentTimeMillis() - age);
+    }
+    if (pickerLeftAt != 0) times.put("pickerLeftAt", pickerLeftAt);
+    processStartTaken = true;
+    pickerLeftAt = 0;
+    return times;
+  }
+
+  private static Set<String> strings(JSONArray list) {
+    if (list == null) return null;
+    Set<String> out = new HashSet<>();
+    for (int i = 0; i < list.length(); i++) out.add(list.optString(i));
+    return out;
+  }
+
   private String handle(String method, JSONObject args, boolean bundledPage) {
     try {
       switch (method) {
@@ -350,7 +386,10 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
           List<String> list = new ArrayList<>();
           for (int i = 0; origins != null && i < origins.length(); i++)
             list.add(origins.optString(i));
-          MixdogOrigins.save(activity, OriginPolicy.sanitize(list));
+          Set<String> hostIds = strings(args.optJSONArray("hostIds"));
+          Set<String> pcs = strings(args.optJSONArray("pcs"));
+          MixdogOrigins.save(activity, OriginPolicy.sanitize(list), hostIds, pcs);
+          MixdogViewKeys.keepOnly(activity, pcs);
           return "true";
         case "getNativeCapabilities":
           return "{\"fileSave\":1,\"openExternal\":1}";
@@ -400,6 +439,25 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
         case "openHostPicker":
           activity.openHostPicker();
           return "true";
+        case "pickerLeft":
+          if (!bundledPage) return "false";
+          pickerLeftAt = System.currentTimeMillis();
+          return "true";
+        case "setPendingLaunch":
+          if (!bundledPage) return "false";
+          MixdogOrigins.setPendingLaunch(activity, args.optString("hostId", ""));
+          return "true";
+        case "getPendingLaunch":
+          if (!bundledPage) return "null";
+          return JSONObject.quote(MixdogOrigins.pendingLaunch(activity));
+        case "pcConnected":
+          if (args.optString("hostId", "")
+              .equalsIgnoreCase(MixdogOrigins.pendingLaunch(activity))) {
+            MixdogOrigins.setPendingLaunch(activity, "");
+          }
+          return "true";
+        case "takeLaunchTimes":
+          return takeLaunchTimes().toString();
         case "hasClipboardImage":
           return imagePaste.clipboardHasImage() ? "true" : "false";
         case "pasteClipboardImage":

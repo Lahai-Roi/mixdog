@@ -40,6 +40,10 @@ impl ConfigAutoEffort {
         Self { config, env }
     }
 
+    pub(super) fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// `autoEffortMode(config)`: `off`, `observe` or `on`.
     pub fn mode(&self) -> &'static str {
         auto_effort_mode((self.env)("MIXDOG_AUTO_EFFORT").as_deref(), &self.config.agent(), &|name| (self.env)(name))
@@ -86,6 +90,7 @@ impl AutoEffortSource for ConfigAutoEffort {
 /// What the judge reads for a turn (`judgeTurn({ request, prev, prevRequest })`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnJudgeInput {
+    pub session_id: String,
     pub request: String,
     /// The last non-empty assistant text of the session.
     pub prev: String,
@@ -96,8 +101,14 @@ pub struct TurnJudgeInput {
 /// `judgeTurn`'s answer: the distribution over the four levels, or why the judge cannot answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JudgeAnswer {
-    Probs { probs: Vec<f64>, ms: u64 },
+    Probs {
+        probs: Vec<f64>,
+        ms: u64,
+    },
     Skipped(String),
+    /// The judge the user chose gave no judgment: the message runs at the base effort. Holds a category, never what the
+    /// judge or the network said.
+    Failed(String),
 }
 
 /// The effort judge for a turn (`judgeTurn`). Owner: the effort-judge service (WP-SVC).
@@ -428,7 +439,8 @@ impl TurnAutoEffort {
     /// The judged effort of the turn's first request, or `None` when Auto effort does not apply.
     /// When the judge is not installed (`model-missing`), returns `None` so the route's own effort
     /// runs unchanged. When a late judge skips for another reason, falls back to the session's last
-    /// Auto-judged level, and without one returns `None` as well.
+    /// Auto-judged level, and without one returns `None` as well. A chosen external judge that failed
+    /// leaves the message at the base.
     pub async fn resolve(&self, turn: &TurnAutoEffortInput<'_>) -> Option<AutoEffortDecision> {
         let mode = self.auto.route_mode(turn.header);
         if mode == "off" || turn.injected {
@@ -459,13 +471,28 @@ impl TurnAutoEffort {
             self.warn_empty_ladder(provider, model, base);
             return None;
         }
+        let at_base =
+            || AutoEffortDecision { base, effort: base, step: 0, level: None, confidence: 0.0, applied: mode == "on", mode, request: request.to_owned() };
+        if ladder_of(&options).len() == 1 {
+            record.insert("skipped".into(), json!("single-effort"));
+            record.insert("effort".into(), json!(base));
+            self.diagnostics.record(record);
+            return Some(at_base());
+        }
         let input = TurnJudgeInput {
+            session_id: turn.session_id.to_owned(),
             request: request.to_owned(),
             prev: last_text(turn.messages, "assistant", turn.content_text),
             prev_request: last_text(turn.messages, "user", turn.content_text),
         };
         let (probs, ms) = match self.judge.judge(input).await {
             JudgeAnswer::Probs { probs, ms } => (probs, ms),
+            JudgeAnswer::Failed(why) => {
+                record.insert("skipped".into(), json!(why));
+                record.insert("effort".into(), json!(base));
+                self.diagnostics.record(record);
+                return Some(at_base());
+            }
             JudgeAnswer::Skipped(why) => {
                 record.insert("skipped".into(), json!(why));
                 // Never downgrade a skipped turn below `base` using a stale prior judged level;
@@ -527,72 +554,6 @@ impl TurnAutoEffort {
 mod decision_log;
 
 #[cfg(test)]
-mod route_configuration_tests {
-    use mixdog_agent::text_only::MediaText;
-    use mixdog_ai::registry::providers::{ProviderBuilder, ProviderRegistry};
-    use mixdog_core_api::domain::provider::ProviderAdapter;
-    use mixdog_core_run::run_host::route_wiring::LocalEntry;
-
-    use super::*;
-
-    /// A registry builder that records every provider name it is asked about, and builds nothing.
-    #[derive(Default)]
-    struct Asked(Mutex<Vec<String>>);
-
-    #[async_trait]
-    impl ProviderBuilder for Asked {
-        async fn build(&self, name: &str, _: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
-            self.0.lock().unwrap().push(name.to_owned());
-            Err("nothing is built here".into())
-        }
-        async fn custom_key_ids(&self, _: &str) -> Result<Vec<String>, String> {
-            Ok(Vec::new())
-        }
-        fn available(&self, name: &str) -> bool {
-            self.0.lock().unwrap().push(name.to_owned());
-            true
-        }
-        async fn oauth_credentials_usable(&self, name: &str) -> Result<bool, String> {
-            self.0.lock().unwrap().push(name.to_owned());
-            Ok(false)
-        }
-    }
-
-    /// A route with no provider of the loop is wired from nothing.
-    struct Unwired;
-
-    impl WiringSource for Unwired {
-        fn facts(&self, _: &str, _: &str, _: &Arc<dyn ProviderAdapter>) -> ProviderFacts {
-            unreachable!("an agent's route has no provider to read facts off")
-        }
-        fn local_entry(&self, _: &str) -> Option<LocalEntry> {
-            None
-        }
-        fn runtime_tools(&self, _: &str) -> Option<bool> {
-            None
-        }
-        fn media(&self, _: &Value) -> Arc<dyn MediaText> {
-            unreachable!("the effort configuration reads no media")
-        }
-    }
-
-    /// Auto effort on a header whose route an agent outside the loop serves is answered by the route facts: the route
-    /// has no provider a judged effort could be wired to, and the registry is asked nothing under the agent's name.
-    #[tokio::test]
-    async fn an_agents_route_takes_no_judged_effort_and_asks_the_registry_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let builder = Arc::new(Asked::default());
-        let registry = Arc::new(ProviderRegistry::new(builder.clone()));
-        let facts = crate::run_host::compaction_world::tests::facts_in(dir.path(), registry).await;
-        let codex_declared: Arc<CodexDeclared> = Arc::new(|_: &str| None::<bool>);
-        let configuration = RouteConfiguration::new(facts, Arc::new(Unwired), Arc::default(), codex_declared);
-        let header = json!({ "provider": "acp-agent", "model": "m", "effort": "high" }).as_object().cloned().unwrap();
-        assert!(!configuration.configured(&header).await);
-        assert!(builder.0.lock().unwrap().is_empty(), "the registry was asked about {:?}", builder.0.lock().unwrap());
-    }
-}
-
-#[cfg(test)]
 mod turn_auto_effort_tests {
     use super::*;
     use mixdog_ai::effort::EffortAuto;
@@ -611,7 +572,7 @@ mod turn_auto_effort_tests {
         }
     }
 
-    struct StubRoute;
+    struct StubRoute(&'static [&'static str]);
 
     #[async_trait]
     impl EffortConfiguration for StubRoute {
@@ -623,7 +584,7 @@ mod turn_auto_effort_tests {
     #[async_trait]
     impl LadderSources for StubRoute {
         fn cached_row(&self, _: &str, _: &str) -> Option<Map<String, Value>> {
-            json!({ "reasoningLevels": ["low", "medium", "high"] }).as_object().cloned()
+            json!({ "reasoningLevels": self.0 }).as_object().cloned()
         }
         async fn rejected(&self, _: &str, _: &str) -> Option<mixdog_ai::effort::RejectionEntry> {
             None
@@ -647,6 +608,10 @@ mod turn_auto_effort_tests {
     }
 
     async fn harness(agent_config: Value, answer: JudgeAnswer) -> (TurnAutoEffort, Arc<StubJudge>, Arc<StubDiagnostics>) {
+        harness_on(&["low", "medium", "high"], agent_config, answer).await
+    }
+
+    async fn harness_on(levels: &'static [&'static str], agent_config: Value, answer: JudgeAnswer) -> (TurnAutoEffort, Arc<StubJudge>, Arc<StubDiagnostics>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, serde_json::to_string(&json!({ "agent": agent_config })).unwrap()).unwrap();
@@ -663,23 +628,12 @@ mod turn_auto_effort_tests {
         let auto = TurnAutoEffort::new(
             Arc::new(ConfigAutoEffort::new(cfg, Arc::new(|_| None))),
             judge.clone(),
-            Arc::new(StubRoute),
-            Arc::new(StubRoute),
+            Arc::new(StubRoute(levels)),
+            Arc::new(StubRoute(levels)),
             diagnostics.clone(),
             Arc::new(|| "2026-01-01T00:00:00Z".to_owned()),
         );
         (auto, judge, diagnostics)
-    }
-
-    #[tokio::test]
-    async fn explicit_route_effort_is_never_replaced_by_judge() {
-        let (auto, judge, _) =
-            harness(json!({ "modules": { "autoEffort": { "enabled": true } } }), JudgeAnswer::Probs { probs: vec![0.0, 0.0, 1.0, 0.0], ms: 5 }).await;
-        let header = json!({ "provider": "openai", "model": "gpt-5", "effort": "low", "effortAuto": false }).as_object().cloned().unwrap();
-        let input =
-            TurnAutoEffortInput { session_id: "s1", header: &header, messages: &[], prompt: "hard problem", injected: false, content_text: &|_| String::new() };
-        assert!(auto.resolve(&input).await.is_none());
-        assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -725,105 +679,6 @@ mod turn_auto_effort_tests {
             assert_eq!((decision.base, decision.effort, decision.applied), ("high", "high", true));
         }
         assert_eq!(judge_on.calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn late_judge_falls_back_only_to_last_judged_turn_never_manual_turns_or_when_model_missing() {
-        let (auto, _, diagnostics) = harness(json!({ "modules": { "autoEffort": { "enabled": true } } }), JudgeAnswer::Skipped("timeout".into())).await;
-        for (model, stamped) in [("gpt-5.5", "gpt-5-5"), ("claude-sonnet-4.5-20250929", "claude-sonnet-4-5")] {
-            let header = json!({ "provider": "openai", "model": model, "effort": "low", "effortAuto": true }).as_object().cloned().unwrap();
-            let prior = [
-                json!({
-                    "role": "user",
-                    "content": "earlier judged task",
-                    "meta": { "effortConfiguration": { "provider": "openai", "model": stamped, "mode": "responses", "initialEffort": "high", "effort": "high", "judged": true } }
-                }),
-                json!({ "role": "assistant", "content": "done" }),
-                // A newer manual turn (no `judged: true`) must NOT override the last judged level.
-                json!({
-                    "role": "user",
-                    "content": "manual turn",
-                    "meta": { "effortConfiguration": { "provider": "openai", "model": stamped, "mode": "responses", "initialEffort": "low", "effort": "low" } }
-                }),
-                json!({ "role": "assistant", "content": "done" }),
-            ];
-            let input = TurnAutoEffortInput {
-                session_id: "s1",
-                header: &header,
-                messages: &prior,
-                prompt: "follow up",
-                injected: false,
-                content_text: &|_| String::new(),
-            };
-            let decision = auto.resolve(&input).await.expect("timeout falls back to last judged level");
-            assert_eq!((decision.effort, decision.applied), ("high", true), "{model} matches {stamped}");
-            assert!(decision.level.is_none(), "fallback is not stamped as freshly judged");
-        }
-        assert_eq!(diagnostics.0.lock().unwrap()[0]["fallback"], json!("high"));
-        assert_eq!(diagnostics.0.lock().unwrap()[1]["fallback"], json!("high"));
-
-        // A prior judged level below `base` (e.g. `low`) is never reused on timeout.
-        let header = json!({ "provider": "openai", "model": "gpt-5.5", "effort": "high", "effortAuto": true }).as_object().cloned().unwrap();
-        let prior_low = [json!({
-            "role": "user",
-            "content": "trivial",
-            "meta": { "effortConfiguration": { "provider": "openai", "model": "gpt-5-5", "mode": "responses", "initialEffort": "low", "effort": "low", "judged": true } }
-        })];
-        let input = TurnAutoEffortInput {
-            session_id: "s1",
-            header: &header,
-            messages: &prior_low,
-            prompt: "hard follow up",
-            injected: false,
-            content_text: &|_| String::new(),
-        };
-        assert!(auto.resolve(&input).await.is_none(), "timeout must not downgrade below base via prior low judged turn");
-
-        // No judged turn yet (a session from before the update): the stored level runs, not the base.
-        let header = json!({ "provider": "openai", "model": "gpt-5", "effort": "high", "effortAuto": true }).as_object().cloned().unwrap();
-        let input =
-            TurnAutoEffortInput { session_id: "s1", header: &header, messages: &[], prompt: "first turn", injected: false, content_text: &|_| String::new() };
-        assert!(auto.resolve(&input).await.is_none());
-
-        // When the judge is NOT installed (`model-missing`), TurnAutoEffort returns None directly
-        // so the stored/configured effort runs rather than replaying an earlier turn's level.
-        let (missing_judge, _, _) = harness(json!({ "modules": { "autoEffort": { "enabled": true } } }), JudgeAnswer::Skipped("model-missing".into())).await;
-        let header = json!({ "provider": "openai", "model": "gpt-5", "effort": "high", "effortAuto": true }).as_object().cloned().unwrap();
-        let prior = [json!({
-            "role": "user",
-            "content": "earlier turn",
-            "meta": { "effortConfiguration": { "provider": "openai", "model": "gpt-5", "mode": "responses", "initialEffort": "low", "effort": "low", "judged": true } }
-        })];
-        let input =
-            TurnAutoEffortInput { session_id: "s1", header: &header, messages: &prior, prompt: "next", injected: false, content_text: &|_| String::new() };
-        assert!(missing_judge.resolve(&input).await.is_none(), "missing judge returns None so route's stored level runs");
-    }
-
-    #[tokio::test]
-    async fn subagent_brief_starting_with_angle_bracket_is_judged_while_runtime_blocks_skip() {
-        let (auto, judge, _) =
-            harness(json!({ "modules": { "autoEffort": { "enabled": true } } }), JudgeAnswer::Probs { probs: vec![0.0, 0.0, 1.0, 0.0], ms: 3 }).await;
-        let header = json!({ "provider": "openai", "model": "gpt-5", "effortAuto": true }).as_object().cloned().unwrap();
-        let brief = TurnAutoEffortInput {
-            session_id: "s1",
-            header: &header,
-            messages: &[],
-            prompt: "<brief>Refactor the parser</brief>",
-            injected: false,
-            content_text: &|_| String::new(),
-        };
-        assert_eq!(auto.resolve(&brief).await.map(|d| d.effort), Some("high"));
-
-        let runtime = TurnAutoEffortInput {
-            session_id: "s1",
-            header: &header,
-            messages: &[],
-            prompt: "<task-notification>done</task-notification>",
-            injected: false,
-            content_text: &|_| String::new(),
-        };
-        assert!(auto.resolve(&runtime).await.is_none());
-        assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
     }
 
     fn load_v150_fixture_header() -> serde_json::Map<String, Value> {

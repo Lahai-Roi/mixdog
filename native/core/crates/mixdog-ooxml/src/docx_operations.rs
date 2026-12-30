@@ -25,8 +25,8 @@ use crate::docx_styles::document_style_id;
 use crate::docx_tracked_edits::{PhraseMarkers, anchor_phrase_in_paragraph, tracked_paragraph_replace, tracked_paragraph_rewrite};
 use crate::docx_xml::{
     Matched, RunFontOverrides, apply_word_run_format, docx_table, exact_line_pitch_twips, justify_word_paragraphs, merge_word_cell_properties,
-    merge_word_run_fonts, missing_docx_cell_error, missing_docx_row_error, replace_docx_table, replace_word_properties, row_cell_matches, table_row_matches,
-    with_first_run_text, word_justification, word_table_properties, word_text_content, word_text_element,
+    merge_word_run_fonts, missing_docx_cell_error, missing_docx_row_error, replace_word_properties, row_cell_matches, table_row_matches, with_first_run_text,
+    word_justification, word_table_properties, word_text_content, word_text_element,
 };
 use crate::slide_shapes::replace_first_with;
 use crate::snapshot_docx::{BodyBlock, docx_body_model};
@@ -837,7 +837,7 @@ fn table_properties_with_width(table_properties: &str, usable: f64) -> String {
 /// `fitDocxTable(zip, op)`: rebalances a table across the text column, keeping each column's share and every cell's own
 /// properties.
 pub fn fit_docx_table(zip: &mut Package, op: &Value) -> Result<Value, String> {
-    let mut current = zip.text(DOCUMENT_PART);
+    let current = zip.text(DOCUMENT_PART);
     let table = docx_table(&current, op.get("table"))?;
     let usable = usable_text_width(&current)?;
     let grid = first_match(r"<w:tblGrid(?:\s[^>]*)?>[\s\S]*?<\/w:tblGrid>", &table.xml);
@@ -863,8 +863,7 @@ pub fn fit_docx_table(zip: &mut Package, op: &Value) -> Result<Value, String> {
     };
     let table_properties = table_properties_with_width(&table_properties, usable);
     next_table = fit_table_cells(&replace_word_properties(&next_table, "tbl", "tblPr", &table_properties), &widths);
-    current = replace_docx_table(&current, &table, &next_table);
-    zip.set(DOCUMENT_PART, current);
+    zip.set(DOCUMENT_PART, table.replaced_in(&current, &next_table));
     let mut result = result_of(op);
     result.insert("changed".to_owned(), json!(true));
     result.insert("table".to_owned(), json_number(number_of(op.get("table"))));
@@ -1167,41 +1166,36 @@ fn merged_docx_table(table: &Matched, rows: &[Matched], row: &Matched, cells: &[
         format!("{}{merged}{}", &row_xml[..joined[0].index], &row_xml[end..])
     };
     let row_number = number_of(op.get("row"));
-    let mut next_table = replace_text(
-        &table.xml,
-        &row.xml,
-        &merge_row(&row.xml, cells, &format!("{grid_span}{}", if row_span > 1 { "<w:vMerge w:val=\"restart\"/>" } else { "" })),
-    );
+    let mut merged = vec![(row, merge_row(&row.xml, cells, &format!("{grid_span}{}", if row_span > 1 { "<w:vMerge w:val=\"restart\"/>" } else { "" })))];
     if row_span > 1 {
         let mut row_index = row_number as usize;
         while (row_index as f64) < row_number + row_span as f64 - 1.0 {
             let Some(continuation) = rows.get(row_index) else { break };
             let continuation_cells = row_cell_matches(&continuation.xml);
             if continuation_cells.get(first).is_some() {
-                next_table =
-                    replace_text(&next_table, &continuation.xml, &merge_row(&continuation.xml, &continuation_cells, &format!("{grid_span}<w:vMerge/>")));
+                merged.push((continuation, merge_row(&continuation.xml, &continuation_cells, &format!("{grid_span}<w:vMerge/>"))));
             }
             row_index += 1;
         }
     }
-    next_table
+    // From the last row back, so the positions of the rows before it still hold.
+    merged.iter().rev().fold(table.xml.clone(), |next, (row, xml)| row.replaced_in(&next, xml))
 }
 
 /// `styleOrMergeDocxTableCell(zip, op)`: styles one table cell, or merges it across columns and rows.
 pub fn style_or_merge_docx_table_cell(zip: &mut Package, op: &Value) -> Result<Value, String> {
-    let mut current = zip.text(DOCUMENT_PART);
+    let current = zip.text(DOCUMENT_PART);
     let table = docx_table(&current, op.get("table"))?;
     let rows = table_row_matches(&table.xml);
     let Some(row) = nth(&rows, number_of(op.get("row"))) else { return Err(missing_docx_row_error(op, &table.xml)) };
     let cells = row_cell_matches(&row.xml);
     let Some(cell) = nth(&cells, number_of(op.get("col"))) else { return Err(missing_docx_cell_error(op, &cells)) };
     let next_table = if is_op(op, "set_table_cell_style") {
-        replace_text(&table.xml, &cell.xml, &styled_docx_cell(&cell.xml, op)?)
+        row.replaced_in(&table.xml, &cell.replaced_in(&row.xml, &styled_docx_cell(&cell.xml, op)?))
     } else {
         merged_docx_table(&table, &rows, row, &cells, op)
     };
-    current = replace_docx_table(&current, &table, &next_table);
-    zip.set(DOCUMENT_PART, current);
+    zip.set(DOCUMENT_PART, table.replaced_in(&current, &next_table));
     let mut result = result_of(op);
     result.insert("changed".to_owned(), json!(next_table != table.xml));
     result.insert("table".to_owned(), json_number(number_of(op.get("table"))));

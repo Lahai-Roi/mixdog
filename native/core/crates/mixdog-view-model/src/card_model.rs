@@ -54,9 +54,8 @@ use crate::tool_primitives::field;
 use crate::tool_primitives::tool_call_display_identity;
 use crate::tool_surface::format_tool_surface_default;
 
-pub use self::agent_surface::agent_action_summary;
-pub use self::agent_surface::agent_action_title;
-pub use self::agent_surface::agent_response_title;
+pub use self::agent_surface::agent_call_tag;
+pub use self::agent_surface::agent_call_title;
 pub use self::agent_surface::agent_terminal_detail;
 pub use self::agent_surface::has_agent_response_result;
 pub use self::agent_surface::is_agent_response_result;
@@ -139,8 +138,9 @@ pub fn derive_tool_card_model(input: &Value, options: &CardOptions) -> Value {
     let display = resolve_displayed_result(&base, &surface, options.translate);
     let status = derive_card_status(&base, &surface, &display);
     let detail = derive_card_detail(&base, &surface, &display, &status);
-    let header = derive_card_header(&base, &surface, &display, &status, &detail);
+    let header = derive_card_header(&base, &surface, &display, &status);
 
+    let agent_tag = is_agent_tool(&surface.normalized_name).then(|| agent_call_tag(&surface.parsed_args, base.rt.as_deref().unwrap_or_default()));
     let optional = |text: &Option<String>| text.as_ref().map_or(Value::Null, |text| Value::from(text.clone()));
     let mut model = Map::new();
     model.insert("aggregate".to_owned(), Value::Bool(false));
@@ -172,6 +172,9 @@ pub fn derive_tool_card_model(input: &Value, options: &CardOptions) -> Value {
     model.insert("isSkillSurface".to_owned(), Value::Bool(surface.is_skill_surface));
     model.insert("isAgentSurfaceCard".to_owned(), Value::Bool(detail.is_agent_surface_card));
     model.insert("isAgentResponse".to_owned(), Value::Bool(detail.is_agent_response));
+    if let Some(tag) = agent_tag {
+        model.insert("agentTag".to_owned(), Value::from(tag));
+    }
     model.insert("isBackgroundResponse".to_owned(), Value::Bool(display.is_background_response));
     model.insert("isBackgroundMetadataResult".to_owned(), Value::Bool(display.is_background_metadata_result));
     model.insert("backgroundMeta".to_owned(), display.background_meta.as_ref().map_or(Value::Null, background_task::BackgroundMeta::to_value));
@@ -188,62 +191,33 @@ mod tests {
         derive_tool_card_model(&input, &CardOptions::default())
     }
 
+    /// What a read says to the model in place of a result it has already is no result of the card.
     #[test]
-    fn a_finished_shell_card() {
-        let card = model(json!({ "name": "bash", "args": { "command": "ls" }, "result": "a\nb", "startedAt": 1_000, "completedAt": 13_000 }));
-        assert_eq!(card["labelText"], json!("Ran 1 command"));
-        assert_eq!(card["terminalStatus"], json!("completed"));
-        assert_eq!(card["isShellSurface"], json!(true));
-        assert!(card["detailLine"].as_str().is_some_and(|line| line.ends_with("\u{b7} 12s")), "{}", card["detailLine"]);
+    fn a_pointer_to_a_given_result_is_not_shown() {
+        for (name, head, detail) in
+            [("task", "background task\ntask_id: b1\nsurface: shell\nstatus: completed", "Finished"), ("agent", "agent task: t\nstatus: completed", "")]
+        {
+            let result = format!("{head}\n\n(already given to you; {name} read with output:\"tail\" prints it again)");
+            let card = model(json!({ "name": name, "args": { "action": "read", "task_id": "b1" }, "result": result, "nowMs": 1 }));
+            assert_eq!((&card["resultSummary"], &card["detailLine"]), (&Value::Null, &json!(detail)), "{name}");
+        }
     }
 
+    /// The cases the JavaScript model reads too (`tool-card-labels.test.mjs`).
     #[test]
-    fn a_pending_card_runs() {
-        let card = model(json!({ "name": "read", "args": { "path": "a.rs" }, "completedCount": 0, "startedAt": 1_000, "nowMs": 4_000 }));
-        assert_eq!(card["pending"], json!(true));
-        assert_eq!(card["terminalStatus"], json!("running"));
-        assert_eq!(card["detailLine"], json!("Running \u{b7} 3s"));
-        assert_eq!(card["detailIsPlaceholder"], json!(true));
-        assert_eq!(card["resultSummary"], Value::Null);
-    }
-
-    #[test]
-    fn a_call_tool_request_shows_the_tool_it_runs() {
-        let card = model(json!({
-            "name": "call_tool",
-            "args": { "name": "bash", "arguments": { "command": "ls" } },
-            "result": "x",
-        }));
-        assert_eq!(card["via"], json!("call_tool"));
-        assert_eq!(card["normalizedName"], json!("bash"));
-    }
-
-    #[test]
-    fn a_group_card_is_aggregate() {
-        let card = model(json!({ "aggregate": true, "count": 2, "result": "ok", "categories": {} }));
-        assert_eq!(card["aggregate"], json!(true));
-        assert_eq!(card["detailLine"], json!("ok"));
-    }
-
-    #[test]
-    fn a_catalog_adds_the_translated_summary() {
-        let translate = |_key: &str, original: &str, _params: &Value| format!("<{original}>");
-        let options = CardOptions { translate: Some(&translate), ..CardOptions::default() };
-        let card = derive_tool_card_model(&json!({ "name": "bash", "args": { "command": "ls" }, "result": "[exit code: 0]\nx" }), &options);
-        assert!(card.get("resultSummaryDisplay").is_some());
-        let plain = model(json!({ "name": "bash", "args": { "command": "ls" }, "result": "x" }));
-        assert!(plain.get("resultSummaryDisplay").is_none());
-    }
-
-    #[test]
-    fn a_failed_agent_names_its_cause() {
-        let card = model(json!({
-            "name": "agent",
-            "args": { "agent": "worker", "prompt": "do it", "status": "failed", "error": "boom" },
-            "result": "",
-            "isError": true,
-        }));
-        assert_eq!(card["terminalStatus"], json!("failed"));
-        assert!(card["headerFailureText"].as_str().is_some_and(|text| !text.is_empty()));
+    fn the_shared_task_cards() {
+        let cases = include_str!("../../../../../packages/protocol-client/test/rows/task-cards.json");
+        for case in serde_json::from_str::<Vec<Value>>(cases).unwrap() {
+            let mut input = case.clone();
+            input["name"] = json!("task");
+            input["nowMs"] = json!(1);
+            let card = model(input);
+            assert_eq!(
+                [&card["labelText"], &card["summaryText"], &card["detailLine"]],
+                [&case["label"], &case["summary"], &case["detail"]],
+                "{}",
+                case["says"]
+            );
+        }
     }
 }

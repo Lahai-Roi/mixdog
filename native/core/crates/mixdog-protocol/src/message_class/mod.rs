@@ -28,6 +28,8 @@ use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use serde_json::Value;
 
+use crate::text_class::completion_card_text;
+use crate::text_class::completion_in;
 use crate::text_class::is_internal_transcript_display_text;
 use crate::text_class::is_transcript_cancelled_status_text;
 use envelope::card;
@@ -42,6 +44,15 @@ use user_text::tool_result_text;
 
 static COMPLETION_ERROR_LABEL: LazyLock<JsRegex> = LazyLock::new(|| re(r"^(failed|error|timeout|killed|cancelled)$", "i"));
 static SYNTHETIC_ERROR_LABEL: LazyLock<JsRegex> = LazyLock::new(|| re(r"^(failed|error|killed|cancelled)$", "i"));
+
+/// What stands as the assistant's own message where the runtime closes a turn nobody answers, such as an injected context. It
+/// says what it is: a bare mark reads as the way to end a turn with nothing to say, and models take it up.
+pub const CONTEXT_ACK: &str = "[Context received]";
+
+/// Whether `text` is [`CONTEXT_ACK`], or the `.` that conversations from before 1.5.10 hold.
+pub fn is_context_ack_text(text: &str) -> bool {
+    matches!(js_trim(text), CONTEXT_ACK | ".")
+}
 
 /// What Node's restore shows for one user-role message.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +99,39 @@ pub fn is_room_row(message: &Value) -> bool {
     source(message) == Some("agent-room") && truthy(message.get("meta").and_then(|m| m.get("room")).and_then(|r| r.get("kind")))
 }
 
+/// The text a delivered completion's card shows where the facts beside it ([`completion_card_text`]) say more than the note
+/// the model reads, and where each completion of a batch then sits in it. `None`: the text shows as it is.
+pub fn shown_completions(message: &Value) -> Option<(String, Vec<Value>)> {
+    let content = message.get("content")?.as_str()?;
+    let meta = message.get("meta")?;
+    let Some(batch) = meta.pointer("/transcript/completions").and_then(Value::as_array).filter(|batch| !batch.is_empty()) else {
+        return Some((completion_card_text(content, meta.pointer("/execution/card")?)?, Vec::new()));
+    };
+    if !batch.iter().any(|one| one.get(CARD).is_some()) {
+        return None;
+    }
+    let units: Vec<u16> = content.encode_utf16().collect();
+    let mut shown = String::new();
+    let mut at = 0;
+    let mut entries = Vec::new();
+    for one in batch {
+        let (_, own) = completion_in(&units, one)?;
+        let own = one.get(CARD).and_then(|card| completion_card_text(&own, card)).unwrap_or(own);
+        if !entries.is_empty() {
+            shown.push('\n');
+        }
+        let end = at + mixdog_js::utf16_len(&own);
+        let mut entry = one.clone();
+        entry.as_object_mut()?.shift_remove(CARD);
+        entry["start"] = at.into();
+        entry["end"] = end.into();
+        entries.push(entry);
+        shown.push_str(&own);
+        at = end + 1;
+    }
+    Some((shown, entries))
+}
+
 /// `restoredUserTranscriptItems(message, …, userText)`. A message a person typed ([`is_typed`]) is their bubble whatever its
 /// text looks like.
 pub fn user_row(message: &Value, text: &mut UserText<'_>) -> Shown {
@@ -113,6 +157,7 @@ pub fn user_row(message: &Value, text: &mut UserText<'_>) -> Shown {
     if is_typed(message) {
         return if text.is_empty() { Shown::Nothing } else { Shown::User(text) };
     }
+    let text = if source == Some("task-notification") { shown_completions(message).map_or(text, |(shown, _)| shown) } else { text };
     let completion = if source == Some("task-notification") {
         completion_card_from_execution(meta.and_then(|m| m.get("execution")), &text)
     } else {
@@ -242,16 +287,29 @@ pub fn row_facts(message: &mut Value, text: &mut UserText<'_>) -> Option<RowFact
     Some(facts)
 }
 
-/// The message without the display facts [`row_facts`] wrote into its `meta` (`taskCard`, `turnEnd`): the
-/// conversation message as the model context holds it (today's `session.messages`, which never carried them). A
-/// `meta` left empty is the one [`set_meta`] created, so it goes too.
+/// What a card shows beside a row's text, in the row's `toolMeta`, in `meta.execution` and in each of
+/// `meta.transcript.completions`.
+const CARD: &str = "card";
+
+/// The message without the display facts [`row_facts`] wrote into its `meta` (`taskCard`, `turnEnd`) and without the facts
+/// only its card shows ([`CARD`]): the conversation message as the model context holds it (today's `session.messages`,
+/// which never carried them). A `meta` left empty is the one [`set_meta`] created, so it goes too.
 pub fn without_display_facts(message: &mut Value) {
     let Some(row) = message.as_object_mut() else {
         return;
     };
+    let no_card = |holder: Option<&mut Value>| {
+        if let Some(holder) = holder.and_then(Value::as_object_mut) {
+            holder.shift_remove(CARD);
+        }
+    };
+    no_card(row.get_mut("toolMeta"));
     let Some(meta) = row.get_mut("meta").and_then(Value::as_object_mut) else {
         return;
     };
+    no_card(meta.get_mut("execution"));
+    let completions = meta.get_mut("transcript").and_then(|transcript| transcript.get_mut("completions")).and_then(Value::as_array_mut);
+    completions.into_iter().flatten().for_each(|one| no_card(Some(one)));
     let had = meta.shift_remove(TASK_CARD).is_some() | meta.shift_remove(TURN_END).is_some();
     if had && meta.is_empty() {
         row.shift_remove("meta");
@@ -290,24 +348,22 @@ pub fn room_prompt(message: &Value) -> Option<String> {
 mod skill_row_tests {
     use serde_json::json;
 
-    use super::NoParts;
-    use super::row_facts;
-    use super::user_text::UserText;
-
-    /// A skill body or a hook row shows nothing whichever form its `meta` takes (the bare source, or the object a sent-tail
-    /// stamp makes of it) and whatever its text says; the same text with no such source is a user bubble.
+    /// What a card shows beside a text is no part of the message the model context holds, wherever it is stored.
     #[test]
-    fn a_skill_or_hook_row_shows_nothing_in_either_meta_form() {
-        for source in ["skill", "hook"] {
-            for meta in [json!(source), json!({ "source": source, "sentRequestTail": true })] {
-                for content in ["<skill>\n<name>demo</name>\nSteps.\n</skill>", "Steps."] {
-                    let mut row = json!({ "role": "user", "content": content, "meta": meta });
-                    assert_eq!(row_facts(&mut row, &mut UserText::new(&NoParts)).map(|facts| facts.visible), Some(false), "{row}");
-                }
-            }
-        }
-        let mut typed = json!({ "role": "user", "content": "Steps." });
-        assert_eq!(row_facts(&mut typed, &mut UserText::new(&NoParts)).map(|facts| facts.visible), Some(true));
+    fn the_model_context_holds_no_fact_that_only_a_card_shows() {
+        let card = json!({ "summary": "Shell task completed (exit 0): npm test" });
+        let mut note = json!({ "role": "user", "content": "n", "meta": { "source": "task-notification",
+            "execution": { "id": "t1", "card": card }, "taskCard": { "name": "shell" },
+            "transcript": { "completions": [{ "executionId": "t1", "card": card }, { "executionId": "t2" }] } } });
+        super::without_display_facts(&mut note);
+        assert_eq!(
+            note,
+            json!({ "role": "user", "content": "n", "meta": { "source": "task-notification", "execution": { "id": "t1" },
+                "transcript": { "completions": [{ "executionId": "t1" }, { "executionId": "t2" }] } } })
+        );
+        let mut start = json!({ "role": "tool", "content": "s", "toolMeta": { "code": "shell-report", "executionId": "t1", "card": { "label": "npm test" } } });
+        super::without_display_facts(&mut start);
+        assert_eq!(start, json!({ "role": "tool", "content": "s", "toolMeta": { "code": "shell-report", "executionId": "t1" } }));
     }
 
     /// A card stored named `tool` (a detached tool call's notification, before such cards were named) reads as the card the

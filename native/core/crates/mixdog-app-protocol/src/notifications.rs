@@ -235,7 +235,8 @@ crate::notification_definitions! {
     ConnectionsNotice => "connections/notice" (ConnectionsNoticeParams) @connection,
     /// To the main window's subscribers: a server window needs the user's connect attempt.
     ConnectionsSignIn => "connections/signIn" (ConnectionsSignInParams) @connection,
-    /// To each Desktop window, never a paired phone: a setup status read any of them may claim.
+    /// To each Desktop window, never a paired phone: a setup status read any of them may claim. With `open`, to the apps
+    /// that show the conversation: a page to open.
     SetupHostRequest => "setup/hostRequest" (SetupHostRequestParams) @connection,
     /// The host is actively transcribing the caller's audio (`voice/transcribeAudio` in flight).
     VoiceTranscriptionProgress => "voice/transcription/progress" (VoiceTranscriptionProgressParams) @connection,
@@ -261,6 +262,10 @@ crate::notification_definitions! {
     UiRelayPayloadRefused => "ui/relayPayloadRefused" (UiRelayPayloadRefusedParams) @app,
     /// The desktop's `conversation-import-progress` event: one changed snapshot of a conversation-import job (every client, as the app feed).
     ImportProgressUpdated => "import/progress/updated" (crate::v2::import_progress::ImportProgressUpdatedParams) @app,
+    /// How far a deletion of chosen stored items is, and its end.
+    StorageCleanUpdated => "storage/clean/updated" (crate::v2::storage::StorageCleanUpdatedParams) @app,
+    /// What the app's data takes on disk, measured further or anew.
+    StorageSummaryUpdated => "storage/summary/updated" (crate::v2::storage::StorageSummaryUpdatedParams) @app,
     /// The pet's stored settings after a `desktopPet/state/write`.
     DesktopPetStateChanged => "desktopPet/state/changed" (crate::v2::desktop_pet::DesktopPetStateChangedParams) @app,
     RemotePointer => "remote/pointer" (RemotePointerParams) @app,
@@ -280,6 +285,8 @@ crate::notification_definitions! {
     AccountUpdated => "account/updated" (SectionUpdate) @app,
     UsageUpdated => "usage/updated" (SectionUpdate) @app,
     HostShellJobsUpdated => "shellJobs/host/updated" (SectionUpdate) @app,
+    /// Section `shellPrompts`: a command began or ceased to wait for the user.
+    ShellPromptsUpdated => "shell/prompts/updated" (SectionUpdate) @app,
     TerminalActivityUpdated => "terminal/activity/updated" (SectionUpdate) @app,
     TerminalTabsUpdated => "terminal/tabs/updated" (SectionUpdate) @app,
     RemoteStateUpdated => "remote/state/updated" (SectionUpdate) @app,

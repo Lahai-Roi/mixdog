@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type BtwCardState, createBtwController } from './btw-side-question';
+import { type BtwCardState, createBtwController, showSideChat } from './btw-side-question';
 import { useMobileBack } from './mobile-back';
 
 const OVERLAY_SELECTOR = '[role="dialog"], [role="menu"], [role="listbox"]';
@@ -11,8 +11,13 @@ export function useBtwCard(sessionId: string | undefined, active: boolean, block
   controller.current ||= createBtwController((request) => window.mixdogDesktop.invokeCapability(request), setCard);
   const api = controller.current;
   // Leaving the session (or unmounting) cancels a pending ask and drops the card.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the reset trigger; the body does not read it
-  useEffect(() => api.close, [api, sessionId]);
+  useEffect(() => {
+    const hide = sessionId ? showSideChat(sessionId, api) : undefined;
+    return () => {
+      hide?.();
+      api.close();
+    };
+  }, [api, sessionId]);
   const open = card !== null;
   useMobileBack(open && active, api.close);
   useEffect(() => {
@@ -40,5 +45,5 @@ export function useBtwCard(sessionId: string | undefined, active: boolean, block
   const retry = useCallback(() => {
     if (sessionId) void api.retry(sessionId);
   }, [api, sessionId]);
-  return { card, ask, followUp, retry, close: api.close };
+  return { card, ask, followUp, retry, close: api.close, reply: api.reply, setReply: api.setReply };
 }

@@ -12,9 +12,10 @@ import type { createBrowserGuestLifecycle } from './guest-lifecycle';
 import type { BrowserGuestStateStore } from './host-state';
 import { isPageInputControl, pageInputGuard } from './remote-input';
 import { browserLocalInputOptions } from './host-policy';
-import type { BrowserHost } from './host-types';
+import type { BrowserHost, BrowserHostFoundation } from './host-types';
 import type { createBrowserHostPageIdentity } from './host-page-identity';
 import type { createBrowserHostPresentation } from './host-presentation';
+import type { createNativeFallback } from './native-fallback';
 import type { createBrowserNativeViews } from './native-view';
 import type { createPageFullscreen } from './page-fullscreen';
 import type { createBrowserPartition } from './partition';
@@ -32,12 +33,15 @@ type CommandQueue = ReturnType<typeof createBrowserCommandQueue>;
 
 export function createBrowserHostDisplayMethods(options: {
   sessions: BrowserSessionRegistry;
+  /** Who shows a session's pages; a session shows its own when absent. */
+  views?: Pick<BrowserHostFoundation['views'], 'isGone' | 'sessionOf' | 'currentGuest'>;
   displayTextures: ReturnType<typeof createBrowserDisplayTextures>;
   presentationReads: Presentation['presentationReads'];
   pageSurface: Presentation['pageSurface'];
   remoteDrive: Presentation['remoteDrive'];
   nativeViews: NativeViews;
-  fullscreen: Pick<ReturnType<typeof createPageFullscreen>, 'reconcile'> | null;
+  nativeFallback?: Pick<ReturnType<typeof createNativeFallback>, 'off' | 'engage' | 'shown'> | null;
+  fullscreen: Pick<ReturnType<typeof createPageFullscreen>, 'reconcile' | 'leave'>;
   display: Display;
   pageIdentity: PageIdentity['store'];
   pagePreviews: PageIdentity['previews'];
@@ -46,52 +50,102 @@ export function createBrowserHostDisplayMethods(options: {
   | 'browserPageFrame'
   | 'browserPageMetadata'
   | 'browserPresentNative'
+  | 'browserLeaveFullscreen'
   | 'setGuestActive'
   | 'configureGuestViewport'
   | 'browserPageIdentity'
-> {
-  const { sessions, nativeViews, display } = options;
+> & {
+  /** The window of a part closes: it shows none of its pages any more. */
+  partClosed(viewer: string): void;
+} {
+  const { sessions, nativeViews, nativeFallback, display } = options;
+  const views = options.views ?? {
+    isGone: () => false,
+    sessionOf: (viewer: string) => viewer,
+    currentGuest: (viewer: string) => sessions.currentGuest(viewer),
+  };
+  /** The pages each viewer has mounted, with whether it draws their pixels. */
+  const mounted = new Map<string, Map<WebContents, boolean>>();
+  /** Several windows may show the page: it runs, and paints, for as long as one of them does. */
+  const refreshShown = (guest: WebContents): boolean => {
+    const uses = [...mounted.values()].flatMap((pages) => pages.get(guest) ?? []);
+    const painted = uses.includes(true);
+    options.displayTextures.setPanelActive(guest, painted);
+    display.setPanelActive(guest, uses.length > 0, painted);
+    return painted;
+  };
+  const mount = (viewer: string, guest: WebContents, pixels: boolean | null): boolean => {
+    const pages = mounted.get(viewer) ?? new Map<WebContents, boolean>();
+    for (const page of pages.keys()) if (page.isDestroyed()) pages.delete(page);
+    if (pixels === null) pages.delete(guest);
+    else pages.set(guest, pixels);
+    if (pages.size) mounted.set(viewer, pages);
+    else mounted.delete(viewer);
+    return refreshShown(guest);
+  };
   return {
     browserPageFrame(sessionId, previousFrameId = '', texture = false) {
       const owner = browserSessionId(sessionId);
-      options.fullscreen?.reconcile(owner);
+      options.fullscreen.reconcile(owner);
       return options.presentationReads.read(owner, previousFrameId, texture);
     },
-    browserPageMetadata(sessionId) {
-      options.fullscreen?.reconcile(browserSessionId(sessionId));
-      return options.pageSurface.metadata(browserSessionId(sessionId));
+    async browserPageMetadata(sessionId) {
+      options.fullscreen.reconcile(browserSessionId(sessionId));
+      const facts = await options.pageSurface.metadata(browserSessionId(sessionId));
+      return nativeFallback?.off() ? { ...facts, nativeOff: true } : facts;
     },
-    browserPresentNative(sessionId, rect) {
-      if (!nativeViews) return { enabled: false, shown: false };
+    browserPresentNative(sessionId, rect, placement) {
+      const pictures = { enabled: false, shown: false };
+      if (!nativeViews || nativeFallback?.off()) return pictures;
       const owner = browserSessionId(sessionId);
-      const shown = nativeViews.present(owner, rect);
-      display.setNativeShown(owner, shown ? sessions.currentGuest(owner) : null);
-      return { enabled: true, shown };
+      if (views.isGone(owner)) return { enabled: true, shown: false };
+      const guest = rect ? views.currentGuest(owner) : null;
+      try {
+        const { shown, focused } = nativeViews.present(owner, rect, placement);
+        display.setNativeShown(owner, shown ? guest : null);
+        if (shown && guest) void nativeFallback?.shown(guest);
+        return { enabled: true, shown, focused };
+      } catch (error) {
+        if (!nativeFallback) throw error;
+        void nativeFallback.engage('place', error);
+        return pictures;
+      }
+    },
+    browserLeaveFullscreen(sessionId) {
+      options.fullscreen.leave(browserSessionId(sessionId));
     },
     setGuestActive(sessionId, webContentsId, active, pixels = active) {
       const owner = browserSessionId(sessionId);
-      let guest = sessions.guestForSession(owner, webContentsId);
+      // Its pages went back as its window closed (partClosed).
+      if (views.isGone(owner)) return;
+      const session = views.sessionOf(owner);
+      let guest = sessions.guestForSession(session, webContentsId);
       if (!guest) {
-        sessions.bindVisibleGuest(owner, webContentsId, active);
-        guest = sessions.guestForSession(owner, webContentsId);
+        sessions.bindVisibleGuest(session, webContentsId, active);
+        guest = sessions.guestForSession(session, webContentsId);
       }
       if (!guest) return;
       const hasPixels = active && pixels;
       // Restore a shown page before repainting it; a hidden one throttles.
-      options.displayTextures.setPanelActive(guest, hasPixels);
-      display.setPanelActive(guest, active, hasPixels);
+      const painted = mount(owner, guest, active ? hasPixels : null);
       if (!hasPixels) {
         // Only local display reads; an old tab's final report must not
         // cancel a read already serving the newly selected page.
-        if (guest === sessions.currentGuest(owner)) options.presentationReads.release(owner);
-        options.pageSurface.releasePixels(owner, guest);
+        if (guest === views.currentGuest(owner)) options.presentationReads.release(owner);
+        if (!painted) options.pageSurface.releasePixels(owner, guest);
       }
       // A late display report must never undo a newer tab selection.
-      if (hasPixels && guest === sessions.currentGuest(owner)) guest.invalidate();
+      if (hasPixels && guest === views.currentGuest(owner)) guest.invalidate();
+    },
+    partClosed(viewer) {
+      const pages = mounted.get(viewer);
+      mounted.delete(viewer);
+      for (const guest of pages?.keys() ?? []) if (!guest.isDestroyed()) refreshShown(guest);
+      display.setNativeShown(viewer, null);
     },
     async configureGuestViewport(sessionId, webContentsId, config) {
       const owner = browserSessionId(sessionId);
-      const guest = sessions.guestForSession(owner, webContentsId);
+      const guest = sessions.guestForSession(views.sessionOf(owner), webContentsId);
       if (!guest || guest.id !== webContentsId) {
         throw new Error('Browser guest is unavailable.');
       }
@@ -111,6 +165,8 @@ export function createBrowserRemoteHostMethods(options: {
   display: Display;
   sessions: BrowserSessionRegistry;
   state: BrowserGuestStateStore;
+  /** Who shows the page (part-views). */
+  viewerOf?: (guest: WebContents) => string | undefined;
   queue: Pick<CommandQueue, 'executeSerialized' | 'executeLocal' | 'interruptForLocal'>;
   /** Present when the core drives the browser through the engine lane: paired-client
    *  input shares the same page lease takeover as local PC input. */
@@ -132,8 +188,10 @@ export function createBrowserRemoteHostMethods(options: {
     }
     // A dialog answer takes the pane's own path: bound to the shown
     // document and prompt, and never queued behind the command it blocks.
-    if (control.type === 'answer-dialog') return options.host().browserPageControl(owner, control);
     const guest = options.sessions.currentGuest(owner);
+    if (control.type === 'answer-dialog') {
+      return options.host().browserPageControl((guest && options.viewerOf?.(guest)) ?? owner, control);
+    }
     if (!guest || guest.isDestroyed()) {
       return options.queue.executeSerialized({ action: 'remote_control', session_id: owner }, undefined, (signal) =>
         remote.remoteBrowserControl(owner, control, signal)
@@ -231,6 +289,8 @@ export function createBrowserHostLifecycleMethods(options: {
   userReclaimTimer?: NodeJS.Timeout;
   stopUserReclaim?: () => void;
   stopFollowingScale: () => void;
+  lists: { dispose(): void };
+  stopPageDrags: () => void;
   presentationReads: Presentation['presentationReads'];
   stopSessionAutosave: () => void;
   sessionStore: ReturnType<typeof createBrowserSessionStore>;
@@ -260,6 +320,8 @@ export function createBrowserHostLifecycleMethods(options: {
       if (options.userReclaimTimer) clearInterval(options.userReclaimTimer);
       options.stopUserReclaim?.();
       options.stopFollowingScale();
+      options.lists.dispose();
+      options.stopPageDrags();
       options.presentationReads.dispose();
       options.stopSessionAutosave();
       // Teardown goes on past a failed final save or flush.

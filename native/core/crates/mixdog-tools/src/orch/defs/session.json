@@ -1,7 +1,7 @@
 {
   "name": "session",
   "title": "Session",
-  "description": "Inspect sessions or control another by exact ID (never guess). send returns accepted and create returns status:started (neither is completion); only reportsBack:true promises a completion report (reportsBackReason explains when absent). cancel/delete require user request and return aborted/deleted (false=none). Heartbeat turns may only read sessions, inspect bots, and record proposals. Set a new session's initial worktree here; manage existing worktrees with the worktree tool. Pass files via attachments; a reported turn may return produced files as attachments.",
+  "description": "Inspect sessions or control another by exact ID (never guess). Outside bot chats and group rooms, a request to use a model or role means a sub-agent (agent tool); address a bot only when the user names it or its chat. send returns accepted and create returns status:started (neither is completion); only reportsBack:true promises a completion report (reportsBackReason explains when absent). cancel/delete require user request and return aborted/deleted (false=none). Heartbeat turns may only read sessions, inspect bots, and record proposals. Set a new session's initial worktree here; manage existing worktrees with the worktree tool. Pass files via attachments; a reported turn may return produced files as attachments.",
   "annotations": {
     "title": "Session",
     "readOnlyHint": false,
@@ -151,7 +151,7 @@
           "type": "string"
         },
         "maxItems": 8,
-        "description": "send/create: files passed as attachments (images, PDF/Office, text): conversation upload by name (e.g. [Image: source: name]), reported file id ([attachment:id]), or path inside this session's folders. Secret files refused."
+        "description": "send/create: files passed as attachments (images, PDF/Office, audio, video, text): conversation upload by name (e.g. [Image: source: name]), reported file id ([attachment:id]), or path inside this session's folders. Secret files refused."
       }
     },
     "additionalProperties": false

@@ -101,11 +101,13 @@ impl World {
                 task_id: "task_agent_1".into(),
                 status: "failed".into(),
                 text: "failed".into(),
+                card: None,
                 origin: None,
                 hop: 0,
                 live: true,
                 durable: None,
                 hold: None,
+                loaded: super::control::NoticeHold::enter(&self.handle.cell),
             })
             .await
             .expect("the actor runs");
@@ -450,6 +452,24 @@ async fn deleting_a_retired_bots_home_chat_purges_the_bot() {
     let steps = lock(&world.rig.deletes.0).clone();
     assert!(steps.contains(&"purgeAgentDefinition:probe".to_owned()), "{steps:?}");
     assert!(!steps.iter().any(|step| step == "purgeAgentDefinition:kept"), "{steps:?}");
+}
+
+/// While a deleted bot's definition does not go, its chat stays: the deletion can be chosen again, and then both are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_home_chat_stays_until_its_bots_definition_is_gone() {
+    let world = world().await;
+    let id = mixdog_core_base::rooms::ids::agent_home_session_id("probe").expect("a home session id");
+    let thread = mixdog_core_api::ids::ThreadId::from(id.clone());
+    let header = json!({ "cwd": "/ws", "retiredAt": 1_793_306_570_000_i64 }).as_object().cloned().unwrap();
+    world.directory.create_with_id(thread.clone(), header, json!({})).await.expect("home chat");
+    let stored = world.directory.stored_header(&thread).await.expect("stored");
+    let activity = super::sub_agent_retention::activity_at(&stored);
+    let cancel = mixdog_rt::CancellationToken::new();
+    *lock(&world.rig.deletes.12) = Some("a file is held".into());
+    assert!(world.directory.delete_chosen(&id, activity, &cancel).await.is_err());
+    assert!(world.directory.try_stored_header(&thread).await.expect("read").is_some(), "the chat stays");
+    *lock(&world.rig.deletes.12) = None;
+    assert!(world.directory.delete_chosen(&id, activity, &cancel).await.expect("deleted"));
 }
 
 /// The user favorites the session while the idle delete waits between its judgment and its admission: the delete rereads the
@@ -798,4 +818,51 @@ async fn a_marked_ask_keeps_the_session_busy_until_it_ends() {
 
     handle.inbox.send(Inbox::AskEnded).await.expect("the actor takes the inbox");
     crate::eventually_on!(&[&handle.cell.stepped], || (!handle.cell.ui_busy.load(SeqCst) && !handle.cell.ask_marked.load(SeqCst)).then_some(())).await;
+}
+
+/// The tool results of a deleted conversation that a copy of it still names stay, the others go; with no copy left the whole
+/// folder goes with the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the test lays out its result files with blocking calls")]
+async fn a_deleted_conversations_tool_results_stay_while_a_copy_names_them() {
+    let world = world().await;
+    let id = world.handle.id.clone();
+    let data = tempfile::tempdir().expect("a data folder");
+    let folder = data.path().join("tool-results").join(id.as_str());
+    std::fs::create_dir_all(&folder).expect("the folder");
+    let result = |c: char| folder.join(format!("{}.txt", c.to_string().repeat(64)));
+    let (named, stray) = (result('a'), result('b'));
+    for path in [&named, &stray] {
+        std::fs::write(path, "output").expect("a result");
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis() as u64;
+    *lock(&world.rig.compaction.offloads) = Some((data.path().to_path_buf(), now + 11 * 60 * 1000));
+
+    let copy = mixdog_core_api::ids::ThreadId::from("sess_copy");
+    let mut header = serde_json::Map::new();
+    header.insert("cwd".into(), json!("/ws"));
+    mixdog_store::offload_sources::set_sources(&mut header, vec![id.as_str().to_owned()]);
+    world.directory.create_with_id(copy.clone(), header, json!({})).await.expect("the copy");
+    let heir = world.directory.handle(&copy).expect("loaded");
+    turn(&heir, &format!("the output is at {}", named.display()), "op-copy").await;
+    eventually_on!(&[&heir.cell.stepped], || heir.cell.run.load().is_some().then_some(())).await;
+    world.release.notify_one();
+    eventually_on!(&[&heir.cell.stepped], || idle(&heir).then_some(())).await;
+
+    let delete = |id: String, op: &'static str| world.directory.request(request("thread/delete", json!({ "threadId": id, "opId": op }), op));
+    delete(id.as_str().to_owned(), "op-del").await.expect("delete");
+    let hook = |id: &str| format!("toolResultOffload:{id}:");
+    let ran = |id: &str| lock(&world.rig.deletes.0).iter().any(|step| step.starts_with(&hook(id)));
+    assert!(!ran(id.as_str()), "the folder a copy reads from is not cleared");
+    mixdog_rt::time::timeout(std::time::Duration::from_secs(10), async {
+        while stray.exists() {
+            mixdog_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a result nothing names goes");
+    assert!(named.exists(), "the copy still reads it");
+
+    delete(copy.as_str().to_owned(), "op-del-copy").await.expect("delete");
+    assert!(ran(copy.as_str()), "nothing names the copy's own results");
 }

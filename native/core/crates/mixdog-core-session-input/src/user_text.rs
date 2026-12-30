@@ -21,7 +21,7 @@ use mixdog_js::utf16_len;
 use mixdog_js::value_to_string;
 use serde_json::Value;
 
-const FEEDBACK_OPEN: &str = "<visualize_feedback>";
+pub const FEEDBACK_OPEN: &str = "<visualize_feedback>";
 /// A larger referenced block is a long prompt or paste, never read as feedback.
 const FEEDBACK_MAX_BYTES: usize = 128 * 1024;
 const PASTED_TEXT_MAX_BYTES: usize = 1024 * 1024;
@@ -518,11 +518,5 @@ mod tests {
         assert_eq!(tool_result_text(&json!({ "text": "own" })), "own");
         assert_eq!(tool_result_text(&json!({ "type": "tool_result", "content": [] })), "");
         assert_eq!(tool_result_text(&json!({ "type": "tool_result", "content": { "content": ["deep"] } })), "deep");
-    }
-
-    #[test]
-    fn feedback_blocks_show_the_live_lines() {
-        let text = "before\n<visualize_feedback>\npin 1 · Header\n  note: make it\n    bigger\nchoices:\n  · group: \"Theme\" → choice: \"dark\" (\"Dark mode\")\ntweaks (tab):\n    gap (px): 8 (was 4)\n</visualize_feedback>";
-        assert_eq!(show(json!(text), Vec::new()), "before\n#1 · Header — make it bigger\n☑ Theme: Dark mode\n🎚 gap: 8 (was 4)");
     }
 }

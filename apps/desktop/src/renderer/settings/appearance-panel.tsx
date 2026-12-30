@@ -2,7 +2,6 @@
 // at once and is stored on this device only, like the skin. Theme files are
 // read by appearance/theme-file.ts; fonts by appearance/font-settings.ts.
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { OpenSelect } from '../OpenSelect';
 import {
   BUNDLED_FONTS,
   CODE_SIZE_RANGE,
@@ -13,7 +12,7 @@ import {
   sanitizeFontFamily,
   setFontSettings,
   subscribeFontSettings,
-  UI_SCALE_RANGE,
+  UI_SIZE_RANGE,
 } from '../appearance/font-settings';
 import type { ThemeProblem } from '../appearance/theme-file';
 import { BUILTIN_THEME_ID, isPresetThemeId, THEME_PRESETS, type ThemeEntry } from '../appearance/theme-presets';
@@ -37,9 +36,14 @@ import {
 } from '../chat-text-size-preference';
 import { t } from '../i18n';
 import { isNativeDesktopWindow } from '../remote-ui-projection';
-import { ActionButton, CompactSwitch, Group, SelectRow } from './capability-controls';
+import { SelectRow } from './capability-controls';
 import './skin-panel.css';
 import './appearance-panel.css';
+import { Group, Row } from '../ui/group';
+import { Button } from '../ui/primitives';
+import { Select } from '../ui/select';
+import { Slider } from '../ui/slider';
+import { Switch } from '../ui/switch';
 
 /** Code sample under the font rows: ligature pairs and look-alike glyphs. */
 const CODE_SAMPLE = 'const ok = (a) => a !== 0 && a <= 10; // 0O il1|';
@@ -93,26 +97,6 @@ function useFonts(): FontSettings {
   return JSON.parse(useSyncExternalStore(subscribeFontSettings, read, read)) as FontSettings;
 }
 
-export function SkinRow({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="mixdog-settings__row skin-row">
-      <div className="mixdog-settings__copy">
-        <span className="mixdog-settings__row-title">{title}</span>
-        {description && <span className="skin-row-desc">{description}</span>}
-      </div>
-      <div className="settings-row-control">{children}</div>
-    </div>
-  );
-}
-
 function Message({ tone, children }: { tone: 'error' | 'note'; children: ReactNode }) {
   return (
     <p className="appearance-message" data-tone={tone} role={tone === 'error' ? 'alert' : undefined}>
@@ -161,16 +145,14 @@ export function ThemeFilesGroup() {
           setActiveUserTheme(value === BUILTIN_THEME_ID ? null : value);
         }}
       />
-      <SkinRow title={t('Theme files')} description={t('Export the current or built-in theme to edit.')}>
-        <div className="appearance-actions">
-          <ActionButton onClick={() => fileInput.current?.click()}>{t('Import theme file')}</ActionButton>
-          <ActionButton onClick={exportFile}>{t('Export theme file')}</ActionButton>
-          {active && !isPresetThemeId(active) && (
-            <ActionButton danger onClick={() => removeUserTheme(active)}>
-              {t('Remove theme')}
-            </ActionButton>
-          )}
-        </div>
+      <Row title={t('Theme files')} layout="auto">
+        <Button onClick={() => fileInput.current?.click()}>{t('Import theme file')}</Button>
+        <Button onClick={exportFile}>{t('Export theme file')}</Button>
+        {active && !isPresetThemeId(active) && (
+          <Button variant="quiet-danger" onClick={() => removeUserTheme(active)}>
+            {t('Remove theme')}
+          </Button>
+        )}
         <input
           ref={fileInput}
           type="file"
@@ -182,7 +164,7 @@ export function ThemeFilesGroup() {
             if (file) void importFile(file);
           }}
         />
-      </SkinRow>
+      </Row>
       {(error ||
         report.error ||
         report.warnings.length > 0 ||
@@ -254,12 +236,10 @@ const fontLabel = (name: string): string => (name === DEVICE_FONT ? t('Device fo
 const REMOTE_FONTS: readonly string[] = [DEVICE_FONT, ...BUNDLED_FONTS];
 
 function FontField({
-  label,
   value,
   fonts,
   onCommit,
 }: {
-  label: string;
   value: string;
   fonts: readonly string[];
   onCommit(name: string): void;
@@ -273,9 +253,7 @@ function FontField({
     [fonts, value]
   );
   return (
-    <OpenSelect
-      className="settings-select"
-      ariaLabel={label}
+    <Select
       value={value}
       options={options}
       onChange={(name) => {
@@ -303,73 +281,52 @@ export function FontsGroup() {
       live = false;
     };
   }, []);
-  const uiPercent = Math.round(fonts.uiScale * 100);
-  const codePx = `${fonts.codeSize}px`;
+  const px = (size: number) => `${size}px`;
   return (
-    <Group title={t('Fonts')} description={t('Choose an installed font; missing characters use built-in.')}>
-      <SkinRow title={t('UI font')}>
-        <FontField label={t('UI font')} value={fonts.ui} fonts={installed} onCommit={(ui) => setFontSettings({ ui })} />
-      </SkinRow>
-      <SkinRow title={t('Code font')}>
-        <FontField
-          label={t('Code font')}
-          value={fonts.mono}
-          fonts={installed}
-          onCommit={(mono) => setFontSettings({ mono })}
+    <Group title={t('Fonts')}>
+      <Row title={t('UI font')}>
+        <FontField value={fonts.ui} fonts={installed} onCommit={(ui) => setFontSettings({ ui })} />
+      </Row>
+      <Row title={t('Code font')}>
+        <FontField value={fonts.mono} fonts={installed} onCommit={(mono) => setFontSettings({ mono })} />
+      </Row>
+      <Row title={t('UI size')} description={t('Ctrl/⌘ +, −, 0')}>
+        <Slider
+          {...UI_SIZE_RANGE}
+          value={fonts.uiSize}
+          format={px}
+          onChange={(uiSize) => setFontSettings({ uiSize })}
         />
-      </SkinRow>
-      <SkinRow title={t('UI size')} description={t('Scales app text (Ctrl/⌘ +, −, 0 to reset).')}>
-        <div className="skin-slider">
-          <input
-            type="range"
-            min={Math.round(UI_SCALE_RANGE.min * 100)}
-            max={Math.round(UI_SCALE_RANGE.max * 100)}
-            step={Math.round(UI_SCALE_RANGE.step * 100)}
-            value={uiPercent}
-            aria-label={t('UI size')}
-            aria-valuetext={`${uiPercent}%`}
-            onChange={(event) => setFontSettings({ uiScale: Number(event.currentTarget.value) / 100 })}
-          />
-          <output className="skin-slider-value">{uiPercent}%</output>
-        </div>
-      </SkinRow>
-      <SkinRow title={t('Code size')}>
-        <div className="skin-slider">
-          <input
-            type="range"
-            min={CODE_SIZE_RANGE.min}
-            max={CODE_SIZE_RANGE.max}
-            step={1}
-            value={fonts.codeSize}
-            aria-label={t('Code size')}
-            aria-valuetext={codePx}
-            onChange={(event) => setFontSettings({ codeSize: Number(event.currentTarget.value) })}
-          />
-          <output className="skin-slider-value">{codePx}</output>
-        </div>
-      </SkinRow>
-      <SkinRow title={t('Code ligatures')} description={t('Combines symbols like => and != in supported fonts.')}>
-        <CompactSwitch
-          label={t('Code ligatures')}
-          checked={fonts.ligatures}
-          optimistic={false}
-          onChange={(ligatures) => setFontSettings({ ligatures })}
+      </Row>
+      <Row title={t('Code size')}>
+        <Slider
+          {...CODE_SIZE_RANGE}
+          value={fonts.codeSize}
+          format={px}
+          onChange={(codeSize) => setFontSettings({ codeSize })}
         />
-      </SkinRow>
+      </Row>
+      <Row
+        title={t('Code ligatures')}
+        description={t('Combines symbols like => and != in supported fonts.')}
+        layout="auto"
+      >
+        <Switch checked={fonts.ligatures} optimistic={false} onChange={(ligatures) => setFontSettings({ ligatures })} />
+      </Row>
       <ChatTextSizeRow />
       <div className="appearance-sample">
         <p>{t('The quick brown fox jumps over the lazy dog.')}</p>
         <code>{CODE_SAMPLE}</code>
       </div>
       <div className="skin-foot appearance-foot">
-        <ActionButton
+        <Button
           onClick={() => {
             resetFontSettings();
             setChatTextSize('default');
           }}
         >
           {t('Reset to defaults')}
-        </ActionButton>
+        </Button>
       </div>
     </Group>
   );

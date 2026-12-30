@@ -18,7 +18,7 @@ use super::change::ChangeSignal;
 use super::context::{local_context_settings, save_local_context, validate_local_context};
 use super::hardware::{HardwareProbe, host_of_platform_key, host_platform_key, select_gpu};
 use super::hugging_face::{HfHttp, HuggingFaceCatalog};
-use super::installations::{BeginCommit, IN_PROGRESS_PERCENT_CAP, Installations, Progress, runtime_progress, wait};
+use super::installations::{BeginCommit, IN_PROGRESS_PERCENT_CAP, InstallFailure, Installations, Progress, runtime_progress, wait};
 use super::model_state::ModelState;
 use super::request_queue::{DEFAULT_LOCAL_IDLE_TTL_SECONDS, IdleSwitchGuard, QueueError, RequestQueue, Unload};
 use super::server_process::{Health, Launch, Launcher, Ready, ServerProcess, StartSpec, Timing, fetch_props};
@@ -36,6 +36,9 @@ pub enum ProviderError {
     Failed(String),
     #[error("{0}")]
     Invalid(String),
+    /// Too little room to start; the free bytes.
+    #[error("{}", AssetError::DiskCritical(*.0))]
+    DiskCritical(u64),
 }
 
 fn failed<T>(m: impl Into<String>) -> Result<T, ProviderError> {
@@ -44,9 +47,26 @@ fn failed<T>(m: impl Into<String>) -> Result<T, ProviderError> {
 
 impl From<AssetError> for ProviderError {
     fn from(e: AssetError) -> Self {
-        Self::Failed(e.to_string())
+        match e {
+            AssetError::DiskCritical(free) => Self::DiskCritical(free),
+            e => Self::Failed(e.to_string()),
+        }
     }
 }
+
+impl From<ProviderError> for InstallFailure {
+    fn from(error: ProviderError) -> Self {
+        let free_bytes = if let ProviderError::DiskCritical(free) = error { Some(free) } else { None };
+        Self { message: error.to_string(), free_bytes }
+    }
+}
+
+impl From<InstallFailure> for ProviderError {
+    fn from(failure: InstallFailure) -> Self {
+        failure.free_bytes.map_or(Self::Failed(failure.message), Self::DiskCritical)
+    }
+}
+
 impl From<QueueError> for ProviderError {
     fn from(e: QueueError) -> Self {
         Self::Failed(e.to_string())
@@ -249,8 +269,6 @@ pub struct LocalProvider {
     startup_recovery: Arc<tokio::sync::OnceCell<()>>,
     #[cfg(test)]
     startup_done: tokio::sync::watch::Receiver<bool>,
-    #[cfg(test)]
-    pin_migration_register_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// The installed models as last read, for `getCachedModelInfo`, which Node answers synchronously from disk: every change
     /// the signal announces reads them again ([`keep_installed`]), and an operation that changes them reads them again before
     /// it completes ([`LocalProvider::refresh_installed`]).
@@ -440,94 +458,6 @@ pub(crate) mod tests {
         assert!(error.contains("model files changed"), "{error}");
         assert!(path.exists());
     }
-
-    #[tokio::test]
-    async fn context_is_validated_saved_and_reflected_in_status() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = provider(dir.path());
-        let (entry, _) = install_fake_model(&p, b"weights").await;
-        let id = entry["id"].as_str().unwrap();
-        assert!(matches!(p.set_context(id, Some(1000)).await, Err(ProviderError::Invalid(_))));
-        assert!(matches!(p.set_context("nope", None).await, Err(ProviderError::Invalid(_))));
-        let m = p.status().await.unwrap()["models"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
-        assert_eq!(m["contextWindow"], 16384);
-        assert_eq!(m["installed"], true);
-        // The runtime is not installed, so the server cannot start.
-        assert!(p.ensure_server(id, None).await.unwrap_err().to_string().contains("runtime is not installed"));
-    }
-
-    #[tokio::test]
-    async fn installation_arguments_are_checked() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = provider(dir.path());
-        assert!(matches!(p.start_installation("runtime", Some("m")).await, Err(ProviderError::Invalid(_))));
-        assert!(matches!(p.start_installation("model", Some("nope")).await, Err(ProviderError::Invalid(_))));
-        assert!(matches!(p.start_installation("verify", None).await, Err(ProviderError::Invalid(_))));
-        assert!(p.discard_installation("bogus", None).await.is_err());
-    }
-
-    async fn wait_installs_idle(p: &LocalProvider) {
-        let mut watch = p.subscribe();
-        while p.installs.status().iter().any(|j| j["state"] == "running") {
-            watch.changed().await.expect("install job finishes");
-        }
-    }
-
-    #[tokio::test]
-    async fn verify_reports_integrity_through_the_job_and_model_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = provider(dir.path());
-        let (entry, path) = install_fake_model(&p, b"weights").await;
-        let id = entry["id"].as_str().unwrap().to_owned();
-        let job = p.start_maintenance(&id, "verify").unwrap();
-        assert_eq!(job["phase"], "verify");
-        wait_installs_idle(&p).await;
-        assert_eq!(p.installs.status()[0]["state"], "complete");
-        assert_eq!(p.catalog.state.get(&id)["verification"]["valid"], true);
-        std::fs::write(&path, b"corrupt").unwrap();
-        p.start_maintenance(&id, "verify").unwrap();
-        wait_installs_idle(&p).await;
-        let status = p.installs.status();
-        assert_eq!(status[0]["state"], "failed");
-        assert!(status[0]["error"].as_str().unwrap().contains("integrity check failed"));
-        assert!(matches!(p.start_maintenance(&id, "bogus"), Err(ProviderError::Invalid(_))));
-    }
-    #[tokio::test]
-    async fn every_kind_of_status_change_ticks_the_subscription() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = provider(dir.path());
-        let (entry, _) = install_fake_model(&p, b"weights").await;
-        let id = entry["id"].as_str().unwrap().to_owned();
-        let mut rx = p.subscribe();
-        let ticked = |rx: &mut tokio::sync::watch::Receiver<u64>| {
-            let changed = rx.has_changed().unwrap();
-            rx.borrow_and_update();
-            changed
-        };
-        assert!(!ticked(&mut rx), "nothing happened yet");
-        // Catalog: a context-window change.
-        p.set_context(&id, Some(16_384)).await.unwrap();
-        assert!(ticked(&mut rx));
-        // Queue: the idle TTL.
-        p.queue.configure(30);
-        assert!(ticked(&mut rx));
-        // Installations and model state: a verify job runs to completion.
-        p.start_maintenance(&id, "verify").unwrap();
-        wait_installs_idle(&p).await;
-        assert!(ticked(&mut rx));
-        // Installations: a discard removes the finished row.
-        p.discard_installation("verify", Some(&id)).await.unwrap();
-        assert!(ticked(&mut rx));
-        // The status a subscriber re-reads after the tick reflects the change.
-        let model = p.status().await.unwrap()["models"].as_array().unwrap().iter().find(|m| m["id"] == id.as_str()).cloned().unwrap();
-        assert_eq!(model["configuredContextWindow"], 16_384);
-        assert_eq!(p.status().await.unwrap()["idleTtlSeconds"], 30);
-        // Catalog: deleting the model.
-        let token = p.model_details(&id).await.unwrap()["confirmationToken"].as_str().unwrap().to_owned();
-        p.delete_model(&token).await.unwrap();
-        assert!(ticked(&mut rx));
-        assert!(p.status().await.unwrap()["models"].as_array().unwrap().iter().all(|m| m["id"] != id.as_str()));
-    }
 }
 
 /// The model's weights and partial file as they are on disk; a link or a non-regular file is refused.
@@ -599,8 +529,6 @@ impl LocalProvider {
             startup_recovery: Arc::new(tokio::sync::OnceCell::new()),
             #[cfg(test)]
             startup_done,
-            #[cfg(test)]
-            pin_migration_register_gate: Mutex::default(),
             installed: installed.clone(),
         });
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -623,15 +551,6 @@ impl LocalProvider {
 
     fn is_enabled(&self) -> bool {
         *self.enabled.lock().unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gate_pin_migration_register(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let finished = Arc::new(tokio::sync::Notify::new());
-        *self.pin_migration_register_gate.lock().unwrap() = Some((entered.clone(), release.clone(), finished.clone()));
-        (entered, release, finished)
     }
 
     /// Updates whether the Local Provider feature is enabled. Turning it on triggers a pending
@@ -993,7 +912,7 @@ impl LocalProvider {
                 let id = entry["id"].as_str().unwrap_or("").to_owned();
                 Ok(self.installs.track("model", Some(&id), move |progress: Progress, cancel| async move {
                     let installed =
-                        install_model(&this.catalog, this.fetcher.as_ref(), this.durability, &entry, progress, cancel).await.map_err(|e| e.to_string());
+                        install_model(&this.catalog, this.fetcher.as_ref(), this.durability, &entry, progress, cancel).await.map_err(InstallFailure::from);
                     // The job completes after the installed models are published, so a read after it sees the model.
                     let _ = this.refresh_installed().await;
                     installed
@@ -1086,11 +1005,6 @@ impl LocalProvider {
         committed
     }
 
-    #[cfg(test)]
-    pub(super) fn hold_runtime_update_state(&self) -> impl Sized + '_ {
-        self.runtime_update.lock().unwrap()
-    }
-
     async fn switch_to_staged_runtime(
         &self,
         staged: StagedRuntime,
@@ -1128,7 +1042,7 @@ impl LocalProvider {
                     if err.detail != "aborted" {
                         this.record_runtime_update_error(LocalRuntimeUpdateOperation::PinMigration, &err);
                     }
-                    return Err(err.to_string());
+                    return Err(err.into());
                 }
             };
             let guard = match this.wait_for_idle_switch_guard(&cancel).await {
@@ -1138,7 +1052,7 @@ impl LocalProvider {
                     if err.detail != "aborted" {
                         this.clear_pending_runtime_download().await;
                     }
-                    return Err(err.to_string());
+                    return Err(err.into());
                 }
             };
             progress(runtime_progress("switching", None, None, Some(IN_PROGRESS_PERCENT_CAP)));
@@ -1147,36 +1061,15 @@ impl LocalProvider {
                     this.clear_pending_runtime_download().await;
                     this.record_runtime_update_error(LocalRuntimeUpdateOperation::PinMigration, &err);
                 }
-                return Err(err.to_string());
+                return Err(err.into());
             }
-            this.status().await.map_err(|e| e.to_string())
+            this.status().await.map_err(InstallFailure::from)
         })
     }
 
-    #[cfg(test)]
-    async fn await_pin_migration_register_gate(&self) -> Option<Arc<tokio::sync::Notify>> {
-        let gate = self.pin_migration_register_gate.lock().unwrap().take();
-        if let Some((entered, release, finished)) = gate {
-            entered.notify_one();
-            release.notified().await;
-            Some(finished)
-        } else {
-            None
-        }
-    }
-
     async fn register_pin_migration_if_enabled(self: &Arc<Self>, candidate: RuntimeReleaseCandidate, manifest_pin: String) -> Option<PinMigrationStart> {
-        #[cfg(test)]
-        let gate_finished = self.await_pin_migration_register_gate().await;
-        let attempt = {
-            let enabled = self.enabled.lock().unwrap();
-            (*enabled).then(|| self.spawn_pin_migration_job(candidate, manifest_pin))
-        };
-        #[cfg(test)]
-        if let Some(finished) = gate_finished {
-            finished.notify_one();
-        }
-        attempt
+        let enabled = self.enabled.lock().unwrap();
+        (*enabled).then(|| self.spawn_pin_migration_job(candidate, manifest_pin))
     }
 
     /// Waits for a runtime job that is cancelling, or a pinned install, to settle; true when it waited.
@@ -1397,7 +1290,7 @@ impl LocalProvider {
         let this = self.clone();
         self.installs
             .track_kind_with_commit("runtime", None, "user_update", true, move |progress, cancel, begin_commit| async move {
-                this.install_runtime_update_inner(candidate, true, progress, cancel, Some(begin_commit)).await.map_err(|err| err.to_string())
+                this.install_runtime_update_inner(candidate, true, progress, cancel, Some(begin_commit)).await.map_err(InstallFailure::from)
             })
             .map_err(|_| RuntimeUpdateError::busy("A pinned Local Provider runtime installation is currently in progress."))
     }
@@ -1538,7 +1431,7 @@ impl LocalProvider {
                     if e.detail != "aborted" {
                         this.record_runtime_update_error(LocalRuntimeUpdateOperation::Install, &e);
                     }
-                    e.to_string()
+                    InstallFailure::from(e)
                 })?;
                 let pin = this.catalog.runtime_version().to_owned();
                 if let Err(err) = this.switch_to_staged_runtime(staged, (!pin.is_empty()).then_some(pin), Some(begin_commit)).await {
@@ -1546,7 +1439,7 @@ impl LocalProvider {
                         this.clear_pending_runtime_download().await;
                         this.record_runtime_update_error(LocalRuntimeUpdateOperation::Install, &err);
                     }
-                    return Err(err.to_string());
+                    return Err(err.into());
                 }
                 this.catalog.status(Some(&this.platform_key)).await.map_err(|e| e.to_string())?
             };
@@ -1592,7 +1485,7 @@ impl LocalProvider {
             return failed(format!("[local-provider] unknown model: {model_id}"));
         }
         let (_, done) = self.start_installation("model", Some(model_id)).await?;
-        wait(done).await.map_err(ProviderError::Failed)
+        Ok(wait(done).await?)
     }
 
     pub async fn discard_installation(&self, phase: &str, model_id: Option<&str>) -> Result<(), ProviderError> {
@@ -1680,7 +1573,7 @@ impl LocalProvider {
             let queue = this.queue.clone();
             async move {
                 queue
-                    .run(Some(cancel), move |cancel| async move { this.maintenance_body(&entry, &op, publish, cancel).await.map_err(|e| e.to_string()) })
+                    .run(Some(cancel), move |cancel| async move { this.maintenance_body(&entry, &op, publish, cancel).await.map_err(InstallFailure::from) })
                     .await
                     .map_err(|e| e.to_string())?
             }

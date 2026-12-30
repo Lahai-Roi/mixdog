@@ -5,6 +5,111 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v1.5.10 - 2026-12-28
+
+<!-- release banner
+title: Votre zone de saisie sur mesure
+text: Affichez uniquement les boutons et infos que vous utilisez le plus.
+picture: drawn:composer
+alt: La puce Utilisation glissée dans la zone de saisie
+open: settings:composer
+
+title: Panneaux modulables
+text: Gardez des panneaux comme Fichiers et Utilisation sous les yeux en même temps.
+picture: drawn:panels
+alt: Le panneau Terminal glissé sous le panneau Fichiers
+open: panel:files
+
+title: Mode fenêtre séparée
+text: Ouvrez une discussion ou un terminal dans sa propre fenêtre, même sur un autre écran.
+picture: drawn:windows
+alt: Un onglet de conversation glissé hors de la fenêtre principale vers sa propre fenêtre
+open: window:conversation
+-->
+
+Cette version vous permet de personnaliser la zone de saisie et le menu de gauche sur PC et téléphone, d’ouvrir des discussions et des outils en mode fenêtre séparée et de replier l’utilisation des outils sur une seule ligne au-dessus de la réponse.
+
+### Nouvelles fonctionnalités
+
+- **Affichage des réponses** — Ajout du choix entre « Complet » (par défaut) et « Concis » dans Réglages → Général → Affichage des réponses. Le mode Complet garde une ligne de travail au-dessus de chaque texte ; le mode Concis affiche une seule ligne au-dessus du texte le plus récent indiquant ce qui se passe en ce moment. Cliquez sur une ligne pour ouvrir le travail qu’elle contient.
+- **Affichage du raisonnement** — Ajout de la lecture du raisonnement d’un modèle lorsque son fournisseur le partage. Pendant que le modèle réfléchit, sa ligne l’indique avec le temps écoulé ; cliquez dessus pour lire le raisonnement.
+- **Stockage** — Ajout de Réglages → Stockage pour voir ce qui occupe de l’espace, prévisualiser ce qui sera supprimé et effacer les éléments un par un ou via « Tout nettoyer ». Les nouveaux téléchargements et la génération d’images ou de vidéos se mettent également en pause lorsque l’espace disque disponible devient faible.
+- **Statistiques** — Ajout de la fenêtre Statistiques pour comparer les modèles, abonnements et extensions utilisés par la communauté, ainsi que les performances des modèles sur une journée ou dans le temps. Elle s’ouvre aux personnes qui choisissent de participer via une fenêtre contextuelle affichée une seule fois ; participer inclut vos 30 derniers jours. Seuls des chiffres d’utilisation sont collectés — jamais de données personnelles ni le contenu des discussions, du code ou des fichiers — et les chiffres de tous sont cumulés pour l’application et une page web publique. Vous pouvez désactiver cette option dans Réglages → Général à tout moment ; le nombre de connexions et la version de l’application sont comptabilisés que vous participiez ou non.
+- **Disposition de la zone de saisie** — Ajout de dispositions distinctes pour la zone de saisie sur PC et téléphone, ainsi que pour « Nouvelle tâche » et les discussions. Dans Réglages → Zone de saisie, choisissez parmi Utilisation, Contexte, Heure, Projet, Autres conversations, PR, Résultats, Planifications et Studio ; chaque élément s’ouvre juste au-dessus de la zone de saisie.
+- **Mode fenêtre séparée** — Ajout de fenêtres séparées pour les discussions, le terminal, le navigateur, Visualiser, Studio et Réglages, même sur un autre écran. Faites glisser un onglet ou le titre d’un panneau vers l’extérieur pour l’ouvrir et vers l’intérieur pour le ramener ; fermer la fenêtre d’un terminal détaché met fin à ce terminal (#420).
+- **Panneaux modulables** — Ajout de l’empilement, de la réorganisation et du détachement de panneaux comme Fichiers et Utilisation entre panneaux latéraux et volets scindés en faisant glisser leurs icônes ou leurs titres.
+- **Disposition du menu de gauche** — Ajout de la possibilité de faire glisser les éléments du menu de gauche de l’écran principal ainsi que « Utilisation », sur PC comme sur téléphone, pour les réorganiser, les masquer sous « Plus » et les ressortir. L’option « Rétablir la disposition par défaut » du menu « Plus » permet de revenir à la disposition d’origine.
+- **Documents Hangul** — Ajout de la lecture, du remplissage de champs et de cellules de tableau, de la modification de texte et de l’enregistrement de fichiers `.hwp` et `.hwpx`. Les copies de distribution sont en lecture seule ; les fichiers protégés par mot de passe ou DRM ne sont pas pris en charge (#463, #391).
+- **Ouverture des liens de fichiers** — Ajout du choix d’ouvrir les liens de fichiers dans Mixdog ou dans votre application par défaut. Choisissez une fois et les liens suivants s’y ouvrent directement ; les fichiers susceptibles d’exécuter du code demandent toujours confirmation.
+- **Fichiers volumineux et médias** — Ajout de la lecture par morceaux des PDF de plus de 10 pages, des gros fichiers texte et des archives ZIP selon les besoins du modèle. Les modèles compatibles acceptent aussi l’audio et la vidéo de moins de 20 Mo, et les téléphones peuvent désormais envoyer tous les types de fichiers qu’un PC peut envoyer (#538, #354).
+- **Créer une branche depuis un message** — Ajout de la création d’une nouvelle session à partir de n’importe quel message via « Créer une branche à partir d’ici », hors discussions avec des bots et salons (#685, #698, thanks @aerosmissive-design).
+- **Citer et copier** — Ajout des options « Citer » et « Copier sans mise en forme » dans le menu du message pour citer une réponse entière ou copier du texte brut.
+- **Raisonnement automatique** — Ajout de l’évaluation de la difficulté d’une demande à l’aide d’un modèle connecté ou de votre propre adresse API comme Modèle d’évaluation (#489).
+- **Discussions de bot inactives** — Ajout du résumé anticipé des discussions de bot au repos avant votre prochaine réponse via « Compacter à l’avance au repos » dans Réglages → Bots, activé par défaut.
+- **Supprimer des PC enregistrés** — Ajout de « Oublier » pour retirer des PC enregistrés de la liste des PC sur téléphone. Android masque les notifications des PC oubliés ; l’iPhone les laisse silencieuses et vides dans le Centre de notifications (#687).
+
+### Modifications
+
+- Lorsqu’une commande de terminal attend une saisie (telle que `sudo`, un mot de passe ou `y/n`), une carte s’affiche désormais au-dessus de la zone de saisie en expliquant quoi saisir et pourquoi afin que vous puissiez répondre aussitôt. S’il n’est pas certain qu’une saisie soit attendue, une notification apparaît d’abord au-dessus de la zone de saisie et vous pouvez cliquer dessus pour répondre.
+- Les mises à jour contenant de nouvelles fonctionnalités ouvrent désormais une fois une petite fenêtre contextuelle présentant les nouveautés clés.
+- Les fenêtres contextuelles, champs de saisie, cases à cocher et boutons partagent désormais une apparence uniforme sur PC et téléphone.
+- Les lignes, cartes et listes de commandes affichent désormais dans votre langue ce que fait chaque commande au lieu de la commande brute. Les demandes d’approbation continuent d’afficher la commande d’origine.
+- Les cartes d’approbation formulent désormais leur demande en termes simples et affichent d’abord la commande ou le contenu. À côté de « Refuser » et « Autoriser une fois », un seul bouton au maximum propose une autorisation durable selon la demande, comme « Autoriser pour cette conversation », et aucune action irréversible n’est mise en avant.
+- Les sessions sur PC s’ouvrent désormais par défaut en « Onglet unique » pour économiser de la mémoire ; revenez à « Plusieurs onglets » dans Réglages → Affichage → Onglets de session.
+- Les discussions rouvertes chargent d’abord les messages visibles, et l’application téléphone affiche immédiatement votre dernière discussion locale chiffrée ainsi que la liste des discussions pendant la connexion à votre PC.
+- Pour les commandes longues, l’agent vérifie périodiquement leur avancement et reste silencieux lorsqu’il n’y a rien à signaler. La liste d’arrière-plan n’affiche les commandes qu’après 5 secondes. Lorsqu’une commande en arrière-plan ou un agent se termine, son résultat est résumé brièvement une seule fois dans la discussion pour consommer moins de quota.
+- Les longues sorties de commandes, les résultats de recherche volumineux et les anciennes images ont été ajustés pour consommer moins de votre quota tout en conservant les erreurs et les totaux finaux.
+- Après la compaction d’une discussion, les fichiers et compétences sur lesquels vous travailliez sont rechargés automatiquement afin de poursuivre sans relire les mêmes contenus. Le délai d’attente pour résumer les longues discussions passe aussi à 10 minutes maximum afin de limiter les interruptions pendant la compaction.
+- Les longues discussions continuent désormais de fonctionner pendant la rédaction de leur résumé, au lieu de s’interrompre pour l’attendre. Une discussion proche de la propre limite du modèle peut toutefois encore patienter brièvement.
+- Dans Contexte, les chiffres de jetons par section restent plus proches de l’utilisation réelle lorsque c’est pris en charge et n’affichent plus de symbole d’approximation devant les nombres ; l’espacement et le bas de la fenêtre Contexte ont également été affinés.
+- Les montants calculés au tarif catalogue sont désormais uniformément libellés « Valeur API » dans toute l’application.
+- La liste Utilisation et Réglages → Fournisseurs partagent désormais un même ordre personnalisé des fournisseurs ; faites glisser le nom des fournisseurs pour les réorganiser.
+- La sélection automatique des compétences lit désormais jusqu’à 250 caractères de la description de chaque compétence au lieu de 100 (#570).
+- Studio sur téléphone adopte désormais la disposition d’une discussion, avec les outils de taille, de sélection et de nettoyage en haut, et affiche les grandes images nettes plutôt que floues.
+- Le menu des branches de « Nouvelle tâche » comporte désormais une case « Nouveau worktree » qui crée un worktree au nom lisible en deux mots — partagé par la discussion et ses agents — uniquement si elle est cochée ou demandée, tout en repliant les worktrees inutilisés.
+- Le nettoyage des worktrees se base désormais sur la dernière utilisation du dossier, supprime plusieurs worktrees à la fois dans Réglages → Worktrees et ignore ceux qui sont encore utilisés.
+- Les réponses en cours de diffusion glissent désormais vers le haut en douceur avec une apparition progressive des nouveaux mots, les animations répétées comme les indicateurs de chargement tournent avec fluidité et les lignes d’outils s’ouvrent et se referment d’un seul mouvement.
+- Les messages affichent désormais leur heure d’envoi à côté de leurs boutons au survol, et en permanence sur téléphone.
+
+### Corrections de bugs
+
+- Correction de la saisie dans la zone de saisie qui paraissait lente en vue scindée et pendant qu’une réponse était en cours, y compris avec la saisie en coréen et en japonais.
+- Correction des étapes terminées qui n’étaient pas cochées au fur et à mesure dans la liste « À faire » lors d’un long travail et des étapes terminées par un agent pouvant être signalées comme non faites ; la liste suit désormais l’avancement réel.
+- Correction de l’indicateur de fin d’agent qui disparaissait puis réapparaissait.
+- Correction de l’impossibilité d’ouvrir Visualiser après que l’application a fonctionné longtemps.
+- Correction de souvenirs de discussions supprimées qui persistaient, de valeurs sensibles apparaissant dans la sortie et de comportements incohérents lors d’éditions répétées de documents ou avec des onglets de terminal partagés (#702).
+- Correction de la fermeture ou de la mise à jour de l’application qui supprimait les messages en attente dans la file et mettait en pause un objectif actif ; les deux reprennent désormais après le redémarrage (#705).
+- Correction des messages renvoyés dans la zone de saisie qui perdaient les pièces jointes portant le même nom ou mêlaient des détails d’image au texte.
+- Correction du panneau Modifications qui, dans les longues discussions, affichait « Ce fichier est trop volumineux pour être affiché ici. » même pour de petits fichiers tout juste modifiés.
+- Correction d’une entrée 0.0% qui apparaissait brièvement puis disparaissait dans la liste Contexte en laissant un espace vide.
+- Correction des éléments créés, modifiés ou supprimés dans Bots, Projets, Planifications, Webhooks ou Compétences sur téléphone qui n’apparaissaient pas sur PC (et inversement) avant de rouvrir la vue ; les changements apparaissent désormais aussitôt.
+- Correction des listes déroulantes du navigateur intégré impossibles à ouvrir ou à sélectionner, des adresses `localhost` et IP saisies dans la barre d’adresse qui échouaient car elles s’ouvraient en `https`, ainsi que de l’écran du téléphone qui saccadait sur une connexion lente ou gardait la page précédente après un changement d’onglet.
+- Correction des discussions qui s’arrêtaient sur une erreur après un changement de fournisseur, de compte ou de modèle en cours de conversation.
+- Correction des clés OpenAI API d’organisations non vérifiées qui échouaient sur les modèles de raisonnement, et des fournisseurs personnalisés utilisant le point de terminaison compatible OpenAI de Google qui échouaient dès qu’un modèle Gemini utilisait un outil.
+- Correction du calcul erroné de certains montants de Valeur API, notamment les recherches web, l’entrée audio, le mode rapide, les longues requêtes Grok Fast et les images créées avec un abonnement ChatGPT. Les montants passés dont l’historique révèle une erreur, comme des recherches web comptées deux fois ou un tarif incorrect, sont également corrigés en une fois.
+- Correction des touches du terminal illisibles dans le thème clair sur téléphone et du thème sombre qui ne s’appliquait pas à la zone de saisie mobile.
+- Correction de la position de lecture qui sautait au redimensionnement de la fenêtre, à l’envoi d’un message, au démarrage ou à la fin d’un outil ou à la fin d’un tour, et du texte qui continuait de défiler après un léger défilement vers le haut pendant une réponse.
+- Correction du côté droit de la liste des sessions coupé dans une fenêtre étroite.
+- Correction de Google Antigravity qui bloquait les modèles Gemini jusqu’à plusieurs jours après le renouvellement du quota d’utilisation (#700).
+- Correction de « Nouvelle tâche » qui rejetait le premier message comme si aucun modèle n’était sélectionné alors qu’un modèle était affiché sans Modèle principal enregistré.
+- Correction de Claude Opus 5.6 proposant un mode rapide non pris en charge ; les requêtes refusées en mode rapide sont désormais relancées à vitesse standard (#696).
+- Correction des espaces vides à la place de la branche ou des fichiers au-dessus de la zone de saisie mobile au retour dans l’application ; les lectures interrompues par une coupure de connexion réessaient désormais au lieu d’afficher une erreur.
+- Correction de Visualiser sur téléphone qui ne s’ouvrait pas pendant que le PC calculait les modifications, recouvrait un autre panneau latéral ouvert à la fin d’une réponse, ou n’affichait ni image ni version sur la carte Visualiser dans les discussions mobiles.
+- Correction de l’impossibilité de modifier « Vue Markdown par défaut » dans Réglages → Général sur téléphone.
+- Correction du terminal affiché tout en bas qui remontait lors d’un redimensionnement ou d’un changement de zoom, et du texte saisi qui chevauchait le chemin du dossier en début de ligne sous Windows après avoir déplacé un terminal vers un emplacement plus étroit ou redimensionné sa largeur.
+- Correction de plantages sous Windows après un traitement prolongé d’images (#699) et de l’arrêt du processus en arrière-plan lorsque Windows refuse de la mémoire pour un nouveau thread.
+- Correction d’un plantage au démarrage sur macOS 15 dans le processus en arrière-plan et des réponses ignorant la langue préférée de macOS, y compris au lancement depuis le Dock (#695).
+- Correction de Planifications qui n’affichait pas la prochaine heure d’exécution d’une planification tout juste enregistrée, des horaires de commit dans l’historique de Contrôle de code source qui apparaissaient toujours en anglais, et des particules coréennes ne correspondant pas à la prononciation du nom anglais qui les précède.
+- Correction des commandes `gh api` en lecture seule redirigées vers un autre programme qui demandaient une approbation de suppression (#697).
+- Correction des documents Word créés à partir de HTML qui laissaient un PDF de vérification dans le même dossier, et des documents modifiés enregistrés sous un autre nom qui y laissaient une copie de travail (#338).
+- Correction des agents travaillant dans une copie séparée du projet qui ne démarraient pas lorsque ses dépendances ne pouvaient pas être installées.
+- Correction des agents terminés qui empêchaient encore la suppression d’un worktree.
+- Correction du pointeur de la souris qui saccadait lorsque Computer Use était activé et que le processeur était saturé.
+- Correction du taux de succès du cache qui affichait 100 % alors qu’une partie du prompt ne provenait pas du cache.
+- Correction d’une réponse déjà terminée qui était redemandée, ou se terminait par un point isolé, après l’arrivée d’un résultat en arrière-plan.
+- Correction des modèles masqués dans Gestion des modèles qui apparaissaient encore dans les sélecteurs de modèle du panneau Workflows (#710, thanks @Clyde0909).
+- Correction de l’approbation suivante qui était annulée avec une ancienne erreur de stockage alors que le stockage s’était rétabli (#707, thanks @22nsuk).
+
 ## v1.5.9 - 2026-12-24
 
 Cette version vous permet de vous connecter aux sites web dans l’application pendant qu’un agent travaille, garde les discussions et les panneaux stables à l’arrivée du contenu et ouvre les grandes pages sur téléphone en une seconde environ.

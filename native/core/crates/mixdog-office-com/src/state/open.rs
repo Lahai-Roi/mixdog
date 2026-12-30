@@ -3,7 +3,7 @@
 //! * `attach` and `visible` first look for the exact document a running application holds (the running object table, then
 //!   the active application's collection) and take it as `attached`. `attach` refuses when it is not registered;
 //!   `visible` refuses to open a duplicate of a file that appears open.
-//! * Otherwise a new application is started, and it is owned only when its process is a new one. A background session
+//! * Otherwise a new application is started, and it is owned only when its process is a new one and nobody uses it. A background session
 //!   refuses a shared or unidentified application before it opens anything, and one that reused an existing process after.
 //! * The identity line (`ownership`, `ownsApplication`, `appPid`) is written before an open that can block.
 //! * On any failure the state built so far is closed through [`close_state`], owning the application only when it was not
@@ -27,6 +27,7 @@ use crate::host::Emitter;
 use crate::identity::Ownership;
 use crate::office::Env;
 use crate::office::active_application;
+use crate::office::application_unused;
 use crate::office::assert_no_password;
 use crate::office::file_name;
 use crate::office::find_open_document;
@@ -188,6 +189,8 @@ struct Work {
     shared_background_process: bool,
     owns_application: bool,
     process_id: i32,
+    /// `process_id` was read from a window of the application or its document, not told from which process appeared.
+    process_identified: bool,
     app_start_ticks: i64,
 }
 
@@ -282,7 +285,12 @@ impl<P: WriteProof> Opening<'_, P> {
             hwnd = wait_for_deck_window(env, work, hwnd);
         }
         let foreground_activated = mode == Mode::Visible && format == "pptx" && set_office_foreground(env, hwnd);
-        work.process_id = window_process_id(env.platform, hwnd);
+        let expected_process = std::mem::replace(&mut work.process_id, window_process_id(env.platform, hwnd));
+        work.process_identified = work.process_id > 0;
+        if work.process_identified && work.process_id != expected_process {
+            work.owns_application = work.owns_application && !self.baseline.contains(&work.process_id);
+            work.app_start_ticks = env.platform.process_start_ticks(work.process_id);
+        }
         if mode == Mode::Background && work.process_id == 0 {
             work.process_id = wait_new_office_process_id(env, format, self.baseline);
         }
@@ -302,6 +310,7 @@ impl<P: WriteProof> Opening<'_, P> {
             ownership: work.ownership,
             owns_application: work.owns_application,
             app_start_ticks: work.app_start_ticks,
+            app_identified: work.process_identified,
             app: work.app.take(),
             document: work.document.take(),
             visible: mode != Mode::Background,
@@ -362,10 +371,11 @@ impl<P: WriteProof> Opening<'_, P> {
         let app = env.applications.create(prog_id).map_err(text)?;
         let application_hwnd = application_hwnd(env, Some(&app), None, format);
         work.process_id = window_process_id(env.platform, application_hwnd);
+        work.process_identified = work.process_id > 0;
         if work.process_id == 0 {
             work.process_id = wait_new_office_process_id(env, format, self.baseline);
         }
-        work.owns_application = work.process_id > 0 && !self.baseline.contains(&work.process_id);
+        work.owns_application = work.process_id > 0 && !self.baseline.contains(&work.process_id) && application_unused(env, &app, format, 0).unwrap_or(false);
         work.shared_background_process = !work.owns_application;
         let process_id = work.process_id;
         let owns = work.owns_application;
@@ -406,6 +416,7 @@ pub fn open_session_state<P: WriteProof>(proof: &P, env: &Env<'_>, out: &mut Emi
         shared_background_process: false,
         owns_application: false,
         process_id: 0,
+        process_identified: false,
         app_start_ticks: 0,
     };
     let opened = Opening { proof, env: *env, out: &mut *out, request: &request, foreground_before, baseline: &baseline }.run(&mut work);
@@ -420,6 +431,7 @@ pub fn open_session_state<P: WriteProof>(proof: &P, env: &Env<'_>, out: &mut Emi
         owns_application: work.owns_application && !work.shared_background_process,
         app_pid: work.process_id,
         app_start_ticks: work.app_start_ticks,
+        app_identified: work.process_identified,
         app: work.app.take(),
         document: work.document.take(),
     });

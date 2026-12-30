@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { preloadAgentPool } from './agent-activity-model';
 import { preloadRequestCards } from './approval-state';
 import { loadOnboardingWizardModule } from './app-shell-components';
@@ -11,9 +11,6 @@ import { loadCommandSurfaceModule } from './command-surface-loader';
 import { type ChunkPrefetchName, downloadChunkGraph, fetchChunkGraph } from './chunk-prefetch';
 import { FIRST_SCREEN_DEFERRED_MODULES } from './first-screen-deferred';
 import { desktopFeatureEnabled, desktopSidebarDestinationEnabled } from './desktop-feature-config';
-import { applyDesktopThemePreference, getDesktopThemePreference } from './desktop-theme';
-import { safeLocalStorage } from './local-storage';
-import { installHostDisplaySync } from './host-display-sync';
 import type { RecordValue } from './desktop-types';
 import { prefetchSurfaceForSelection, setEditorChunkFetch } from './lazy-widgets';
 import { prefetchQuotaUsage } from './quota-usage-cache';
@@ -123,20 +120,18 @@ export function useAppModuleWarmup(startupSettled: boolean) {
     if (!startupSettled) return undefined;
     const nativeWindow = isNativeDesktopWindow();
     const phone = hiddenPanelsStayCold();
+    // Downloaded only: a shown conversation with a goal evaluates it (PaneGoalIsland).
+    const goal = () => [
+      scheduleBootWarmup({
+        id: 'module:session-goal',
+        priority: BOOT_WARMUP.sessionGoalModule,
+        run: () => fetchChunkGraph('session-goal'),
+      }),
+    ];
     const cancels = [
       // Evaluated on phones too: an agent may ask once the connection or this page's release is gone.
       scheduleBootWarmup({ id: 'module:request-cards', priority: BOOT_WARMUP.requestCards, run: preloadRequestCards }),
-      ...(phone ? phoneSheetPaneWarmups() : []),
-      // Downloaded only: a shown conversation with a goal evaluates it (PaneGoalIsland).
-      ...(!phone
-        ? [
-            scheduleBootWarmup({
-              id: 'module:session-goal',
-              priority: BOOT_WARMUP.sessionGoalModule,
-              run: () => fetchChunkGraph('session-goal'),
-            }),
-          ]
-        : []),
+      ...(phone ? [...phoneSheetPaneWarmups(), ...afterFirstPhoneTouch(goal)] : goal()),
     ];
     // In Electron these surfaces already load on restore, mount or open.
     // On phones, unseen surfaces stay cold until opened so cold start does not
@@ -249,50 +244,6 @@ export function useAppAgentRailPreload() {
     ];
     return () => {
       for (const cancel of cancels) cancel();
-    };
-  }, []);
-}
-
-/** Whether a skin is stored (desktop-skin.ts writes `{ id: 'none', … }` when it is turned off). */
-function skinStored(): boolean {
-  try {
-    const stored = JSON.parse(safeLocalStorage()?.getItem('mixdog.desktop.skin.v1') || 'null') as {
-      id?: unknown;
-    } | null;
-    return typeof stored?.id === 'string' && stored.id !== 'none';
-  } catch {
-    return false;
-  }
-}
-
-export function useAppThemePreference() {
-  // Before the first paint: a theme boot.js could not paint (no boot snapshot)
-  // never shows the default one first.
-  useLayoutEffect(() => {
-    let live = true;
-    const systemTheme =
-      typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-    // Desktop theme is local; it never changes the engine/TUI preference.
-    const applyStoredPreference = () => {
-      const preference = getDesktopThemePreference();
-      if (!preference) return false;
-      applyDesktopThemePreference(preference);
-      return true;
-    };
-    const handleSystemThemeChange = () => {
-      if (live && getDesktopThemePreference() === 'system') applyStoredPreference();
-    };
-    systemTheme?.addEventListener('change', handleSystemThemeChange);
-    if (!applyStoredPreference()) applyDesktopThemePreference('dark');
-    if (skinStored() || document.documentElement.hasAttribute('data-mixdog-skin')) {
-      void import('./desktop-skin').then((module) => module.applyStoredSkin()).catch(() => {});
-    }
-    // A paired browser with no theme/language of its own follows the host PC.
-    const stopHostDisplaySync = installHostDisplaySync();
-    return () => {
-      live = false;
-      stopHostDisplaySync();
-      systemTheme?.removeEventListener('change', handleSystemThemeChange);
     };
   }, []);
 }
@@ -460,23 +411,28 @@ function useBootWarmupArm(ready: boolean) {
 }
 
 /** Remote, SSH server, and browser surfaces download the utility dock, usage flyout and rail pages at idle; local
- *  native Electron loads local assets on hover, focus or open intent instead of warming unseen surfaces at boot. */
+ *  native Electron loads local assets on hover, focus or open intent instead of warming unseen surfaces at boot. A phone,
+ *  whose start shows none of them, downloads them once it is touched. */
 function useSidebarChunkWarmup(ready: boolean) {
   useEffect(() => {
-    if (!ready || isLocalNativeDesktopWindow() || hiddenPanelsStayCold()) return undefined;
+    if (!ready || isLocalNativeDesktopWindow()) return undefined;
     const download = (id: string, priority: number, chunk: ChunkPrefetchName) =>
       scheduleBootWarmup({ id, priority, run: () => fetchChunkGraph(chunk) });
-    // The Bots page draws the dock chunk's Agents pane.
-    const cancels = [download('module:utility-dock', BOOT_WARMUP.utilityDockModule, 'utility-dock')];
-    if (desktopFeatureEnabled('usage')) {
-      cancels.push(download('module:usage-flyout', BOOT_WARMUP.usageFlyoutModule, 'usage-flyout'));
-    }
-    if (connectionQuality() === 'normal') {
-      DEFAULT_SIDEBAR_VIEW_ORDER.forEach((panel, index) => {
-        if (!desktopSidebarDestinationEnabled(panel)) return;
-        cancels.push(download(`module:sidebar:${panel}`, BOOT_WARMUP.sidebarPanel + index, `sidebar:${panel}`));
-      });
-    }
+    const queue = () => {
+      // The Bots page draws the dock chunk's Agents pane.
+      const queued = [download('module:utility-dock', BOOT_WARMUP.utilityDockModule, 'utility-dock')];
+      if (desktopFeatureEnabled('usage')) {
+        queued.push(download('module:usage-flyout', BOOT_WARMUP.usageFlyoutModule, 'usage-flyout'));
+      }
+      if (connectionQuality() === 'normal') {
+        DEFAULT_SIDEBAR_VIEW_ORDER.forEach((panel, index) => {
+          if (!desktopSidebarDestinationEnabled(panel)) return;
+          queued.push(download(`module:sidebar:${panel}`, BOOT_WARMUP.sidebarPanel + index, `sidebar:${panel}`));
+        });
+      }
+      return queued;
+    };
+    const cancels = hiddenPanelsStayCold() ? afterFirstPhoneTouch(queue) : queue();
     return () => {
       for (const cancel of cancels) cancel();
     };

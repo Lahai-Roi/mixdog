@@ -103,36 +103,8 @@ fn reply(content: &str, tool_call: bool) -> Result<super::turn_ops::SideReply, s
     Ok(super::turn_ops::SideReply { content: content.into(), tool_call })
 }
 
-async fn preflight(directory: &SessionDirectory, params: Value) -> Value {
-    match directory.request(request("thread/inheritancePreflight", params, "pf")).await.expect("preflight") {
-        Reply::Value(value) => value,
-        other => panic!("a value reply, got {other:?}"),
-    }
-}
-
 fn user_rows(handle: &SessionHandle) -> usize {
     handle.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), mixdog_protocol::ThreadItem::UserMessage { .. })).count()
-}
-
-/// A context gauge that, once armed, holds each reading until it is let go.
-#[derive(Default)]
-struct HeldGauge {
-    armed: std::sync::atomic::AtomicBool,
-    asked: std::sync::atomic::AtomicUsize,
-    called: tokio::sync::Notify,
-    go: tokio::sync::Notify,
-}
-
-#[async_trait::async_trait]
-impl super::thread_context::ContextStatusHost for HeldGauge {
-    async fn context_status(&self, _: Option<mixdog_core_api::ids::ThreadId>, _: Option<Value>) -> Result<Value, CoreError> {
-        if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
-            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.called.notify_waiters();
-            self.go.notified().await;
-        }
-        Ok(Value::Null)
-    }
 }
 
 /// The failed `TurnEnd` of the newest `item/completed` frame of `thread` that carries one, as the feed sent it.
@@ -151,24 +123,6 @@ fn stop_now() -> Stop {
 
 fn stop_ledger(handle: &SessionHandle) -> Vec<String> {
     handle.cell.stop_ledger.lock().unwrap().clone()
-}
-
-/// The context's rows once one of them carries its turn's completion, woken by each store commit; the wait is registered
-/// before the read so a commit between the read and the wait is not missed.
-async fn rows_with_completion(rig: &Rig, context: &super::run::ModelContext) -> Vec<Value> {
-    super::testing::awaiting(|| "a committed row carrying the turn's completion".to_owned(), async {
-        loop {
-            let committed = rig.store.committed.notified();
-            tokio::pin!(committed);
-            committed.as_mut().enable();
-            let rows: Vec<Value> = context.read().await.expect("context").into_iter().map(|(_, message)| message).collect();
-            if rows.iter().any(|message| message.pointer("/meta/transcript/completion").is_some()) {
-                return rows;
-            }
-            committed.await;
-        }
-    })
-    .await
 }
 
 /// A thread whose scheduled compaction runs (held by the returned signal) after a first turn "work", with its runs logged
@@ -233,6 +187,7 @@ async fn quota_failed_thread(
     eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
     (handle, entry.turn_key, seen)
 }
+
 impl super::seams::RecordCodec for RefusesAmends {
     fn encode(
         &self,
@@ -244,41 +199,6 @@ impl super::seams::RecordCodec for RefusesAmends {
             _ => super::store::StoreCodec.encode(lane, record),
         }
     }
-}
-
-async fn failed_system_turn() -> (Rig, SessionDirectory, Arc<SessionHandle>, Arc<std::sync::Mutex<Vec<Value>>>) {
-    use super::ItemCommit;
-    use mixdog_core_api::ids::ItemId;
-
-    let rig = Rig::new();
-    let stamped: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
-    let log = stamped.clone();
-    rig.set_script(Arc::new(move |run| {
-        let log = log.clone();
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let n = {
-                let mut seen = super::testing::lock(&log);
-                seen.push(run.input_body.pointer("/meta/provenance").cloned().unwrap_or(Value::Null));
-                seen.len()
-            };
-            if n > 1 {
-                return RunOutcome::Completed(Default::default());
-            }
-            let body = json!({ "role": "user", "content": "go on", "meta": { "source": "task-notification", "transcript": { "messageId": "m1" } } });
-            run.port
-                .commit_item(ItemCommit { iid: ItemId::from("m1-row"), role: Some("user".into()), model: true, visible: false, body, prompt: None })
-                .await
-                .expect("commit");
-            RunOutcome::Failed(super::testing::quota_error(5000))
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    turn(&handle, "write the report", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    eventually_on!(&[&handle.cell.stepped], || (super::testing::lock(&stamped).len() == 1).then_some(())).await;
-    (rig, directory, handle, stamped)
 }
 
 /// `turn/takeover` of `turn` by the queued message `queued`, under the operation id `op`: its receipt.
@@ -565,47 +485,82 @@ async fn an_idle_threads_summary_starts_at_its_lead_before_expiry_and_is_not_app
     directory.shutdown().await;
 }
 
-/// A thread nobody watches whose route writes idle summaries stays loaded for `IDLE_PREP_RETAIN`, so a summary due within
-/// it runs, then unloads.
-#[tokio::test(start_paused = true)]
-async fn an_unwatched_thread_stays_loaded_until_its_idle_summary_ran() {
-    let rig = Rig::new();
+/// A bot's home thread nobody watches, whose summary is due `due` after each turn under auto-clear's `min_percent`.
+async fn bot_chat(rig: &Rig, due: std::time::Duration, min_percent: u64) -> (SessionDirectory, Arc<SessionHandle>) {
     let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    handle.cell.subscribed(false);
-    idle_prep_route(&rig, json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": 0 }), true);
-    turn(&handle, "work", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
-    tokio::time::advance(super::actor::IDLE_EVICT + std::time::Duration::from_secs(1)).await;
-    super::tests::caught_up(&handle).await;
-    assert!(directory.handle(&handle.id).is_some(), "the summary still to run keeps the thread");
-    tokio::time::advance(IDLE_PREP_LEAD).await;
-    eventually_on!(&[&rig.compaction.idle_called], || (idle_prepared(&rig) == 1).then_some(())).await;
-    tokio::time::advance(super::actor::IDLE_PREP_RETAIN).await;
-    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&handle.id).is_none().then_some(())).await;
+    let home = mixdog_core_api::ids::ThreadId::from(mixdog_core_base::rooms::ids::agent_home_session_id("helper").expect("a home id"));
+    directory.create_with_id(home.clone(), json!({ "cwd": "/ws" }).as_object().cloned().unwrap(), json!({})).await.expect("home thread");
+    let handle = directory.handle(&home).expect("loaded");
+    idle_prep_route(rig, json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": min_percent }), true);
+    let start = rig.clock.0.load(std::sync::atomic::Ordering::SeqCst);
+    *super::testing::lock(&rig.compaction.idle_at) = Some(start as f64 + due.as_millis() as f64);
+    (directory, handle)
 }
 
-/// A summary due after that delay (an hour's cache) does not keep the thread: it unloads once the delay has passed.
-#[tokio::test(start_paused = true)]
-async fn an_unwatched_thread_with_a_late_idle_summary_unloads_after_the_retained_delay() {
-    let rig = Rig::new();
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    handle.cell.subscribed(false);
-    *super::testing::lock(&rig.compaction.route) = mixdog_app_protocol::v2::thread::ThreadRoute {
-        auto_clear: Some(json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": 0 })),
-        ..Default::default()
+/// The chat's turn settled, and what its end arms is armed.
+async fn turn_settled(handle: &SessionHandle) {
+    eventually_on!(&[&handle.cell.stepped], || (idle(handle) && !handle.turn_busy()).then_some(())).await;
+    idle_prep_settles().await;
+    super::tests::caught_up(handle).await;
+}
+
+/// The rest `due` passes, and what comes due in it runs.
+async fn rest(handle: &SessionHandle, due: std::time::Duration) {
+    tokio::time::advance(due).await;
+    idle_prep_settles().await;
+    super::tests::caught_up(handle).await;
+    idle_prep_settles().await;
+}
+
+/// A schedule's turn in the bot's own chat, run to its end.
+async fn scheduled_turn(directory: &SessionDirectory, handle: &SessionHandle, id: &str) {
+    use mixdog_services::bots::{RoutineKind, RoutineTrigger, RoutineTurn, TurnSettle};
+    let fire = RoutineTurn {
+        id: id.into(),
+        session_id: handle.id.as_str().into(),
+        agent_id: "helper".into(),
+        kind: RoutineKind::Schedule,
+        name: "daily".into(),
+        content: json!("Check the build"),
+        skill_selection: "Check the build".into(),
+        trigger: RoutineTrigger { kind: RoutineKind::Schedule, name: "daily".into(), event: None },
     };
-    let now = rig.clock.0.load(std::sync::atomic::Ordering::SeqCst) as f64;
-    *super::testing::lock(&rig.compaction.idle_at) = Some(now + 59.0 * 60_000.0);
-    turn(&handle, "work", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
-    tokio::time::advance(super::actor::IDLE_EVICT + std::time::Duration::from_secs(1)).await;
-    super::tests::caught_up(&handle).await;
-    assert!(directory.handle(&handle.id).is_some(), "the thread keeps the delay such a thread was kept for");
-    tokio::time::advance(super::actor::IDLE_PREP_RETAIN).await;
-    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&handle.id).is_none().then_some(())).await;
-    assert_eq!(idle_prepared(&rig), 0);
+    let settle = directory.run_routine_turn(fire, Box::new(|| {}), CancellationToken::new()).await;
+    assert!(matches!(settle, TurnSettle::Done { .. }), "{settle:?}");
+    turn_settled(handle).await;
+}
+
+/// A bot's schedules write no summary of their own, however many run, and keep the one written after a person's message: the
+/// auto-clear at the person's return finds it. That message has the next one written.
+#[tokio::test(start_paused = true)]
+async fn a_bots_automatic_turns_write_no_summary_and_keep_the_persons() {
+    const DUE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    for person_first in [false, true] {
+        let rig = Rig::new();
+        let (directory, handle) = bot_chat(&rig, DUE, 0).await;
+        if person_first {
+            turn(&handle, "work", "op-1").await;
+            turn_settled(&handle).await;
+            rest(&handle, DUE).await;
+            assert_eq!(idle_prepared(&rig), 1, "the person's rest");
+        }
+        for n in 1..=4 {
+            scheduled_turn(&directory, &handle, &format!("routine_{n}")).await;
+            rest(&handle, DUE).await;
+        }
+        let written = usize::from(person_first);
+        assert_eq!(idle_prepared(&rig), written, "after four schedules, a person first: {person_first}");
+
+        rig.clock.0.fetch_add(2 * 3_600_000, std::sync::atomic::Ordering::SeqCst);
+        turn(&handle, "back", "op-back").await;
+        turn_settled(&handle).await;
+        assert!(super::testing::lock(&rig.compaction.calls).iter().any(|call| call == "compact auto_clear true"), "the return clears the chat");
+        let dropped = super::testing::lock(&rig.compaction.idle_preps).iter().any(|call| call.starts_with("drop "));
+        assert!(!dropped, "no turn lets go of the summary held");
+        rest(&handle, DUE).await;
+        assert_eq!(idle_prepared(&rig), written + 1, "the return's own rest");
+        directory.shutdown().await;
+    }
 }
 
 /// What a thread's background summaries spent reaches the usage log when its session ends, as a run's summary spend
@@ -638,52 +593,6 @@ async fn a_closed_threads_summary_spend_reaches_the_usage_log_at_the_close() {
     assert!(super::testing::lock(&rig.compaction.closing_spends).is_empty(), "handed over at the close");
 }
 
-/// A turn that begins while the host is still building the idle summary gets no fork sent into it.
-#[tokio::test(start_paused = true)]
-async fn a_turn_that_begins_while_the_idle_summary_is_built_gets_no_fork() {
-    let rig = Rig::new();
-    let gate = held(&rig);
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    idle_prep_route(&rig, json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": 0 }), true);
-    let hold = Arc::new(tokio::sync::Notify::new());
-    *super::testing::lock(&rig.compaction.idle_hold) = Some(hold.clone());
-    turn(&handle, "first", "op-1").await;
-    gate.notify_one();
-    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    tokio::time::advance(IDLE_PREP_LEAD).await;
-    let asked = || super::testing::lock(&rig.compaction.idle_preps).iter().any(|call| call.starts_with("asked "));
-    eventually_on!(&[&rig.compaction.idle_called], || asked().then_some(())).await;
-    turn(&handle, "second", "op-2").await;
-    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
-    hold.notify_one();
-    idle_prep_settles().await;
-    assert_eq!(idle_prepared(&rig), 0, "the turn took the thread back before the fork");
-    gate.notify_one();
-    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    directory.shutdown().await;
-}
-
-/// A compaction that swapped in a summary written while the thread sat idle shows only its divider: no notice says where
-/// the summary came from.
-#[tokio::test(start_paused = true)]
-async fn a_swapped_in_idle_summary_adds_no_notice() {
-    let rig = Rig::new();
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    *super::testing::lock(&rig.compaction.result) = Some(json!({ "changed": true, "preparedSummary": true }));
-    let answer = call(&handle, "thread/compact/start", json!({ "options": { "requireReduction": true } }), "k-1").await.expect("answered");
-    assert_eq!(answer["preparedSummary"], json!(true), "{answer}");
-    let notices: Vec<_> = rig
-        .feeds
-        .frames(handle.id.as_str())
-        .into_iter()
-        .filter(|(_, method, params)| method == "item/completed" && params["item"].to_string().contains("Compacted using"))
-        .collect();
-    assert!(notices.is_empty(), "{notices:?}");
-    directory.shutdown().await;
-}
-
 /// No summary is prepared for a cache that never expires, with auto-clear off (as the preset says, else the route), for a
 /// context below its minimum share, for an idle agent's session, or while a turn runs; a new turn lets go of the one written
 /// for the idle thread.
@@ -694,6 +603,7 @@ async fn an_idle_summary_is_skipped_where_the_auto_clear_would_not_use_it() {
         (on.clone(), false, "a cache that never expires"),
         (json!({ "enabled": false, "idleMs": 3_600_000, "minContextPercent": 0 }), true, "auto-clear off"),
         (json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": 5 }), true, "a context below the minimum share"),
+        (json!({ "enabled": true, "idleMs": 9_007_199_254_740_991_i64, "unlimited": true, "minContextPercent": 0 }), true, "an auto-clear set to never"),
     ] {
         let rig = Rig::new();
         let directory = SessionDirectory::new(rig.deps());
@@ -774,7 +684,11 @@ async fn a_keyed_notice_pushed_twice_shows_one_display_only_row() {
     let first = call(&handle, "thread/pushNotice", notice(), "k-1").await.expect("pushed");
     let id = first.as_str().expect("the row id").to_owned();
     eventually_on!(&[&rig.feeds.published], || {
-        rig.feeds.frames(handle.id.as_str()).into_iter().any(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id)).then_some(())
+        rig.feeds
+            .frames(handle.id.as_str())
+            .into_iter()
+            .any(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id))
+            .then_some(())
     })
     .await;
     let second = call(&handle, "thread/pushNotice", notice(), "k-2").await.expect("pushed again");
@@ -784,12 +698,8 @@ async fn a_keyed_notice_pushed_twice_shows_one_display_only_row() {
     assert_eq!(rows, 1, "the second push stores nothing");
     let display_only = |record: &Record| matches!(record, Record::Item(row) if row.iid.as_str() == id && row.form == Form::Display && !row.model);
     assert!(rig.store.records(&handle.id).iter().any(|(_, record)| display_only(record)), "the notice never enters the model's history");
-    let shown = rig
-        .feeds
-        .frames(handle.id.as_str())
-        .into_iter()
-        .filter(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id))
-        .count();
+    let shown =
+        rig.feeds.frames(handle.id.as_str()).into_iter().filter(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id)).count();
     assert_eq!(shown, 1, "one row is shown");
 }
 

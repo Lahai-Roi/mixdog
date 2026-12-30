@@ -11,15 +11,25 @@
 use mixdog_protocol::ProcessHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::contain::Containment;
 use crate::contain::Seen;
 use crate::contain::Waited;
 use crate::manager::LocalProcessManager;
+use crate::usage::TreeUse;
 
 /// What a finished command left running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SurvivorReport {
     /// Whether this process can still signal them.
     pub reachable: bool,
+}
+
+fn report(seen: Seen) -> Option<SurvivorReport> {
+    match seen {
+        Seen::Running { reachable } => Some(SurvivorReport { reachable }),
+        Seen::Unknown => Some(SurvivorReport { reachable: false }),
+        Seen::Gone => None,
+    }
 }
 
 /// Survivor observation over one [`LocalProcessManager`]; cheap to clone.
@@ -42,11 +52,25 @@ impl ProcessSurvivors {
         if !root_ended || !containment.watchable() {
             return None;
         }
-        match containment.observe() {
-            Seen::Running { reachable } => Some(SurvivorReport { reachable }),
-            Seen::Unknown => Some(SurvivorReport { reachable: false }),
-            Seen::Gone => None,
-        }
+        report(containment.observe())
+    }
+
+    /// Whether [`Self::left`] has to look at `handle`'s command: `false` when it left nothing, as far as that is known without a
+    /// look. Never blocks.
+    pub fn may_have_left(&self, handle: &ProcessHandle) -> bool {
+        self.ended(handle).is_some_and(|containment| !containment.known_gone())
+    }
+
+    fn ended(&self, handle: &ProcessHandle) -> Option<std::sync::Arc<Containment>> {
+        self.manager.survivor_containment(handle).filter(|(containment, ended)| *ended && containment.watchable()).map(|(containment, _)| containment)
+    }
+
+    /// What [`Self::survivors`] tells of each of `handles`, with the pid and name of each survivor that can be named, in no
+    /// more detail than the system tells of it. All are looked at at once: on Linux and macOS over one read of the process
+    /// table. Blocking.
+    pub fn left(&self, handles: &[ProcessHandle]) -> Vec<Option<(SurvivorReport, Vec<(u32, String)>)>> {
+        let trees: Vec<_> = handles.iter().map(|handle| self.ended(handle)).collect();
+        Containment::left(&trees).into_iter().map(|(seen, named)| Some((report(seen)?, named))).collect()
     }
 
     /// `waitForShellDescendants`: `true` when the last survivor has ended (at once if none is left, or
@@ -67,5 +91,12 @@ impl ProcessSurvivors {
             Some((containment, _)) => containment.cancel().await,
             None => true,
         }
+    }
+
+    /// What the processes of each of `handles`' commands used since it started, those that ended included; `None` for one
+    /// that is unknown or that the system does not tell of. Blocking.
+    pub fn used(&self, handles: &[ProcessHandle]) -> Vec<Option<TreeUse>> {
+        let trees: Vec<_> = handles.iter().map(|handle| self.manager.survivor_containment(handle).map(|(tree, _)| tree)).collect();
+        Containment::used(&trees)
     }
 }

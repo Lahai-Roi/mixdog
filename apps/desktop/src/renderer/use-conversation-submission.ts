@@ -5,6 +5,7 @@ import {
   subscribeComposerSettled,
   unsentPromptsFor,
 } from './composer-draft';
+import { takeHandedOver, useHandedOver } from './conversation-handed-over';
 import { useConversationPaneComposerActions } from './conversation-pane-composer-actions';
 import type { ConversationProps } from './conversation-pane-props';
 import { promptWaitsBehindActiveTurn, type PendingPromptItem } from './conversation-prompt-items';
@@ -12,6 +13,8 @@ import { settlePrompt, useConversationComposerActions } from './conversation-sup
 import type { TranscriptItem } from './desktop-types';
 import { defaultSessionLaneStore } from './session-lane-store';
 import { useConversationPendingPrompts } from './use-conversation-pending-prompts';
+
+const UNSENT_BUBBLES = 'unsent-bubbles';
 
 export type ConversationSubmission = ReturnType<typeof useConversationSubmission>;
 
@@ -222,13 +225,19 @@ export function useConversationSubmission(
     restoring,
     snapshotPreview: pane.snapshot.transcriptPreview === true,
   };
+  // Not sent, or sent again without an answer yet: only its bubble holds such a message.
+  useHandedOver(shownSessionId, UNSENT_BUBBLES, () => {
+    const unsent = optimisticPrompts.filter((item) => item.retry && !item.accepted);
+    return unsent.length ? unsent.map((item) => ({ ...item, steer: 'failed' })) : undefined;
+  });
   // A returning pane can precede the submit reply: the core still has no row during pre-turn compaction.
   useEffect(() => {
     if (!shownSessionId) return;
+    const unsent = takeHandedOver<PendingPromptItem[]>(shownSessionId, UNSENT_BUBBLES) ?? [];
     const sending = sendingPromptsFor(shownSessionId);
-    if (!sending.length) return;
+    if (!sending.length && !unsent.length) return;
     let watching = true;
-    setOptimisticPrompts(sending.map(({ prompt }) => prompt));
+    setOptimisticPrompts([...unsent, ...sending.map(({ prompt }) => prompt)]);
     for (const { prompt, result } of sending) {
       const settle = (accepted: unknown) => {
         if (!watching) return;

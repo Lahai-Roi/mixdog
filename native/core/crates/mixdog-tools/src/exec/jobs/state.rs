@@ -1,5 +1,7 @@
 //! One job: its record (`Job`), its mutable state (`JobState`), and the model-facing text read from it.
 
+use mixdog_protocol::text_class::shell_task_name;
+
 use super::*;
 
 #[derive(Clone)]
@@ -48,6 +50,11 @@ impl FinishedTail {
         Self { body: SharedText::Static("(no output)"), empty: true, digest: TailDigest::default() }
     }
 
+    /// The same output, for the task that takes over from its job.
+    pub(super) fn replay(&self) -> Self {
+        Self { body: self.body.clone(), empty: self.empty, digest: TailDigest::default() }
+    }
+
     pub(super) fn render(&self, options: &ReadOptions) -> String {
         if options.initial && self.empty {
             return String::new();
@@ -87,7 +94,7 @@ pub(super) struct JobState {
     pub(super) finished_at: Option<tokio::time::Instant>,
     /// The tool call returned while the process kept running.
     pub(super) detached: bool,
-    /// The unseen output at completion, returned once by the next read until acknowledged.
+    /// The unseen output at completion, returned by the next read until its owner has it ([`Job::pending_completion_output`]).
     pub(super) completion_output: Option<SharedText>,
     /// Pre-rendered tail replay for a finished detached job whose raw stream buffers were released.
     pub(super) finished_tail: Option<FinishedTail>,
@@ -127,12 +134,34 @@ pub(super) struct JobState {
     pub(super) continuing_survivors: bool,
     /// Tracked survivors job that replaced this finished job under the same task id.
     pub(super) survivor_successor: Option<Arc<Job>>,
+    /// Of a survivors task: how the command itself ended, and when.
+    pub(super) command_end: Option<(ExitFacts, Option<u64>)>,
+    /// The processes a detached command left running as it ended ([`process_words`]), told in its completion.
+    pub(super) left_running: Option<String>,
+    /// Raised to end the wait for the look its end takes at what the command left running; `Some` only during it.
+    pub(super) look: Option<CancellationToken>,
+    /// The processes the command left running as it ended, by the look its end took.
+    pub(super) seen_survivors: Option<Survivors>,
     /// When the process started, for a task that waited for an execution slot first (`None` while it waits); 0 for a task
     /// whose process started with it. Its silence counts from here.
     pub(super) spawned_ms: Option<u64>,
     /// The execution id of the quiet check-in delivered for this running job ([`super::checkin`]), withdrawn from the
     /// owner's queue when the job ends.
     pub(super) check_in: Option<String>,
+    /// The stream (0 stdout, 1 stderr) the process last wrote to.
+    pub(super) last_stream: usize,
+    /// The last reading of what the processes use that a check-in was judged by, and when it was taken ([`super::activity`]).
+    pub(super) looked: Option<(u64, TreeUse)>,
+    pub(super) prompt: prompt::PromptLook,
+    /// The lead of the owner cancels it ([`Job::cancelled_by_lead`]).
+    by_lead: bool,
+    /// A person's part in the command, as the model reads it ([`super::ask`]).
+    pub(super) input: Option<InputNote>,
+    /// The last native code a PowerShell script in a pseudo-terminal left behind while it ended well itself.
+    pub(super) last_exit_code: Option<i32>,
+    /// Where the output stood (`writes` of the prompt's last line) when a person last answered or closed a prompt, and how surely
+    /// that one asked: the same is not asked again.
+    pub(super) dealt_with: Option<(u64, ask::PromptCertainty)>,
 }
 
 impl JobState {
@@ -166,8 +195,19 @@ impl JobState {
             lease: None,
             continuing_survivors: false,
             survivor_successor: None,
+            command_end: None,
+            left_running: None,
+            look: None,
+            seen_survivors: None,
             spawned_ms: Some(0),
             check_in: None,
+            last_stream: 0,
+            looked: None,
+            prompt: prompt::PromptLook::default(),
+            by_lead: false,
+            input: None,
+            last_exit_code: None,
+            dealt_with: None,
         }
     }
 
@@ -178,6 +218,7 @@ impl JobState {
         target.push(bytes);
         self.viewer.push(index, bytes);
         self.last_output_ms = Some(now_ms);
+        self.last_stream = usize::from(index == 1);
         let over = !self.output_capped && self.stdout.end() + self.stderr.end() > cap;
         self.output_capped |= over;
         over
@@ -195,6 +236,12 @@ impl JobState {
 pub struct Job {
     pub id: String,
     pub command: String,
+    /// What the agent wrote, where the command that runs was made from it.
+    pub(super) written: Option<String>,
+    /// What the agent says the command does, as the call gave it ([`ExecRuntime::described`]).
+    pub(super) description: Option<String>,
+    /// Whether the command is written for PowerShell.
+    pub(super) powershell: bool,
     pub cwd: String,
     pub owner: ThreadId,
     pub handle: ProcessHandle,
@@ -229,24 +276,45 @@ pub struct Job {
     pub(super) settled: watch::Sender<bool>,
     pub(super) output_changed: watch::Sender<u64>,
     pub(super) delivered_changed: Option<watch::Sender<u64>>,
+    pub(super) mask: Arc<std::sync::OnceLock<CommandMask>>,
+    /// Set for a command that runs interactively.
+    pub(super) pty: ask::PtySlot,
+    pub(super) rerun: ask::RerunSlot,
+}
+
+/// The member of a completion's card that names who ended the command, when that was not its owner or the user.
+const ENDED_BY: &str = "endedBy";
+const LEAD: &str = "lead";
+
+/// Whether `card` is of a command that the lead of its owner cancelled: the lead has the answer of its own call, so an owner that
+/// has reported is not woken for it.
+pub fn ended_by_lead(card: &serde_json::Value) -> bool {
+    card.get(ENDED_BY).and_then(serde_json::Value::as_str) == Some(LEAD)
 }
 
 fn iso(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX)).map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
 }
 
-fn escape_field(value: &str) -> String {
+pub(super) fn escape_field(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The processes a finished command left, as `java.exe (pid 12), node.exe (pid 14)`; plain words where none can be named.
+pub(super) fn process_words(processes: &[(u32, String)]) -> String {
+    const SHOWN: usize = 8;
+    if processes.is_empty() {
+        return "processes it started".to_owned();
+    }
+    let named = processes.iter().take(SHOWN).map(|(pid, name)| format!("{} (pid {pid})", mixdog_js::js_words(name).collect::<Vec<_>>().join(" ")));
+    let more = processes.len().saturating_sub(SHOWN);
+    named.chain((more > 0).then(|| format!("{more} more"))).collect::<Vec<_>>().join(", ")
 }
 
 impl Job {
     /// The whole-delivery cap this job's output is shaped to ([`delivery_full_chars`]).
     pub(in crate::exec) fn delivery_full(&self) -> f64 {
         delivery_full_chars(self.delivery_chars)
-    }
-
-    pub(in crate::exec) fn delivery_scale_base(&self) -> f64 {
-        delivery_scale_base(self.delivery_chars)
     }
 
     /// What the logs lack: a log whose write failed or stalled holds the output only up to the
@@ -271,7 +339,7 @@ impl Job {
     }
 
     /// How the job ended: a queued-before-spawn outcome, a recovered record, or its process's exit.
-    fn end_of(&self, state: &JobState) -> Option<ExitFacts> {
+    pub(super) fn end_of(&self, state: &JobState) -> Option<ExitFacts> {
         if let Some(end) = &state.terminal_override {
             return Some(end.clone());
         }
@@ -279,6 +347,43 @@ impl Job {
             Some(end) => Some(end.clone()),
             None => state.exit.as_ref().map(|exit| self.facts_of(state, exit)),
         }
+    }
+
+    /// How the command of a survivors task ended, and when; `None` once the task was cancelled, whose end is that.
+    fn command_end(&self, state: &JobState) -> Option<(ExitFacts, Option<u64>)> {
+        state.command_end.clone().filter(|_| !state.cancelled)
+    }
+
+    /// The status a reader is shown: of a command that ended and left processes running, how it ended.
+    pub fn shown_status(&self) -> JobStatus {
+        let state = self.state();
+        self.command_end(&state).map_or_else(|| self.status_locked(&state), |(end, _)| end.status)
+    }
+
+    /// Whether the command has ended and its task follows the processes it left.
+    pub(in crate::exec) fn command_ended(&self) -> bool {
+        self.survivors || self.state().continuing_survivors
+    }
+
+    /// Whether processes the command left when it ended are not known to be gone.
+    pub(super) fn left_processes(&self) -> bool {
+        self.command_ended() && !self.state().confirmed
+    }
+
+    /// The call that waits for the ended command is cancelled: it settles with what is known of what the command left.
+    pub(crate) fn stop_look(&self) {
+        if let Some(look) = &self.state().look {
+            look.cancel();
+        }
+    }
+
+    pub(crate) fn seen_survivors(&self) -> Option<Survivors> {
+        self.state().seen_survivors
+    }
+
+    /// The lead of the agent that runs this command cancels it: its end says so beside the agent's notice ([`ended_by_lead`]).
+    pub(crate) fn cancelled_by_lead(&self) {
+        self.state().by_lead = true;
     }
 
     /// Cancels a queued shell job's admission wait; `true` when the job was started as a queued task.
@@ -304,7 +409,8 @@ impl Job {
     /// The cause a failed job ended with (`task.error` of the task list); `None` for any other end.
     pub fn failure_error(&self) -> Option<String> {
         let state = self.state();
-        self.end_of(&state).filter(|end| end.status == JobStatus::Failed).and_then(|end| end.error).filter(|error| !error.is_empty())
+        let end = self.command_end(&state).map(|(end, _)| end).or_else(|| self.end_of(&state));
+        end.filter(|end| end.status == JobStatus::Failed).and_then(|end| end.error).filter(|error| !error.is_empty())
     }
 
     /// A survivors task cancelled whose processes are not yet confirmed gone: it keeps being terminated.
@@ -318,11 +424,21 @@ impl Job {
         self.state().survivor_successor.clone()
     }
 
-    /// The result body of a survivors task read: it owns no output (its command's was delivered with the call, and its logs are not
-    /// reopened). Node renders a body whenever a result object exists, and only a natural end has one (`readShellTaskOutput` with no
-    /// log paths: `(no new output)`, `(no output)` for an explicit tail).
-    pub(crate) fn survivor_body(&self, tail: bool) -> String {
-        if !self.state().survivor_result {
+    /// Whether a survivors task keeps its command's output, the command having been a task itself.
+    pub(crate) fn keeps_output(&self) -> bool {
+        self.state().finished_tail.is_some()
+    }
+
+    /// The result body of a survivors task read: its command's output as last read, where the command was a task itself (a
+    /// foreground one gave its output with the call). Once the last process ended there is nothing new, except for an explicit
+    /// tail or a result still `owed`; Node renders a body whenever a result object exists, and only a natural end has one
+    /// (`readShellTaskOutput` with no log paths: `(no new output)`, `(no output)` for an explicit tail).
+    pub(crate) fn survivor_body(&self, tail: bool, owed: bool) -> String {
+        let state = self.state();
+        if let Some(kept) = state.finished_tail.as_ref().filter(|_| tail || owed || !state.finished) {
+            return kept.body.as_str().to_owned();
+        }
+        if !state.survivor_result {
             return String::new();
         }
         if tail { "(no output)" } else { "(no new output)" }.to_owned()
@@ -406,6 +522,9 @@ impl Job {
         fields.insert("background".into(), true.into());
         fields.insert("ownerSessionId".into(), self.owner.as_str().into());
         fields.insert("command".into(), self.command.clone().into());
+        if let Some(description) = &self.description {
+            fields.insert("description".into(), description.clone().into());
+        }
         fields.insert("cwd".into(), self.cwd.clone().into());
         fields.insert("pid".into(), pid.into());
         fields.insert("startedAtMs".into(), started_ms.into());
@@ -495,6 +614,9 @@ impl Job {
         Self {
             id: "test-job".into(),
             command: "test".into(),
+            written: None,
+            description: None,
+            powershell: false,
             cwd: ".".into(),
             owner: ThreadId::from("t1"),
             handle: ProcessHandle("test-job".into()),
@@ -514,6 +636,9 @@ impl Job {
             settled,
             output_changed: watch::channel(0).0,
             delivered_changed: None,
+            mask: Arc::default(),
+            pty: ask::PtySlot::new(),
+            rerun: ask::RerunSlot::new(),
         }
     }
 
@@ -653,6 +778,8 @@ impl Job {
             };
             FinishedTail { body, empty: tail_empty, digest: tail_digest }
         };
+        // Nothing new after output already read is not the same as a command that wrote nothing.
+        let completion = if completion_empty && finished_tail.empty { SharedText::Static("(no output)") } else { completion };
         state.completion_output = Some(completion.clone());
         state.finished_tail = Some(finished_tail);
         state.stdout.release_detached_finished();
@@ -671,7 +798,7 @@ impl Job {
         }
         let fixed: usize = sections.iter().map(|(p, _)| mixdog_js::utf16_len(p)).sum::<usize>() + 2 * sections.len().saturating_sub(1);
         let (prefixes, pieces): (Vec<String>, Vec<Piece>) = sections.into_iter().unzip();
-        let bodies = fit_pieces(&pieces, self.delivery_full() - fixed as f64, self.delivery_scale_base());
+        let bodies = fit_pieces_within(&pieces, fixed, self.delivery_full());
         let empty = prefixes.is_empty();
         if options.initial && empty {
             return (String::new(), true, TailDigest::default());
@@ -720,7 +847,6 @@ impl Job {
             let was_delivered = state.acknowledged || state.notice_sent;
             state.acknowledged = true;
             state.undeliverable = false;
-            state.completion_output = None;
             !was_delivered
         };
         if changed {
@@ -756,10 +882,11 @@ impl Job {
         }
     }
 
-    /// The remainder a finished job's completion notice carries, once.
-    pub fn pending_completion_output(&self) -> Option<String> {
+    /// The remainder a finished job's completion notice carries. A read gives it once, and again while it is `owed`: the owner's
+    /// conversation does not hold it, whatever was sent.
+    pub fn pending_completion_output(&self, owed: bool) -> Option<String> {
         let state = self.state();
-        if state.finished && !state.acknowledged { state.completion_output.as_ref().map(|output| output.as_str().to_owned()) } else { None }
+        if state.finished && (owed || !state.acknowledged) { state.completion_output.as_ref().map(|output| output.as_str().to_owned()) } else { None }
     }
 
     /// How long a running job has been silent, as a warning once past the threshold:
@@ -772,35 +899,48 @@ impl Job {
         describe_silence(self.silent_ms(&state, now_ms))
     }
 
-    /// Milliseconds since the task last wrote output, floored at when it became a task and when its process started.
+    /// [`Self::quiet_ms`]; none while a person is asked on a card: the owner is told of that by itself.
     pub(super) fn silent_ms(&self, state: &JobState, now_ms: u64) -> u64 {
+        if state.input.as_ref().is_some_and(InputNote::asked) { 0 } else { self.quiet_ms(state, now_ms) }
+    }
+
+    /// Milliseconds since the task last wrote output, floored at when it became a task and when its process started.
+    pub(super) fn quiet_ms(&self, state: &JobState, now_ms: u64) -> u64 {
         let since = state.last_output_ms.unwrap_or(0).max(self.shown_started(state)).max(state.spawned_ms.unwrap_or(0));
         now_ms.saturating_sub(since)
     }
 
-    /// `owner_tool`: the shell's own start notice; otherwise a task read.
+    /// `owner_tool`: the shell's own start notice, beside the call that names the command; otherwise a task read.
     pub fn render(&self, owner_tool: bool, body: Option<&str>) -> String {
-        self.render_with(owner_tool, body, None)
+        self.render_with(owner_tool, body, None, None)
     }
 
-    /// `render`, with the silence warning of a running task read (`output_silence:`).
-    pub fn render_with(&self, owner_tool: bool, body: Option<&str>, silence: Option<&str>) -> String {
-        let (status, facts, finished_ms) = {
+    /// `render`, with the silence warning of a running task read (`output_silence:`) and the processes a finished command left
+    /// (`notification:`, a field every reader of these blocks knows as one of its head).
+    pub fn render_with(&self, owner_tool: bool, body: Option<&str>, silence: Option<&str>, left: Option<&str>) -> String {
+        let (status, facts, finished_ms, last_exit_code, input) = {
             let state = self.state();
-            (self.status_locked(&state), self.end_of(&state), state.finished_ms)
+            let (status, facts, finished_ms) = match self.command_end(&state).filter(|_| !owner_tool) {
+                Some((end, at)) => (end.status, Some(end), if state.finished { state.finished_ms } else { at }),
+                None => (self.status_locked(&state), self.end_of(&state), state.finished_ms),
+            };
+            (status, facts, finished_ms, state.last_exit_code, state.input.clone())
         };
         let include_result = body.is_some();
         let mut lines = vec!["background task".to_owned(), format!("task_id: {}", self.id)];
         if !owner_tool {
             lines.push("surface: shell".into());
         }
-        if !include_result {
-            lines.push(format!("label: {}", label_of(&self.command)));
+        if !include_result && !owner_tool {
+            lines.push(format!("label: {}", self.label()));
         }
         lines.push(format!("status: {}", status.as_str()));
         if let Some(facts) = &facts {
             if let Some(code) = facts.exit_code {
                 lines.push(format!("exit_code: {code}"));
+            }
+            if let Some(code) = last_exit_code {
+                lines.push(format!("note: final $LASTEXITCODE={code}"));
             }
             if facts.timed_out {
                 lines.push("timed_out: true".into());
@@ -809,7 +949,9 @@ impl Job {
                 lines.push(format!("signal: {signal}"));
             }
         }
-        lines.push(format!("started: {}", iso(self.shown_started(&self.state()))));
+        if !owner_tool || finished_ms.is_some() {
+            lines.push(format!("started: {}", iso(self.shown_started(&self.state()))));
+        }
         if let Some(ms) = finished_ms {
             lines.push(format!("finished: {}", iso(ms)));
         }
@@ -819,13 +961,23 @@ impl Job {
             // A survivors task has no exit of its own; Node's `cancelBackgroundTask(taskId, 'cancelled by task control')` is its error.
             lines.push("error: cancelled by task control".into());
         }
+        if let Some(input) = input {
+            lines.push(format!("input: {}", input.text()));
+        }
         if let Some(silence) = silence {
             lines.push(format!("output_silence: {silence}"));
+        }
+        if let Some(left) = left {
+            lines.push(format!("notification: the command has ended but left running: {left}; task cancel ends them"));
         }
         if self.recovered.is_some() {
             lines.push("recovered: true".into());
         }
-        if !self.survivors && self.state().has_logs {
+        let logs = {
+            let state = self.state();
+            state.has_logs && (!self.survivors || state.finished_tail.is_some())
+        };
+        if logs {
             lines.push(self.logs_line());
             lines.extend(self.log_note());
         }
@@ -833,7 +985,7 @@ impl Job {
             if !body.is_empty() {
                 lines.push(String::new());
                 lines.push(body.to_owned());
-            } else if status == JobStatus::Completed {
+            } else if status == JobStatus::Completed && !self.survivors {
                 lines.push(String::new());
                 lines.push("(no result body — use read for full output)".into());
             }
@@ -845,7 +997,7 @@ impl Job {
         match (self.end_of(state), state.finished) {
             (Some(end), true) => end.status,
             (None, true) if self.survivors && state.cancelled => JobStatus::Cancelled,
-            (None, true) if self.survivors => JobStatus::Completed,
+            (None, true) if self.survivors => state.command_end.as_ref().map_or(JobStatus::Completed, |(end, _)| end.status),
             (None, true) => JobStatus::Failed,
             _ => JobStatus::Running,
         }
@@ -874,6 +1026,7 @@ impl Job {
             self.mark_undeliverable();
             return;
         }
+        let card = self.notice_card(status);
         if let Some(notify) = &self.notify {
             let exit_code = self.end_of(&self.state()).and_then(|facts| facts.exit_code);
             let meta = serde_json::json!({
@@ -883,6 +1036,7 @@ impl Job {
                 "status": status,
                 "instruction": completion_instruction(status, exit_code),
                 "caller_session_id": self.owner.as_str(),
+                "card": card,
             });
             if notify.deliver(&notification, &meta) {
                 self.mark_notice_sent();
@@ -891,7 +1045,7 @@ impl Job {
         }
         if let Some(notifier) = notifier {
             let hold = provenance.and_then(|prov| prov.hold(&self.id));
-            if notifier.finished_held(&self.owner, "shell", &self.id, self.incarnation, status, notification, hold).await {
+            if notifier.finished_held(&self.owner, "shell", &self.id, self.incarnation, status, notification, Some(card), hold).await {
                 self.mark_notice_sent();
             }
         } else {
@@ -899,18 +1053,110 @@ impl Job {
         }
     }
 
-    fn notice_summary(&self, status: &str, exit_code: Option<i32>) -> String {
-        let flat = mixdog_js::js_words(&self.command).collect::<Vec<_>>().join(" ");
+    /// The command as the agent wrote it, for a person who judges by it.
+    pub(super) fn written_command(&self) -> String {
+        self.masked(self.written.as_ref().unwrap_or(&self.command))
+    }
+
+    fn masked(&self, text: &str) -> String {
+        registry::masked(&self.mask, &self.owner, text)
+    }
+
+    /// The description the owner gave the command, for a person.
+    pub(super) fn shown_description(&self) -> Option<String> {
+        self.description.as_ref().map(|description| self.masked(description))
+    }
+
+    /// What its owner and a person know the command by: the description the owner gave it, else what the command runs.
+    fn shown_name(&self) -> String {
+        self.shown_description().unwrap_or_else(|| row_label(&self.written_command(), self.powershell))
+    }
+
+    pub fn label(&self) -> String {
+        label_of(&self.shown_name())
+    }
+
+    /// What another session is told of the command, after what is said of it; nothing without one. That session did not write
+    /// the command and judges whether to stop it, so it reads the command itself behind a description.
+    pub(in crate::exec) fn label_suffix(&self) -> String {
+        let named = [Some(self.shown_name()), self.description.is_some().then(|| self.masked(&self.command))];
+        let label = label_of(&named.into_iter().flatten().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(": "));
+        if label.is_empty() { label } else { format!(": {label}") }
+    }
+
+    /// What the card of the result that started or left this task shows and its text leaves out (`task_start_card_text`).
+    pub fn start_card(&self) -> serde_json::Value {
+        serde_json::json!({ "label": self.label(), "started": iso(self.shown_started(&self.state())) })
+    }
+
+    /// What the completion's card shows and its note leaves out (`completion_card_text`): the sentence with the first 160
+    /// characters of what the note names the command by, the exit, the log and the time it took.
+    pub(super) fn notice_card(&self, status: &str) -> serde_json::Value {
+        let state = self.state();
+        let exit_code = self.end_of(&state).and_then(|facts| facts.exit_code);
+        let flat = mixdog_js::js_words(&self.shown_name()).collect::<Vec<_>>().join(" ");
         let command = if mixdog_js::utf16_len(&flat) > 160 { format!("{}…", flat.chars().take(160).collect::<String>()) } else { flat };
         let tail = if command.is_empty() { String::new() } else { format!(": {command}") };
-        format!("{}{tail}", completion_instruction(status, exit_code))
+        let mut card = serde_json::json!({ "summary": format!("{}{tail}", completion_instruction(status, exit_code)) });
+        if state.by_lead && status == JobStatus::Cancelled.as_str() {
+            card[ENDED_BY] = LEAD.into();
+        }
+        if self.survivors {
+            return card;
+        }
+        if let Some(code) = exit_code {
+            card["exitCode"] = code.to_string().into();
+        }
+        if state.has_logs {
+            card["outputFile"] = shown_path(&self.stdout_log).into();
+        }
+        let duration = state.finished_ms.map(|f| format_duration(f.saturating_sub(self.shown_started(&state))));
+        let lead: Vec<String> = [exit_code.map(|c| format!("exit code: {c}")), duration.map(|d| format!("duration: {d}"))].into_iter().flatten().collect();
+        if !lead.is_empty() {
+            card["lead"] = lead.join(", ").into();
+        }
+        card
     }
 
     /// The check-in pushed to the owner of a running job that wrote nothing for `silent_ms` (not a completion): what to do
-    /// about it, the owner's other silent shells as `others` lines, and the silence the next check-in waits for (`next_ms`).
-    pub(super) fn check_in_notification(&self, silent_ms: u64, others: &[String], next_ms: u64) -> String {
+    /// about it, whether its processes work all the same (`working`), whether the owner is an agent that ended its turn (`left`),
+    /// the owner's other silent shells as `others` lines, and the silence the next check-in waits for (`next_ms`).
+    pub(super) fn check_in_notification(&self, silent_ms: u64, working: bool, left: bool, others: &[String], next_ms: u64) -> String {
+        let working = if working { " Its processes are active: they use CPU time or move data, so it works or runs in an endless loop." } else { "" };
+        let left =
+            if left { " You ended your turn while it runs: if it only waits for something that has happened or is no longer needed, cancel it." } else { "" };
+        let mut result = format!(
+            "This is a check-in; the task is still running.{working}{left} Read its output (task read task_id: {}, or its log file) and look at its processes. If it is stuck, cancel it (task cancel) and do the work another way. If it is making progress or is meant to keep running (a server, a watcher), leave it and end the turn with no text at all, an empty reply. If another session is waiting for this one's result and the command is meant to keep running, first send that result (session tool, action \"report\"), because nothing reaches it while this command runs. The next check-in comes after another {} minutes without output, later while its processes work.",
+            self.id,
+            next_ms / 60_000
+        );
+        if !others.is_empty() {
+            result.push_str(&format!("\n\nOther background shells without output:\n{}", others.join("\n")));
+        }
+        self.running_notification(silent_ms, &result)
+    }
+
+    /// The check-in of a job whose last output line is the prompt `line`, unanswered for `silent_ms`.
+    pub(super) fn prompt_notification(&self, silent_ms: u64, line: &str) -> String {
+        let result = format!(
+            "This is a check-in; the task is still running. It appears to wait for an answer: its last output line reads as a prompt, it wrote nothing since, and its processes are idle. Nobody can type into a background shell: cancel it (task cancel), then run it again with the answer given up front (a flag such as --yes, an argument, or piped input). If it needs no answer, leave it and end the turn with no text at all, an empty reply.\n\nPrompt: {line}"
+        );
+        self.running_notification(silent_ms, &result)
+    }
+
+    /// The one check-in of a job whose question to the user has no answer yet.
+    pub(super) fn unanswered_notification(&self, silent_ms: u64) -> String {
+        let limit = if self.time_limit_ms > 0 { " Its run limit counts again." } else { "" };
+        let result = format!(
+            "This is a check-in; the task is still running. It asked the user a question, who has not answered yet. The command still waits, and the user can still answer.{limit} Do not cancel it for this and do not run it again: go on with other work, or end the turn. This is told once; its completion arrives on its own."
+        );
+        self.running_notification(silent_ms, &result)
+    }
+
+    /// The envelope of a check-in, with `result` as its guidance.
+    fn running_notification(&self, silent_ms: u64, result: &str) -> String {
         let has_logs = self.state().has_logs;
-        let label = label_of(&self.command);
+        let label = self.label();
         let command = if label.is_empty() { String::new() } else { format!(": {label}") };
         let summary =
             format!("Check-in, not a completion: background shell task {} wrote no output for {}{command}", self.id, most_significant_duration(silent_ms));
@@ -923,17 +1169,13 @@ impl Job {
         if has_logs {
             out.push(format!("<output-file>{}</output-file>", escape_field(&shown_path(&self.stdout_log))));
         }
-        let mut result = vec![format!(
-            "This is a check-in; the task is still running. Read its output (task read task_id: {}, or its log file) and look at its processes. If it is stuck, cancel it (task cancel) and do the work another way. If it is progressing, leave it and end the turn; the final answer goes out once the task ends. If it is meant to keep running (a server, a watcher), leave it running too, but if another session is waiting for this one's result, first send that result (session tool, action \"report\"), because nothing reaches it while this command runs; then end the turn. The next check-in comes after another {} minutes without output.",
-            self.id,
-            next_ms / 60_000
-        )];
-        if !others.is_empty() {
-            result.push(format!("Other background shells without output:\n{}", others.join("\n")));
-        }
-        out.push(format!("<result>\n{}\n</result>", escape_field(&result.join("\n\n"))));
+        out.push(format!("<result>\n{}\n</result>", escape_field(result)));
         out.push("</task-notification>".to_owned());
         out.join("\n")
+    }
+
+    pub(in crate::exec) fn last_exit_code(&self) -> Option<i32> {
+        self.state().last_exit_code
     }
 
     /// `renderShellCompletionNotice` for the survivors task that ended on its own.
@@ -942,7 +1184,8 @@ impl Job {
             "<task-notification>".to_owned(),
             format!("<task-id>{}</task-id>", escape_field(&self.id)),
             "<status>completed</status>".to_owned(),
-            format!("<summary>{}</summary>", escape_field(&self.notice_summary("completed", None))),
+            "<exit-code>n/a</exit-code>".to_owned(),
+            format!("<summary>{}</summary>", escape_field(&shell_task_name(&self.shown_name()))),
             format!("<result>\nRetrieve output with task read (task_id: {}) only if it has not already been received.\n</result>", self.id),
             "</task-notification>".to_owned(),
         ]
@@ -953,25 +1196,37 @@ impl Job {
     pub(super) fn notification(&self, output: &str) -> String {
         let state = self.state();
         let Some(facts) = self.end_of(&state) else { return String::new() };
-        let duration = state.finished_ms.map(|f| format_duration(f.saturating_sub(self.shown_started(&state))));
-        let head = [facts.exit_code.map(|c| format!("exit code: {c}")), duration.map(|d| format!("duration: {d}"))]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", ");
-        let result = [head.as_str(), output].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let duration = state.finished_ms.map(|f| f.saturating_sub(self.shown_started(&state))).filter(|ms| *ms >= NOTICE_DURATION_MS);
+        let duration = duration.map(|ms| format!("duration: {}", format_duration(ms))).unwrap_or_default();
+        let result = [duration.as_str(), output].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         let status = facts.status.as_str();
-        let summary = self.notice_summary(status, facts.exit_code);
         let mut out = vec!["<task-notification>".to_owned(), format!("<task-id>{}</task-id>", escape_field(&self.id)), format!("<status>{status}</status>")];
-        if let Some(code) = facts.exit_code {
-            out.push(format!("<exit-code>{code}</exit-code>"));
+        match facts.exit_code {
+            Some(0) if facts.status == JobStatus::Completed => {}
+            Some(code) => out.push(format!("<exit-code>{code}</exit-code>")),
+            None if facts.status == JobStatus::Completed => out.push("<exit-code>n/a</exit-code>".to_owned()),
+            None => {}
         }
-        out.push(format!("<summary>{}</summary>", escape_field(&summary)));
+        if let Some(code) = state.last_exit_code {
+            out.push(format!("<note>final $LASTEXITCODE={code}</note>"));
+        }
+        if let Some(input) = &state.input {
+            out.push(format!("<input>{}</input>", input.text()));
+        }
+        out.push(format!("<summary>{}</summary>", escape_field(&shell_task_name(&self.shown_name()))));
         if state.has_logs {
-            out.push(format!("<output-file>{}</output-file>", escape_field(&shown_path(&self.stdout_log))));
+            // Output that is here names its log itself where it is cut.
+            if matches!(output, "" | "(no output)" | "(no new output)") {
+                out.push(format!("<output-file>{}</output-file>", escape_field(&shown_path(&self.stdout_log))));
+            }
             if let Some(note) = self.log_note() {
                 out.push(escape_field(&note));
             }
+        }
+        if let Some(left) = &state.left_running {
+            out.push(escape_field(&format!(
+                "[still running] The command has ended but left running: {left}. They stay under this task id: task cancel ends them, and their end is reported."
+            )));
         }
         if !result.is_empty() {
             out.push(format!("<result>\n{result}\n</result>"));

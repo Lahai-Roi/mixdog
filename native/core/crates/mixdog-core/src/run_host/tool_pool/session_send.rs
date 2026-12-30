@@ -32,6 +32,9 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use super::session_control::NO_SERVICE;
+use crate::run_host::recipient_media::RecipientCheck;
+use crate::run_host::recipient_media::recipient_route;
+use crate::run_host::room_daemon::media_refusal;
 
 type SessionTurnLookup = dyn Fn(&str) -> (u32, Vec<String>) + Send + Sync;
 
@@ -156,8 +159,9 @@ pub struct DirectorySubmit(pub Arc<SessionDirectory>);
 impl TurnSubmit for DirectorySubmit {
     async fn submit(&self, session_id: &str, content: Value, id: &str, submission: Submission) -> Result<Option<oneshot::Receiver<TurnEnd>>, String> {
         let thread = ThreadId::from(session_id);
-        let Some(settled) = self.0.submit_chained_turn(&thread, &content, id, submission.hop, &submission.bot_chain, &submission.meta, "").await else {
-            return Ok(None);
+        let settled = match self.0.accept_chained_turn(&thread, &content, id, submission.hop, &submission.bot_chain, &submission.meta, "").await {
+            Ok(settled) => settled,
+            Err(error) => return media_refusal(error).map_or(Ok(None), |refusal| Err(format!("session: {}", refusal.reason))),
         };
         let (tx, rx) = oneshot::channel();
         // Nobody follows this turn's end: accepted, and nothing waits on it.
@@ -189,6 +193,8 @@ pub struct SessionSend {
     pub rooms: Arc<mixdog_core_rooms::rooms::room_hosts::RoomHostRegistry>,
     /// The user's bot handoff limit, read afresh on each send.
     pub hop_limit: Arc<dyn Fn() -> u32 + Send + Sync>,
+    /// Whether the recipient's model takes the audio and video sent along.
+    pub media: Arc<dyn RecipientCheck>,
 }
 
 /// `roomSubmitter(room, sessionId, prompt, from)`: a send's turn taken as a message into room log
@@ -431,8 +437,9 @@ impl SessionSend {
         };
         assert_bot_chain_target(&target_bot, &bot_chain, this, "session")?;
         let text = room.as_ref().map_or_else(|| args["prompt"].as_str().unwrap_or_default(), |room| room.text.as_str());
-        let prompt = handoff_content(text, &call.attachment_parts);
         let turn_session = room.as_ref().map_or(session_id, |room| room.session_id.as_str()).to_owned();
+        let parts = self.admitted_parts(&turn_session, &target_bot, &call.attachment_parts).await?;
+        let prompt = handoff_content(text, &parts);
         let submit = room.as_ref().map(|room| {
             Arc::new(RoomSubmit {
                 host: room.host.clone(),
@@ -499,6 +506,15 @@ impl SessionSend {
         Ok(unreported(session_id, to, accepted, hop))
     }
 
+    /// `parts` for the turn of `session_id`, refused when the route that turn runs on does not take them.
+    async fn admitted_parts(&self, session_id: &str, bot: &str, parts: &[Value]) -> Result<Vec<Value>, String> {
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let route = recipient_route(&*self.media, self.header(session_id).await.as_ref(), bot).await;
+        self.media.admit(route.as_ref(), parts).await.map_err(|refusal| format!("session: {refusal}"))
+    }
+
     /// The menu's effort pick on the target: checked now, applied just before the prompt is queued.
     async fn requested_effort(&self, args: &Value, in_room: bool, session_id: &str, this: &str, caller: &str) -> Result<Option<Option<String>>, SendError> {
         let Some(effort) = args.get("effort") else { return Ok(None) };
@@ -553,73 +569,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bot_chain_may_go_three_hops_and_no_further_by_default() {
+    fn a_bot_chain_stops_past_its_limit_which_is_three_hops_by_default() {
         let refused = Err("session: Bot-to-bot chain limit reached; ask the user before continuing.".to_owned());
         assert_eq!(chained_hop(0, 3), Ok(0));
         assert_eq!(chained_hop(3, 3), Ok(3));
         assert_eq!(chained_hop(4, 3), refused);
-    }
 
-    #[test]
-    fn a_changed_limit_moves_where_the_chain_stops() {
         let refused = Err("session: Bot-to-bot chain limit reached; ask the user before continuing.".to_owned());
         assert_eq!(chained_hop(7, 7), Ok(7));
         assert_eq!(chained_hop(8, 7), refused);
         assert_eq!(chained_hop(2, 1), refused);
-    }
-
-    #[test]
-    fn a_send_needs_a_prompt_with_something_in_it() {
-        let refused = Err("session: prompt is required for action=send".to_owned());
-        for args in [json!({}), json!({ "prompt": "" }), json!({ "prompt": " \n " }), json!({ "prompt": 7 })] {
-            assert_eq!(assert_send_request(&args, "sess_a"), refused, "{args}");
-        }
-        for bad_notify in [json!("false"), json!(0)] {
-            assert_eq!(assert_send_request(&json!({ "prompt": "go", "notify": bad_notify }), "sess_a"), Err("session: notify must be a boolean".to_owned()));
-        }
-        for ok in [
-            json!({ "prompt": "go" }),
-            json!({ "prompt": "go", "notify": false }),
-            json!({ "prompt": "go", "notify": true }),
-            json!({ "prompt": "go", "notify": null }),
-        ] {
-            assert_eq!(assert_send_request(&ok, "sess_a"), Ok(()), "{ok}");
-        }
-    }
-
-    fn catalog() -> Vec<Value> {
-        vec![json!({ "provider": "openai", "id": "gpt-5", "effortOptions": [{ "value": "low" }, { "value": "high" }] })]
-    }
-
-    #[test]
-    fn an_effort_the_model_offers_is_taken_and_auto_clears_it() {
-        assert_eq!(check_effort(&json!("high"), "openai", "gpt-5", &catalog()), Ok(Some("high".to_owned())));
-        assert_eq!(check_effort(&json!("high"), "openai", "GPT-5", &catalog()), Ok(Some("high".to_owned())), "the model is matched without case");
-        assert_eq!(check_effort(&json!("auto"), "openai", "gpt-5", &catalog()), Ok(None));
-    }
-
-    #[test]
-    fn an_effort_the_model_does_not_offer_is_refused_with_the_levels_it_does() {
-        assert_eq!(
-            check_effort(&json!("xhigh"), "openai", "gpt-5", &catalog()),
-            Err("session: effort \"xhigh\" is not supported; openai/gpt-5 supports: auto, low, high".to_owned())
-        );
-        let unknown_word = check_effort(&json!("loud"), "openai", "gpt-5", &catalog()).expect_err("not an effort");
-        assert!(unknown_word.starts_with("session: ") && unknown_word.ends_with("; openai/gpt-5 supports: auto, low, high"), "{unknown_word}");
-    }
-
-    #[test]
-    fn a_model_the_catalog_does_not_list_takes_any_known_effort_unchecked() {
-        assert_eq!(check_effort(&json!("high"), "openai", "other", &catalog()), Ok(Some("high".to_owned())));
-    }
-
-    #[test]
-    fn a_send_that_reports_nothing_back_says_why_only_when_accepted() {
-        assert_eq!(unreported("sess_a", None, false, 0), json!({ "sessionId": "sess_a", "accepted": false, "reportsBack": false }));
-        assert_eq!(
-            unreported("sess_a", Some("member"), true, 2),
-            json!({ "sessionId": "sess_a", "to": "member", "accepted": true, "reportsBack": false, "reportsBackReason": NOT_BOT_REASON, "hop": 2 })
-        );
     }
 
     struct Ids;

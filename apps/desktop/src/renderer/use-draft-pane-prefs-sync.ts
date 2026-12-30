@@ -9,6 +9,8 @@ import {
   type ResolvedDraftPrefs,
   draftModelSelectionFromSnapshot,
   followLeadRoute,
+  type HostMainRoute,
+  inheritedModelSelection,
   readHostMainRoute,
   readStoredDraftPaneEntries,
   readStoredLastNewTaskPrefs,
@@ -23,8 +25,7 @@ import { newestOnly, subscribePresetsPushes } from './sidebar-reference-cache';
 type DraftPrefsMap = MutableRefObject<Map<string, DraftPanePrefs>>;
 type LastPrefs = MutableRefObject<DraftPanePrefs | null>;
 
-const sameSelection = (a: DesktopModelSelection | null, b: DesktopModelSelection | null) =>
-  JSON.stringify(a) === JSON.stringify(b);
+const sameSelection = (a: HostMainRoute, b: HostMainRoute) => JSON.stringify(a) === JSON.stringify(b);
 
 /** The prefs-map key of a focused draft; '' while a session pane owns focus. */
 export const focusedDraftKey = (selection: NavigationSelection): string =>
@@ -54,30 +55,38 @@ export function useSnapshotDraftModelSelection(
 export function useHostMainRoute({
   selectionRef,
   draftPanePrefs,
+  lastNewTaskPrefs,
   setNewTaskModelSelection,
   repaintDrafts,
+  active = true,
 }: {
   selectionRef: MutableRefObject<NavigationSelection>;
   draftPanePrefs: DraftPrefsMap;
+  lastNewTaskPrefs: LastPrefs;
   setNewTaskModelSelection(selection: DesktopModelSelection | null): void;
   repaintDrafts(): void;
+  /** Off while the window shows no draft and holds none. */
+  active?: boolean;
 }) {
-  const hostMainRoute = useRef<DesktopModelSelection | null>(null);
+  const hostMainRoute = useRef<HostMainRoute>(undefined);
   const newest = useRef<ReturnType<typeof newestOnly> | null>(null);
   newest.current ??= newestOnly();
   const refreshHostMainRoute = useCallback(() => {
     newest
       .current?.(readHostMainRoute(window.mixdogDesktop))
       .then(({ current, value: route }) => {
-        if (!current || !route || sameSelection(route, hostMainRoute.current)) return;
+        if (!current || route === undefined || sameSelection(route, hostMainRoute.current)) return;
         hostMainRoute.current = route;
         const draftKey = focusedDraftKey(selectionRef.current);
-        if (draftKey && !draftPanePrefs.current.get(draftKey)?.modelSelection) setNewTaskModelSelection(route);
+        if (draftKey && !draftPanePrefs.current.get(draftKey)?.modelSelection) {
+          setNewTaskModelSelection(inheritedModelSelection(route, lastNewTaskPrefs.current, null));
+        }
         repaintDrafts();
       })
       .catch(() => {});
-  }, [draftPanePrefs, repaintDrafts, selectionRef, setNewTaskModelSelection]);
+  }, [draftPanePrefs, lastNewTaskPrefs, repaintDrafts, selectionRef, setNewTaskModelSelection]);
   useEffect(() => {
+    if (!active) return undefined;
     refreshHostMainRoute();
     const unsubscribe = subscribeSetupChanges(refreshHostMainRoute);
     const unfollow = subscribePresetsPushes(window.mixdogDesktop, refreshHostMainRoute);
@@ -87,7 +96,7 @@ export function useHostMainRoute({
       unfollow();
       window.removeEventListener('focus', refreshHostMainRoute);
     };
-  }, [refreshHostMainRoute]);
+  }, [active, refreshHostMainRoute]);
   return { hostMainRoute, refreshHostMainRoute };
 }
 

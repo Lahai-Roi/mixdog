@@ -6,7 +6,7 @@
  * and a failure carries the same message the bridge answered as `{ ok: false, error }`.
  */
 import type { HostVisualizeCommandParams, VisualizeHostValue } from '../../../../../packages/protocol/src/index.ts';
-import type { VisualizeHostEvent, VisualizeHostState } from '../../shared/visualize';
+import { type VisualizeHostEvent, type VisualizeHostState, visualizePictureId } from '../../shared/visualize';
 import { HOST_COMMAND_FAILED, HostRpcError, type HostConnection, objectParams } from './connection';
 import { HOST_STATE_SET, sendHostState } from './browser-tabs';
 import { MAX_INLINE_RESULT_BYTES, uploadBlob } from './browser-engine/blob-upload';
@@ -53,40 +53,31 @@ async function inlinePiece(control: VisualizeControl, input: unknown): Promise<{
 }
 
 /** What the core keeps of a session's tabs (`VisualizePanes`) is each tab's cwd and each pane's kind, path and root, and
- *  whether history is empty; the rest is what a paired device pulls from the desktop when it shows a pane. So the wire
- *  state leaves out what is unbounded or large and unread: card thumbnails (60 KiB per tab), inline sources (`deferred`,
- *  as a paired device's snapshot has them), versions, problems, annotations (up to 120 per tab) and restore lists. What
- *  stays is bounded: at most 8 tabs of up to 3 panes per session and 50 history items. */
+ *  whether history is empty; the rest goes on to the paired devices. So the wire state leaves out what is large and pulled
+ *  from the desktop once it is shown: card thumbnails (60 KiB per tab; a card on a device's screen asks for the one
+ *  `thumbnailId` names, or, for as long as that is `thumbnailOffline`, once) and inline sources (`deferred`, as a paired
+ *  device's snapshot has them); and problems and annotations (up to 120 per tab). What stays is bounded: per session at
+ *  most 8 tabs of up to 3 panes and 20 versions of 20 turns, and 50 history items. */
 function visualizeWireState(state: VisualizeHostState): VisualizeHostState {
   return {
     ...state,
-    tabs: state.tabs.map(
-      ({
-        thumbnail: _thumbnail,
-        thumbnailVersion: _thumbnailVersion,
-        thumbnailOffline: _thumbnailOffline,
-        versions: _versions,
-        problems: _problems,
-        annotations: _annotations,
-        restoreAssets: _restoreAssets,
-        ...tab
-      }) => ({
-        ...tab,
-        panes: tab.panes.map((pane) =>
-          pane.inline
-            ? {
-                ...pane,
-                inline: {
-                  kind: pane.inline.kind,
-                  source: '',
-                  ...(pane.inline.title ? { title: pane.inline.title } : {}),
-                  deferred: true as const,
-                },
-              }
-            : pane
-        ),
-      })
-    ),
+    tabs: state.tabs.map(({ thumbnail, problems: _problems, annotations: _annotations, ...tab }) => ({
+      ...tab,
+      ...(thumbnail ? { thumbnailId: visualizePictureId(thumbnail) } : {}),
+      panes: tab.panes.map((pane) =>
+        pane.inline
+          ? {
+              ...pane,
+              inline: {
+                kind: pane.inline.kind,
+                source: '',
+                ...(pane.inline.title ? { title: pane.inline.title } : {}),
+                deferred: true as const,
+              },
+            }
+          : pane
+      ),
+    })),
   };
 }
 

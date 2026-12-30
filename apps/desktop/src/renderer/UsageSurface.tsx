@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { t } from './i18n';
 import { QuotaUsageBody } from './QuotaUsageBody';
 import type { QuotaApi } from './quota-usage-cache';
-import { Tabs } from './ui/primitives';
+import { Tabs } from './ui/segments';
 import { UsageRequestLog } from './UsageRequestLog';
 import { UsageStatsBody } from './UsageStatsSurface';
 import type { StatsRequest } from './usage-stats-model';
@@ -47,6 +47,7 @@ export function UsageSurfaceBody({
   api,
   loading = false,
   mode,
+  onClose,
 }: {
   data: Record<string, unknown>;
   request: StatsRequest;
@@ -54,11 +55,12 @@ export function UsageSurfaceBody({
   api: QuotaApi;
   loading?: boolean;
   mode: UsageSurfaceMode;
+  onClose?: () => void;
 }) {
   if (mode === 'requests') return <UsageRequestLog api={api} />;
   return mode === 'quota' ? (
     <QuotaUsageBody api={api} />
   ) : (
-    <UsageStatsBody data={data} request={request} loading={loading} />
+    <UsageStatsBody data={data} request={request} loading={loading} onClose={onClose} />
   );
 }

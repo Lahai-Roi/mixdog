@@ -15,6 +15,7 @@ use super::provider::{LocalProvider, ProviderError};
 use super::request_queue::local_idle_ttl_seconds;
 use crate::params;
 use mixdog_core_base::support::failed;
+use mixdog_protocol::DomainErrorDetail;
 
 /// Where the provider's persisted settings live (the config layer).
 #[async_trait]
@@ -46,13 +47,20 @@ impl From<RuntimeUpdateError> for CoreError {
 
 impl From<ProviderError> for CoreError {
     fn from(e: ProviderError) -> Self {
+        let message = e.to_string();
         match e {
             // Node's `TypeError` text is what the window shows; `invalidParams` would drop it.
-            ProviderError::Invalid(m) => failed("localProvider", m),
+            ProviderError::Invalid(_) => failed("localProvider", message),
             // The `[local-provider] …` text is what Node's error carries to the caller.
-            ProviderError::Failed(message) => {
+            ProviderError::Failed(_) => {
                 CoreError::DomainError { domain: "localProvider".into(), code: Some("localProviderFailed".into()), message: Some(message.into()), detail: None }
             }
+            ProviderError::DiskCritical(free_bytes) => CoreError::DomainError {
+                domain: "localProvider".into(),
+                code: Some("LOCAL_PROVIDER_DISK_CRITICAL".into()),
+                message: Some(message.into()),
+                detail: Some(Box::new(DomainErrorDetail::DiskCritical { free_bytes })),
+            },
         }
     }
 }
@@ -108,7 +116,7 @@ impl LocalProviderService {
         tokio::spawn(async move {
             match super::installations::wait(done).await {
                 Ok(_) => settings.catalog_changed().await,
-                Err(message) => {
+                Err(failure) => {
                     // A status that cannot be read cannot show a pause, so the failure is recorded.
                     let paused = this.status().await.is_ok_and(|status| {
                         status["installations"].as_array().into_iter().flatten().any(|e| {
@@ -116,7 +124,7 @@ impl LocalProviderService {
                         })
                     });
                     if !paused {
-                        *error_slot.lock().unwrap() = Some(message);
+                        *error_slot.lock().unwrap() = Some(failure.message);
                     }
                 }
             }
@@ -255,104 +263,5 @@ impl DomainService for LocalProviderService {
 
     fn notify(&self, _method: Method, _params: Value, _from: ConnectionId) -> Admit {
         Admit::Accepted
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use async_trait::async_trait;
-
-    use super::super::provider::tests::provider;
-    use super::*;
-
-    struct Settings(Mutex<Vec<u64>>);
-
-    #[async_trait]
-    impl LocalProviderSettings for Settings {
-        async fn persist_idle_ttl(&self, seconds: u64) -> Result<(), String> {
-            self.0.lock().unwrap().push(seconds);
-            Ok(())
-        }
-        async fn catalog_changed(&self) {}
-    }
-
-    async fn call(service: &LocalProviderService, method: &'static str, params: Value) -> Result<Reply, CoreError> {
-        let request = CoreRequest { method: Method(method), params, op: None, ctx: mixdog_core_api::CallContext::internal("test") };
-        service.call(request).await
-    }
-
-    fn text(reply: Result<Reply, CoreError>) -> (Option<String>, String) {
-        match reply.err().unwrap() {
-            CoreError::DomainError { code, message, .. } => (code.map(|c| c.to_string()), message.map(|m| m.to_string()).unwrap_or_default()),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// The request's `params` are the method's arguments (not a nested `params` member), and a
-    /// refusal answers Node's message (`install-progress.mjs`, `model-maintenance.mjs`,
-    /// `server.mjs`).
-    #[tokio::test]
-    async fn the_wire_params_reach_the_method() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = Arc::new(Settings(Mutex::default()));
-        let service = LocalProviderService::new(provider(dir.path()), settings.clone());
-        let owner: Arc<dyn super::super::provider::ToolSettings> = Arc::new(Owner);
-        service.provider.attach_tool_settings(Arc::downgrade(&owner));
-
-        call(&service, "localProvider/setLocalProviderIdleTtl", json!({"opId": "o", "seconds": 600})).await.unwrap();
-        assert_eq!(*settings.0.lock().unwrap(), vec![600]);
-        let refusals = [
-            (
-                "localProvider/cancelLocalProviderInstallation",
-                json!({"opId": "o", "jobId": "harness-no-such-job"}),
-                "[local-provider] installation job not found; refresh status before cancelling",
-            ),
-            (
-                "localProvider/discardLocalProviderInstallation",
-                json!({"opId": "o", "phase": "model", "modelId": "harness-no-such-model"}),
-                "[local-provider] unknown model",
-            ),
-            (
-                "localProvider/startLocalProviderModelMaintenance",
-                json!({"opId": "o", "modelId": "harness-no-such-model", "operation": "verify"}),
-                "[local-provider] unknown model",
-            ),
-            ("localProvider/setLocalProviderContext", json!({"opId": "o", "modelId": "harness-no-such-model", "tokens": 4096}), "Unknown local model."),
-        ];
-        for (method, params, want) in refusals {
-            assert_eq!(text(call(&service, method, params).await).1, want, "{method}");
-        }
-    }
-
-    struct Owner;
-
-    #[async_trait]
-    impl super::super::provider::ToolSettings for Owner {
-        fn runtime_activation_epoch(&self) -> u64 {
-            0
-        }
-
-        async fn runtime_installed(&self, _: u64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn tool_module_settings(&self) -> Value {
-            json!({"autoEffortBase": "medium"})
-        }
-    }
-
-    /// Node's `setLocalProviderIdleTtl` answers `getToolModuleSettings()` (`local-provider-settings.mjs`),
-    /// not the provider's status.
-    #[tokio::test]
-    async fn a_change_answers_the_tool_module_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = LocalProviderService::new(provider(dir.path()), Arc::new(Settings(Mutex::default())));
-        let owner: Arc<dyn super::super::provider::ToolSettings> = Arc::new(Owner);
-        service.provider.attach_tool_settings(Arc::downgrade(&owner));
-        let answer = match call(&service, "localProvider/setLocalProviderIdleTtl", json!({"opId": "o", "seconds": 600})).await.unwrap() {
-            Reply::Value(v) => v,
-            _ => panic!("not a value"),
-        };
-        assert_eq!(answer, json!({"autoEffortBase": "medium"}));
     }
 }

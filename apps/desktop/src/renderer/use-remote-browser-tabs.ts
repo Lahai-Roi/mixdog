@@ -1,20 +1,8 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type Dispatch,
-  type SetStateAction,
-} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 
 import type { DesktopBrowserTab, DesktopRemoteBrowserControl, DesktopRemoteBrowserTab } from '../shared/contract';
 import { MAIN_BROWSER_PAGE_PREFIX } from '../shared/contract-browser';
-import {
-  EGO_REMOTE_HOME_TAB_ID,
-  egoEntryTab,
-  isEgoRemoteTabId,
-  remoteTabsForPage,
-} from '../shared/ego-remote';
+import { EGO_REMOTE_HOME_TAB_ID, egoEntryTab, isEgoRemoteTabId, remoteTabsForPage } from '../shared/ego-remote';
 import { normalizeAddressInput } from './browser-address';
 import type { BrowserStripTab } from './browser-pane-borrowed-tab';
 import { egoNoticeText } from './ego-agent-control';
@@ -106,11 +94,18 @@ export function useRemoteBrowserTabs({
     const entry = egoEntryTab(tabs);
     if (entry) setStreamId(entry.id);
   }, [egoPage, streamId, typing, newTab, opening, tabs, setStreamId]);
+
+  // The page streamed as of the last selection: closing several tabs selects one and closes the rest before a render.
+  const streamed = useRef(streamId);
+  streamed.current = streamId;
   const selectTab = useCallback(
     (id: string) => {
       setNewTab(false);
       if (sessionTabsSupported) void sessionTabControl({ type: 'select-tab', tabId: id });
-      else setStreamId(id);
+      else {
+        streamed.current = id;
+        setStreamId(id);
+      }
     },
     [setStreamId, sessionTabsSupported, sessionTabControl]
   );
@@ -162,7 +157,8 @@ export function useRemoteBrowserTabs({
     if (id === EGO_REMOTE_HOME_TAB_ID) return;
     const index = tabs.findIndex((tab) => tab.id === id);
     if (index < 0 || tabs.length < 2 || !api?.remoteBrowserCloseTab) return;
-    if (id === streamId) selectTab((tabs[index + 1] ?? tabs[index - 1]).id);
+    // Leave the page before it is released, or the live stream would recreate it.
+    if (id === streamed.current) selectTab((tabs[index + 1] ?? tabs[index - 1]).id);
     if (egoPage) setClosed((ids) => new Set(ids).add(id));
     try {
       await api.remoteBrowserCloseTab(id);
@@ -176,14 +172,16 @@ export function useRemoteBrowserTabs({
     () =>
       sessionTabsSupported
         ? (frameTabs ?? [])
-        : tabs.filter((tab) => tab.id !== EGO_REMOTE_HOME_TAB_ID).map((tab) => ({
-            ...tab,
-            ...(egoPage ? { title: egoNoticeText(tab.title) } : {}),
-            // An agent works in it: the phone leaves it by choosing another tab.
-            ...(tab.owner !== undefined ? { closable: false as const } : {}),
-            active: tab.id === streamId,
-            kind: 'page',
-          })),
+        : tabs
+            .filter((tab) => tab.id !== EGO_REMOTE_HOME_TAB_ID)
+            .map((tab) => ({
+              ...tab,
+              ...(egoPage ? { title: egoNoticeText(tab.title) } : {}),
+              // An agent works in it: the phone leaves it by choosing another tab.
+              ...(tab.owner !== undefined ? { closable: false as const } : {}),
+              active: tab.id === streamId,
+              kind: 'page',
+            })),
     [tabs, streamId, sessionTabsSupported, frameTabs, egoPage]
   );
 

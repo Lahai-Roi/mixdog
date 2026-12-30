@@ -141,9 +141,8 @@ html[data-mixdog-mobile-tabs] .workspace-tabs-trailing .pane-dock-toggle svg.luc
 /* ── + TIER 1, the composer + ── a + that
    BELONGS to an input bar has no size of its own: it takes that bar's control
    measure so it reads as one instrument with the mic and send disc beside it.
-   Studio draws the same bar, so its attach + and generate disc join this tier
-   rather than keeping the desktop 28 — a 28 + one pane away from a 44 + was
-   the loudest half of the mismatch. Tier 2 (the standalone create +) is
+   The Studio draws the same bar on a phone, so its attach + and generate disc
+   are these. Tier 2 (the standalone create +) is
    defined further down. */
 html[data-mixdog-mobile-tabs] .composer-footer {
   height: 44px;
@@ -185,16 +184,6 @@ html[data-mixdog-mobile-tabs] :is(.composer-mic, .send-button) {
   padding: 4px;
   border-radius: var(--mx-radius-pill);
   background-clip: content-box;
-}
-/* Studio's card is the same pill as the chat one: 44px touch discs 6px in a
-   56px bar. */
-html[data-mixdog-mobile-tabs] .studio-composer {
-  --mx-chat-bar-inset: 6px;
-  min-height: 56px;
-}
-html[data-mixdog-mobile-tabs] .studio-composer textarea {
-  min-height: 56px;
-  padding: 16px 6px;
 }
 /* ── Composer discs, restated as DESKTOP proportions ── desktop draws a 28px button that IS the disc; the phone keeps a
    44 touch target and paints a 36 disc inside it, so the DISC is what the eye
@@ -306,7 +295,6 @@ html[data-mixdog-mobile-tabs]
     .session-panel-action,
     .row-overflow-trigger,
     .browser-pane-nav-button,
-    .model-provider-add,
     .route-sheet-back,
     .mixdog-settings__close,
     .mixdog-settings__rail-group button,
@@ -369,11 +357,14 @@ html[data-mixdog-mobile-tabs] form.composer.composer .composer-footer .composer-
   position: relative;
 }
 html[data-mixdog-mobile-tabs] form.composer.composer .composer-model-aside .session-context-popover,
-html[data-mixdog-mobile-tabs] .composer-model-line .composer-model-aside .session-context-popover {
+html[data-mixdog-mobile-tabs]
+  :is(.composer-model-line, .composer-island)
+  .composer-model-aside
+  .session-context-popover {
   right: auto;
   left: var(--context-card-left, 0);
 }
-html[data-mixdog-mobile-tabs] .composer-model-line .session-context-popover {
+html[data-mixdog-mobile-tabs] :is(.composer-model-line, .composer-island) .session-context-popover {
   max-width: calc(100vw - 2 * var(--mx-mobile-edge-main));
 }
 /* The line under the card keeps the bar's touch height; the readout is
@@ -390,9 +381,10 @@ html[data-mixdog-mobile-tabs] .composer-model-line > .composer-usage-readout {
   height: var(--mx-touch-main);
   line-height: var(--mx-touch-main);
 }
-/* The phone always has the composer card (15-composer.css, Composer.tsx
+/* The phone's own look has the composer card (15-composer.css, Composer.tsx
    `card`), at the PC's proportions. A bot's 1:1 chat uses it too; a group room
-   keeps the one-line bar (agent-chat.css). */
+   keeps the one-line bar (agent-chat.css), and so does a layout that puts
+   nothing in the field. */
 html[data-mixdog-mobile-tabs] .composer-footer .session-context-popover {
   max-width: calc(100vw - 2 * var(--mx-mobile-edge-main));
 }
@@ -400,9 +392,10 @@ html[data-mixdog-mobile-tabs] .composer-model-line {
   justify-content: center;
 }
 /* The phone's dark ramp is neutral grey (below); the card keeps the PC's own
-   composer plate so it reads the same on both. A skin's frosted card still
-   wins (33-skin.css sets the background itself). */
-:root[data-mixdog-mobile-tabs]:not([data-mixdog-theme="light"]) form.composer {
+   composer plate so it reads the same on both. A chosen theme paints it from its
+   own surface, and a skin's frosted card sets the background itself (33-skin.css). */
+:root[data-mixdog-mobile-tabs]:is([data-mixdog-theme="basic"], [data-mixdog-theme="dark"]):not([data-mixdog-user-theme])
+  form.composer {
   --mx-composer-surface: color-mix(in srgb, #222225 87.5%, #2a2a2d);
 }
 /* The readout line under the card at the PC's 36 line and 4 gap (not the 44
@@ -416,11 +409,23 @@ html[data-mixdog-mobile-tabs] form.composer[data-card] ~ .composer-model-line > 
   height: auto;
   line-height: inherit;
 }
-html[data-mixdog-mobile-tabs] .composer-region:has(> form.composer[data-card]) {
+html[data-mixdog-mobile-tabs] .composer-region:has(> form.composer[data-card], > .composer-room-ahead) {
   padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
 }
-html[data-mixdog-mobile-tabs][data-mixdog-keyboard="open"] .composer-region:has(> form.composer[data-card]) {
+html[data-mixdog-mobile-tabs][data-mixdog-keyboard="open"]
+  .composer-region:has(> form.composer[data-card], > .composer-room-ahead) {
   padding-bottom: 2px;
+}
+/* A phone's sizes of 15-composer.css: from the text down the card is 38 longer, and the line under it 4 shorter. With a
+   line of its own and none to come the new task is the longer one already. */
+html[data-mixdog-mobile-tabs] .composer-room-ahead {
+  height: 38px;
+}
+html[data-mixdog-mobile-tabs] .composer-model-line ~ .composer-room-ahead {
+  height: 0;
+}
+html[data-mixdog-mobile-tabs] .composer-model-line ~ .composer-room-ahead[data-line] {
+  height: 34px;
 }
 /* New session: Project / Workflow / Delegation / Branch in a line of their
    own above the card, in the island's resting place (pill + stage gap). It
@@ -459,12 +464,8 @@ html[data-mixdog-mobile-tabs] .composer-context-line > .composer-model-line-cont
 html[data-mixdog-mobile-tabs] .composer-context-line .composer-model-line-context > * {
   flex: none;
 }
-html[data-mixdog-mobile-tabs] .dock-scm-commit-back,
 html[data-mixdog-mobile-tabs] .mixdog-settings__close,
-html[data-mixdog-mobile-tabs] .schedules-dialog > header button:not(.extensions-action),
-html[data-mixdog-mobile-tabs] .settings-confirm-dialog > header > button,
-html[data-mixdog-mobile-tabs] .settings-oauth-dialog > header > button,
-html[data-mixdog-mobile-tabs] .conn-dialog > header > button,
+html[data-mixdog-mobile-tabs] .schedules-dialog > header button,
 html[data-mixdog-mobile-tabs] .mx-dialog > header > button {
   width: 44px;
   height: 44px;
@@ -480,18 +481,15 @@ html[data-mixdog-mobile-tabs] .mixdog-settings__close svg {
    everywhere it appears: a 44 box with a 22 glyph. The dock header and the
    Sessions panel header already spoke it; the remaining create actions had
    each kept their own desktop size — the other panel-header actions at 28/16,
-   the workflow and agent section heads at 28/16, provider add at 30/16,
-   memory add at 26/15 — so the same + resized as you moved between panels.
-   They are folded in below. */
-html[data-mixdog-mobile-tabs] .schedules-new,
-html[data-mixdog-mobile-tabs] .model-provider-add {
+   the workflow and agent section heads at 28/16 — so the same + resized as
+   you moved between panels. They are folded in below. */
+html[data-mixdog-mobile-tabs] .schedules-new {
   width: 44px;
   height: 44px;
   min-width: 44px;
   flex-basis: 44px;
 }
-html[data-mixdog-mobile-tabs] .schedules-new > svg,
-html[data-mixdog-mobile-tabs] .model-provider-add > svg {
+html[data-mixdog-mobile-tabs] .schedules-new > svg {
   width: 22px;
   height: 22px;
 }
@@ -1237,59 +1235,40 @@ html[data-mixdog-mobile-tabs] .mixdog-settings-layer > .mixdog-settings-v2 {
   box-shadow: none;
 }
 
-/* /context on a phone — the ≤640px rule in
-   24-context-dock.css stacks the nine category rows into ONE column, and that
-   alone pushes the card past its height cap and hands the popup an internal
-   scroller. The phone keeps the two-column legend on a tighter vertical
-   rhythm so the whole reading lands in one screen; a label ellipsizes rather
-   than wrapping its row onto a second line. */
-html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-usage-overview {
-  gap: 10px;
-  padding: 16px 16px 14px;
+/* /context on a phone: its rows are touch rows. */
+html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-card {
+  --context-row: var(--mx-touch);
 }
-html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-usage-heading {
-  align-items: flex-end;
-  flex-direction: row;
-  gap: 10px;
+html[data-mixdog-mobile-tabs]
+  .command-surface[data-surface="context"]
+  :is(.context-mix-row, .context-entry-list button) {
+  min-height: var(--mx-touch);
 }
+html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-detail-icon {
+  width: var(--mx-touch-row);
+  height: var(--mx-touch-row);
+  flex-basis: var(--mx-touch-row);
+  margin-inline: -15px -7px;
+}
+/* Without the inspector's map: the used bar, and the categories in two columns. */
 html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-mix {
   gap: 10px;
-  padding: 14px 16px 16px;
-}
-/* The caption rides the phone's 16px column too, with the sections' 14px
-   band above the shared hairline. */
-html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-card > p {
-  padding: 0 16px 14px;
 }
 html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-mix-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
-html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-mix-row {
-  min-height: var(--mx-touch);
-  gap: 6px;
-  padding: 5px 8px;
-}
-/* A label the row cannot hold wraps its count under it instead of cutting. */
-html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .context-mix-row > span {
-  min-width: 0;
-  flex-wrap: wrap;
-  row-gap: 0;
-  overflow: hidden;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 /* The title keeps its line and the reading takes the line under it; the back
-   arrow spans both ahead of them. */
+   arrow spans both ahead of them, its glyph and not its box on the inset. */
+html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] {
+  --context-inset: 16px;
+}
 html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .mixdog-settings__header {
-  height: auto;
-  min-height: 64px;
-  flex-basis: auto;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  align-content: center;
   column-gap: 4px;
-  padding: 8px 16px 8px 4px;
+  padding-bottom: calc(var(--context-step) - 2px);
+  padding-inline: calc(var(--context-inset) - 15px) var(--context-inset);
 }
 html[data-mixdog-mobile-tabs] .command-surface[data-surface="context"] .mixdog-settings__header h1 {
   grid-area: 1 / 2;
@@ -1342,6 +1321,8 @@ html[data-mixdog-mobile-tabs] {
   --mx-touch-row-glyph-main: 20px;
   --mx-mobile-edge-main: 12px;
   --mx-mobile-floor-main: 8px;
+  /* The line of a turn's work is 4px taller here: the texts around it stand as far apart as on a desktop. */
+  --transcript-line-step: 16px;
   /* Android's retractable navigation bar can reduce the live inset to zero
      while the edge-to-edge viewport still reaches behind system UI. Drawers
      keep the maximum inset so their last row and pinned actions remain
@@ -1365,7 +1346,7 @@ html[data-mixdog-mobile-tabs][data-mixdog-keyboard="open"] .mixdog-settings-laye
   --settings-layer-safe-bottom: 12px;
 }
 html[data-mixdog-mobile-tabs][data-mixdog-keyboard="open"]
-  :is(.onboarding-layer, .schedules-dialog-layer, .settings-confirm-layer, .settings-oauth-layer, .mx-dialog-layer) {
+  :is(.onboarding-layer, .schedules-dialog-layer, .mx-dialog-layer) {
   padding-bottom: 12px;
 }
 
@@ -1381,7 +1362,7 @@ html[data-mixdog-mobile-tabs] :is(.conversation, .studio-shell) {
 }
 /* Held sideways, a notch or rounded corner takes a side: the transcript and
    the composer keep their edge clear of it. */
-html[data-mixdog-mobile-tabs] .conversation {
+html[data-mixdog-mobile-tabs] :is(.conversation, .studio-shell) {
   --pane-inset: max(var(--mx-mobile-edge-main), env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px));
 }
 html[data-mixdog-mobile-tabs] .composer-region {
@@ -1427,24 +1408,6 @@ html[data-mixdog-mobile-tabs] .utility-dock .agent-chat-row[data-kind="contact"]
   --agent-contact-preview: var(--mx-font-meta);
   --agent-contact-preview-line: var(--mx-line-meta);
 }
-/* The new-agent dialog: 44dp targets. */
-html[data-mixdog-mobile-tabs] .agent-create-dialog .agent-create-name,
-html[data-mixdog-mobile-tabs] .agent-create-dialog .agent-create-advanced,
-html[data-mixdog-mobile-tabs] .agent-create-dialog .agent-create-field input {
-  min-height: var(--mx-touch);
-}
-html[data-mixdog-mobile-tabs] .agent-create-segments {
-  display: flex;
-  width: 100%;
-}
-html[data-mixdog-mobile-tabs] .agent-create-segments > button {
-  flex: 1 1 0;
-  height: var(--mx-touch);
-}
-html[data-mixdog-mobile-tabs] .agent-create-dialog .agent-create-field {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-}
 html[data-mixdog-mobile-tabs] .agent-avatar-picker:not([data-compact]) .agent-avatar-options > button {
   min-height: var(--mx-touch);
 }
@@ -1466,14 +1429,6 @@ html[data-mixdog-mobile-tabs] .agent-avatar-colors > button[aria-pressed="true"]
 /* Work rows keep the drawer's original look; only the brand mark grows. */
 html[data-mixdog-mobile-tabs] .utility-dock .agent-activity-page .agent-pool-row > .sidebar-resource-icon {
   --agent-brand-size: 28px;
-}
-/* Source Control's ONE action at native dp: the desktop 28px commit row is a
-   fingernail band on a phone. The row and its full-width button take the 44dp primary tier. */
-html[data-mixdog-mobile-tabs] .utility-dock .dock-scm-commit-split {
-  height: var(--mx-touch);
-}
-html[data-mixdog-mobile-tabs] .utility-dock .dock-scm-commit-split > button {
-  min-height: 100%;
 }
 /* Mobile scrollbars are overlay feedback, not layout. Reserving the desktop
    gutter narrowed every transcript row and left a permanent empty strip. */
@@ -1525,8 +1480,7 @@ html[data-mixdog-mobile-tabs] .markdown-table[data-overflowing] {
 
 /* Modal polish: safe-area-aware centring, no live blur on a phone GPU, and
    footer actions large enough to tap without changing desktop density. */
-html[data-mixdog-mobile-tabs]
-  :is(.onboarding-layer, .schedules-dialog-layer, .settings-confirm-layer, .settings-oauth-layer, .mx-dialog-layer) {
+html[data-mixdog-mobile-tabs] :is(.onboarding-layer, .schedules-dialog-layer, .mx-dialog-layer) {
   padding: max(12px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px))
     max(12px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
   -webkit-backdrop-filter: none;
@@ -1539,26 +1493,16 @@ html[data-mixdog-mobile-tabs] .onboarding-dialog {
   height: 100%;
   border-radius: var(--mx-popup-radius-card);
 }
-html[data-mixdog-mobile-tabs]
-  :is(.schedules-dialog, .settings-confirm-dialog, .settings-oauth-dialog, .mx-dialog)
-  > header {
+html[data-mixdog-mobile-tabs] :is(.schedules-dialog, .mx-dialog) > header {
   min-height: 56px;
   align-items: center;
   padding: 6px 8px 6px 16px;
 }
-html[data-mixdog-mobile-tabs]
-  :is(
-    .schedules-dialog footer button,
-    .settings-confirm-dialog > footer button,
-    .settings-oauth-dialog > footer button,
-    .onboarding-dialog > footer button,
-    .mx-dialog > footer button
-  ) {
+html[data-mixdog-mobile-tabs] :is(.schedules-dialog footer button, .mx-dialog > footer button) {
   min-height: var(--mx-touch);
   padding-inline: 16px;
 }
-html[data-mixdog-mobile-tabs]
-  :is(.settings-confirm-dialog > footer, .settings-oauth-dialog > footer, .mx-dialog > footer) {
+html[data-mixdog-mobile-tabs] .mx-dialog > footer {
   /* The layer already clears the home indicator; the footer only keeps the
      dialog's own gutter instead of reserving the inset a second time. */
   padding-bottom: var(--mx-dialog-inset);
@@ -1568,9 +1512,7 @@ html[data-mixdog-mobile-tabs]
    keeps the bottom edge. A yes/no confirmation keeps its card. The layer wears
    the card's plate, so the system-bar bands read as part of the screen. */
 html[data-mixdog-mobile-tabs]
-  :is(.schedules-dialog-layer, .settings-confirm-layer, .settings-oauth-layer):has(
-    > [role="dialog"] > header .dialog-close-back
-  ) {
+  :is(.schedules-dialog-layer, .mx-dialog-layer):has(> [role="dialog"] > header .dialog-close-back) {
   bottom: auto;
   height: var(--mx-visible-height);
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px)
@@ -1579,9 +1521,7 @@ html[data-mixdog-mobile-tabs]
   background: var(--mx-popup-bg);
 }
 html[data-mixdog-mobile-tabs][data-mixdog-keyboard="open"]
-  :is(.schedules-dialog-layer, .settings-confirm-layer, .settings-oauth-layer):has(
-    > [role="dialog"] > header .dialog-close-back
-  ) {
+  :is(.schedules-dialog-layer, .mx-dialog-layer):has(> [role="dialog"] > header .dialog-close-back) {
   padding-bottom: 0;
 }
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) {
@@ -1594,7 +1534,7 @@ html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) {
   box-shadow: none;
 }
 /* The actions share the floor at full width, each at least as wide as its
-   label; a note or an error over them takes its own line, and an empty spacer goes. */
+   label; a note or an error over them takes its own line. */
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > footer,
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > form > footer {
   margin-top: auto;
@@ -1605,17 +1545,8 @@ html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) >
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > form > footer > :not(button) {
   flex: 1 0 100%;
 }
-html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > footer > :empty:not(button),
-html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > form > footer > :empty:not(button) {
-  display: none;
-}
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > footer > button,
 html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > form > footer > button,
-html[data-mixdog-mobile-tabs]
-  [role="dialog"]:has(> header .dialog-close-back)
-  > footer
-  > .settings-import-actions
-  > button,
 html[data-mixdog-mobile-tabs]
   .mixdog-settings-layer
   > .command-surface
@@ -1623,19 +1554,6 @@ html[data-mixdog-mobile-tabs]
   > button {
   flex: 1 1 0;
   min-width: max-content;
-}
-/* An editor's Delete leads the row at its label's width, as it stands apart on the desktop footer: a third of the
-   floor gave it Save's weight. A danger that ends the row is that dialog's answer and keeps its share. */
-html[data-mixdog-mobile-tabs]
-  [role="dialog"]:has(> header .dialog-close-back)
-  > footer
-  > button.danger:not(:last-child),
-html[data-mixdog-mobile-tabs]
-  [role="dialog"]:has(> header .dialog-close-back)
-  > form
-  > footer
-  > button.danger:not(:last-child) {
-  flex: none;
 }
 /* Stretched over its share of the floor, the ghost Cancel read as a stray word: it takes the ladder's quiet plate,
    which a tap's stuck hover leaves alone; the press itself still washes through the ladder's rules. */
@@ -1654,27 +1572,17 @@ html[data-mixdog-mobile-tabs] .schedules-dialog:has(> header .dialog-close-back)
   display: flex;
   flex-direction: column;
 }
-html[data-mixdog-mobile-tabs]
-  :is(.schedules-dialog, .settings-confirm-dialog, .settings-oauth-dialog)
-  > header:has(.dialog-close-back) {
+html[data-mixdog-mobile-tabs] .schedules-dialog > header:has(.dialog-close-back) {
   justify-content: flex-start;
   gap: 4px;
   padding-inline: 4px 16px;
 }
-/* Cards that pad themselves: the header becomes the same row, and the
-   connection card's arrow steps out to that 4px edge. */
-html[data-mixdog-mobile-tabs] :is(.conn-dialog, .browser-import-dialog) > header:has(.dialog-close-back) {
+/* A card that pads itself: the header becomes the same row. */
+html[data-mixdog-mobile-tabs] .browser-import-dialog > header:has(.dialog-close-back) {
   display: flex;
   justify-content: flex-start;
   align-items: center;
   gap: 4px;
-}
-html[data-mixdog-mobile-tabs] .conn-dialog:has(> header .dialog-close-back) {
-  display: flex;
-  flex-direction: column;
-}
-html[data-mixdog-mobile-tabs] .conn-dialog > header:has(.dialog-close-back) {
-  margin-inline-start: calc(4px - var(--mx-dialog-inset));
 }
 html[data-mixdog-mobile-tabs] [role="dialog"] > header:has(.dialog-close-back) .schedules-dialog-header-actions {
   display: contents;
@@ -1728,10 +1636,13 @@ html[data-mixdog-mobile-tabs] .message .message-actions,
 html[data-mixdog-mobile-tabs] .message.assistant .response-footer .message-actions,
 html[data-mixdog-mobile-tabs] .response-footer-trailing .message-actions,
 html[data-mixdog-mobile-tabs] .dock-pr-row-actions,
-html[data-mixdog-mobile-tabs] .dock-scm-branch-action {
+html[data-mixdog-mobile-tabs] .dock-scm-branch-actions {
   opacity: 1;
   pointer-events: auto;
   transition: none;
+}
+html[data-mixdog-mobile-tabs] .dock-scm-branch-actions {
+  position: static;
 }
 /* EXCEPTION — the session row's action is NOT revealed here. An ordinary row
    carries exactly one: Archive, and it is built to take the unread dot's place
@@ -1739,6 +1650,11 @@ html[data-mixdog-mobile-tabs] .dock-scm-branch-action {
    destructive control on every row at once, which is also how the mass-archive incident noted in
    10-rail-pages.css happened. A phone needs a deliberate affordance for it
    (swipe / long-press / overflow), not a permanently live button. */
+/* The rows are 31px everywhere (they are windowed): a touch in one ends at its edges. */
+html[data-mixdog-mobile-tabs] .dock-scm-file {
+  --mx-touch-row: var(--mx-touch-fixed);
+  --mx-touch-min: var(--dock-scm-file-row);
+}
 /* This one also collapses to zero WIDTH at rest, so opacity alone would leave
    it unclickable. */
 html[data-mixdog-mobile-tabs] .dock-scm-file .dock-scm-file-actions {
@@ -1871,8 +1787,7 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-band-seat="tr
 html[data-mixdog-mobile-tabs] .markdown-code > header {
   min-height: var(--mx-touch-fixed-main);
 }
-/* The settled status centres in that taller slot: the working line stands on the same line. Its reasoning link keeps
-   its own place under it. */
+/* The settled status centres in that taller slot: the working line stands on the same line. */
 html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"] .live-activity-status {
   margin-top: calc((var(--mx-touch-fixed-main) - 24px) / 2);
 }
@@ -1971,8 +1886,7 @@ html[data-mixdog-mobile-tabs] .sidebar-usage-account-name {
    sheet carried 18/20/22/24/25/28 at once. */
 html[data-mixdog-mobile-tabs] .dock-scm-check-all,
 html[data-mixdog-mobile-tabs] .workbench-side-panel-tabs,
-html[data-mixdog-mobile-tabs] .workbench-side-icon-bar.is-horizontal,
-html[data-mixdog-mobile-tabs] .workbench-search-input {
+html[data-mixdog-mobile-tabs] .workbench-side-icon-bar.is-horizontal {
   height: var(--mx-touch);
   min-height: var(--mx-touch);
   flex-basis: var(--mx-touch);
@@ -1985,22 +1899,10 @@ html[data-mixdog-mobile-tabs] .workbench-side-icon-bar.is-horizontal > button {
   height: var(--mx-touch);
   flex-basis: var(--mx-touch);
 }
-html[data-mixdog-mobile-tabs] .dock-pr-toolbar > button,
-html[data-mixdog-mobile-tabs] .dock-pr-toolbar .row-overflow-trigger,
-html[data-mixdog-mobile-tabs] .dock-pr-row-actions > button,
-html[data-mixdog-mobile-tabs] .dock-pr-row-actions .row-overflow-trigger,
-html[data-mixdog-mobile-tabs] .dock-scm-list-actions > button,
-html[data-mixdog-mobile-tabs] .workbench-search-input button {
+html[data-mixdog-mobile-tabs] :is(.dock-pr-toolbar, .dock-pr-row-actions) .row-overflow-trigger {
   width: var(--mx-touch-row);
   height: var(--mx-touch-row);
   flex-basis: var(--mx-touch-row);
-}
-/* Fixed tier: these rows are windowed on a constant that lives in TSX, so the
-   row height is not ours to change and the action fills what the row has. */
-html[data-mixdog-mobile-tabs] .dock-scm-file-actions button {
-  width: var(--mx-touch-fixed);
-  height: var(--mx-touch-fixed);
-  flex-basis: var(--mx-touch-fixed);
 }
 
 /* ── 6. Editor panes ───────────────────────────────────────────────────────*/
@@ -2013,16 +1915,16 @@ html[data-mixdog-mobile-tabs] .editor-breadcrumb-picker-header {
 html[data-mixdog-mobile-tabs] .editor-breadcrumb-actions button,
 html[data-mixdog-mobile-tabs] .editor-breadcrumb-picker-header button,
 html[data-mixdog-mobile-tabs] .editor-call-hierarchy-actions button,
-html[data-mixdog-mobile-tabs] .editor-call-hierarchy-expand,
-html[data-mixdog-mobile-tabs] .workspace-pr-editor-header-actions > button {
+html[data-mixdog-mobile-tabs] .editor-call-hierarchy-expand {
   width: var(--mx-touch-row-main);
   height: var(--mx-touch-row-main);
   flex-basis: var(--mx-touch-row-main);
 }
 
 /* ── 7. Studio ─────────────────────────────────────────────────────────────
-   The composer bar moved with the chat footer above; the surface around it
-   did not. The stage close floats over media as a control of its own. */
+   The strip and the composer are the session's own (studio-strip-tools.tsx,
+   studio-composer.tsx); the pictures between them are the Studio's. The stage
+   close floats over media as a control of its own. */
 html[data-mixdog-mobile-tabs] .studio-tile-actions button,
 html[data-mixdog-mobile-tabs] .studio-detail-close {
   width: var(--mx-touch-row-main);
@@ -2054,6 +1956,125 @@ html[data-mixdog-mobile-tabs] .studio-detail-actions > button {
 html[data-mixdog-mobile-tabs] .studio-detail-block-head button {
   min-height: var(--mx-touch-row-main);
 }
+/* A 36px target painting the PC's 28px plate, so a tile shows its picture. */
+html[data-mixdog-mobile-tabs] .studio-tile-actions {
+  top: 2px;
+  right: 2px;
+}
+html[data-mixdog-mobile-tabs] .studio-tile-actions .studio-tile-more {
+  padding: 4px;
+  border-radius: calc(var(--mx-radius-md) + 4px);
+  background-clip: content-box;
+}
+html[data-mixdog-mobile-tabs] .studio-tile-actions .studio-tile-more > svg {
+  width: 16px;
+  height: 16px;
+}
+/* A tap leaves its hover on the tile: the length stays, the hover label does not show. */
+html[data-mixdog-mobile-tabs] .studio-tile-label {
+  display: none;
+}
+html[data-mixdog-mobile-tabs] .studio-tile:hover:has(.studio-tile-label) .studio-tile-badge {
+  opacity: 1;
+}
+html[data-mixdog-mobile-tabs] :is(.studio-kept, .studio-notice-close, .studio-slot-swap, .studio-pending-cancel) {
+  position: relative;
+}
+html[data-mixdog-mobile-tabs]
+  :is(.studio-ref-remove, .studio-kept, .studio-notice-close, .studio-slot-swap, .studio-pending-cancel)::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+/* A day's name over its works is the transcript's date line; the grid's own gap is part of the room under it. */
+html[data-mixdog-mobile-tabs] .studio-grid > .transcript-day-divider {
+  margin: 0 0 calc(-1 * var(--mx-space-3));
+  font-weight: var(--mx-weight-regular);
+}
+/* Selecting: the count stands on the prompt's line, on its text's edge, and gives way to Select all; the actions stand
+   in the row of the + and the send disc. */
+html[data-mixdog-mobile-tabs] .studio-selection-card > .composer-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding-inline: var(--composer-text-inset) 6px;
+}
+html[data-mixdog-mobile-tabs] .studio-selection-card .studio-selection-count {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  padding: 0;
+  font-size: var(--mx-font-reply);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-mixdog-mobile-tabs] .studio-selection-board .mx-select-trigger {
+  width: var(--mx-touch-main);
+  height: var(--mx-touch-main);
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+html[data-mixdog-mobile-tabs] .studio-selection-board .mx-select-trigger > :not(.mx-select-leading) {
+  display: none;
+}
+html[data-mixdog-mobile-tabs] .studio-selection-board .mx-select-leading > svg {
+  width: calc(36px * 16 / 28);
+  height: calc(36px * 16 / 28);
+  color: var(--mx-text);
+  stroke-width: calc(1px * 36 / 28);
+}
+html[data-mixdog-mobile-tabs] .studio-paint-tool {
+  width: var(--mx-touch-main);
+  height: var(--mx-touch-main);
+}
+html[data-mixdog-mobile-tabs] .studio-paint-tool > svg {
+  width: var(--mx-touch-row-glyph-main);
+  height: var(--mx-touch-row-glyph-main);
+}
+html[data-mixdog-mobile-tabs] .studio-paint-size > input[type="range"] {
+  height: var(--mx-touch-row-main);
+}
+html[data-mixdog-mobile-tabs] .studio-detail-block-head button {
+  min-width: var(--mx-touch-row-main);
+}
+html[data-mixdog-mobile-tabs] .studio-detail-edit-tools > .studio-detail-edit,
+html[data-mixdog-mobile-tabs] .studio-detail-edit-menu .mx-select-trigger {
+  min-height: var(--mx-touch-row-main);
+}
+html[data-mixdog-mobile-tabs] .studio-zoom-bar button {
+  min-width: var(--mx-touch-row-main);
+  height: var(--mx-touch-row-main);
+}
+html[data-mixdog-mobile-tabs] .studio-paint-presets > button {
+  height: var(--mx-touch-row-main);
+}
+html[data-mixdog-mobile-tabs] .studio-paint-actions > button {
+  min-height: var(--mx-touch-main);
+}
+/* In the room a keyboard leaves, the picture keeps its share and the actions stay in view: the tools and the prompt come
+   first and the rest scrolls under them. Only the pane's height decides. Not the prompt's focus: a tap takes that before
+   its click lands, and the button would move away. Nor the keyboard's mark: an Android window shrinks with its keyboard,
+   so nothing marks that one as open (shell-viewport.ts). */
+@container studio-detail (max-width: 599px) and (max-height: 600px) {
+  html[data-mixdog-mobile-tabs] .studio-paint .studio-detail-side {
+    /* At least the tools, the prompt and the actions. */
+    max-height: min(100cqh, max(58cqh, 206px));
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  html[data-mixdog-mobile-tabs] .studio-paint :is(.studio-paint-size, .studio-paint-hint, .studio-paint-presets) {
+    order: 1;
+  }
+  html[data-mixdog-mobile-tabs] .studio-paint :is(.studio-paint-hint, .studio-paint-note) {
+    margin: 0;
+  }
+  html[data-mixdog-mobile-tabs] .studio-paint-prompt {
+    min-height: 56px;
+  }
+}
 
 /* ── 8. Dialogs and overlays ───────────────────────────────────────────────
    Dialog HEADERS were already on the touch tier; their bodies were not. */
@@ -2063,15 +2084,10 @@ html[data-mixdog-mobile-tabs] .model-catalog-panel .model-search {
   min-height: var(--mx-touch);
 }
 html[data-mixdog-mobile-tabs] .model-search button,
-html[data-mixdog-mobile-tabs] .webhook-connection-copy,
 html[data-mixdog-mobile-tabs] .mx-toast-close {
   width: var(--mx-touch-row);
   height: var(--mx-touch-row);
   flex-basis: var(--mx-touch-row);
-}
-/* The value text centres optically against its copy button. */
-html[data-mixdog-mobile-tabs] .webhook-connection-value {
-  line-height: var(--mx-touch-row);
 }
 html[data-mixdog-mobile-tabs] .onboarding-top-actions > button {
   width: var(--mx-touch);
@@ -2089,7 +2105,6 @@ html[data-mixdog-mobile-tabs]
     .editor-breadcrumb-picker-header button,
     .editor-call-hierarchy-actions button,
     .editor-call-hierarchy-expand,
-    .workspace-pr-editor-header-actions > button,
     .studio-tile-actions button,
     .studio-detail-close
   )
@@ -2098,17 +2113,7 @@ html[data-mixdog-mobile-tabs]
   height: var(--mx-touch-row-glyph-main);
 }
 html[data-mixdog-mobile-tabs]
-  :is(
-    .row-overflow-trigger,
-    .sidebar-usage-menu,
-    .dock-pr-toolbar > button,
-    .dock-pr-row-actions > button,
-    .dock-scm-list-actions > button,
-    .workbench-search-input button,
-    .model-search button,
-    .webhook-connection-copy,
-    .mx-toast-close
-  )
+  :is(.row-overflow-trigger, .sidebar-usage-menu, .model-search button, .mx-toast-close)
   > svg {
   width: var(--mx-touch-row-glyph);
   height: var(--mx-touch-row-glyph);
@@ -2219,8 +2224,6 @@ html[data-mixdog-mobile-tabs] :is(.studio-detail-stage-close, .studio-detail-nav
    visible without hover. */
 html[data-mixdog-mobile-tabs] .editor-breadcrumb-actions button.editor-breadcrumb-download,
 html[data-mixdog-mobile-tabs] .file-download-button,
-html[data-mixdog-mobile-tabs] .editor-pane-notice button,
-html[data-mixdog-mobile-tabs] .editor-pane-preview-error button,
 html[data-mixdog-mobile-tabs] .preview-download-status > button,
 html[data-mixdog-mobile-tabs] :is(.visualize-empty, .visualize-resource-failures) > button {
   min-width: var(--mx-touch-row-main);
@@ -2255,7 +2258,7 @@ html[data-mixdog-mobile-tabs] .dock-file-menu button {
 :root[data-mixdog-mobile-tabs]:not([data-mixdog-theme="light"]) .workspace-tab-compact-current,
 :root[data-mixdog-mobile-tabs]:not([data-mixdog-theme="light"]) .workspace-tab-compact-current:hover:not(:active),
 :root[data-mixdog-mobile-tabs]:not([data-mixdog-theme="light"]) .tool-activity .tool-activity-content {
-  background: var(--mx-d1-step);
+  background: var(--tool-content-fill, var(--mx-d1-step));
 }
 /* The list keeps the PC's hairline dividers and no section labels; Mixy is
    a raised card, unread a bold name and a silver count pill, typing dots. */
@@ -2288,29 +2291,62 @@ html[data-mixdog-mobile-tabs] .agent-chat-status[data-kind="running"]::before {
   box-shadow:
     7px 0 #b9bfca,
     14px 0 #b9bfca;
-  animation: mx-list-typing calc(30s / 24) steps(3, end) infinite;
+  animation: mx-list-typing calc(75s / 60) steps(3, end) infinite;
 }
-/* An ease-in-out 1 -> 0.35 -> 1, sampled every tenth (steps() replaces the
-   easing). */
+/* An ease-in-out 1 -> 0.35 -> 1, sampled every 3 of the 75 frames (steps()
+   replaces the easing). */
 @keyframes mx-list-typing {
-  10%,
-  90% {
-    opacity: 0.947;
+  0%,
+  100% {
+    opacity: 1;
+  }
+  4%,
+  96% {
+    opacity: 0.992;
+  }
+  8%,
+  92% {
+    opacity: 0.966;
+  }
+  12%,
+  88% {
+    opacity: 0.923;
+  }
+  16%,
+  84% {
+    opacity: 0.861;
   }
   20%,
   80% {
     opacity: 0.784;
   }
-  30%,
-  70% {
-    opacity: 0.566;
+  24%,
+  76% {
+    opacity: 0.697;
+  }
+  28%,
+  72% {
+    opacity: 0.608;
+  }
+  32%,
+  68% {
+    opacity: 0.526;
+  }
+  36%,
+  64% {
+    opacity: 0.456;
   }
   40%,
   60% {
     opacity: 0.403;
   }
-  50% {
-    opacity: 0.35;
+  44%,
+  56% {
+    opacity: 0.369;
+  }
+  48%,
+  52% {
+    opacity: 0.352;
   }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -169,6 +169,9 @@ function isReply(reply: TranscriptItem): boolean {
   );
 }
 
+/** Tool rows, which hold the thoughts, are not searched: no row is read again with the thought under way. */
+export const holdsLiveThought = (_row: TranscriptRowModel): boolean => false;
+
 const isLiveRow = (row: TranscriptRowModel): boolean => row._tag === 'AssistantPart' && Boolean(row.live);
 
 const HTML_ENTITY_RE = /&(?:#(?:\d{1,7}|x[\da-f]{1,6})|[a-z][\da-z]{1,31});/i;
@@ -251,7 +254,8 @@ function rowText(row: TranscriptRowModel, sources: FindSources, needle?: string)
 /** Whether a live row holds `needle`: read from the pages its row rendered when the pass has a reading, else as a
  *  settled row is. */
 function liveRowHolds(row: TranscriptRowModel, needle: string, sources: FindSources): boolean {
-  if (!sources.reading || row._tag !== 'AssistantPart') return rowText(row, sources, needle)?.shown.includes(needle) ?? false;
+  if (!sources.reading || row._tag !== 'AssistantPart')
+    return rowText(row, sources, needle)?.shown.includes(needle) ?? false;
   const pages = sources.reading.pages(String(row.key));
   return pages !== null && pageHolds(pages, needle, sources.reading) === true;
 }

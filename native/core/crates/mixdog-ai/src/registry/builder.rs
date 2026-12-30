@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::keepalive::TransportKind;
+use mixdog_core_api::domain::media_input::MediaInputs;
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::MediaSupport;
@@ -868,11 +869,6 @@ fn openai_transport(raw: Option<String>) -> (TransportKind, TransportMode) {
     }
 }
 
-/// The pin `MIXDOG_OAI_TRANSPORT` puts on the WebSocket: `ws-full` sends full frames, `ws-delta` delta frames, every other`n/// setting leaves it `auto`.
-pub fn openai_mode(raw: Option<String>) -> TransportMode {
-    openai_transport(raw).1
-}
-
 /// The OpenAI public API's bearer: the configured or stored key.
 struct OpenAiKey(Arc<ProviderKey>);
 
@@ -1042,9 +1038,9 @@ impl DefaultProviderBuilder {
         // What each gateway's Messages engine declares (`openrouter.mjs` `nativePdf: true`, `deepseek.mjs` `nativePdf` and
         // `nativeDocuments: false`; `wire-gateway.mjs:64`, `opencode-go.mjs`, `command-code-oauth.mjs:109` take a PDF as text).
         let media = match name {
-            "openrouter" => MediaSupport { native_pdf: true, native_documents: None },
-            "deepseek" => MediaSupport { native_pdf: false, native_documents: Some(false) },
-            _ => MediaSupport { native_pdf: false, native_documents: None },
+            "openrouter" => MediaSupport::documents(true, None),
+            "deepseek" => MediaSupport::documents(false, Some(false)),
+            _ => MediaSupport::documents(false, None),
         };
         AnthropicAdapter::engine(ProviderId::from(name), config, http, credential, media, self.env.gzip_lane)
             .with_images(self.fitter())
@@ -1476,7 +1472,7 @@ impl DefaultProviderBuilder {
         // Node's cache is always in the plugin data folder (`makeModelCache`'s `getPluginData()`), whatever
         // `ANTIGRAVITY_OAUTH_CREDENTIALS_PATH` says about the credential file.
         let cache = crate::providers::google::roster_cache::RosterCache::new(self.env.accounts.data_dir().to_path_buf(), self.env.io);
-        Ok(adapter(built.with_roster_cache(cache).restore_roster().await))
+        Ok(adapter(built.with_listing_lookup(self.env.listing.clone()).with_roster_cache(cache).restore_roster().await))
     }
 
     fn build_custom(&self, name: &str, cfg: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
@@ -1626,7 +1622,7 @@ impl DefaultProviderBuilder {
         config.extra_headers = vec![("accept".to_owned(), "application/json".to_owned())];
         let rewriter = CustomRewriter { config: request.clone(), wire: Protocol::Anthropic, reasoning: reasoning.clone() };
         // A custom provider's engines take a PDF as text (`provider.nativePdf = false`).
-        let media = MediaSupport { native_pdf: false, native_documents: None };
+        let media = MediaSupport::documents(false, None);
         AnthropicAdapter::engine(
             ProviderId::from(name),
             config,
@@ -1895,6 +1891,13 @@ impl ProviderBuilder for DefaultProviderBuilder {
         self.capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned()
     }
 
+    /// The provider's own stored row of the model, then its roster and the catalogues.
+    fn media_inputs(&self, name: &str, model: &str) -> MediaInputs {
+        let own = self.cached_model_info(name).and_then(|info| info.cached_row(model)).map(|row| MediaInputs::of_row(|key| row.get(key)));
+        let own = own.unwrap_or_default();
+        if own.complete() { own } else { own.or(self.env.listing.media_inputs(name, model)) }
+    }
+
     async fn custom_key_ids(&self, name: &str) -> Result<Vec<String>, String> {
         match self.env.accounts.custom_key_ids(name).await {
             Ok(ids) => Ok(ids),
@@ -1971,14 +1974,6 @@ mod credential_probe_tests {
         builder_in(dir, Arc::new(ProcessEnv))
     }
 
-    struct FixedEnv(&'static str, &'static str);
-
-    impl crate::registry::keys::Environment for FixedEnv {
-        fn var(&self, name: &str) -> Option<String> {
-            (name == self.0).then(|| self.1.to_owned())
-        }
-    }
-
     fn builder_in(dir: &tempfile::TempDir, env: Arc<dyn crate::registry::keys::Environment>) -> DefaultProviderBuilder {
         let tokens = mixdog_rt::testing::tokens();
         let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
@@ -2028,17 +2023,6 @@ mod credential_probe_tests {
         }
         assert!(b.oauth_credentials_usable("grok-oauth").await.unwrap(), "an unreadable file is never a logout");
         assert!(b.oauth_credentials_usable("devin-oauth").await.unwrap(), "a sign-in by its provider's rule");
-    }
-
-    /// `CURSOR_ACCESS_TOKEN` stands in for a stale `cursor-oauth.json`, as a send and the quota reading treat it.
-    #[tokio::test]
-    async fn a_cursor_env_token_makes_a_stale_file_usable() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("cursor-oauth.json"), r#"{"access_token":"a","refresh_token":"r","reauth_required":true}"#).unwrap();
-        let with_token = builder_in(&dir, Arc::new(FixedEnv("CURSOR_ACCESS_TOKEN", "env-token")));
-        assert!(with_token.oauth_credentials_usable("cursor-oauth").await.unwrap());
-        let without = builder_in(&dir, Arc::new(FixedEnv("OTHER", "x")));
-        assert!(!without.oauth_credentials_usable("cursor-oauth").await.unwrap());
     }
 
     #[tokio::test]

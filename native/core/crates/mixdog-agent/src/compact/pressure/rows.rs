@@ -119,7 +119,7 @@ pub fn image_descriptor(block: &Value) -> Option<ImageDescriptor> {
     };
     let detail =
         detail_of(&[field("detail"), image_url.and_then(|v| v.get("detail")), source.and_then(|v| v.get("detail")), inline.and_then(|v| v.get("detail"))]);
-    let described = |identity: String| Some(ImageDescriptor { identity, width, height, detail: detail.clone() });
+    let described = |identity: String| Some(ImageDescriptor { identity, width, height, detail: detail.clone(), stored_size: None });
     if kind == Some("image") {
         if is_attachment_reference(block) {
             let reference = string_or_empty(field("attachmentRef"));
@@ -131,6 +131,7 @@ pub fn image_descriptor(block: &Value) -> Option<ImageDescriptor> {
                 width: positive_dimension(&[field("width"), field("dimensions").and_then(|d| d.get("width"))]),
                 height: positive_dimension(&[field("height"), field("dimensions").and_then(|d| d.get("height"))]),
                 detail,
+                stored_size: None,
             });
         }
         if let Some(data) = non_empty(field("data")) {
@@ -473,7 +474,7 @@ pub fn rows_exact_signature<R: AttachmentBytes + ?Sized>(rows: &[Value], blobs: 
         .map(|m| {
             let text = estimate_text(m, blobs)?;
             let images = images_of(m);
-            let allowance: u64 = images.iter().map(ImageDescriptor::allowance).sum();
+            let allowance: u64 = images.iter().map(ImageDescriptor::signed_allowance).sum();
             Ok(json!([or_empty(m, "role"), or_empty(m, "toolCallId"), text, allowance, images.iter().map(ImageDescriptor::json).collect::<Vec<_>>()]))
         })
         .collect::<Result<Vec<_>, R::Error>>()?;

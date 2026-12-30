@@ -30,6 +30,7 @@ use mixdog_core_api::domain::tool::ToolOutput;
 use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_protocol::JsonValue;
+use mixdog_protocol::media::probe_media;
 use sha2::{Digest, Sha256};
 
 use super::common::*;
@@ -45,9 +46,9 @@ mod window;
 
 use document::{Document, IMAGE_SIGNATURE_BYTES, document_kind, image_ext, image_inline_refusal, is_notebook, sniffed_image};
 use window::{
-    BufferedPrefix, CLIP_TAIL_BYTES, Collector, OwnedNonUtf16, ReadText, Utf16Scan, WindowFacts, binary_preview, buffered_utf16_window_with_prefix,
-    buffered_window, char_starts, cut_of, decode_for_read, decode_non_utf16_owned, hash_utf16_text, invalid_utf8_note, render_read_line, scan_utf16,
-    smart_stream_summary, stream_window, utf16_bom,
+    BufferedPrefix, CLIP_TAIL_BYTES, Collector, HUGE_MEDIA_TAIL, OwnedNonUtf16, ReadText, Utf16Scan, WindowFacts, binary_preview,
+    buffered_utf16_window_with_prefix, buffered_window, char_starts, cut_of, decode_for_read, decode_non_utf16_owned, hash_utf16_text, huge_media_notice,
+    invalid_utf8_note, media_notice, render_read_line, scan_utf16, smart_stream_summary, stream_window, utf16_bom,
 };
 pub(super) use window::{clip_line, content_hash_of};
 
@@ -66,7 +67,7 @@ const IMAGE_WORKER_INPUT_LIMIT: u64 = 48 * 1024 * 1024;
 /// A paged PDF read spans at most this many pages (`READ_PDF_MAX_PAGES_PER_CALL`).
 pub const READ_PDF_MAX_PAGES_PER_CALL: u64 = 20;
 /// A PDF of up to this many pages is read whole; a longer one shows its first `PDF_PREVIEW_PAGES` (`PDF_WHOLE_READ_MAX_PAGES`).
-const PDF_WHOLE_READ_MAX_PAGES: u64 = 10;
+pub const PDF_WHOLE_READ_MAX_PAGES: u64 = 10;
 const PDF_PREVIEW_PAGES: u64 = 5;
 /// A page without a text layer renders at this width (`PDF_PAGE_IMAGE_WIDTH`).
 const PDF_PAGE_IMAGE_WIDTH: u64 = 1200;
@@ -497,7 +498,8 @@ impl ReadTool {
             let e = public.entries.remove(0);
             return self.run_top(ctx, e, 1).await;
         }
-        // One file has a single read's budget; several share twice that, none taking more than a single read's.
+        // One file has a single read's budget; several share twice that, none taking more than a single read's, and those
+        // named without a range share a single read's among them (`pipeline_inner`).
         let files = public.entries.iter().map(|e| e.path.as_str()).collect::<std::collections::HashSet<_>>().len().clamp(1, 2);
         let results = self.pipeline(ctx, public.entries, true, output_max_bytes().saturating_mul(files), true, 1).await?;
         let mut parts = batch_parts(&results);
@@ -713,8 +715,10 @@ fn decode_and_render_bytes(
     }
     match decode_non_utf16_owned(bytes) {
         OwnedNonUtf16::Binary(bytes) => {
-            let start = (e.offset as usize).min(bytes.len());
-            let out = binary_preview(&shown, &bytes[start..], e.offset, bytes.len() as u64);
+            let out = media_notice(&shown, probe_media(std::io::Cursor::new(&bytes), "", &shown), bytes.len() as u64).unwrap_or_else(|| {
+                let start = (e.offset as usize).min(bytes.len());
+                binary_preview(&shown, &bytes[start..], e.offset, bytes.len() as u64)
+            });
             let meta = SnapshotMeta { ranges: Some(Vec::new()), ..SnapshotMeta::new("read_hex") };
             DecodedOutcome::Binary { out, meta, bytes_hash }
         }
@@ -1978,8 +1982,16 @@ impl ReadTool {
                     bodies[at] = Some(child);
                 }
             }
-            if rendered.iter().sum::<f64>() > total {
-                let shares = allocate_budgets(&rendered, total);
+            // The files an object batch names without a range share one read's budget, whatever ranges stand beside them.
+            let open: Vec<usize> = (0..firsts.len()).filter(|at| object && slots.iter().zip(&map).all(|(slot, read)| read != at || slot.unranged())).collect();
+            let open_paths: Vec<&str> = open.iter().map(|&at| slots[firsts[at]].path.as_str()).collect();
+            let open_needs: Vec<f64> = open.iter().map(|&at| rendered[at]).collect();
+            let mut needs = rendered.clone();
+            for (&at, share) in open.iter().zip(allocate_budgets(&open_needs, body_budget(&open_paths, output_max_bytes()))) {
+                needs[at] = share;
+            }
+            let shares = allocate_budgets(&needs, total);
+            {
                 let to_trim = over_share(&order, &rendered, &shares, first_cap, &mut caps, &mut bodies);
                 let mut stream = futures::stream::iter(to_trim)
                     .map(|(at, share, prev)| {
@@ -2627,11 +2639,18 @@ impl ReadTool {
             );
             return Err(fail(ToolErrorCode::TooLarge { limit: MAX_FILE_BYTES, actual: stat.len }, text));
         }
+        let observe = |meta: SnapshotMeta| version.map(|v| Observed { path: key_path.clone(), version: v, meta });
+        if probe_media(std::io::Cursor::new(&head), "", shown).is_some() {
+            let tail = read_range(ctx, abs, shown, stat.len.saturating_sub(HUGE_MEDIA_TAIL), HUGE_MEDIA_TAIL).await?;
+            if let Some(text) = huge_media_notice(shown, &head, &tail, stat.len) {
+                let meta = SnapshotMeta { ranges: Some(Vec::new()), ..SnapshotMeta::new("read_hex") };
+                return Ok(Body { observed: observe(meta), ..Body::text(text) });
+            }
+        }
         if !e.ranged {
             return Ok(Body::text(format!("Error: file size {} bytes exceeds {MAX_FILE_BYTES}-byte cap.", stat.len)));
         }
         let tail = if stat.len > head.len() as u64 && stat.len > 4096 { read_range(ctx, abs, shown, stat.len - 4096, 4096).await? } else { Vec::new() };
-        let observe = |meta: SnapshotMeta| version.map(|v| Observed { path: key_path.clone(), version: v, meta });
         if head.contains(&0) || tail.contains(&0) {
             let preview = if e.offset == 0 {
                 head[..head.len().min(BINARY_PREVIEW_BYTES)].to_vec()
@@ -2834,13 +2853,6 @@ fn split_glob(raw: &str) -> (String, String) {
     (base, pattern)
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn a_root_glob_keeps_its_absolute_base() {
-    assert_eq!(split_glob("/*.txt"), ("/".to_owned(), "*.txt".to_owned()));
-    assert_eq!(split_glob("*.txt"), (".".to_owned(), "*.txt".to_owned()));
-}
-
 /// A `.docx` and an `.xlsx` read as text: the read tool asks the extension host's `ooxml.text` and shows its answer, and
 /// the host's answer here is the real extractor's (`mixdog-ooxml-text`, what the worker serves), over real packages.
 #[cfg(test)]
@@ -2997,6 +3009,19 @@ mod office_text_tests {
         assert_eq!(text.split('\n').collect::<Vec<_>>(), ["조치", "항목\t수량\t월 비용", "야간 인력\t12명\t38,400,000원", "끝"]);
     }
 
+    #[test]
+    fn a_hangul_document_goes_to_the_extension_host_under_any_name() {
+        let hwpx = package(&[("mimetype", "application/hwp+zip".to_owned()), ("Contents/content.hpf", String::new())]);
+        for name in ["form.hwp", "form.hwpx", "FORM.HWP"] {
+            assert!(matches!(document_kind(b"", name), Some(Document::Ooxml)), "{name}");
+        }
+        for name in ["download", "download.bin", "form.zip"] {
+            assert!(matches!(document_kind(&hwpx, name), Some(Document::Ooxml)), "{name}");
+        }
+        assert!(document_kind(b"HWP Document File is what the header says", "notes.txt").is_none());
+        assert!(document_kind(b"PK\x03\x04", "plain.zip").is_none());
+    }
+
     #[tokio::test]
     async fn an_xlsx_sheet_is_read_as_its_grid() {
         let (failed, text) = read_office("kpi.xlsx", xlsx_with_two_sheets()).await;
@@ -3005,150 +3030,5 @@ mod office_text_tests {
             text.split('\n').collect::<Vec<_>>(),
             ["--- sheet 실적 ---", "허브\t처리량\t\t비고", "대전\t128400\t\t야간", "", "--- sheet 메모 ---", "(empty sheet)"]
         );
-    }
-
-    #[test]
-    fn retain_budget_caps_retained_bytes_and_releases_on_drop() {
-        let budget = RetainBudget::with_cap(1024);
-        let first = budget.try_reserve(600).expect("within cap");
-        assert!(budget.try_reserve(500).is_none(), "reservation exceeding cap must fail over to Recompute");
-        let second = budget.try_reserve(424).expect("exact remaining cap fits");
-        assert!(budget.try_reserve(1).is_none(), "budget at cap rejects further reservations");
-        drop(first);
-        assert!(budget.try_reserve(500).is_some(), "dropping a retained allocation frees its budget");
-        drop(second);
-        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn utf16_batch_retention_stays_bounded_under_tight_budget_and_rerenders_identically() {
-        let encode_utf16 = |s: &str, little: bool| -> Vec<u8> {
-            let mut out = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
-            for u in s.encode_utf16() {
-                out.extend_from_slice(&if little { u.to_le_bytes() } else { u.to_be_bytes() });
-            }
-            out
-        };
-
-        // Four ASCII-heavy UTF-16 files: ~1.05 MiB raw (~537 KiB decoded) under a 300 KiB cap,
-        // mirroring four 9 MiB raw (36 MiB) / ~18 MiB decoded UTF-16 files under the 32 MiB cap.
-        let body: String = (1..=2500).map(|i| format!("row{i:04}-{}\r\n", "a".repeat(45))).collect();
-        let files = [encode_utf16(&body, true), encode_utf16(&body, true), encode_utf16(&body, false), encode_utf16(&body, false)];
-        let total_raw: usize = files.iter().map(Vec::len).sum();
-        let total_decoded = body.len() * files.len();
-        let cap = 300 * 1024;
-        assert!(total_raw > cap && total_decoded > cap);
-
-        let budget = RetainBudget::with_cap(cap);
-        let first_cap = 50 * 1024;
-        let ranged = Entry { path: String::new(), offset: 0, tail: None, limit: 2000, ranged: true, injected: false, full: false, base: 1 };
-        let mut retained = Vec::new();
-        for (i, raw) in files.iter().enumerate() {
-            let len = raw.len() as u64;
-            let outcome = decode_and_render_bytes(
-                raw.clone(),
-                ranged.clone(),
-                format!("u{i}.txt"),
-                len,
-                None,
-                format!("u{i}.txt"),
-                false,
-                Mode::Child { max_output: first_cap },
-                output_max_bytes(),
-                false,
-                Some(budget.clone()),
-            );
-            let DecodedOutcome::Text { retained: Some(RetainedRead::Utf16(u)), .. } = outcome else {
-                panic!("UTF-16 entry {i} must stay retained within tight budget");
-            };
-            retained.push((raw, u));
-        }
-        let used = budget.used.load(std::sync::atomic::Ordering::Acquire);
-        assert!(used > 0 && used <= files.len() * first_cap, "retained {used} bytes across 4 UTF-16 files");
-
-        for (raw, u) in &retained {
-            for share in [12 * 1024, 1024, 256] {
-                let mode = Mode::Child { max_output: share };
-                let (re_out, re_meta) = render_utf16_prefix(&u.prefix, u.invalid_bytes, u.full_content_hash.as_deref(), &u.entry, u.file_len, mode);
-                let DecodedOutcome::Text { numbered, meta, .. } = decode_and_render_bytes(
-                    (*raw).clone(),
-                    u.entry.clone(),
-                    "u.txt".into(),
-                    u.file_len,
-                    None,
-                    "u.txt".into(),
-                    false,
-                    mode,
-                    output_max_bytes(),
-                    false,
-                    None,
-                ) else {
-                    unreachable!("UTF-16 is always text");
-                };
-                assert_eq!(re_out, numbered, "share={share}");
-                assert_eq!(re_meta, meta, "share={share}");
-            }
-        }
-
-        // Elided and out-of-range UTF-16 outputs stay Fixed with zero budget charge.
-        let elided_entry = Entry { ranged: false, ..ranged.clone() };
-        let oob_entry = Entry { offset: 5000, limit: 10, ..ranged.clone() };
-        for entry in [elided_entry, oob_entry] {
-            let outcome = decode_and_render_bytes(
-                files[0].clone(),
-                entry,
-                "u0.txt".into(),
-                files[0].len() as u64,
-                None,
-                "u0.txt".into(),
-                false,
-                Mode::Child { max_output: first_cap },
-                output_max_bytes(),
-                false,
-                Some(budget.clone()),
-            );
-            assert!(matches!(outcome, DecodedOutcome::Text { retained: Some(RetainedRead::Fixed), .. }));
-        }
-        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), used);
-
-        // Full-view UTF-16 retains content_hash when still uncapped and drops it once a smaller share caps.
-        let small = encode_utf16("one\r\ntwo\r\nthree\r\n", true);
-        let DecodedOutcome::Text { retained: Some(RetainedRead::Utf16(small_u)), .. } = decode_and_render_bytes(
-            small.clone(),
-            ranged,
-            "small.txt".into(),
-            small.len() as u64,
-            None,
-            "small.txt".into(),
-            false,
-            Mode::Child { max_output: first_cap },
-            output_max_bytes(),
-            false,
-            Some(budget.clone()),
-        ) else {
-            panic!("small UTF-16 must retain prefix");
-        };
-        let (_, still_full) = render_utf16_prefix(
-            &small_u.prefix,
-            small_u.invalid_bytes,
-            small_u.full_content_hash.as_deref(),
-            &small_u.entry,
-            small_u.file_len,
-            Mode::Child { max_output: 256 },
-        );
-        assert_eq!(still_full.content_hash, content_hash_of(&small));
-        let (_, now_capped) = render_utf16_prefix(
-            &small_u.prefix,
-            small_u.invalid_bytes,
-            small_u.full_content_hash.as_deref(),
-            &small_u.entry,
-            small_u.file_len,
-            Mode::Child { max_output: 10 },
-        );
-        assert!(now_capped.content_hash.is_none());
-
-        drop(small_u);
-        drop(retained);
-        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

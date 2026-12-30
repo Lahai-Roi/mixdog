@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopSettingKey } from '../shared/contract-settings';
 import { holdBootSurface, reportBootSurfaceReady } from './boot-metrics';
+import { useBotOrder } from './bot-order-store';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
-import { usagePinRowHeight, usagePinVisibleCount } from './rail-usage-pin-room';
+import { usagePinBlockHeight, usagePinRowHeight, usagePinVisibleCount } from './rail-usage-pin-room';
 import { useUsageAccountPools } from './usage-account-pools';
 import type { UsageApi, UsageDashboardSnapshot } from './usage-dashboard-store';
 import {
@@ -19,9 +20,11 @@ import {
 import { readGlobalCapabilities } from './global-capability-reads';
 import { useRemoteBootWaitExpired } from './use-remote-boot-wait';
 import { subscribeSetupChanges } from './setup-change-refresh';
+import { useStoreWhile } from './use-store-while';
 
 const USAGE_RAIL_PIN_KEY = 'mixdog.desktop.usage-rail-pin.v1';
 const USAGE_RAIL_PREFS_KEY = 'mixdog.desktop.usage-rail-prefs.v2';
+const USAGE_RAIL_PREFS_CHANGED = 'mixdog:usage-rail-prefs-changed';
 
 // A stable empty list, so memoized rows do not change identity while unpinned.
 const NO_ENTRIES: ReturnType<typeof usagePinEntries> = [];
@@ -91,9 +94,23 @@ function writeRailRoster(roster: UsagePinRosterEntry[]): void {
 function writeRailPrefs(prefs: RailPrefs): void {
   try {
     window.localStorage.setItem(USAGE_RAIL_PREFS_KEY, JSON.stringify(prefs));
+    window.dispatchEvent(new window.Event(USAGE_RAIL_PREFS_CHANGED));
   } catch {
     /* storage-less host */
   }
+}
+
+function subscribeRailPrefs(listener: () => void): () => void {
+  window.addEventListener(USAGE_RAIL_PREFS_CHANGED, listener);
+  return () => window.removeEventListener(USAGE_RAIL_PREFS_CHANGED, listener);
+}
+
+const hiddenRowsText = () => JSON.stringify(readRailPrefs().hidden);
+
+/** The usage panel's rows the user unchecked (`usageRowKey`), live while `active`, for surfaces outside the rail. */
+export function useHiddenUsageRows(active: boolean): ReadonlySet<string> {
+  const text = useStoreWhile(active, subscribeRailPrefs, hiddenRowsText);
+  return useMemo(() => new Set<string>(JSON.parse(text)), [text]);
 }
 
 type SidebarUsageModule = typeof import('./SidebarUsage');
@@ -258,14 +275,9 @@ function useRailPrefs(enabled: boolean) {
 /** Keep pin restoration and its measured first frame in one owner. */
 export function useUsageRailPin(
   snapshot: UsageDashboardSnapshot,
-  refs: {
-    rail: RefObject<HTMLElement | null>;
-    nav: RefObject<HTMLElement | null>;
-    settings: RefObject<HTMLElement | null>;
-  },
   enabled: boolean,
-  /** Height of rail cells below the destinations besides Settings (the update slot). */
-  extraHeight = 0,
+  /** What the rail leaves the block, its other cells taken off (unmeasured: any height). */
+  room = Number.POSITIVE_INFINITY,
   api?: UsageApi
 ) {
   const {
@@ -306,14 +318,17 @@ export function useUsageRailPin(
     };
   }, [rosterWanted]);
   const liveResult = snapshot.status === 'ready';
+  const providerOrder = useBotOrder();
   const providerRows = useMemo(() => {
     if (!usagePinned) return NO_ENTRIES;
-    return usagePinEntriesWithRoster(real, liveResult ? [] : (remembered ?? setupRoster ?? []), railBars);
-  }, [usagePinned, real, liveResult, remembered, setupRoster, railBars]);
+    const roster = liveResult ? [] : (remembered ?? setupRoster ?? []);
+    return usagePinEntriesWithRoster(real, roster, railBars, providerOrder);
+  }, [usagePinned, real, liveResult, remembered, setupRoster, railBars, providerOrder]);
   const expanding = usagePinned && accountsExpanded;
   const accountPools = useUsageAccountPools(
     api,
-    providerRows.filter((entry) => !entry.pending).map((entry) => entry.provider),
+    // In the fixed order: a new one would read every roster again.
+    real.map((entry) => entry.provider),
     expanding
   );
   const wanted = useMemo(
@@ -333,36 +348,13 @@ export function useUsageRailPin(
     writeRailRoster(drawnRoster);
     setRemembered(drawnRoster);
   }, [liveResult, drawnSignature]);
-  // How many slots the rail has room for (unmeasured: all of them).
-  const [pinRoom, setPinRoom] = useState(Number.POSITIVE_INFINITY);
   const [scrollStart, setScrollStart] = useState(0);
-  const { rail, nav, settings } = refs;
   const rowHeight = usagePinRowHeight(railPercent, railBars === 'short-long');
-  useLayoutEffect(() => {
-    const element = rail.current;
-    if (!element || wanted.length === 0) return;
-    const measure = () =>
-      setPinRoom(
-        usagePinVisibleCount({
-          railHeight: element.clientHeight,
-          navHeight: nav.current?.scrollHeight ?? 0,
-          settingsHeight: (settings.current?.offsetHeight ?? 0) + extraHeight,
-          total: wanted.length,
-          limit: slotLimit,
-          rowHeight,
-        })
-      );
-    // Measure before paint, not after a provisional tall stack was visible.
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [nav, rail, settings, wanted.length, extraHeight, slotLimit, rowHeight]);
   // Without accounts expanded the stack is all or nothing, as before; with a
   // slot limit it shows a window of slots that the chevrons and wheel move.
-  const room = Math.min(wanted.length, slotLimit, pinRoom);
+  const fitting = usagePinVisibleCount({ room, total: wanted.length, limit: slotLimit, rowHeight });
   const hasAccountSlots = wanted.some((entry) => entry.accountIndex !== undefined);
-  const visibleCount = hasAccountSlots || room === wanted.length ? room : 0;
+  const visibleCount = hasAccountSlots || fitting === wanted.length ? fitting : 0;
   const start = Math.max(0, Math.min(scrollStart, wanted.length - visibleCount));
   const usagePinScroll = {
     hasPrev: visibleCount > 0 && start > 0,
@@ -404,6 +396,12 @@ export function useUsageRailPin(
     toggleUsageRow,
     loading,
     usagePinRows: wanted.slice(start, start + visibleCount),
+    /** Of the whole block, scroll chevrons included. */
+    usageHeight: usagePinBlockHeight(
+      visibleCount,
+      rowHeight,
+      Number(usagePinScroll.hasPrev) + Number(usagePinScroll.hasNext)
+    ),
     usagePinScroll,
   };
 }

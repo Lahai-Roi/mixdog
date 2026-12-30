@@ -168,6 +168,10 @@ pub struct VisualizeHostTab {
     pub version: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<bool>,
+    /// The live files are not kept as a version. Always `true` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "true"))]
+    pub live_unkept: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_assets: Option<Vec<String>>,
     /// A data URL.
@@ -175,6 +179,13 @@ pub struct VisualizeHostTab {
     pub thumbnail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_version: Option<u32>,
+    /// In place of `thumbnail`: names the picture the desktop holds of `thumbnail_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_id: Option<String>,
+    /// That picture was drawn without the outside network the page may use. Always `true` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "true"))]
+    pub thumbnail_offline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Vec<VisualizeAnnotation>>,
     /// The running turn's own tab, shown at the user's request while the turn still writes it. Always `true` when
@@ -950,6 +961,9 @@ pub struct HostNotificationShowParams {
     /// The server's name, shown as the notification's source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The approval or question the notification tells of: `host/notification/close` names it once nothing waits any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
 }
 
 /// A subscriber change → `on` with the largest options of the session's subscribers, last subscriber gone → `off`

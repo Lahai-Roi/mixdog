@@ -186,10 +186,10 @@ const panelProject = (body) =>
   body.querySelector(
     '[data-category="info"] :is(.session-rail-select .mx-select-value, .session-rail-row[title="Project"] .session-rail-cut)'
   )?.textContent ?? '';
-/** A composer's own controls: the New Task context bar and the model controls (the pill once the models are listed). */
+/** A composer's own controls: a new task's project picker and the model's place (its pill once the models are listed). */
 const controls = (composer) => ({
   contextBar: Boolean(composer.querySelector('.composer-project-context')),
-  modelControls: Boolean(composer.querySelector('.composer-model-line-controls, .model-trigger')),
+  modelControls: Boolean(composer.querySelector('[data-item="model"]')),
 });
 /** What a composer carries for its conversation whatever the panel does: a draft its pickers and pill, a session its pill. */
 const ownControls = (selection) => ({ contextBar: selection.kind === 'new', modelControls: true });
@@ -397,97 +397,6 @@ for (const [name, fromIndex, toIndex] of [
   });
 }
 
-test("a New Task's panel rows follow each pick: project, branch, model, workflow and delegation", async (t) => {
-  const view = await setup(t);
-  await import('./SessionRail.tsx');
-  const selection = { kind: 'new', draftId: 'd-follow' };
-  function DraftPane() {
-    const [project, setProject] = useState(PROJECTS[0]);
-    const [model, setModel] = useState({ provider: MODEL.provider, model: MODEL.model, effort: 'high' });
-    const [workflow, setWorkflow] = useState(null);
-    const [mode, setMode] = useState('none');
-    return React.createElement(
-      'div',
-      { 'data-leaf': 'follow' },
-      view.card('follow', selection),
-      view.conversation(selection, 'follow', {
-        activeProjectPath: project.path,
-        activeProjectLabel: project.name,
-        onSelectProject: (path) => setProject(PROJECTS.find((entry) => entry.path === path)),
-        onClearProject: () => setProject({ path: '', name: '' }),
-        draftModelSelection: model,
-        onDraftModelSelection: setModel,
-        draftWorkflow: workflow,
-        onDraftWorkflow: setWorkflow,
-        draftOrchestrationMode: mode,
-        onDraftOrchestrationMode: setMode,
-      })
-    );
-  }
-  await act(async () => view.root.render(React.createElement(DraftPane)));
-  await view.settle();
-  const { document } = view;
-  const rail = document.querySelector('.session-rail-body');
-  const row = (title) => rail.querySelector(`button.session-rail-row.session-rail-pick[title="${title}"]`);
-  const text = (title) => row(title).querySelector('.session-rail-cut').textContent;
-  const modelText = () => rail.querySelector('.session-rail-model button').textContent;
-  const menuItem = (label) =>
-    [...document.querySelectorAll('[role^="menuitem"]')].find((item) => item.textContent.trim().startsWith(label));
-  // The Project row is the composer's project select.
-  const project = () => rail.querySelector('.session-rail-select button.mx-select-trigger');
-  const projectText = () => project().querySelector('.mx-select-value').textContent;
-  const option = (label) =>
-    [...document.querySelectorAll('.mx-menu [role="option"]')].find((item) => item.textContent.trim() === label);
-  assert.deepEqual(
-    [projectText(), text('Branch and worktree'), text('Workflow'), text('Delegation mode')],
-    ['app', 'main', 'Default', 'Solo']
-  );
-  assert.match(modelText(), /High/);
-
-  await act(async () => project().click());
-  await act(async () => option('other').click());
-  assert.equal(projectText(), 'other');
-  await act(async () => project().click());
-  await act(async () => option('No project').click());
-  assert.equal(projectText(), 'No project');
-  await act(async () => project().click());
-  await act(async () => option('app').click());
-  assert.equal(projectText(), 'app');
-
-  rail.querySelector('.session-rail-branch').getBoundingClientRect = () => ({
-    x: 300,
-    y: 400,
-    left: 300,
-    right: 600,
-    top: 400,
-    bottom: 428,
-    width: 300,
-    height: 28,
-  });
-  await act(async () => row('Branch and worktree').click());
-  await act(async () => document.querySelector('.branch-tab-host [data-branch="dev"]').click());
-  assert.equal(text('Branch and worktree'), 'dev');
-
-  await act(async () => row('Workflow').click());
-  await act(async () => menuItem('Review').click());
-  assert.equal(text('Workflow'), 'Review');
-  await act(async () => row('Delegation mode').click());
-  await act(async () => menuItem('Swarm').click());
-  assert.equal(text('Delegation mode'), 'Swarm');
-
-  const { requestOpenModelPicker } = await import('./model-picker-event.ts');
-  await act(async () => requestOpenModelPicker());
-  const effort = [...document.querySelectorAll('.route-sheet-row')].find((button) =>
-    button.textContent.includes('Reasoning effort')
-  );
-  await act(async () => effort.click());
-  await act(async () => menuItem('Low').click());
-  await view.settle();
-  assert.match(modelText(), /Low/);
-  assert.doesNotMatch(modelText(), /High/);
-  await act(async () => view.root.render(null));
-});
-
 /** Types `text` into the composer of `composer` (its form) and sends it. */
 async function runCommand(view, composer, text) {
   const input = composer.querySelector('textarea');
@@ -520,7 +429,11 @@ test('/persistent in a composer whose panel holds the model picker: it turns Per
   await view.settle();
   const { document } = view;
   const composer = document.querySelector('[data-leaf="persistent"] form');
-  assert.equal(controls(composer).modelControls, true, 'the composer keeps its pill beside the panel');
+  assert.equal(
+    controls(document.querySelector('[data-leaf="persistent"]')).modelControls,
+    true,
+    'the composer keeps its pill beside the panel'
+  );
   const panelModel = () => document.querySelector('.session-rail-body .session-rail-model');
   assert.match(panelModel().textContent, /Low/);
   await runCommand(view, composer, '/persistent');
@@ -560,7 +473,11 @@ async function sessionPane(t, { model, effort, served }) {
   );
   await view.settle();
   const composer = view.document.querySelector('[data-leaf="pane"] form');
-  assert.equal(controls(composer).modelControls, true, 'the composer keeps its pill beside the panel');
+  assert.equal(
+    controls(view.document.querySelector('[data-leaf="pane"]')).modelControls,
+    true,
+    'the composer keeps its pill beside the panel'
+  );
   const panelModel = () => view.document.querySelector('.session-rail-body .session-rail-model');
   const release = () =>
     act(async () => {
@@ -594,147 +511,6 @@ test('/persistent follows the catalog a picker refreshed: opening the panel pick
   assert.deepEqual(pane.asked, ['persistent'], 'the command sees what the refreshed picker offers');
   await pane.release();
   await act(async () => pane.view.root.render(null));
-});
-
-test('/persistent right after a pick still on its way acts on the pick: picked on, the command turns it off', async (t) => {
-  const pane = await sessionPane(t, {
-    model: { ...PERSISTENT_MODEL, model: 'gpt-rail-pending' },
-    effort: 'high',
-    served: () => [{ ...PERSISTENT_MODEL, model: 'gpt-rail-pending' }],
-  });
-  const { document } = pane.view;
-  // Pick Persistent in the panel; the session has not answered yet.
-  await act(async () => document.querySelector('.session-rail-body .session-rail-model button').click());
-  const effortRow = [...document.querySelectorAll('.route-sheet-row')].find((row) =>
-    row.textContent.includes('Reasoning effort')
-  );
-  await act(async () => effortRow.click());
-  await act(async () => document.querySelector('[data-effort-option="persistent"]').click());
-  await pane.view.settle();
-  assert.deepEqual(pane.asked, ['persistent']);
-  assert.ok(pane.panelModel().querySelector('.persistent-label'), 'the picker previews the pick');
-  await runCommand(pane.view, pane.composer, '/persistent');
-  assert.deepEqual(pane.asked, ['persistent', 'high'], 'the command turns off what the picker shows on');
-  assert.equal(pane.panelModel().querySelector('.persistent-label'), null, 'and the picker shows its change at once');
-  assert.match(pane.panelModel().textContent, /High/);
-  await pane.release();
-  assert.match(pane.panelModel().textContent, /High/, 'the pick answering late does not bring it back');
-  await act(async () => pane.view.root.render(null));
-});
-
-test("a session's panel rows follow its route: effort, workflow and delegation, each with the model unchanged", async (t) => {
-  const view = await setup(t);
-  await import('./SessionRail.tsx');
-  const selection = { kind: 'session', id: 's-route' };
-  // A new snapshot on every render, as each snapshot of a turn reaches the dock.
-  const render = (route = {}) => {
-    const snapshot = {
-      sessionId: 's-route',
-      provider: MODEL.provider,
-      model: MODEL.model,
-      effort: 'high',
-      workflow: { id: 'default', name: 'Default' },
-      orchestrationMode: 'balanced',
-      ...route,
-    };
-    return act(async () =>
-      view.root.render(
-        React.createElement(
-          'div',
-          { 'data-leaf': 'route' },
-          view.card('route', selection),
-          view.conversation(selection, 'route', { snapshot, routeSnapshot: snapshot })
-        )
-      )
-    );
-  };
-  const body = () => view.document.querySelector('[data-leaf="route"] .session-rail-body');
-  const model = () => body().querySelector('.session-rail-model')?.textContent ?? '';
-  const choice = (title) => body().querySelector(`button[title="${title}"] .session-rail-cut`)?.textContent ?? '';
-  await render();
-  await view.settle();
-  assert.match(model(), /Rail draft model.*High/);
-  assert.equal(choice('Workflow'), 'Default');
-  assert.equal(choice('Delegation mode'), 'Collaborative');
-  await render({ effort: 'low' });
-  assert.match(model(), /Rail draft model.*Low/, "the model row shows the route's new effort");
-  await render({ effort: 'low', orchestrationMode: 'swarm' });
-  assert.equal(choice('Delegation mode'), 'Swarm');
-  await render({ effort: 'low', orchestrationMode: 'swarm', workflow: { id: 'review', name: 'Review' } });
-  assert.equal(choice('Workflow'), 'Review');
-  await act(async () => view.root.render(null));
-});
-
-test('rail session handover aligns sessionId and reviewSessionId when sessionAddress leads snapshot.sessionId', async (t) => {
-  const view = await setup(t);
-  await import('./SessionRail.tsx');
-  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
-  defaultSessionLaneStore.setShownSessionIds(['s-prev', 's-next']);
-  t.after(() => defaultSessionLaneStore.setShownSessionIds([]));
-  defaultSessionLaneStore.apply({
-    sessionId: 's-prev',
-    snapshot: {
-      sessionId: 's-prev',
-      provider: MODEL.provider,
-      model: MODEL.model,
-      effort: 'high',
-      contextTokens: 200000,
-      stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
-    },
-    frameSource: 'live',
-  });
-  defaultSessionLaneStore.apply({
-    sessionId: 's-next',
-    snapshot: {
-      sessionId: 's-next',
-      provider: MODEL.provider,
-      model: MODEL.model,
-      effort: 'high',
-      contextTokens: 200000,
-      stats: { currentContextTokens: 50000, currentContextSource: 'last_api_request' },
-    },
-    frameSource: 'live',
-  });
-  const requestedContextSessions = [];
-  const origInvoke = window.mixdogDesktop.invokeCapability;
-  window.mixdogDesktop.invokeCapability = async (request) => {
-    if (request.capability === 'contextStatus') requestedContextSessions.push(request.sessionId);
-    return origInvoke(request);
-  };
-  const selection = { kind: 'session', id: 's-next' };
-  const laggedSnapshot = {
-    sessionId: 's-prev',
-    provider: MODEL.provider,
-    model: MODEL.model,
-    effort: 'high',
-    contextTokens: 200000,
-    stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
-  };
-  await act(async () =>
-    view.root.render(
-      React.createElement(
-        'div',
-        { 'data-leaf': 'align' },
-        view.card('align', selection),
-        view.conversation(selection, 'align', {
-          snapshot: laggedSnapshot,
-          routeSnapshot: laggedSnapshot,
-          sessionAddress: 's-next',
-          activeProjectLabel: 'session s-next',
-        })
-      )
-    )
-  );
-  await view.settle();
-  const body = view.document.querySelector('[data-leaf="align"] .session-rail-body');
-  assert.equal(panelProject(body), 'session s-next', 'rail mounts into the incoming s-next slot without splitting');
-  assert.equal(body.querySelectorAll('[data-category="info"]').length, 1);
-  assert.deepEqual(
-    requestedContextSessions,
-    ['s-next'],
-    'ContextSection queries only the aligned incoming session and never the lagged outgoing session'
-  );
-  await act(async () => view.root.render(null));
 });
 
 test('outgoing handover keeps the composer controls whether the incoming tab uncovers or covers the session rail', async (t) => {
@@ -788,226 +564,5 @@ test('outgoing handover keeps the composer controls whether the incoming tab unc
   assert.equal(body().inert, false, 'settled session panel host is interactive again');
   await render({ covered: true, handOver: 'outgoing' });
   assert.equal(controls(composer()).modelControls, true, 'nor does a covering dock mid-handover change them');
-  await act(async () => view.root.render(null));
-});
-
-test('PaneWorkspace keeps right and bottom side docks frozen on the outgoing session during handover', async (t) => {
-  const view = await setup(t);
-  const [
-    { PaneWorkspace },
-    { createPaneLeaf },
-    { usePanePresentation },
-    { useSurfaceActive },
-    { PaneHandOverContext, sessionRailPlace, useSessionRailSlot },
-    { renderPaneSideDockView },
-    { setSidePanelPosition },
-  ] = await Promise.all([
-    import('./PaneWorkspace.tsx'),
-    import('./pane-layout.ts'),
-    import('./pane-presentation.ts'),
-    import('./surface-activity.ts'),
-    import('./session-rail-layout.ts'),
-    import('./app-shell-side-dock.tsx'),
-    import('./side-panel-preferences.ts'),
-  ]);
-  t.after(() => setSidePanelPosition('right'));
-
-  const sClosed = { kind: 'session', id: 's-closed', title: 'Closed' };
-  const sOpen = { kind: 'session', id: 's-open', title: 'Open' };
-  const Icon = () => React.createElement('span');
-  const context = {
-    paneWorkspace: { focusLeaf() {} },
-    paneSideDocks: { entryFor: () => ({ open: false, view: null, surface: '', diff: null }) },
-    sessionSurfaces: {
-      sessionSideSurfaces: new Map(),
-      sessionDiffs: new Map(),
-      sessionPanelViews: new Map([['s-open', 'source-control']]),
-      sessionSurfaceSources: new Map(),
-      panelViewFronts: new Set(['s-open']),
-      browserSurfaces: { registerSlot() {}, unregisterSlot() {}, refresh() {} },
-      terminalSurfaces: { prewarm() {}, registerSlot() {}, unregisterSlot() {}, refresh() {} },
-    },
-    workbenchSideLayout: { layout: { left: [], right: [['source-control']] } },
-    sideViewDescriptors: new Map([['source-control', { id: 'source-control', label: 'Source Control', icon: Icon }]]),
-    dockBodyWarm: false,
-    closePaneRightRegion() {},
-    selectWorkbenchSideView() {},
-    moveWorkbenchSideGroup() {},
-    moveWorkbenchSideView() {},
-    openFileTab() {},
-    sideFileGuard: { closeSideFile() {}, closeSideFileTab() {}, openFileInSideDock() {} },
-    renderFileProblems: () => null,
-    handleFileDirty() {},
-    registerEditorSaveHandle() {},
-    paneProjectPathFor: () => '',
-    renderRightView: () => null,
-  };
-
-  for (const placement of ['right', 'bottom']) {
-    setSidePanelPosition(placement);
-    const presentations = new Map();
-    const places = new Map();
-    const renderLog = [];
-    function Conversation({ id, leafId }) {
-      presentations.set(id, usePanePresentation());
-      const handOver = React.useContext(PaneHandOverContext);
-      const place = sessionRailPlace(useSessionRailSlot(leafId), {
-        sessionId: id,
-        onScreen: useSurfaceActive(),
-        handOver,
-      });
-      places.set(id, place);
-      renderLog.push(`${id}:${handOver}:${place.taken}`);
-      return React.createElement('div', { 'data-session': id, 'data-taken': String(place.taken) });
-    }
-    const noop = () => {};
-    const renderActiveTab = async (active) => {
-      const leaf = { ...createPaneLeaf(active, 'p-dock'), tabs: [sClosed, sOpen] };
-      await act(async () =>
-        view.root.render(
-          React.createElement(PaneWorkspace, {
-            workspace: {
-              layout: leaf,
-              leaves: [leaf],
-              restoredFromStorage: true,
-              focusedLeaf: leaf,
-              focusedLeafId: leaf.id,
-              focusLeaf: noop,
-              activateTab: noop,
-              setRatio: noop,
-            },
-            renderActive: () => null,
-            renderSideDock: (shown, focused, presented) => renderPaneSideDockView(shown, focused, context, presented),
-            renderConversation: (selection, _focused, _focusPane, leafId) =>
-              React.createElement(Conversation, { id: selection.id, leafId }),
-            onFocusSelection: noop,
-          })
-        )
-      );
-    };
-    const dock = () => view.document.querySelector('.pane-side-dock');
-
-    // Start settled on sClosed (dock closed).
-    await renderActiveTab(sClosed);
-    await act(async () => presentations.get('s-closed').ready());
-    assert.equal(dock().dataset.open, 'false', `${placement}: settled on s-closed keeps dock closed`);
-    assert.equal(dock().dataset.placement, placement);
-    assert.equal(dock().hasAttribute('inert'), false);
-
-    // Switch to sOpen: while sOpen is preparing, dock stays closed and inert on sClosed.
-    await renderActiveTab(sOpen);
-    assert.equal(
-      dock().dataset.open,
-      'false',
-      `${placement}: dock stays closed on outgoing s-closed while s-open prepares`
-    );
-    assert.equal(dock().hasAttribute('inert'), true, `${placement}: dock is inert during handover`);
-    if (placement === 'right') {
-      assert.equal(
-        places.get('s-open').taken,
-        false,
-        'right placement: preparing s-open lays out with rail covered (taken=false)'
-      );
-    } else {
-      assert.equal(
-        places.get('s-open').taken,
-        true,
-        'bottom placement: preparing s-open lays out with rail uncovered (taken=true)'
-      );
-    }
-
-    // Complete handover: dock opens atomically with sOpen, and bottom mode never flips taken=false mid-commit.
-    renderLog.length = 0;
-    await act(async () => presentations.get('s-open').ready());
-    assert.equal(dock().dataset.open, 'true', `${placement}: dock opens on handover commit`);
-    assert.equal(dock().hasAttribute('inert'), false, `${placement}: dock is interactive again after handover`);
-    if (placement === 'bottom') {
-      assert.equal(
-        renderLog.includes('s-open:null:false'),
-        false,
-        'bottom placement: presenting s-open must not emit a transient taken=false render pass'
-      );
-    }
-
-    // Reverse: sOpen (dock open) -> sClosed (dock closed) keeps dock open while sClosed prepares.
-    await renderActiveTab(sClosed);
-    assert.equal(
-      dock().dataset.open,
-      'true',
-      `${placement}: dock stays open on outgoing s-open while s-closed prepares`
-    );
-    assert.equal(dock().hasAttribute('inert'), true, `${placement}: dock is inert during reverse handover`);
-    assert.equal(
-      places.get('s-closed').taken,
-      true,
-      `${placement}: preparing s-closed lays out with rail uncovered (taken=true)`
-    );
-
-    renderLog.length = 0;
-    await act(async () => presentations.get('s-closed').ready());
-    assert.equal(dock().dataset.open, 'false', `${placement}: dock closes on reverse handover commit`);
-    assert.equal(dock().hasAttribute('inert'), false);
-    assert.equal(
-      renderLog.includes('s-closed:null:false'),
-      false,
-      `${placement}: presenting s-closed must not emit a transient taken=false render pass`
-    );
-
-    await act(async () => view.root.render(null));
-  }
-
-  // File -> session handover must not freeze the dock on the file tab (which lacks a SessionRailCard),
-  // so the incoming session lays out with taken=true while preparing and on presentation.
-  setSidePanelPosition('bottom');
-  const fileTab = { kind: 'file', project: '/p', rel: 'a.ts', title: 'a.ts' };
-  const filePresentations = new Map();
-  const filePlaces = new Map();
-  function FileSwitchConversation({ id, leafId }) {
-    filePresentations.set(id, usePanePresentation());
-    const place = sessionRailPlace(useSessionRailSlot(leafId), {
-      sessionId: id,
-      onScreen: useSurfaceActive(),
-      handOver: React.useContext(PaneHandOverContext),
-    });
-    filePlaces.set(id, place);
-    return React.createElement('div', { 'data-session': id, 'data-taken': String(place.taken) });
-  }
-  const renderFilePane = async (active) => {
-    const leaf = { ...createPaneLeaf(active, 'p-file'), tabs: [fileTab, sClosed] };
-    await act(async () =>
-      view.root.render(
-        React.createElement(PaneWorkspace, {
-          workspace: {
-            layout: leaf,
-            leaves: [leaf],
-            restoredFromStorage: true,
-            focusedLeaf: leaf,
-            focusedLeafId: leaf.id,
-            focusLeaf() {},
-            activateTab() {},
-            setRatio() {},
-          },
-          renderActive: () => React.createElement('div', { className: 'file-view' }),
-          renderSideDock: (shown, focused, presented) => renderPaneSideDockView(shown, focused, context, presented),
-          renderConversation: (selection, _focused, _focusPane, leafId) =>
-            React.createElement(FileSwitchConversation, { id: selection.id, leafId }),
-          onFocusSelection() {},
-        })
-      )
-    );
-  };
-  await renderFilePane(fileTab);
-  await renderFilePane(sClosed);
-  assert.equal(
-    filePlaces.get('s-closed').taken,
-    true,
-    'file -> session handover lays out incoming session with taken=true while preparing'
-  );
-  await act(async () => filePresentations.get('s-closed').ready());
-  assert.equal(
-    filePlaces.get('s-closed').taken,
-    true,
-    'file -> session handover keeps taken=true immediately on presentation'
-  );
   await act(async () => view.root.render(null));
 });

@@ -1,8 +1,16 @@
 import { Brush, Eraser, Lasso, type LucideIcon, Redo2, SquareDashed, Trash2, Undo2, X } from 'lucide-react';
-import { type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
+import { isPhoneSurfaceMarked } from './mobile-surface';
 import { ProgressSpinner } from './ProgressSpinner';
 import type { StudioEdit, StudioEditEngine } from './studio-support';
 
@@ -15,6 +23,15 @@ interface Mark {
   /** A stroke's width. */
   size: number;
   points: Point[];
+}
+
+/** An edit not yet sent: the area painted so far, what an undo took back, and the change in words. */
+export interface StudioAreaDraft {
+  tool: Tool;
+  size: number;
+  marks: Mark[];
+  undone: Mark[];
+  instruction: string;
 }
 
 /** The area's ink: shown half over the picture; only where it lies reaches the edit. */
@@ -149,6 +166,7 @@ export function StudioAreaEditor({
   creditLimit,
   error = '',
   ownsPage,
+  draft,
   onCancel,
   onSubmit,
 }: {
@@ -163,6 +181,8 @@ export function StudioAreaEditor({
   error?: ScreenNotice;
   /** Whether this Studio pane is active and focused, so page-level shortcuts belong to it. */
   ownsPage?: boolean;
+  /** What the editor opens with, and what stands in it from then on. */
+  draft?: MutableRefObject<StudioAreaDraft | null>;
   onCancel: () => void;
   /** Starts the edit and answers whether it did; the owner closes the editor then. */
   onSubmit: (edit: Omit<StudioEdit, 'assetId'>) => Promise<boolean>;
@@ -179,17 +199,22 @@ export function StudioAreaEditor({
   const [picture, setPicture] = useState<Point | null>(null);
   const [fit, setFit] = useState<Point | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [tool, setTool] = useState<Tool>('brush');
-  const [size, setSize] = useState(40);
-  const [marks, setMarks] = useState<Mark[]>([]);
-  const [undone, setUndone] = useState<Mark[]>([]);
+  const [tool, setTool] = useState<Tool>(() => draft?.current?.tool ?? 'brush');
+  const [size, setSize] = useState(() => draft?.current?.size ?? 40);
+  const [marks, setMarks] = useState<Mark[]>(() => draft?.current?.marks ?? []);
+  const [undone, setUndone] = useState<Mark[]>(() => draft?.current?.undone ?? []);
   const [hasArea, setHasArea] = useState(false);
-  const [instruction, setInstruction] = useState('');
   const [start, setStart] = useState<'none' | 'pending' | 'refused'>('none');
+  const [instruction, setInstruction] = useState(() => draft?.current?.instruction ?? '');
+  useLayoutEffect(() => {
+    if (draft) draft.current = { tool, size, marks, undone, instruction };
+  }, [draft, tool, size, marks, undone, instruction]);
 
   useMobileBack(true, onCancel, 'modal');
+  // On a phone the keyboard would take the room of the picture to paint before anything is painted.
   useEffect(() => {
-    promptRef.current?.focus({ preventScroll: true });
+    if (isPhoneSurfaceMarked()) editorRef.current?.focus({ preventScroll: true });
+    else promptRef.current?.focus({ preventScroll: true });
   }, []);
   useEffect(() => {
     setPicture(null);
@@ -291,7 +316,8 @@ export function StudioAreaEditor({
   const begin = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0 || stroke.current) return;
     const canvas = event.currentTarget;
-    canvas.focus({ preventScroll: true });
+    // On a phone it takes the focus after the stroke: the keyboard put away by it moves the picture under the finger.
+    if (!isPhoneSurfaceMarked()) canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
     const scale = canvas.width / canvas.getBoundingClientRect().width;
     stroke.current = { pointer: event.pointerId, mark: { tool, size: size * scale, points: [pointAt(event)] } };
@@ -310,6 +336,7 @@ export function StudioAreaEditor({
     const current = stroke.current;
     if (!current || current.pointer !== event.pointerId) return;
     stroke.current = null;
+    if (isPhoneSurfaceMarked()) event.currentTarget.focus({ preventScroll: true });
     setMarks([...marks, current.mark]);
     setUndone([]);
   };

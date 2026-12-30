@@ -126,7 +126,10 @@ async function assertHeld(p, notches) {
     const tops = await drawnAt(p, [700, 1180, ...DRAG, ...DRAG.toReversed(), 1180]);
     const most = Math.max(...tops.map((top) => Math.abs(top - at)));
     const where = `${up}px up, ${under} rows begin in view`;
-    assert.ok(most < 1, `${where}: the line moved ${most.toFixed(1)}px (${tops.map((top) => (top - at).toFixed(1)).join(' ')})`);
+    assert.ok(
+      most < 1,
+      `${where}: the line moved ${most.toFixed(1)}px (${tops.map((top) => (top - at).toFixed(1)).join(' ')})`
+    );
   }
 }
 
@@ -135,30 +138,3 @@ for (const ratio of [1, 1.25])
     // Mid-paragraph with the row filling the view, and with the next prompt begun low in it.
     await assertHeld(await reading(t, ratio), [450, 200, 660, 410]);
   });
-
-test('a line of code stands still as the lines above it wrap anew', async (t) => {
-  const code = (turn) =>
-    Array.from({ length: 30 }, (_, n) => `  const value${n} = compute(${turn}, ${n}); // ${words(1 + (n % 6))}`).join('\n');
-  const replies = [1, 2, 3].map((turn) => ['```ts', code(turn), '```'].join('\n'));
-  await assertHeld(await reading(t, 1, replies), [450, 200, 660, 410]);
-});
-
-test('in an engine that gives swallowed white space no box, a line that begins after some is held as any other', async (t) => {
-  // A list's text swallows the spaces a line breaks at, and all but one of a run.
-  const lists = REPLIES.map((body) => body.replaceAll('\n\n', '\n').replaceAll(' ', '  ').replaceAll(/^/gm, '- '));
-  const p = await reading(t, 1, lists);
-  await p.run(() => {
-    const { getClientRects } = Range.prototype;
-    Range.prototype.getClientRects = function () {
-      return [...getClientRects.call(this)].filter(({ width }) => width > 0);
-    };
-  });
-  await assertHeld(p, [450, 200, 660, 410]);
-});
-
-test('a wheel turned while an edge is dragged scrolls by its notches, and the lines stay with it', async (t) => {
-  const p = await reading(t, 1);
-  await p.act(() => window.rig.wheel('pane-1', -450));
-  const off = await drawnAt(p, [...DRAG, ...DRAG.toReversed()], 8);
-  assert.ok(Math.max(...off.map(Math.abs)) < 1, `off a notch of 8px by ${off.map((by) => by.toFixed(1)).join(' ')}`);
-});

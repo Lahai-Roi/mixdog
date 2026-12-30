@@ -9,7 +9,9 @@ import { wrappedNavigationIndex } from './list-navigation';
 import { ROUTE_SPEED_NAMES, type RouteSpeed } from './model-route-utils';
 import { formatContextWindow } from './provider-display';
 import { paneBounds } from './anchored-panel';
-import { ROUTE_SHEET_ROW_HEIGHT, type RouteSheetPane } from './route-editor-logic';
+import type { RouteSheetPane } from './route-editor-logic';
+import { TextField } from './ui/fields';
+import { Slider } from './ui/slider';
 
 // Leave one paint of headroom beyond the 110ms CSS exit so the surface and
 // trigger reach their final frame before their fixed widths are released.
@@ -85,14 +87,8 @@ export function currentViewport(anchor?: HTMLElement | null) {
 export const ROUTE_MODEL_FLYOUT_MAX_HEIGHT = 360;
 
 /** Height cap of a pane's flyout; the flyout itself sizes to its content. */
-export function preferredFlyoutHeight(pane: RouteSheetPane, effortCount: number): number {
-  if (pane === 'model') return ROUTE_MODEL_FLYOUT_MAX_HEIGHT;
-  if (pane === 'effort') return Math.min(340, Math.max(44, effortCount * ROUTE_SHEET_ROW_HEIGHT + 34));
-  if (pane === 'context') return 100;
-  if (pane.startsWith('session:')) return 340;
-  // A parameter pane lists up to four options (OpenRouter routing).
-  return 176;
-}
+export const preferredFlyoutHeight = (pane: RouteSheetPane): number =>
+  pane === 'model' ? ROUTE_MODEL_FLYOUT_MAX_HEIGHT : 340;
 
 /** A conversation setting the route menu carries below its model rows (the
  *  session's workflow and delegation mode): one row, one radio pane. */
@@ -407,39 +403,37 @@ function RouteContextPane({
   const atDefault = shownContextPercent === contextDefaultPercent && !contextCustom;
   const tokensLabel = contextWindowSize(shownContextTokens);
   const unitSuffix = /m$/i.test(text.trim()) ? '' : 'k';
-  const tokensClassName = contextCustom ? 'route-context-tokens is-custom' : undefined;
+  const tokensClassName = contextCustom ? 'route-context-tokens is-custom' : 'route-context-tokens';
   return (
     <>
       <div className="route-context-head">
-        <strong aria-hidden="true">{shownContextPercent}%</strong>
-        <small>
-          {editing ? (
-            <label className="route-context-num">
-              <input
-                ref={fieldRef}
-                inputMode="decimal"
-                value={text}
-                aria-label={t('Context size')}
-                onChange={(event) => setText(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') endEdit(true);
-                  if (event.key === 'Escape') {
-                    event.stopPropagation();
-                    endEdit(false);
-                  }
-                }}
-                onBlur={() => endEdit(true)}
-              />
-              <em>{unitSuffix}</em>
-            </label>
-          ) : (
-            <span aria-hidden="true" className={tokensClassName}>
-              {tokensLabel}
-            </span>
-          )}
-          <span aria-hidden="true">{atDefault ? ` · ${t('Default')}` : ''}</span>
-        </small>
-        {!atDefault && (
+        {editing ? (
+          <TextField
+            ref={fieldRef}
+            size="sm"
+            width={76}
+            inputMode="decimal"
+            value={text}
+            unit={unitSuffix}
+            label={t('Context size')}
+            onChange={setText}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') endEdit(true);
+              if (event.key === 'Escape') {
+                event.stopPropagation();
+                endEdit(false);
+              }
+            }}
+            onBlur={() => endEdit(true)}
+          />
+        ) : (
+          <span aria-hidden="true" className={tokensClassName}>
+            {tokensLabel}
+          </span>
+        )}
+        {atDefault ? (
+          <small aria-hidden="true">{t('Default')}</small>
+        ) : (
           <button
             type="button"
             className="route-context-reset"
@@ -451,20 +445,17 @@ function RouteContextPane({
           </button>
         )}
       </div>
-      <div className="route-context-slider">
-        <input
-          type="range"
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: hears where the slider's drag ends, which saves what it showed */}
+      <div className="route-context-slider" onPointerUp={onCommitDraft} onKeyUp={onCommitDraft} onBlur={onCommitDraft}>
+        <Slider
           min={10}
           max={100}
           step={contextCustom ? 0.1 : 10}
           value={shownContextPercent}
+          format={(percent) => `${percent}%`}
           disabled={tuningDisabled}
-          aria-label={t('Context')}
-          aria-valuetext={`${shownContextPercent}%`}
-          onChange={(event) => onDraftChange(Math.round(Number(event.currentTarget.value) / 10) * 10)}
-          onPointerUp={onCommitDraft}
-          onKeyUp={onCommitDraft}
-          onBlur={onCommitDraft}
+          label={t('Context')}
+          onChange={(percent) => onDraftChange(Math.round(percent / 10) * 10)}
         />
       </div>
     </>

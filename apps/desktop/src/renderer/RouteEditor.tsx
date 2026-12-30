@@ -22,6 +22,7 @@ import { isPersistentEffort } from './persistent-effort';
 import type { RouteAutoEffort, RouteSessionChoice } from './route-editor-panes';
 import { RouteRow, RouteSheetRows, RouteTrigger, routeMorphStyle } from './route-editor-sheet';
 import { useSubmenu } from './submenu';
+import type { ControlSize } from './ui/field';
 
 // The rule between the model rows and the conversation's own settings.
 const ROUTE_SEPARATOR_HEIGHT = 9;
@@ -105,6 +106,9 @@ interface RouteEditorProps {
   triggerRowLabel?: string;
   /** Opens immediately on first mount when handed over from the lazy trigger. */
   initialOpen?: 'toggle' | 'first' | 'last' | 'model' | null;
+  /** The trigger is a form's field (RouteTrigger). */
+  field?: ControlSize;
+  fieldLabel?: string;
 }
 
 /** What the sheet shows for the current route: its labels, its rows and the
@@ -233,6 +237,8 @@ export function RouteEditor({
   accountChoice,
   triggerRowLabel,
   initialOpen = null,
+  field,
+  fieldLabel,
 }: RouteEditorProps) {
   const surfaceActive = useSurfaceActive();
   const sheetId = useId().replace(/:/g, '');
@@ -271,11 +277,6 @@ export function RouteEditor({
     placement,
     align,
     sheetHeight,
-    // The Persistent stop's separator counts as one more row of the pane's height cap.
-    effortCount:
-      effortOptions.length +
-      (autoEffort && !autoEffort.unavailable ? 1 : 0) +
-      (effortOptions.some((option) => isPersistentEffort(option.value)) ? 1 : 0),
     surfaceActive,
     onOpenSheet,
   });
@@ -409,7 +410,7 @@ export function RouteEditor({
   );
 
   return (
-    <div className="route-editor">
+    <div className={field ? 'route-field' : 'route-editor'}>
       <RouteTrigger
         triggerRef={trigger}
         disabled={modelDisabled}
@@ -424,6 +425,8 @@ export function RouteEditor({
         blue={daybreakOn}
         effortLabel={effortLabel}
         rowLabel={triggerRowLabel}
+        field={field}
+        fieldLabel={fieldLabel}
         onShow={show}
         onToggle={toggle}
       />

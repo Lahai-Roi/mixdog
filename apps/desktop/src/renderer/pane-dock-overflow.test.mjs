@@ -32,7 +32,15 @@ function install(userAgent) {
 }
 
 /** The pane strip over `groups`, with the pane's conversation offering its find bar. */
-async function mountStrip({ userAgent = ANDROID_PHONE, groups, sessionId = '', coarse = false, tabs, hidden, onWatch }) {
+async function mountStrip({
+  userAgent = ANDROID_PHONE,
+  groups,
+  sessionId = '',
+  coarse = false,
+  tabs,
+  hidden,
+  onWatch,
+}) {
   const installed = install(userAgent);
   const { document, window } = installed;
   if (tabs) {
@@ -206,7 +214,11 @@ test('an unfolded foldable has an Ego Lite button right after Browser Use, and i
     assert.deepEqual(view.strip(), ['Find in conversation', 'Visualize', 'Browser', 'Terminal'])
   );
   await strip({ userAgent: ANDROID_TABLET, tabs: [] }, (view) =>
-    assert.deepEqual(view.strip(), ['Find in conversation', 'Visualize', 'Browser', 'Terminal'], 'not offered by the PC')
+    assert.deepEqual(
+      view.strip(),
+      ['Find in conversation', 'Visualize', 'Browser', 'Terminal'],
+      'not offered by the PC'
+    )
   );
   await strip({ userAgent: ELECTRON_DESKTOP, tabs: lobby }, (view) =>
     assert.deepEqual(view.strip(), ['Visualize', 'Browser', 'Terminal'], 'the PC itself has no such button')

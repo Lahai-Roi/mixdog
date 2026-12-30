@@ -1,5 +1,5 @@
 /**
- * The app version and changelogs the renderer shows live in each built page
+ * The app version, the changelogs the renderer shows and the picture files of their popup live in each built page
  * (#mixdog-app-meta) and in assets/changelog/, never in a chunk: a release
  * bump leaves the bundle byte-identical, so the release reuses the gate's
  * cached build and restamps only these files.
@@ -8,8 +8,10 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { DEFAULT_PICTURE, drawnName, parseChangelog, selectWhatsNew } from '../src/renderer/settings/changelog.ts';
 
 export const APP_META_ID = 'mixdog-app-meta';
 export const CHANGELOG_ASSET_DIR = 'assets/changelog';
@@ -20,7 +22,8 @@ const SHELL_BUILD = /<meta name="mixdog-shell-build" content="([a-f0-9]{64})">/;
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
-/** The desktop version and every changelog: `en` is CHANGELOG.md, the rest changelog/<language>.md. */
+/** The desktop version, every changelog (`en` is CHANGELOG.md, the rest changelog/<language>.md) and the picture files
+ *  this version's popup can show, by their file name. */
 export function appMetaSources(repoRoot = DEFAULT_REPO_ROOT) {
   const { version } = JSON.parse(readFileSync(join(repoRoot, 'apps', 'desktop', 'package.json'), 'utf8'));
   const dir = join(repoRoot, 'changelog');
@@ -30,7 +33,11 @@ export function appMetaSources(repoRoot = DEFAULT_REPO_ROOT) {
       changelogs[entry.name.slice(0, -3)] = join(dir, entry.name);
     }
   }
-  return { version, changelogs };
+  const items = selectWhatsNew(parseChangelog(readFileSync(changelogs.en, 'utf8')), version)?.items ?? [];
+  const files = items.flatMap(({ picture }) => (picture && drawnName(picture) === null ? picture : []));
+  const shown = [DEFAULT_PICTURE, ...files];
+  const pictures = Object.fromEntries(shown.map((file) => [file, join(dir, 'pictures', file)]));
+  return { version, changelogs, pictures };
 }
 
 export function appMetaElement(meta) {
@@ -58,12 +65,14 @@ function restampShellVersion(html, meta) {
     SHELL_VERSION,
     () => `<meta name="mixdog-shell-version" content="${sha256(JSON.stringify([base, meta]))}">`
   );
-  return build ? stamped : stamped.replace('</head>', () => `<meta name="mixdog-shell-build" content="${base}"></head>`);
+  return build
+    ? stamped
+    : stamped.replace('</head>', () => `<meta name="mixdog-shell-build" content="${base}"></head>`);
 }
 
 /** Writes the current version and changelogs into a built renderer; running it again on the same sources changes nothing. */
 export function stampAppMeta(rendererDir, repoRoot = DEFAULT_REPO_ROOT) {
-  const { version, changelogs } = appMetaSources(repoRoot);
+  const { version, changelogs, pictures } = appMetaSources(repoRoot);
   const pages = metaPages(rendererDir);
   if (!pages.length) throw new Error(`No page in ${rendererDir} carries #${APP_META_ID}.`);
   const assetDir = join(rendererDir, CHANGELOG_ASSET_DIR);
@@ -76,16 +85,29 @@ export function stampAppMeta(rendererDir, repoRoot = DEFAULT_REPO_ROOT) {
     writeFileSync(join(rendererDir, name), source);
     changelog[language] = name;
   }
-  const meta = { version, changelog };
+  const meta = { version, changelog, pictures: {} };
+  for (const [file, source] of Object.entries(pictures)) {
+    const bytes = readFileSync(source);
+    const extension = extname(file);
+    const name = `${CHANGELOG_ASSET_DIR}/${file.slice(0, -extension.length)}-${sha256(bytes).slice(0, 16)}${extension}`;
+    writeFileSync(join(rendererDir, name), bytes);
+    meta.pictures[file] = name;
+  }
   for (const page of pages) {
-    writeFileSync(page.path, restampShellVersion(page.html.replace(ELEMENT, () => appMetaElement(meta)), meta));
+    writeFileSync(
+      page.path,
+      restampShellVersion(
+        page.html.replace(ELEMENT, () => appMetaElement(meta)),
+        meta
+      )
+    );
   }
   return meta;
 }
 
-/** Throws unless every page reports the package version and ships the current text of every changelog. */
+/** Throws unless every page reports the package version and ships the current text of every changelog and its pictures. */
 export function verifyAppMeta(rendererDir, repoRoot = DEFAULT_REPO_ROOT) {
-  const { version, changelogs } = appMetaSources(repoRoot);
+  const { version, changelogs, pictures } = appMetaSources(repoRoot);
   const pages = metaPages(rendererDir);
   if (!pages.length) throw new Error(`No page in ${rendererDir} carries #${APP_META_ID}.`);
   for (const page of pages) {
@@ -95,7 +117,9 @@ export function verifyAppMeta(rendererDir, repoRoot = DEFAULT_REPO_ROOT) {
     }
     const languages = Object.keys(meta.changelog ?? {}).sort();
     if (languages.join() !== Object.keys(changelogs).sort().join()) {
-      throw new Error(`${page.name} lists changelogs [${languages}], the repository has [${Object.keys(changelogs).sort()}].`);
+      throw new Error(
+        `${page.name} lists changelogs [${languages}], the repository has [${Object.keys(changelogs).sort()}].`
+      );
     }
     for (const [language, file] of Object.entries(changelogs)) {
       let shipped = '';
@@ -106,6 +130,12 @@ export function verifyAppMeta(rendererDir, repoRoot = DEFAULT_REPO_ROOT) {
       }
       if (shipped !== changelogModule(readFileSync(file, 'utf8'))) {
         throw new Error(`${page.name} ships a ${language} changelog that differs from ${file}.`);
+      }
+    }
+    for (const [file, source] of Object.entries(pictures)) {
+      const name = meta.pictures?.[file];
+      if (!name || !readFileSync(join(rendererDir, name)).equals(readFileSync(source))) {
+        throw new Error(`${page.name} ships a ${file} that differs from ${source}.`);
       }
     }
   }
@@ -121,8 +151,9 @@ export function appMetaPlugin() {
     },
     buildStart() {
       if (!build) return;
-      const { changelogs } = appMetaSources();
-      for (const file of [join(DEFAULT_REPO_ROOT, 'apps', 'desktop', 'package.json'), ...Object.values(changelogs)]) {
+      const { changelogs, pictures } = appMetaSources();
+      const files = [...Object.values(changelogs), ...Object.values(pictures)];
+      for (const file of [join(DEFAULT_REPO_ROOT, 'apps', 'desktop', 'package.json'), ...files]) {
         this.addWatchFile(file);
       }
     },
@@ -131,9 +162,11 @@ export function appMetaPlugin() {
       handler(html) {
         let meta = {};
         if (!build) {
-          const { version, changelogs } = appMetaSources();
-          const devUrl = (file) => `/@fs/${file.replace(/\\/g, '/').replace(/^\//, '')}?import&raw`;
-          meta = { version, changelog: Object.fromEntries(Object.entries(changelogs).map(([l, f]) => [l, devUrl(f)])) };
+          const { version, changelogs, pictures } = appMetaSources();
+          const devUrl = (file) => `/@fs/${file.replace(/\\/g, '/').replace(/^\//, '')}`;
+          const urls = (files, query = '') =>
+            Object.fromEntries(Object.entries(files).map(([name, file]) => [name, `${devUrl(file)}${query}`]));
+          meta = { version, changelog: urls(changelogs, '?import&raw'), pictures: urls(pictures) };
         }
         return html.replace('</head>', () => `${appMetaElement(meta)}</head>`);
       },

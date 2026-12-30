@@ -8,14 +8,12 @@ import { OPEN_AGENTS_VIEW_EVENT } from '../mixy-identity';
 import { useEdgeSwipeDrawers } from '../use-edge-swipe-drawers';
 import { isMobileDeviceSurface, useMobileRemoteSurface, useWideTouchRemoteSurface } from '../mobile-surface';
 import { RemotePcCard, remotePcSurface } from '../RemotePcSwitcher';
-import {
-  WorkbenchSidePanel,
-  type WorkbenchSide,
-  type WorkbenchSideTitleDragProps,
-  type WorkbenchSideViewId,
-} from '../workbench-side-view-layout';
+import { WorkbenchSidePanel, type WorkbenchSide, type WorkbenchSideViewId } from '../workbench-side-view-layout';
 import type { SidebarDiffColumn as SidebarDiffColumnComponent } from '../sidebar-diff-column';
 import { deferredModule, useDeferredModule } from '../deferred-module';
+import { useShownSidePanelViews } from '../side-panel-views';
+import { railSideViews, sideViewHost } from '../side-view-groups';
+import { SideViewScope } from '../side-view-title';
 import type { StarterGuide as StarterGuideComponent } from '../StarterGuide';
 import { starterGuideModule } from '../first-screen-deferred';
 
@@ -37,8 +35,10 @@ import { desktopFeatureEnabled } from '../desktop-feature-config';
 import type { useAppShellPanels } from '../use-app-shell-panels';
 import type { useAppSideDocks } from '../use-app-side-docks';
 import type { createAppSideViewDescriptors } from '../app-side-view-descriptors';
-import type { useSideViewReordering } from '../app-shell-side-views';
 import type { useAppSettingsRouter } from './use-app-settings-router';
+import { closeSettingsWindow, settingsHaveWindow } from '../separate/settings-window';
+import type { ReleaseWays } from './release-places';
+import { useReleaseNews } from './use-release-news';
 import { useSettingsOpenRequest } from './use-settings-open-request';
 
 interface AppSidebarDrawerProps {
@@ -57,20 +57,20 @@ interface AppSidebarDrawerProps {
   updaterState: DesktopUpdaterState;
   /** Opens the install confirmation for a ready desktop update. */
   openDesktopUpdate: () => void;
+  focusComposer: () => void;
+  /** Names what the workspace shows. */
+  shownKey: string;
+  /** Where the popup of an update can lead to in the workspace. */
+  releaseWays: ReleaseWays;
   setCommandSurface: ReturnType<typeof useAppShellPanels>['setCommandSurface'];
 
   workbenchSideLayout: ReturnType<typeof useAppSideDocks>['workbenchSideLayout'];
+  /** Usage attached in the side panel, shown there; false where its panel has no place for it. */
+  showInSidePanel?: ReturnType<typeof useAppSideDocks>['sideViewPlaces']['showInSidePanel'];
   sideViewDescriptors: ReturnType<typeof createAppSideViewDescriptors>;
   activeSideViews: ReturnType<typeof useAppSideDocks>['activeSideViews'];
   selectWorkbenchSideView: (viewId: WorkbenchSideViewId) => void;
-  moveWorkbenchSideGroup: ReturnType<typeof useSideViewReordering>['moveWorkbenchSideGroup'];
-  moveWorkbenchSideView: ReturnType<typeof useSideViewReordering>['moveWorkbenchSideView'];
-  renderWorkbenchSideView: (
-    side: WorkbenchSide,
-    id: WorkbenchSideViewId,
-    active: boolean,
-    titleDragProps: WorkbenchSideTitleDragProps
-  ) => React.ReactNode;
+  renderWorkbenchSideView: (side: WorkbenchSide, id: WorkbenchSideViewId, active: boolean) => React.ReactNode;
 
   sidebarDiff: ReturnType<typeof useAppSideDocks>['sidebarDiff'];
   closeSidebarDiff: () => void;
@@ -121,13 +121,15 @@ export function AppSidebarDrawer({
   openSettings,
   updaterState,
   openDesktopUpdate,
+  focusComposer,
+  shownKey,
+  releaseWays,
   setCommandSurface,
   workbenchSideLayout,
+  showInSidePanel,
   sideViewDescriptors,
   activeSideViews,
   selectWorkbenchSideView,
-  moveWorkbenchSideGroup,
-  moveWorkbenchSideView,
   renderWorkbenchSideView,
   sidebarDiff,
   closeSidebarDiff,
@@ -139,37 +141,49 @@ export function AppSidebarDrawer({
   const wideTouchRemote = useWideTouchRemoteSurface();
   const starterGuideShown = useStarterGuideShown();
   const shownViewInputs = inputsKey(useDeferredValue(leftViewInputs));
+  const sideLayout = workbenchSideLayout.layout;
   const shownView = activeSideViews.left;
+  const shownGroup = useMemo(
+    () => sideLayout.left.find((group) => shownView !== null && group.includes(shownView)) ?? [],
+    [sideLayout, shownView]
+  );
   const panelsKey = useCallback(
     (id: WorkbenchSideViewId) =>
-      `${mountedSidebarPanels.has(id) ? 'mounted' : ''}${id === shownView ? `:${shownViewInputs}` : ''}`,
-    [mountedSidebarPanels, shownView, shownViewInputs]
+      `${mountedSidebarPanels.has(id) ? 'mounted' : ''}${shownGroup.includes(id) ? `:${shownViewInputs}` : ''}`,
+    [mountedSidebarPanels, shownGroup, shownViewInputs]
   );
   useEdgeSwipeDrawers({ sidebarOpen, openSidebar, applySidebarOpen });
   const { request: requestSettingsOpen, cancel: cancelSettingsOpen } = useSettingsOpenRequest({
     module: settingsViewModule,
-    waits: () => desktopFeatureEnabled('settings'),
+    waits: () => desktopFeatureEnabled('settings') && !settingsHaveWindow(),
     settingsOpen,
   });
-  const openSettingsFromRail = useStableEvent((section?: Parameters<typeof openSettings>[0]) =>
+  const openSettingsFromRail = useStableEvent((...request: Parameters<typeof openSettings>) => {
+    news.cancelNotes();
     requestSettingsOpen(() => {
       closeSidebarForNavigation('instant');
-      openSettings(section);
-    })
-  );
+      openSettings(...request);
+    });
+  });
+  /** The user goes elsewhere: nothing asked for before opens over it. */
+  const cancelOpens = () => {
+    cancelSettingsOpen();
+    news.cancelNotes();
+  };
   const openRailSettings = useStableEvent((section?: RailUpdateSettingsTarget) => openSettingsFromRail(section));
   const installRailDesktopUpdate = useStableEvent(() => openDesktopUpdate());
   const openRailProviders = useStableEvent(() => openSettingsFromRail('providers'));
   const openUsageStats = useStableEvent(() => {
-    cancelSettingsOpen();
+    cancelOpens();
     setCommandSurface('stats');
   });
   const closeSettings = useStableEvent(() => {
     cancelSettingsOpen();
     setSettingsOpen(false);
+    closeSettingsWindow();
   });
   const selectSideView = useStableEvent((id: WorkbenchSideViewId) => {
-    cancelSettingsOpen();
+    cancelOpens();
     sideViewDescriptors.get(id)?.onActivate?.(activeSideViews.left === id && sidebarOpen);
     selectWorkbenchSideView(id);
   });
@@ -182,15 +196,35 @@ export function AppSidebarDrawer({
     window.addEventListener(OPEN_AGENTS_VIEW_EVENT, onAgentsView);
     return () => window.removeEventListener(OPEN_AGENTS_VIEW_EVENT, onAgentsView);
   }, [selectSideView, applySidebarOpen]);
-  const leftLayout = workbenchSideLayout.layout.left;
   const navigationItems = useMemo(
     () =>
-      leftLayout.flat().flatMap((id) => {
+      railSideViews(sideLayout).flatMap((id) => {
         const descriptor = sideViewDescriptors.get(id);
         return descriptor ? [descriptor] : [];
       }),
-    [leftLayout, sideViewDescriptors]
+    [sideLayout, sideViewDescriptors]
   );
+  const shownInPanel = useShownSidePanelViews();
+  const activeNavigationIds = useMemo(
+    () => (sidebarOpen ? [...shownGroup, ...shownInPanel] : shownInPanel),
+    [sidebarOpen, shownGroup, shownInPanel]
+  );
+  const usageHost = sideViewHost(sideLayout, 'usage');
+  const showAttachedUsage = useStableEvent((): boolean => {
+    if (usageHost === 'left') selectSideView('usage');
+    return usageHost === 'left' || (usageHost === 'panel' && showInSidePanel?.('usage') === true);
+  });
+  const news = useReleaseNews({
+    panelOpen: sidebarOpen,
+    openPanel: openSidebar,
+    place: `${shownView} ${shownKey}`,
+    settingsOpen,
+    onboardingActive,
+    openSettings: openSettingsFromRail,
+    cancelSettingsOpen,
+    ways: releaseWays,
+    focusComposer,
+  });
   return (
     <div
       className="sidebar-drawer-frame"
@@ -211,12 +245,16 @@ export function AppSidebarDrawer({
         onOpenProviders={openRailProviders}
         onOpenUsageStats={openUsageStats}
         navigationItems={navigationItems}
-        activeNavigationId={sidebarOpen ? activeSideViews.left : null}
+        activeNavigationIds={activeNavigationIds}
         onSelectNavigation={selectSideView}
         sidebarOpen={sidebarOpen}
         wideTouchRemote={wideTouchRemote}
         railVisible={!phone || sidebarOpen}
         onToggleSidebar={toggleSidebar}
+        onShowAttachedUsage={showAttachedUsage}
+        // A phone shows the rail together with its panel only.
+        newsVersion={phone ? undefined : news.railVersion}
+        onOpenNews={news.openFromRail}
       />
       <WorkbenchSidePanel
         side="left"
@@ -225,35 +263,35 @@ export function AppSidebarDrawer({
         activeRoot={activeSideViews.left}
         descriptors={sideViewDescriptors}
         onSelect={selectSideView}
-        onMoveGroup={moveWorkbenchSideGroup}
-        onMoveView={moveWorkbenchSideView}
-        renderView={(id, active, titleDragProps) => renderWorkbenchSideView('left', id, active, titleDragProps)}
+        renderView={(id, active) => (
+          <SideViewScope id={id} active={active}>
+            {renderWorkbenchSideView('left', id, active)}
+          </SideViewScope>
+        )}
         hiddenKey={panelsKey}
         footer={
-          starterGuideShown ? (
-            <StarterGuide
-              descriptors={sideViewDescriptors}
-              onboardingActive={onboardingActive}
-              onOpenView={selectSideView}
-              onOpenSettings={openSettingsFromRail}
-              onCloseSettings={closeSettings}
-            />
-          ) : wideTouchRemote && remotePcSurface() ? (
-            <RemotePcCard drawerOpen={sidebarOpen} />
-          ) : undefined
+          <>
+            {news.card}
+            {starterGuideShown && (
+              <StarterGuide
+                descriptors={sideViewDescriptors}
+                onboardingActive={onboardingActive}
+                onOpenView={selectSideView}
+                onOpenSettings={openSettingsFromRail}
+                onCloseSettings={closeSettings}
+              />
+            )}
+            {!starterGuideShown && wideTouchRemote && remotePcSurface() && <RemotePcCard drawerOpen={sidebarOpen} />}
+          </>
         }
       />
       <LazySidebarDiffColumn
         diff={sidebarDiff?.diff ?? null}
-        showing={
-          Boolean(sidebarDiff) &&
-          sidebarOpen &&
-          workbenchSideLayout.layout.left.length > 0 &&
-          activeSideViews.left === sidebarDiff?.view
-        }
+        showing={Boolean(sidebarDiff) && sidebarOpen && shownGroup.some((id) => id === sidebarDiff?.view)}
         onClose={closeSidebarDiff}
         openFileTab={openFileTab}
       />
+      {news.popups}
     </div>
   );
 }

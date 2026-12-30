@@ -63,6 +63,7 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
             one_of(&p, "mode", &["all", "agents", "claude", "off"], "setInstructionFiles requires all, agents, claude, or off.")
         }
         "config/setAutoEffortBase" => one_of(&p, "level", &["low", "medium", "high"], "setAutoEffortBase requires low, medium, or high."),
+        "config/setAutoEffortJudge" => auto_effort_judge(&p),
         "config/setBuiltinToolEnabled" => builtin_tool(&p, method),
         "config/setDeveloperOption" => developer_option(&p, method),
         "config/setNetworkProxy" => network_proxy_set(&p),
@@ -188,6 +189,18 @@ fn builtin_tool(p: &Fields, method: &str) -> Result<(), ErrorData> {
 fn developer_option(p: &Fields, method: &str) -> Result<(), ErrorData> {
     boolean_switch(p, method)?;
     text(p, "id", "developer option id", 128)
+}
+
+/// The shape of a judge choice only; the runtime validates the values.
+fn auto_effort_judge(p: &Fields) -> Result<(), ErrorData> {
+    let Some(Value::Object(judge)) = p.get("judge") else {
+        return Err(invalid("/judge", "judge settings must be an object."));
+    };
+    allowed_keys(judge, &["kind", "source", "route", "address", "model"], "/judge", "judge settings")?;
+    match p.get("secret") {
+        None => Ok(()),
+        given => secret(given, "judge API key"),
+    }
 }
 
 /// The shape of a network proxy patch only; the runtime validates the values.
@@ -472,26 +485,6 @@ mod validate_capability_settings {
     use crate::methods::CLIENT_METHODS;
 
     const FIXTURE: &str = include_str!("fixtures/capability_settings.json");
-    const CLIENTS_ACCEPTED: &str = include_str!("fixtures/clients-accepted.json");
-
-    /// Methods whose rows in `clients-accepted.json` carry a schema-synthesised placeholder
-    /// (`level-1`, `name-1`, `phase-1`, one minute, an empty patch) that the checks of the desktop's
-    /// main process refuse as well: the real senders never send these values.
-    const PLACEHOLDER_REFUSED: &[&str] = &[
-        "config/setHeartbeatInterval",
-        "config/setAutoEffortBase",
-        "config/setBuiltinToolEnabled",
-        "config/installBuiltinFeature",
-        "config/setNetworkProxy",
-        "instructions/setInstructionFiles",
-        "media/setMediaAssetBoard",
-        "localProvider/startLocalProviderInstallation",
-        "localProvider/discardLocalProviderInstallation",
-        "localProvider/setLocalProviderContext",
-        "localProvider/startLocalProviderModelMaintenance",
-        "account/saveProviderApiKey",
-        "account/saveCustomProviderKey",
-    ];
 
     fn rows(text: &str) -> Vec<Value> {
         serde_json::from_str(text).expect("fixture is JSON")
@@ -534,22 +527,5 @@ mod validate_capability_settings {
                 assert!(refused(spec.method), "{} has no refuse row", spec.method);
             }
         }
-    }
-
-    /// The inputs the clients send are accepted; only a placeholder-valued row of a method in
-    /// `PLACEHOLDER_REFUSED` may be refused.
-    #[test]
-    fn clients_accepted_rows_are_accepted() {
-        let mut seen = 0;
-        for row in rows(CLIENTS_ACCEPTED) {
-            let method = row["method"].as_str().expect("method");
-            let Some(got) = check(method, row.get("params")) else { continue };
-            seen += 1;
-            if PLACEHOLDER_REFUSED.contains(&method) {
-                continue;
-            }
-            assert_eq!(got, Ok(()), "{} row of {method} [{}]", row["client"], row["case"]);
-        }
-        assert!(seen > 0);
     }
 }

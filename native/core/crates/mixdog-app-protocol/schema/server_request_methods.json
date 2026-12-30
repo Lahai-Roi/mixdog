@@ -5419,8 +5419,14 @@
           "type": "object"
         },
         {
-          "description": "`listModels`; `refresh` re-reads the provider first (`_refreshModelCache`).",
+          "description": "`listModels`; `refresh` re-reads the provider first (`_refreshModelCache`). `learnMedia` names the model whose `mediaWire` was `unlearned` and that a file goes to now: the PC learns it before it lists. Only a PC that said so is sent it.",
           "properties": {
+            "learnMedia": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "method": {
               "enum": [
                 "listModels"
@@ -6404,6 +6410,13 @@
             "null"
           ]
         },
+        "mediaWire": {
+          "description": "The form the PC's endpoint takes the model's audio and video in; none from a PC that sends neither, `unlearned` while the PC does not know it yet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mode": {
           "description": "The kind of model the listing states (`chat`, `embedding`, ...).",
           "type": [
@@ -6457,6 +6470,12 @@
             "null"
           ]
         },
+        "supportsAudioInput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supportsImages": {
           "type": [
             "boolean",
@@ -6476,6 +6495,12 @@
           ]
         },
         "supportsReasoningEffortUpdates": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supportsVideoInput": {
           "type": [
             "boolean",
             "null"
@@ -6613,6 +6638,11 @@
             "integer",
             "null"
           ]
+        },
+        "mayEndEmpty": {
+          "default": false,
+          "description": "Nobody waits for an answer: an empty one is not asked for again. A peer that predates this field asks again.",
+          "type": "boolean"
         },
         "modelParameters": true,
         "parallelToolCalls": {

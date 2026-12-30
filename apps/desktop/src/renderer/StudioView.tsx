@@ -11,16 +11,22 @@ import {
 import { StudioSlotsProvider } from './studio-attach-drag';
 import { t } from './i18n';
 import { useForegroundMedia } from './media-lifecycle';
-import { isMobileDeviceSurface, isMobileRemoteSurface, isPhoneSurfaceMarked } from './mobile-surface';
+import {
+  isMobileDeviceSurface,
+  isMobileRemoteSurface,
+  isPhoneSurfaceMarked,
+  usePhoneSurfaceMarked,
+} from './mobile-surface';
 import { rawNotice, type ScreenNotice } from './ErrorNotice';
 import { StudioCleanupBar } from './studio-cleanup';
 import { ensureStudioLoad, reportStudioLoadStage } from './renderer-load-metrics';
 import { holdStudioAssetReferences, type StudioReferenceStore } from './studio-draft-cache';
-import { studioTargetRowHeight } from './studio-gallery-layout';
+import { studioGridColumns, studioTargetRowHeight } from './studio-gallery-layout';
 import { posterFromVideo } from './studio-media-decode';
 import { requestOptions } from './studio-request-options';
-import { type MediaAsset, modelControls, type StudioApi } from './studio-support';
+import { type MediaAsset, type MediaKind, modelControls, type StudioApi } from './studio-support';
 import type { AttachmentOpenFile } from './attachment-context-menu';
+import type { StudioAreaDraft } from './studio-area-editor';
 import { useStudioPrice } from './studio-price';
 import { useDreaminaConnector } from './dreamina-connector';
 import { useSessionRailSlot } from './session-rail-layout';
@@ -48,7 +54,7 @@ import { useStudioLaneCatalog, useStudioLaneChoice, useStudioLoad } from './stud
 import { useStudioDetailPaging } from './studio-pane-detail';
 import { useStudioJobClock, useStudioReadyReport } from './studio-pane-status';
 import { useStudioThumbnailHydration, useStudioThumbnailState } from './studio-pane-thumbnails';
-import { StudioHeader, studioDropHandlers } from './studio-pane-chrome';
+import { studioDropHandlers } from './studio-pane-chrome';
 import { studioModelEntries } from './studio-pane-models';
 import { useStudioTileSize } from './studio-pane-persisted';
 import {
@@ -68,19 +74,31 @@ import { useStudioJobReveal } from './studio-pane-job-reveal';
 import { createStudioMediaActions } from './studio-pane-media-actions';
 import { useStudioSelectedPreview } from './studio-pane-preview';
 import type { StudioRecentItem } from './studio-pane-references';
-import { createStudioGenerationActions, readStudioReference } from './studio-pane-generation';
+import { createStudioGenerationActions, readStudioReference, showStartAnswer } from './studio-pane-generation';
+import {
+  type StudioPaneState,
+  useStudioArrival,
+  useStudioScrollPlace,
+  useStudioStanding,
+} from './studio-pane-handover';
 import { useStudioGridRows } from './studio-pane-layout';
 import { useStudioPaneNotices } from './studio-pane-notices';
 import { StudioPaneOverlays } from './studio-pane-overlays';
 import { useStudioRouteSync } from './studio-pane-route';
 import { useStudioSelection } from './studio-pane-selection';
+import { useStudioPaneStrip } from './studio-pane-strip';
+import { createStudioPaneWork } from './studio-pane-work';
+import { hostHandover, mediaJobHostFor } from './studio-media-job-host';
+import { useStudioSharpPictures } from './studio-sharp-pictures';
+import { onStudioNote, studioStandsAlone } from './studio-windows';
 
 /** The Studio pane. Parked, it is a hidden surface: the menus and popovers over it close with it. */
-export function StudioPane(props: ComponentProps<typeof StudioPaneSurface>) {
+export function StudioPane(props: Omit<ComponentProps<typeof StudioPaneSurface>, 'arrival' | 'resumes'>) {
   const shown = useSurfaceActive() && props.active !== false;
+  const { seq, state, resumes } = useStudioArrival(shown);
   return (
     <SurfaceActiveContext.Provider value={shown}>
-      <StudioPaneSurface {...props} />
+      <StudioPaneSurface key={seq} {...props} arrival={state} resumes={resumes} />
     </SurfaceActiveContext.Provider>
   );
 }
@@ -91,12 +109,12 @@ function StudioPaneSurface({
   tabKey,
   paneLeafId = '',
   focused = true,
-  sidebarOpen = false,
-  onToggleSidebar,
   onReady,
   captureVideoPoster = posterFromVideo,
   referenceStore,
   onOpenFile,
+  arrival,
+  resumes,
 }: {
   api?: StudioApi;
   active?: boolean;
@@ -106,14 +124,18 @@ function StudioPaneSurface({
   paneLeafId?: string;
   /** The pane's leaf is the focused one. */
   focused?: boolean;
-  sidebarOpen?: boolean;
-  onToggleSidebar?: () => void;
   onReady?: () => void;
   captureVideoPoster?: typeof posterFromVideo;
   referenceStore?: StudioReferenceStore;
   /** Opens a staged file in the app's editor, where a picked attachment's preview shows. */
   onOpenFile?: AttachmentOpenFile;
+  /** What the pane showed and held in the window it comes from; read as the pane is made. */
+  arrival: StudioPaneState | null;
+  /** The stored draft is what the pane goes on from, its model too. */
+  resumes: boolean;
 }) {
+  const [arrived] = useState(arrival);
+  const [work] = useState(() => createStudioPaneWork());
   const bootMetricToken = ensureStudioLoad();
   reportStudioLoadStage('module', '', false, bootMetricToken);
   const {
@@ -129,7 +151,7 @@ function StudioPaneSurface({
     setOptions,
     prompt,
     setPrompt,
-  } = useStudioDraft(active, api);
+  } = useStudioDraft(active, api, arrived?.draft, resumes);
   // The open board (shared with the rail panel): the gallery shows only its
   // results and new runs join it; '' is "전체", every result.
   const { boards, openId: boardId, total: allCount, loaded: boardsLoaded } = useStudioBoards(api, active);
@@ -143,20 +165,25 @@ function StudioPaneSurface({
     reloadAssetKind,
     removeAsset,
     refreshAssetKind,
+    snapshot: gallerySnapshot,
     syncAssetKind,
     visibleAssets: galleryAssets,
-  } = useStudioAssetGallery(api, kind, boardId);
+  } = useStudioAssetGallery(api, kind, boardId, arrived?.gallery);
   const [error, setError] = useState<ScreenNotice>('');
   const recountBoards = () => refreshStudioBoards(api).catch(() => {});
-  const deferredDeletes = useStudioDeferredDeletes(async (asset) => {
-    try {
-      await deleteStudioAsset(api, asset, referenceStore);
-      removeAsset(asset);
-      await recountBoards();
-    } catch (reason) {
-      setError(rawNotice(reason));
-    }
-  });
+  const deferredDeletes = useStudioDeferredDeletes(
+    async (asset) => {
+      try {
+        await deleteStudioAsset(api, asset, referenceStore);
+        removeAsset(asset);
+        await recountBoards();
+      } catch (reason) {
+        setError(rawNotice(reason));
+      }
+    },
+    undefined,
+    arrived?.hidden
+  );
   const { hiddenIds } = deferredDeletes;
   // A work deleted a moment ago stays out of sight while its Undo is offered, even when a reload brings it back.
   const visibleAssets = useMemo(
@@ -167,7 +194,17 @@ function StudioPaneSurface({
   const { selected, setSelected, promptOpen, togglePrompt, openDetail } = useStudioDetailView(
     visibleAssets,
     studioRootRef,
-    active && focused
+    active && focused,
+    arrived
+  );
+  useEffect(
+    () =>
+      onStudioNote('deleted', ({ ids }) => {
+        const gone = new Set(ids);
+        for (const asset of assets) if (gone.has(asset.id)) removeAsset(asset);
+        setSelected((current) => (current && gone.has(current.id) ? null : current));
+      }),
+    [assets, removeAsset, setSelected]
   );
   const thumbnails = useStudioThumbnailState();
   const [copiedAssetId, setCopiedAssetId] = useState('');
@@ -182,6 +219,7 @@ function StudioPaneSurface({
   const { jobs, runningKey, setJobs } = useStudioMediaJobs({
     active,
     api,
+    arrived,
     assets,
     referenceStore,
     refreshAssetKind,
@@ -235,6 +273,11 @@ function StudioPaneSurface({
     }
     promptRef.current?.focus();
   }, [active]);
+  // Typing goes on where the words that came along end.
+  useLayoutEffect(() => {
+    const field = promptRef.current;
+    if (arrived) field?.setSelectionRange(field.value.length, field.value.length);
+  }, [arrived]);
   useEffect(() => {
     if (!mediaForeground) setHoverId('');
   }, [mediaForeground]);
@@ -242,10 +285,6 @@ function StudioPaneSurface({
   useEffect(() => {
     setHoverId('');
   }, [boardId]);
-  const retainThumbnails = thumbnails.retain;
-  useEffect(() => {
-    retainThumbnails(new Set(assets.map((asset) => asset.id)));
-  }, [assets, retainThumbnails]);
   const { available, kindsOffered, lane, lanePending, spec, activeModel } = useStudioLaneChoice({
     lanes,
     kind,
@@ -267,7 +306,13 @@ function StudioPaneSurface({
 
   // The picture open in the area editor. While it is open the preview is its picture, whatever the viewer
   // under it shows or whether the viewer is still open (a board switch, a work opened from the panel).
-  const [painting, setPainting] = useState<MediaAsset | null>(null);
+  const [painting, setPaintingAsset] = useState<MediaAsset | null>(arrived?.painting ?? null);
+  const areaDraft = useRef<StudioAreaDraft | null>(arrived?.area ?? null);
+  // Each opening of the editor starts clean.
+  const setPainting = useCallback((next: MediaAsset | null) => {
+    areaDraft.current = null;
+    setPaintingAsset(next);
+  }, []);
   const preview = useStudioSelectedPreview(api, assetUrl, laneReady, painting ?? selected, setError);
   // The works open now keep their pictures and mask where a memory budget would let older ones go.
   const selectedId = selected?.id ?? '';
@@ -315,6 +360,7 @@ function StudioPaneSurface({
   } = useStudioPaneAttachments({
     active,
     activeModel,
+    arrived: arrived?.attachments,
     assetUrl,
     controls,
     kind,
@@ -363,6 +409,7 @@ function StudioPaneSurface({
     setJobs,
     setOptions,
     showNotice,
+    work,
   });
   const handlePickedFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -385,6 +432,7 @@ function StudioPaneSurface({
   } = useStudioSelection({
     api,
     boardId,
+    initialChecked: arrived?.checked,
     kind,
     referenceStore,
     reloadAssetKind,
@@ -395,7 +443,7 @@ function StudioPaneSurface({
     setSelected,
   });
 
-  const { copyPrompt, hoverPreview, openAsset, openAssetFolder, readOriginalMedia, saveAsset } =
+  const { copyPrompt, hoverPreview, openAsset, openAssetFolder, readDisplayPicture, readOriginalMedia, saveAsset } =
     createStudioMediaActions({
       api,
       assetUrl,
@@ -403,6 +451,13 @@ function StudioPaneSurface({
       setError,
       setHoverId,
     });
+  const { sharpOf, retainSharp } = useStudioSharpPictures(readDisplayPicture);
+  const retainThumbnails = thumbnails.retain;
+  useEffect(() => {
+    const ids = new Set(assets.map((asset) => asset.id));
+    retainThumbnails(ids);
+    retainSharp((id) => ids.has(id));
+  }, [assets, retainThumbnails, retainSharp]);
 
   const draftRef = useRef<StudioDraftSnapshot>({
     kind,
@@ -504,6 +559,7 @@ function StudioPaneSurface({
     editAsset,
     editCreditLimit,
     editEngine,
+    editEnginePick,
     editEngines,
     editImage,
     paintingPreview,
@@ -513,6 +569,7 @@ function StudioPaneSurface({
     activeModel,
     assetUrl,
     creditLimit: dreamina.status?.creditLimit ?? null,
+    initialEngine: arrived?.editEngine,
     lane,
     lanes,
     painting,
@@ -575,6 +632,12 @@ function StudioPaneSurface({
       .catch((reason) => setError(rawNotice(reason)));
   const allChecked = checkedIds.size > 0 && checkedIds.size >= (kindTotals[kind] ?? visibleAssets.length);
   const openBoard = boards.find((board) => board.id === boardId) ?? null;
+  const cleanUpGallery: typeof cleanUp = (filter, confirmText) =>
+    void Promise.resolve(cleanUp(filter, confirmText)).then(recountBoards);
+  const chooseKind = (next: MediaKind) => {
+    exitSelection();
+    setKind(next);
+  };
 
   useStudioReadyReport({
     active,
@@ -590,8 +653,9 @@ function StudioPaneSurface({
   // Generate queues the next one.
   const disabled = !lane;
   // Justified rows: the density step is a COLUMN count, mapped to Task's
-  // composer-aligned inner width (gaps included).
-  const rowHeight = studioTargetRowHeight(tileSize);
+  // composer-aligned inner width (gaps included), or to a phone's own grid width.
+  const phone = usePhoneSurfaceMarked();
+  const rowHeight = studioTargetRowHeight(studioGridColumns(tileSize, phone), phone ? gridWidth : undefined);
   const modelEntries = useMemo(() => studioModelEntries(available, kind, lanes), [available, kind, lanes]);
   const handleResultsScroll = useCallback(
     (event: UIEvent<HTMLDivElement>) => {
@@ -607,6 +671,7 @@ function StudioPaneSurface({
     gridWidth,
     jobs: boardJobs,
     kind,
+    phone,
     rowHeight,
     visibleAssets,
   });
@@ -624,6 +689,16 @@ function StudioPaneSurface({
   const railSlot = useSessionRailSlot(active ? paneLeafId : '');
   const railHost = active && tabKey && railSlot.draftId === tabKey ? railSlot.element : null;
   const railTaken = Boolean(railHost) && !railSlot.covered;
+
+  const { sizing, endSizing } = useStudioPaneStrip({
+    pane: active && !selected && !painting ? paneLeafId : '',
+    balance,
+    total: kindTotals[kind] ?? visibleAssets.length,
+    visibleCount: visibleAssets.length,
+    selecting,
+    onSelecting: (next) => (next ? setSelecting(true) : exitSelection()),
+    onCleanUp: cleanUpGallery,
+  });
 
   const { block, errorNotice, modelEmptyText, selectingNotice, spend, warningNotice } = useStudioPaneNotices({
     availableCount: available.length,
@@ -671,6 +746,7 @@ function StudioPaneSurface({
   const { dragGhost, dragHub, dragTile, recentRefusal, workMenu } = useStudioPaneDrag({
     active,
     activeModel,
+    api,
     addDroppedFiles,
     addItems,
     assets,
@@ -695,6 +771,38 @@ function StudioPaneSurface({
     way,
   });
 
+  const scrollPlace = useStudioScrollPlace({
+    arrived: arrived?.scroll ?? null,
+    layoutSections,
+    resultsRef,
+    settled: gridMotionReady,
+  });
+  useStudioStanding({
+    active,
+    focused,
+    work,
+    read: () => ({
+      draft: { kind, routes, options, prompt },
+      attachments: currentAttachments,
+      jobs,
+      host: hostHandover(mediaJobHostFor(api), new Set(jobs.map((entry) => entry.id))),
+      gallery: gallerySnapshot(),
+      scroll: scrollPlace(),
+      selected,
+      promptOpen,
+      painting,
+      area: painting ? areaDraft.current : null,
+      editEngine: editEnginePick,
+      checked: selecting ? [...checkedIds] : null,
+      hidden: [...hiddenIds],
+    }),
+    // This window ends without letting the pane go: what it was about to delete goes now.
+    leaving: () => {
+      if (studioStandsAlone()) void work.run(deferredDeletes.flush());
+    },
+    takeAnswer: (answer) => showStartAnswer(answer, setJobs, setError),
+  });
+
   return (
     <StudioSlotsProvider hub={dragHub} workMenu={workMenu} openFile={onOpenFile}>
       {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: a click on empty surface focuses the prompt, which the keyboard reaches directly */}
@@ -714,7 +822,6 @@ function StudioPaneSurface({
         {dragGhost}
         <div className="studio-pane">
           <div className="studio-shell">
-            <StudioHeader sidebarOpen={sidebarOpen} onToggleSidebar={onToggleSidebar} />
             <div className="studio-stage-host">
               <StudioGallery
                 assetUrl={assetUrl}
@@ -724,7 +831,7 @@ function StudioPaneSurface({
                 onMoveToBoard={moveToBoard}
                 onNewBoard={(asset) => void moveToNewBoard([asset.id])}
                 makeVideoState={makeVideoState}
-                onMakeVideo={(asset) => void makeVideo(asset)}
+                onMakeVideo={(asset) => void work.run(makeVideo(asset))}
                 onCopyPrompt={(asset) => void copyPrompt(asset)}
                 onOpenFolder={(asset) => void openAssetFolder(asset)}
                 onSelectFrom={selectFrom}
@@ -733,16 +840,14 @@ function StudioPaneSurface({
                   <StudioCleanupBar
                     selecting={selecting}
                     visibleCount={visibleAssets.length}
-                    onCleanUp={(filter, confirmText) =>
-                      void Promise.resolve(cleanUp(filter, confirmText)).then(recountBoards)
-                    }
+                    onCleanUp={cleanUpGallery}
                   />
                 }
                 modelLabel={modelLabelOf}
-                onRegenerate={(asset) => void regenerate(asset)}
+                onRegenerate={(asset) => void work.run(regenerate(asset))}
                 onSave={(asset) => void saveAsset(asset)}
                 onSelectMode={() => setSelecting(true)}
-                onUseAsReference={(asset) => void takeAsReference(asset)}
+                onUseAsReference={(asset) => void work.run(takeAsReference(asset))}
                 referenceActionState={referenceActionState}
                 durations={thumbnails.durations}
                 eagerThumbnailCount={EAGER_THUMB_COUNT}
@@ -774,10 +879,7 @@ function StudioPaneSurface({
                 onDismiss={dismissJob}
                 onHoverEnd={() => setHoverId('')}
                 onHoverStart={(asset) => void hoverPreview(asset)}
-                onKindChange={(next) => {
-                  exitSelection();
-                  setKind(next);
-                }}
+                onKindChange={chooseKind}
                 onOpen={openDetail}
                 onResultsScroll={handleResultsScroll}
                 onRetry={retryJob}
@@ -786,6 +888,9 @@ function StudioPaneSurface({
                 onThumbnailStall={thumbnails.onStall}
                 onTileSizeChange={updateTileSize}
                 onToggleChecked={toggleChecked}
+                sharpOf={sharpOf}
+                sizing={sizing}
+                onSizingEnd={endSizing}
                 draggingId={dragHub.source?.from === 'asset' ? dragHub.source.asset.id : ''}
                 onTileDragStart={dragTile}
               />
@@ -794,6 +899,7 @@ function StudioPaneSurface({
               active={active}
               activeModel={activeModel}
               allChecked={allChecked}
+              balance={balance}
               block={block}
               boardId={boardId}
               boards={boards}
@@ -818,6 +924,7 @@ function StudioPaneSurface({
               keptCount={keptCount}
               keptItems={keptItems}
               kind={kind}
+              kindsOffered={kindsOffered}
               lane={lane}
               modelEmptyText={modelEmptyText}
               modelEntries={modelEntries}
@@ -825,6 +932,7 @@ function StudioPaneSurface({
               moveToNewBoard={moveToNewBoard}
               onAddFiles={addFiles}
               onForgetRecent={recentFiles.forget}
+              onKindChange={chooseKind}
               onOpenReference={openReference}
               onPromptChange={setPrompt}
               onSelectBoard={openStudioBoard}
@@ -852,12 +960,13 @@ function StudioPaneSurface({
             />
             <StudioPaneOverlays
               active={active}
+              areaDraft={areaDraft}
               assetUrl={assetUrl}
               connectorLane={connectorLane}
               copiedAssetId={copiedAssetId}
               copyPrompt={copyPrompt}
               dreaminaCreditLimit={dreamina.status?.creditLimit ?? null}
-              editAsset={editAsset}
+              editAsset={(...edit) => work.run(editAsset(...edit))}
               editCreditLimit={editCreditLimit}
               editEngine={editEngine}
               editEngines={editEngines}
@@ -865,7 +974,7 @@ function StudioPaneSurface({
               error={error}
               focused={focused}
               localTransport={localTransport}
-              makeVideo={makeVideo}
+              makeVideo={(asset) => work.run(makeVideo(asset))}
               makeVideoState={makeVideoState}
               markUrlBroken={markUrlBroken}
               mediaForeground={mediaForeground}
@@ -880,16 +989,16 @@ function StudioPaneSurface({
               previousAsset={previousAsset}
               promptOpen={promptOpen}
               referenceActionState={referenceActionState}
-              regenerate={regenerate}
+              regenerate={(asset) => work.run(regenerate(asset))}
               remove={remove}
-              reusePrompt={reusePrompt}
+              reusePrompt={(asset) => work.run(reusePrompt(asset))}
               saveAsset={saveAsset}
               selected={selected}
               selectedLane={selectedLane}
               setEditEnginePick={setEditEnginePick}
               setPainting={setPainting}
               setSelected={setSelected}
-              takeAsReference={takeAsReference}
+              takeAsReference={(asset) => work.run(takeAsReference(asset))}
               thumbs={thumbnails.thumbs}
               togglePrompt={togglePrompt}
               visibleAssets={visibleAssets}

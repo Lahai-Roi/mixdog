@@ -15,10 +15,11 @@ import type { BrowserApprovalAnswer } from './browser-approval-protocol';
 import type { ReleaseOffer } from './remote-pairing-recovery';
 import type { RelayE2EEChannel, RelayE2EEDeviceKey, RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import type { RemoteWebrtcDesktopSignal } from '../shared/remote-webrtc';
-import type { ActivityRailPinsState } from '../shared/activity-rail-pins';
+import type { ActivityRailState } from '../shared/activity-rail-layout';
 import type { ProviderModelsChange } from '../shared/provider-models';
 import type { DesktopNotice } from '../shared/desktop-notice';
 import type { SettingsChange } from '../shared/settings-changed';
+import type { SetupOpenRequest } from '../shared/setup-open-request';
 import type { OrchestrationModeChange } from '../shared/orchestration-mode';
 import type { DesktopVisualizeEvent } from '../shared/visualize';
 import type { DesktopTerminalRunRequest } from '../shared/terminal-command';
@@ -31,6 +32,7 @@ import { createSnapshotDeltaDecoder } from '../main/state-delta';
 import { newBrowserId } from './remote-browser-identity';
 import { createCompactTranscriptExpander } from './remote-compact-frames';
 import { REMOTE_CONNECTION_READY_EVENT, reportRemoteConnectionIssue } from './remote-connection-state';
+import { clearForgottenPcs } from './remote-forgotten-pcs';
 import {
   REMOTE_PAIRING_STORAGE_KEYS,
   canReuseStoredRemoteClientRegistration,
@@ -44,6 +46,7 @@ import {
 import { createRemotePageCache, type RemotePageCache } from './remote-page-cache';
 import type { createRemoteTransportMediaClient, RemoteTransportMediaClient } from './remote-transport-media-client';
 import { createRemoteSessionInbox } from './remote-session-inbox';
+import type { RemoteStoredView } from './remote-stored-view';
 import type { RemoteTransportPeer } from './remote-transport-peer';
 import type { SendAttempt, SendLink } from './remote-shim-call-watch';
 import { createRelayPayloadLimits, showRemoteToast, type PendingCall } from './remote-shim-payload-limit';
@@ -64,7 +67,7 @@ export const REMOTE_PAIRING_INVALID_EVENT = 'mixdog:remote-pairing-invalid';
 /** The E2EE channel to the PC is up (before any view sync). */
 export const REMOTE_SECURE_CHANNEL_READY_EVENT = 'mixdog:remote-secure-channel-ready';
 export const VISIBLE_SESSIONS_STORAGE_KEY = 'mixdog.remote-visible-sessions';
-const LAST_SESSION_STORAGE_KEY = 'mixdog.desktop-last-session.v1';
+export const LAST_SESSION_STORAGE_KEY = 'mixdog.desktop-last-session.v1';
 export const MAX_RESTORED_VISIBLE_SESSIONS = 8;
 
 /** The connection's mutable state. */
@@ -160,6 +163,9 @@ export interface RemoteShimState {
    *  (REMOTE_BROWSER_FIT_CAPABILITY); null while no host is authenticated
    *  (disconnected or mid-handshake): not known either way. */
   peerBrowserFit: boolean | null;
+  /** The current host applies a page's input in the order it arrives (`browserInputOrder`). Absent means an older host, which may
+   *  swap two controls it holds at once: each then waits for the answer before it. */
+  peerBrowserInputOrder: boolean;
   /** The current host serves the encrypted HTTP media lane (`mediaE2ee` in
    *  its challenge). Absent means an older host: media stays on RPC. */
   peerMediaE2ee: boolean;
@@ -208,16 +214,21 @@ export interface RemoteShimCollaborators {
   sessionInbox: ReturnType<typeof createRemoteSessionInbox>;
   /** Told each time a `setVisibleSessions` of the page has settled (the view followed what the panes name and let go of the rest). */
   viewSettledListeners: Set<() => void>;
-  /** Told the id of each session the core announced deleted (`thread/deleted`). */
+  /** Told the id of each session the core deleted: announced (`thread/deleted`), or answered not to exist (`sessionGone`). */
   sessionDeletedListeners: Set<(sessionId: string) => void>;
+  /** The core answered that it does not have this session: told as its announced deletion is. */
+  sessionGone(sessionId: string): void;
+  /** Told by `sessionGone` before the app listened: the first listener's. */
+  untoldDeletions: Set<string>;
   termListeners: Set<(event: { id: string; data: string; reset?: true }) => void>;
   termSizeOwnerListeners: Set<(event: TerminalSizeOwnerEvent) => void>;
   termActivityListeners: Set<(event: TerminalActivityEvent) => void>;
   folderChangeListeners: Set<(dir: string) => void>;
-  activityRailPinsListeners: Set<(state: ActivityRailPinsState) => void>;
+  activityRailPinsListeners: Set<(state: ActivityRailState) => void>;
   providerModelsListeners: Set<(change: ProviderModelsChange) => void>;
   desktopNoticeListeners: Set<(notice: DesktopNotice) => void>;
   settingsChangedListeners: Set<(change: SettingsChange) => void>;
+  setupOpenListeners: Set<(request: SetupOpenRequest) => void>;
   turnReviewChangedListeners: Set<() => void>;
   orchestrationModeListeners: Set<(change: OrchestrationModeChange) => void>;
   updaterListeners: Set<(state: DesktopUpdaterState) => void>;
@@ -262,6 +273,8 @@ export interface RemoteShimServices {
   wsUrl: () => string;
   /** `signal` ends the request; the promise settles only then, so the next one never runs beside it. */
   ensureClientRegistration: (signal?: AbortSignal) => Promise<void>;
+  /** The phone app's PC list, on a page the app opened by itself with other PCs saved. */
+  pcList?: { open: () => void; keepAcrossReload: () => void };
   // Spelled out, not taken from remote-pairing-screen.ts: its surface probes import React, which the phone's own check never installs.
   showPairingScreen: (message: string, autoAsk?: boolean, title?: string, recovery?: 'reload' | ReleaseOffer) => void;
   adoptApproval: (credential: string, material: RelayE2EEPairingMaterial) => Promise<boolean>;
@@ -273,6 +286,8 @@ export interface RemoteShimServices {
   deviceKey: () => Promise<RelayE2EEDeviceKey | null>;
   /** Whether this pairing's PC has offered device keys, from its durable record; rejects when the record cannot be read. */
   deviceKeysOffered: () => Promise<boolean>;
+  /** What this phone stores of its last view (remote-stored-view.ts). */
+  storedView?: RemoteStoredView;
   // remote-shim-phone.ts
   /** The phone's connection (apps/mobile/src/phone-boot.ts). */
   phone: PhoneLink;
@@ -346,6 +361,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     // Before the device label is overwritten by this route: credentials from
     // before namespacing belong to the device that label names.
     migrateLegacyRemotePairing(localStorage, location.origin);
+    clearForgottenPcs();
     deviceId = readRemoteDeviceId(location.pathname, document.cookie) || localStorage.getItem(DEVICE_STORAGE_KEY) || '';
     keys = remotePairingKeys(location.origin, deviceId);
     const storedServer = localStorage.getItem(keys.server) || '';
@@ -448,6 +464,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     peerSecretInput: false,
     peerBrowserWebrtc: 0,
     peerBrowserFit: null,
+    peerBrowserInputOrder: false,
     peerMediaE2ee: false,
     mediaSid: null,
     legacyVisibleSessionsQueue: Promise.resolve(),
@@ -482,9 +499,18 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     stateListeners: new Set(),
     sessionsCatalog: createRemoteCatalog<DesktopSessionSummary>(),
     agentsCatalog: createRemoteCatalog<DesktopAgentPoolRow>(),
-    sessionInbox: createRemoteSessionInbox({ onGap: () => ctx.requestResync() }),
+    sessionInbox: createRemoteSessionInbox({
+      onGap: () => ctx.requestResync(),
+      onPublish: (update) => ctx.storedView?.heard(update),
+    }),
     viewSettledListeners: new Set(),
     sessionDeletedListeners: new Set(),
+    sessionGone(sessionId) {
+      ctx.storedView?.deleted(sessionId);
+      if (!ctx.sessionDeletedListeners.size) ctx.untoldDeletions.add(sessionId);
+      for (const listener of [...ctx.sessionDeletedListeners]) listener(sessionId);
+    },
+    untoldDeletions: new Set(),
     termListeners: new Set(),
     termSizeOwnerListeners: new Set(),
     termActivityListeners: new Set(),
@@ -493,6 +519,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     providerModelsListeners: new Set(),
     desktopNoticeListeners: new Set(),
     settingsChangedListeners: new Set(),
+    setupOpenListeners: new Set(),
     turnReviewChangedListeners: new Set(),
     orchestrationModeListeners: new Set(),
     updaterListeners: new Set(),
@@ -516,7 +543,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     agentPoolDecoder: createKeyedListDeltaDecoder<DesktopAgentPoolRow>(),
     // Keyed to this pairing: another desktop or a re-pair never reads it.
     // Memory-only: the rows carry conversation titles, which the phone/browser
-    // never keeps on the device (remote-conversation-privacy.ts).
+    // keeps on the device only encrypted (remote-conversation-privacy.ts).
     rosterCache: createRemoteRosterCache<DesktopSessionSummary>({
       storage: null,
       scope: pairingScope,

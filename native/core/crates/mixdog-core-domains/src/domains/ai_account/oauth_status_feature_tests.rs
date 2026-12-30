@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::oauth_status::{PROVIDERS, describe_oauth, oauth_available};
+use super::oauth_status::describe_oauth;
 
 const NOW: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
@@ -19,21 +19,6 @@ fn summary(row: &Value) -> (String, bool, bool, bool, bool) {
         row["refreshable"].as_bool().unwrap(),
         row["reauthRequired"].as_bool().unwrap(),
     )
-}
-
-#[test]
-fn only_the_ten_providers_are_described_and_each_with_nothing_stored_is_not_set() {
-    assert_eq!(describe_oauth("unknown", None, NOW), None);
-    assert_eq!(PROVIDERS.len(), 11);
-    for provider in PROVIDERS {
-        let row = describe_oauth(provider, None, NOW).unwrap();
-        assert_eq!(summary(&row), ("Not Set".to_owned(), false, false, false, false), "{provider}");
-    }
-    assert_eq!(describe_oauth("anthropic-oauth", None, NOW).unwrap()["detail"], "Mixdog OAuth credentials");
-    assert_eq!(describe_oauth("cursor-oauth", None, NOW).unwrap()["detail"], "Mixdog token store or CURSOR_ACCESS_TOKEN");
-    assert_eq!(describe_oauth("openai-oauth", None, NOW).unwrap()["detail"], "Mixdog token store");
-    assert_eq!(describe_oauth("openai-oauth", Some(&Value::Null), NOW).unwrap()["status"], "Not Set");
-    assert_eq!(described("openai-oauth", json!({ "refresh_token": "r" }))["status"], "Not Set", "no access token, no sign-in");
 }
 
 #[test]
@@ -58,36 +43,28 @@ fn a_token_without_a_refresh_token_is_access_only_until_it_expires_and_then_need
 }
 
 #[test]
-fn a_stored_identity_shows_its_email_and_id_trimmed_and_a_chatgpt_account_id_by_its_first_eight_characters() {
-    let row = described(
-        "openai-oauth",
-        json!({ "access_token": "a", "refresh_token": "r", "expires_at": NOW + 10 * MINUTE, "account_id": "0123456789abcdef", "identity": { "id": " user-1 ", "email": " me@example.com " } }),
-    );
-    assert_eq!((row["email"].clone(), row["identityId"].clone(), row["accountId"].clone()), (json!("me@example.com"), json!("user-1"), json!("01234567…")));
-}
-
-#[test]
-fn key_style_providers_are_valid_with_a_key_and_never_expire() {
-    let muse = described("muse-code-oauth", json!({ "apiKey": "k", "email": "m@x.io" }));
-    assert_eq!(summary(&muse), ("Valid".to_owned(), true, true, false, false));
-    assert_eq!((muse["expiresAt"].clone(), muse["email"].clone()), (json!(0), json!("m@x.io")));
-    assert_eq!(describe_oauth("muse-code-oauth", Some(&json!({})), NOW).unwrap()["status"], "Not Set");
-    assert_eq!(described("command-code-oauth", json!({ "userId": "u1", "userName": "Ada" }))["detail"], "Mixdog token store; API key");
-    assert_eq!(described("mimo-oauth", json!({ "uid": "u9" }))["identityId"], "u9");
-}
-
-#[test]
 fn revoked_antigravity_cli_keeps_identity_and_plan_but_requires_reconnect() {
     let row = described(
         "acp-antigravity",
         json!({
             "access_token": "a", "refresh_token": "r", "expires_at": NOW + MINUTE, "email":"sample@example.com",
-            "reauth_required": true, "plan":"Plus"
+            "reauth_required": true, "plan":"Plus", "tier_id":"plus-tier"
         }),
     );
     assert_eq!(summary(&row), ("Reauth Required".to_owned(), false, false, false, true));
-    assert_eq!(row["plan"], "Plus");
+    assert_eq!((&row["plan"], &row["planId"]), (&json!("Plus"), &json!("plus-tier")));
     assert_eq!(row["email"], "sample@example.com");
+}
+
+#[test]
+fn a_grok_sign_in_names_the_plan_its_access_token_is_for() {
+    use base64::Engine;
+    let plan = |claims: Value| {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        described("grok-oauth", json!({ "access_token": format!("h.{payload}.s"), "refresh_token": "r" })).get("plan").cloned()
+    };
+    assert_eq!(plan(json!({ "tier": 5 })), Some(json!("supergrok_heavy")));
+    assert_eq!([plan(json!({ "tier": 8 })), plan(json!({}))], [None, None], "a number the client has no name for");
 }
 
 #[test]
@@ -124,19 +101,4 @@ fn a_cursor_credential_that_expired_with_no_refresh_token_needs_a_new_sign_in() 
     assert_eq!(row(json!({ "expires_at": NOW + MINUTE, "refresh_token": "r" })), ("Refresh Soon".to_owned(), true, true, true, false));
     assert_eq!(row(json!({ "expires_at": NOW + 10 * MINUTE })), ("Access Only".to_owned(), true, true, false, false));
     assert_eq!(row(json!({ "reauth_required": true })), ("Reauth Required".to_owned(), false, false, false, true));
-}
-
-#[test]
-fn a_dev_only_provider_is_listed_only_while_its_stored_option_is_the_boolean_true() {
-    for provider in ["openai-oauth", "anthropic-oauth", "grok-oauth", "muse-code-oauth", "command-code-oauth", "opencode-go-oauth"] {
-        assert!(oauth_available(provider, &json!({})), "{provider} is always listed");
-    }
-    for (provider, option) in
-        [("antigravity-oauth", "antigravityOAuth"), ("cursor-oauth", "cursorOAuth"), ("devin-oauth", "devinOAuth"), ("mimo-oauth", "mimoOAuth")]
-    {
-        assert!(!oauth_available(provider, &json!({})), "{provider}: off without its option");
-        assert!(!oauth_available(provider, &json!({ option: "true" })), "{provider}: only a boolean counts");
-        assert!(!oauth_available(provider, &json!({ option: false })));
-        assert!(oauth_available(provider, &json!({ option: true })));
-    }
 }

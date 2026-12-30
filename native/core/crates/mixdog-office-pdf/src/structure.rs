@@ -1,7 +1,7 @@
 //! `pdf/pdf-batch-structure.mjs`. An operation that writes a file of its own (an extraction, a split, an extracted
 //! attachment) reports `documentChanged: false` and leaves the document whole.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mixdog_fsio::WriteProof;
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::adapter::{BatchState, OperationSet};
 use crate::analysis::round2;
 use crate::document::AnalysisError;
-use crate::edit_document::{edit_error, js_string, load_pdf, present, read_file, resolve_beside, safe_file_name, selected_edit_pages};
+use crate::edit_document::{attachment_target, edit_error, js_string, load_pdf, present, read_file, resolve_beside, selected_edit_pages};
 
 /// The operations this module runs.
 const OPERATIONS: [&str; 12] = [
@@ -216,8 +216,9 @@ fn extract_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value
     let pages: Vec<usize> = indexes.iter().map(|index| index + 1).collect();
     if let Some(target) = operation.get("output").filter(|output| truthy(output)) {
         // With an output the session document stays whole; the subset is a new file.
+        let output = state.made.sibling_target(state.proof, state.path, &value_to_string(target), operation)?;
         let mut next = state.document.copy_to_new_document(&indexes).map_err(edit_error)?;
-        let output = state.write_sibling(&value_to_string(target), &save_bytes(&next))?;
+        let output = state.write_sibling(&output.to_string_lossy(), &save_bytes(&next))?;
         let mut row = json!({
             "op": op_name(operation),
             "changed": true,
@@ -247,19 +248,25 @@ fn split_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) 
         _ => ".".to_owned(),
     };
     let directory = resolve_beside(state.path, &directory);
-    let mut files = Vec::new();
-    let mut left_behind = LeftBehind::default();
-    let mut labels: Vec<String> = Vec::new();
+    // Every part's file is settled before the first is written: a refused split leaves nothing behind. A page named again gives a
+    // part of the same label, which is numbered.
+    let mut parts: Vec<(&[usize], PathBuf)> = Vec::new();
     for group in indexes.chunks(group_size) {
-        let mut part = state.document.copy_to_new_document(group).map_err(edit_error)?;
         let first = format!("{:03}", group[0] + 1);
         let label = if group.len() == 1 { first } else { format!("{first}-{:03}", group[group.len() - 1] + 1) };
-        // Two groups may start and end on the same pages; each has a file of its own.
-        let repeats = labels.iter().filter(|other| **other == label).count();
-        let suffix = if repeats == 0 { String::new() } else { format!("_{}", repeats + 1) };
-        let target = directory.join(format!("{stem}-{label}{suffix}.pdf"));
-        labels.push(label);
-        let output = state.write_sibling(&target.to_string_lossy(), &save_bytes(&part))?;
+        let mut target = directory.join(format!("{stem}-{label}.pdf"));
+        let mut number = 1;
+        while parts.iter().any(|(_, taken)| *taken == target) {
+            number += 1;
+            target = directory.join(format!("{stem}-{label}-{number}.pdf"));
+        }
+        parts.push((group, state.made.sibling_target(state.proof, state.path, &target.to_string_lossy(), operation)?));
+    }
+    let mut files = Vec::new();
+    let mut left_behind = LeftBehind::default();
+    for (group, output) in parts {
+        let mut part = state.document.copy_to_new_document(group).map_err(edit_error)?;
+        let output = state.write_sibling(&output.to_string_lossy(), &save_bytes(&part))?;
         let left = part.take_left_behind();
         left_behind.images += left.images;
         left_behind.texts += left.texts;
@@ -516,9 +523,10 @@ fn extract_attachment<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &
         .ok_or_else(|| AnalysisError::plain(format!("Attachment {} has no embedded file stream", wanted.name)))?;
     let target = match operation.get("output") {
         Some(output) if truthy(output) => value_to_string(output),
-        _ => safe_file_name(&wanted.name).unwrap_or_else(|| format!("attachment-{}", wanted.index)),
+        _ => attachment_target(state.path, &wanted.name).unwrap_or_else(|| format!("attachment-{}", wanted.index)),
     };
-    let output = state.write_sibling(&target, &bytes)?;
+    let output = state.made.sibling_target(state.proof, state.path, &target, operation)?;
+    let output = state.write_sibling(&output.to_string_lossy(), &bytes)?;
     Ok(json!({
         "op": op_name(operation),
         "changed": true,

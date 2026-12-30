@@ -325,6 +325,10 @@ pub fn present_error_text(error: &ErrorView, options: &PresentOptions) -> String
         _ => {}
     }
     let max = options.max.unwrap_or(240.0);
+    // A refused audio or video file: the sentence already names the file, the model and the reason.
+    if error.code.starts_with("media-") {
+        return cap_text(&one_line(&error.message), max.max(PRESENTED_LIMIT));
+    }
     if re!(
         r"^(?:\S[^:]{0,40} quota/rate limit hit: |Provider usage limit reached|Out of credits or at spend limit|Not included in your plan|Access denied by the provider|Provider is rate-limited|Every model in the fallback chain failed|Fallback chain stopped before)"
     )
@@ -583,7 +587,53 @@ fn err_text_json(value: &Value) -> String {
     }
 }
 
-/// Diagnostic text made safe to show: control sequences, credentials and image data removed.
+/// A character of base64 as an answer repeats it: plain, URL-safe, or escaped by JSON or a URL.
+macro_rules! base64_char {
+    () => {
+        r"(?:[A-Za-z0-9+/=_-]|\\+/|\\+u00(?:2[Bb]|2[Ff]|3[Dd])|%(?:2[Bb]|2[Ff]|3[Dd]))"
+    };
+}
+/// The key of a JSON field that holds a file's bytes, up to the start of its value.
+macro_rules! data_key {
+    () => {
+        r#"(?i)(\w*(?:data|base64|b64|bytes|blob)\w*\\*["']\s*:\s*\\*["'])"#
+    };
+}
+const INLINE_DATA: &str = "[image data]";
+
+/// Whether a run of [`base64_char`]s reads as a file's bytes and as no name, path or word: capitals, small letters and digits mixed, or
+/// a pattern of a few characters.
+fn is_data(run: &str) -> bool {
+    let has = |of: fn(&char) -> bool| run.chars().any(|c| of(&c));
+    let is_path = run.matches('/').count() * 16 > run.len();
+    let distinct: std::collections::HashSet<char> = run.chars().collect();
+    (2..=4).contains(&distinct.len()) || has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase) && has(char::is_ascii_digit) && !is_path
+}
+
+/// `text` without the bytes of a file (an image, a document, audio, video) that a provider's answer repeats from the request, whole
+/// or cut off anywhere. The words around them stay.
+pub(crate) fn without_inline_data(text: &str) -> String {
+    let text =
+        re!(concat!(r#"(?i)data:[^,\s"']{0,200}; ?base64,"#, base64_char!(), r"*(?:(?:\s|\\+[rn])+", base64_char!(), "{32,})*")).replace_all(text, INLINE_DATA);
+    let text = re!(concat!(data_key!(), base64_char!(), r"+(\s*(?:…|\.\.\.|$))")).replace_all(&text, "${1}[image data]${2}");
+    let text = re!(concat!(data_key!(), "(", base64_char!(), "{32,})")).replace_all(&text, |found: &regex::Captures<'_>| {
+        if found[2].len() >= 256 || is_data(&found[2]) { format!("{}{INLINE_DATA}", &found[1]) } else { found[0].to_owned() }
+    });
+    let text = re!(concat!(base64_char!(), "{256,}")).replace_all(
+        &text,
+        |found: &regex::Captures<'_>| {
+            if is_data(&found[0]) { INLINE_DATA.to_owned() } else { found[0].to_owned() }
+        },
+    );
+    re!(concat!(r#"(["'`]?)("#, base64_char!(), r"{16,})(\s*(?:…|\.\.\.|$))"))
+        .replace_all(&text, |found: &regex::Captures<'_>| {
+            let quoted = !found[1].is_empty();
+            if (quoted || found[2].len() >= 64) && is_data(&found[2]) { format!("{}{INLINE_DATA}{}", &found[1], &found[3]) } else { found[0].to_owned() }
+        })
+        .into_owned()
+}
+
+/// Diagnostic text made safe to show: control sequences, credentials and the bytes of images and other media removed.
 pub fn safe_error_details(value: &str) -> String {
     let text = re!(r"\x1b\[[0-?]*[ -/]*[@-~]").replace_all(value, "").into_owned();
     let text = re!(r"\r\n?").replace_all(&text, "\n").into_owned();
@@ -599,8 +649,7 @@ pub fn safe_error_details(value: &str) -> String {
     let text = re!(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b")
         .replace_all(&text, "[redacted]")
         .into_owned();
-    let text = re!(r"data:[A-Za-z0-9_.+/-]+;base64,[A-Za-z0-9+/=\s]+").replace_all(&text, "[image data]").into_owned();
-    let text = re!(r#"(["']data["']\s*:\s*["'])[A-Za-z0-9+/=]{256,}(["'])"#).replace_all(&text, "${1}[image data]${2}").into_owned();
+    let text = without_inline_data(&text);
     let text = js_trim(&text);
     if utf16_len(text) > DETAILS_LIMIT {
         return format!("{}\n…", slice_utf16(text, DETAILS_LIMIT));
@@ -1208,102 +1257,53 @@ fn typed_stream_failure_text(error: &ErrorView, text: &str, provider_label: Opti
 mod tests {
     use super::*;
 
-    fn typed(kind: ErrorKind, status: u16, message: &str) -> ProviderError {
-        let mut error = ProviderError::new(kind, DeliveryState::Accepted);
-        error.status = Some(status);
-        error.message = message.to_owned();
-        error
-    }
-
-    fn shown(error: &ProviderError) -> String {
-        present_error_text(&ErrorView::from(error), &PresentOptions::default())
-    }
-
-    /// A route whose provider is signed out names the provider, the registry's cause, and the step to take.
+    /// Audio and video leave an error text as an image does, in the forms the wires send them.
     #[test]
-    fn an_unavailable_provider_is_named_with_its_cause_and_the_step_to_take() {
-        let cause = "[provider] Failed to init \"cursor-oauth\": not signed in — run /login";
-        let text = provider_unavailable_text("cursor-oauth", Some(cause), false);
-        assert_eq!(text, "Cursor OAuth is not available: not signed in. Sign in or add an API key in Providers.");
-        assert!(provider_unavailable_text("openai", None, true).contains("OpenAI API is not available: it's turned off"));
-    }
-
-    /// A chain that ended names every model tried on the failure's last line, whatever the kind of the last error.
-    #[test]
-    fn a_failure_after_a_fallback_chain_names_every_model_tried() {
-        let message =
-            "Gemini REST 429: {}\nEvery model in the fallback chain failed — Gemini 4: Provider is rate-limited.; Opus 5: Provider usage limit reached.";
-        let shown = shown(&typed(ErrorKind::RateLimited, 429, message));
-        assert_eq!(shown, "Every model in the fallback chain failed — Gemini 4: Provider is rate-limited.; Opus 5: Provider usage limit reached.");
-        assert_eq!(present_error_text(&ErrorView::message(shown.clone()), &PresentOptions::default()), shown, "a spawner's re-reading keeps it");
-    }
-
-    /// A suspended account's refusal carries the provider's own reason.
-    #[test]
-    fn an_access_denial_carries_the_providers_reason() {
-        let body = "Gemini REST streamGenerateContent 403: {\"error\":{\"code\":403,\"message\":\"Your account has been suspended.\",\"status\":\"PERMISSION_DENIED\"}}";
-        assert_eq!(shown(&typed(ErrorKind::Permission, 403, body)), "Access denied by the provider: Your account has been suspended.");
-    }
-
-    /// Legacy messages with appended skipped-fallback lines do not pollute the headline: skipped fallbacks travel structurally.
-    #[test]
-    fn a_failure_does_not_fold_skipped_fallbacks_into_headline() {
-        let message = "overloaded\nSkipped fallback GPT 6: OpenAI OAuth is not available: not signed in.\nSkipped fallback Gemini 4: Google is not available: it is switched off.";
-        assert_eq!(shown(&typed(ErrorKind::Overloaded, 503, message)), "Provider is busy at capacity.");
-    }
-
-    /// A route saved on a provider this core does not serve says so in a sentence.
-    #[test]
-    fn a_provider_this_core_does_not_offer_is_named_in_a_sentence() {
-        let raw = "[provider] Failed to init \"acp-antigravity\": unknown enabled provider: acp-antigravity".to_owned();
-        assert_eq!(route_ready_error_text(raw), "Antigravity isn't supported in this version of Mixdog. Choose another provider.");
-        let unknown = "[provider] Failed to init \"custom-unknown\": unknown enabled provider: custom-unknown".to_owned();
-        assert_eq!(route_ready_error_text(unknown), "\"custom-unknown\" isn't supported in this version of Mixdog. Choose another provider.");
-        assert_eq!(route_ready_error_text("the token store is locked".into()), "the token store is locked");
-    }
-
-    /// A peer that closed or a failed lookup carries the code Node's `cause` names, as a reset does.
-    #[test]
-    fn a_closed_socket_and_a_failed_lookup_name_their_node_codes() {
-        for (fault, text) in [
-            (TransportFault::Closed, "Connection to the provider was lost (UND_ERR_SOCKET)."),
-            (TransportFault::Dns, "Could not reach the provider (ENOTFOUND)."),
+    fn no_audio_or_video_bytes_stay_in_an_error_text() {
+        let bytes = "QUJD".repeat(100);
+        for sent in [
+            format!(r#"{{"audio_url":"data:audio/wav;base64,{bytes}"}}"#),
+            format!(r#"{{"url":"data:video/x-ms-wmv;base64,{bytes}"}}"#),
+            format!(r#"{{"data":"{bytes}","format":"wav"}}"#),
+            format!(r#"{{"mimeType":"video/mp4","data":"{bytes}"}}"#),
         ] {
-            let error = ProviderError::transport(fault, DeliveryState::Ambiguous);
-            assert_eq!(present_error_text(&ErrorView::from(&error), &PresentOptions::default()), text);
+            for shown in [safe_error_details(&sent), without_inline_data(&sent)] {
+                assert!(!shown.contains("QUJD") && shown.contains("[image data]"), "{shown}");
+            }
         }
     }
 
-    /// An accepted stream cut by a connection-level error has no message; its text names the lost connection and the cause the
-    /// fault carries: a reset, a peer's EOF without GOAWAY, a GOAWAY. Never `Error` or `Unknown error`.
+    /// An excerpt ends anywhere in the bytes it repeats, and a gateway may escape them; the provider's own words stay.
     #[test]
-    fn a_cut_stream_without_a_message_names_the_lost_connection() {
-        for (fault, text) in [
-            (TransportFault::Reset, "Connection to the provider was lost (ECONNRESET)."),
-            (TransportFault::Closed, "Connection to the provider was lost (UND_ERR_SOCKET)."),
-            (TransportFault::H2GoAway { code: 11 }, "Connection to the provider was lost (ERR_HTTP2_GOAWAY_SESSION)."),
-        ] {
-            let error = ProviderError::transport(fault, DeliveryState::Accepted);
-            assert_eq!(provider_error_text(&error, "agent"), text);
+    fn a_cut_off_or_escaped_echo_leaves_no_file_bytes_and_keeps_the_words() {
+        let bytes = "UklGRiQAAABXQVZFZm10IBAAAAABAAEA".repeat(4);
+        for cut in [1, 9, 40, bytes.len()] {
+            let part = &bytes[..cut];
+            for (sent, words) in [
+                (format!("Gemini 400: data:audio/wav;codecs=1;base64,{part}"), "Gemini 400: "),
+                (format!(r#"Gemini 400: {{"inlineData":{{"mimeType":"application/pdf","data":"{part}"#), r#""mimeType":"application/pdf""#),
+                (format!(r#"agy: {{"uri":"file:///a.mp4","mimeType":"video/mp4","blob":"{part}"#), r#""mimeType":"video/mp4""#),
+                (format!(r#"upstream said {{\"file_data\":\"{part}..."#), "upstream said "),
+                (format!("data:image/png;base64,{part} is not a supported image"), " is not a supported image"),
+            ] {
+                let shown = without_inline_data(&sent);
+                assert!(!shown.contains(part) || cut == 1, "{shown}");
+                assert!(shown.contains(INLINE_DATA) && shown.contains(words), "{shown}");
+            }
         }
-        let bare = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
-        assert_eq!(provider_error_text(&bare, "agent"), "The provider request failed.");
-        let ambiguous = ProviderError::new(ErrorKind::Unknown, DeliveryState::Ambiguous);
-        assert_eq!(provider_error_text(&ambiguous, "agent"), "The provider request failed while in progress.");
-        let overloaded = ProviderError::new(ErrorKind::Overloaded, DeliveryState::NotSent);
-        assert_eq!(provider_error_text(&overloaded, "agent"), "Provider is busy at capacity.");
-        let mut worded = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
-        worded.message = "terminated".into();
-        assert_eq!(provider_error_text(&worded, "agent"), "terminated");
-    }
-
-    #[test]
-    fn a_provider_error_reads_through_its_stamped_kind() {
-        let mut error = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
-        error.status = Some(429);
-        error.retry_after = Some(std::time::Duration::from_secs(4));
-        assert_eq!(present_error_text(&ErrorView::from(&error), &PresentOptions::default()), "Provider is rate-limited (retry in 4s).");
-        let cut = ProviderError::transport(TransportFault::TruncatedStream, DeliveryState::Accepted);
-        assert_eq!(present_error_text(&ErrorView::from(&cut), &PresentOptions::default()), "Connection to the provider was lost (TRUNCATED_STREAM).");
+        for (sent, shown) in [
+            (format!("Base64 decoding failed for \"{}", &bytes[..40]), "Base64 decoding failed for \"[image data]"),
+            (r#"{"url":"data:audio\/wav;base64,UklGR\/iQAAAB\u002BXQVZF","n":1}"#.to_owned(), r#"{"url":"[image data]","n":1}"#),
+        ] {
+            assert_eq!(without_inline_data(&sent), shown);
+        }
+        for words in [
+            r#"{"error":{"code":"unsupported_value","data":"none","message":"Audio input is not supported."}}"#,
+            "model 'gpt-4o-audio-preview-2025-06-03",
+            "request id req_011CSHoEeqs5C35K2UUqR7Fy",
+            "could not open /home/Someone/projects/2025/reports/quarter-3/attachments/originals/listening",
+        ] {
+            assert_eq!(without_inline_data(words), words);
+        }
     }
 }

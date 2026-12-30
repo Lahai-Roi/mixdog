@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 
 import { extractFile, listPackage, statFile } from '@electron/asar';
 import { createAsarPackage } from './asar-pack.mjs';
+import { DEPLOY_BUILD_ENV } from './deploy-core-artifact.mjs';
 import { treeDigest } from './stage-js-bundle.mjs';
 import { assertBuiltOutputPathsInAsar } from './verify-built-paths.mjs';
 
@@ -37,13 +38,6 @@ export function fastDirectAsarOptions() {
   return {
     unpackDir: '{out/renderer,node_modules/koffi,node_modules/@koromix/koffi-*}',
   };
-}
-
-/** The files whose bytes identify the installed runtime: the real-file package and the record of the closure
- *  the install skipped (the package ships no archive of it). */
-export function fastDirectRuntimeIdentityFiles(installedResources) {
-  const modules = join(installedResources, 'runtime.asar.unpacked', 'node_modules');
-  return [join(modules, 'mixdog', 'package.json'), join(modules, 'mixdog-core-closure.json')];
 }
 
 /** Replaces the old archive-byte hash: cover every real payload file, not just two
@@ -262,9 +256,10 @@ export const targetInputs = {
     join(desktopDir, 'src', 'renderer'),
     join(desktopDir, 'src', 'shared'),
     join(desktopDir, 'electron.vite.config.ts'),
-    // The renderer build stamps these Markdown files into its output (scripts/app-meta.mjs) and runs these Vite plugins.
+    // The renderer build stamps these Markdown files and pictures into its output (scripts/app-meta.mjs) and runs these Vite plugins.
     join(repoRoot, 'CHANGELOG.md'),
     ...rendererChangelogFiles(),
+    join(repoRoot, 'changelog', 'pictures'),
     echartsBrowserFile,
     join(desktopDir, 'scripts', 'renderer-shell.ts'),
     join(desktopDir, 'scripts', 'app-meta.mjs'),
@@ -552,6 +547,23 @@ const coreExeName = process.platform === 'win32' ? 'mixdogd.exe' : 'mixdogd';
 const askpassExeName = process.platform === 'win32' ? 'mixdog-askpass.exe' : 'mixdog-askpass';
 /** The Office templates the core reads beside mixdogd (installed as `resources/core/assets/templates`). */
 const officeTemplates = (root) => join(root, 'native', 'core', 'crates', 'mixdog-office-design', 'assets', 'templates');
+
+/** Every build of the daemon's crate in the profile folder `dir` read `variables` (`NAME=value`), as rustc's dep-info
+ *  records; which of several builds a program was linked from is not recorded, so one without them is a no. */
+async function daemonBuiltWith(dir, variables) {
+  const deps = join(dir, 'deps');
+  const names = (await readdir(deps).catch(() => [])).filter((name) => /^mixdog_app_server_daemon-.*\.d$/.test(name));
+  const texts = await Promise.all(names.map((name) => readFile(join(deps, name), 'utf8')));
+  // The crate's test programs have a record there too, which names no library.
+  const libraries = texts.filter((text) => /\.rlib:/.test(text));
+  return (
+    libraries.length > 0 &&
+    libraries.every((text) => {
+      const lines = new Set(text.split(/\r?\n/));
+      return variables.every((variable) => lines.has(`# env-dep:${variable}`));
+    })
+  );
+}
 
 /** The `core` group of a prebuilt mixdogd (`-CoreBinary`): its bytes and the askpass helper's beside it. */
 export async function binaryGroup(binary) {
@@ -1166,22 +1178,26 @@ async function main() {
   }
   if (action === 'stamp-core-binary' || action === 'assert-core-binary') {
     // A core built ahead (through any cargo target dir) is used by a deploy only while the sources it was built
-    // from are the sources now: its sidecar holds their fingerprint.
+    // from are the sources now: its sidecar holds their fingerprint, and the environment it was built with.
     const root = resolve(args['source-root'] || repoRoot);
     const binary = resolve(args.binary || '');
     const { hash } = await coreSourceFingerprint(root);
     const sidecar = `${binary}.source-hash`;
+    const builtWith = Object.entries(DEPLOY_BUILD_ENV).map(([name, value]) => `${name}=${value}`);
+    const notBuiltWith = `${binary} is not known to be built with ${builtWith.join(' ')}; rebuild it so, and stamp it`;
     if (action === 'stamp-core-binary') {
-      await writeFile(sidecar, `${hash}\n`);
+      if (!(await daemonBuiltWith(dirname(binary), builtWith))) throw new Error(notBuiltWith);
+      await writeFile(sidecar, `${[hash, ...builtWith].join(' ')}\n`);
       process.stdout.write(`[fastdirect] stamped ${binary} with the core sources of ${root}\n`);
       return;
     }
-    const stamped = (await readFile(sidecar, 'utf8').catch(() => '')).trim();
+    const [stamped, ...stampedWith] = (await readFile(sidecar, 'utf8').catch(() => '')).trim().split(' ');
     if (stamped !== hash) {
       throw new Error(
         `${binary} was not built from the core sources in ${root} (${stamped ? 'they changed since' : 'no .source-hash beside it'}); rebuild it`
       );
     }
+    if (stampedWith.join(' ') !== builtWith.join(' ')) throw new Error(notBuiltWith);
     process.stdout.write(`[fastdirect] ${binary} matches the core sources\n`);
     return;
   }

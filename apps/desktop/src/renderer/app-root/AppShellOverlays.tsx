@@ -7,8 +7,9 @@ import { sendTextToComposer } from '../composer-text-inbox';
 import type { SettingsSection as SlashSettingsSection } from '../slash-commands';
 import type { DesktopModelSelection, DesktopSessionSummary } from '../../shared/contract';
 import { SESSION_SEARCH_OPEN_EVENT } from '../session-search';
+import { SharedStatsHost } from '../stats/SharedStatsHost';
 import { EMPTY_SNAPSHOT, type Snapshot } from '../desktop-types';
-import type { WorkspaceSelection, WorkspaceTab } from '../navigation';
+import type { WorkspaceSelection } from '../navigation';
 import { navigationKey } from '../text-format';
 import type { PaneLeaf } from '../pane-layout';
 import { TooltipLayer } from '../TooltipLayer';
@@ -80,7 +81,7 @@ export interface AppShellOverlaysProps {
   focusedLeafForShortcuts: PaneLeaf | null | undefined;
   stripTitleFor: (key: string, selection: WorkspaceSelection) => string;
 
-  pendingUnsavedClose: { tab: WorkspaceTab } | null;
+  pendingUnsavedClose: { files: readonly { title: string }[] } | null;
   unsavedCloseBusy: boolean;
   unsavedCloseError: string;
   saveAndClosePendingTab: () => Promise<void> | void;
@@ -209,6 +210,7 @@ export function AppShellOverlays({
         />
       )}
       <LazySessionSearchHost sessions={sessions} onOpenSession={openSearchSession} />
+      <SharedStatsHost openSettings={openSettings} />
       {tabSwitcher && (
         <div className="workspace-tab-switcher" role="listbox" aria-label={t('Open tabs, most recent first')}>
           {tabSwitcher.keys.map((key, index) => {
@@ -230,7 +232,7 @@ export function AppShellOverlays({
       )}
       {pendingUnsavedClose && (
         <UnsavedChangesDialog
-          title={pendingUnsavedClose.tab.title.replace(/^●\s*/, '')}
+          title={pendingUnsavedClose.files.map((file) => file.title.replace(/^●\s*/, '')).join(', ')}
           busy={unsavedCloseBusy}
           error={unsavedCloseError}
           onSave={() => {

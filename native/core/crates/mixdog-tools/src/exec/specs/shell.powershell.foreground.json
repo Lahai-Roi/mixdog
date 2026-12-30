@@ -13,6 +13,10 @@
   "inputSchema": {
     "type": "object",
     "properties": {
+      "description": {
+        "type": "string",
+        "description": "What the command does, shown to the user: 3-8 words in the language you answer in; no final period, flags, or secrets."
+      },
       "command": {
         "type": "string",
         "description": "PowerShell: ; independent, if ($LASTEXITCODE) { return } dependent; single-quote jq/regex, never \\\"; no Bash heredocs/</dev/null; Select-Object shapes command output only; multiline python/node via @'…'@ | python - (node -); 2>$null; /c/→C:\\; $PID reserved."
@@ -25,6 +29,10 @@
         "type": "integer",
         "minimum": 0,
         "description": "Hard kill ms (0/omit=none); use on throwaway probes."
+      },
+      "interactive": {
+        "type": "boolean",
+        "description": "Set true when the command will ask the user something (y/n, a choice, a password, a code): it runs in a terminal and the user answers on a card. You never see or give the answer."
       }
     },
     "required": [

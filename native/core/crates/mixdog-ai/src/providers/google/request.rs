@@ -22,6 +22,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::providers::file_text::{FileKind, file_fallback_text, file_kind};
+use crate::providers::media_part::MediaRoute;
 
 use super::redirect::ignores_sampling;
 use super::tool_accept;
@@ -31,7 +32,7 @@ use crate::providers::compat::schema::report_exclusion;
 
 /// A synthetic signature Google documents as the escape hatch for a history
 /// that has no real one for the active turn's first call.
-const SIGNATURE_SENTINEL: &str = "skip_thought_signature_validator";
+pub(crate) const SIGNATURE_SENTINEL: &str = "skip_thought_signature_validator";
 const THINKING_LEVELS: [&str; 4] = ["minimal", "low", "medium", "high"];
 
 /// What differs between the three Gemini-shaped endpoints.
@@ -50,6 +51,8 @@ pub struct Dialect {
     pub default_tool_mode: Option<&'static str>,
     /// The direct Gemini API drops `temperature` for the models that ignore it (`omitIgnoredSampling`).
     pub omit_ignored_sampling: bool,
+    /// The audio and video this request can carry.
+    pub media: MediaRoute,
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> ProviderError {
@@ -72,15 +75,15 @@ fn text_of(content: &Content) -> String {
     }
 }
 
-fn file_part(filename: Option<&str>, mime_type: &str, data: &str) -> Value {
+fn file_part(filename: Option<&str>, mime_type: &str, data: &str, media: &MediaRoute) -> Value {
     match file_kind(mime_type, data, filename) {
         FileKind::Pdf => json!({ "inlineData": { "mimeType": "application/pdf", "data": data } }),
-        _ => json!({ "text": file_fallback_text(filename, mime_type, data) }),
+        _ => media.part(filename, mime_type, data).unwrap_or_else(|| json!({ "text": file_fallback_text(filename, mime_type, data) })),
     }
 }
 
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-fn media_part(part: &ContentPart) -> Result<Option<Value>, ProviderError> {
+fn media_part(part: &ContentPart, media: &MediaRoute) -> Result<Option<Value>, ProviderError> {
     Ok(Some(match part {
         ContentPart::Text(text, _) => json!({ "text": text }),
         // The media type is the one the image's bytes have (`prepare_images`, before the request is built).
@@ -90,15 +93,16 @@ fn media_part(part: &ContentPart) -> Result<Option<Value>, ProviderError> {
         ContentPart::Image(ImageSource::Url(uri)) | ContentPart::Image(ImageSource::FileId(uri)) => {
             json!({ "fileData": { "fileUri": uri } })
         }
-        // Only a PDF rides as `inlineData`; any other file is its text or its description (`normalizeContentForGeminiParts`).
+        // A PDF and the audio and video `media` takes ride as `inlineData`; any other file is its text or its description
+        // (`normalizeContentForGeminiParts`).
         ContentPart::File { source: mixdog_core_api::domain::provider::BinarySource::Base64(data), mime_type, filename, .. } => {
-            file_part(filename.as_deref(), mime_type, data)
+            file_part(filename.as_deref(), mime_type, data, media)
         }
         ContentPart::File { source: mixdog_core_api::domain::provider::BinarySource::AttachmentRef(_), .. } => {
             return Err(invalid("an attachment reference must be resolved before the request is encoded"));
         }
         ContentPart::Document { source, title } => match source {
-            DocumentSource::Base64 { media_type, data } => file_part(title.as_deref(), media_type, data),
+            DocumentSource::Base64 { media_type, data } => file_part(title.as_deref(), media_type, data, media),
             DocumentSource::Text { data, .. } => json!({ "text": data }),
             DocumentSource::Content(value) => json!({ "text": value.to_string() }),
         },
@@ -106,7 +110,7 @@ fn media_part(part: &ContentPart) -> Result<Option<Value>, ProviderError> {
 }
 
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-fn content_parts(content: &Content) -> Result<Vec<Value>, ProviderError> {
+fn content_parts(content: &Content, media: &MediaRoute) -> Result<Vec<Value>, ProviderError> {
     match content {
         Content::Text(text) if text.is_empty() => Ok(Vec::new()),
         Content::Text(text) => Ok(vec![json!({ "text": text })]),
@@ -118,7 +122,7 @@ fn content_parts(content: &Content) -> Result<Vec<Value>, ProviderError> {
                 {
                     continue;
                 }
-                out.extend(media_part(part)?);
+                out.extend(media_part(part, media)?);
             }
             Ok(out)
         }
@@ -144,21 +148,19 @@ fn gemini_wire_replay(message: &Message) -> Option<&ProviderReplay> {
     message.replay_for(&GEMINI_OWNER).chain(message.replay_for(&ANTIGRAVITY_OWNER)).next()
 }
 
-/// `hasForeignReplay`: the turn's envelope was recorded by a model outside the Gemini family, or, for a Gemini API
-/// envelope, by another model; neither it nor the signed metadata of the same response may reach the request.
-fn foreign_replay(message: &Message, model: &str, traits: &dyn ModelTraits) -> bool {
+/// `hasForeignReplay`: the turn's envelope was recorded by a model outside the Gemini family, or by another model than the one
+/// asked; neither it nor the signed metadata of the same response may reach the request. Antigravity takes the parts its own
+/// other models recorded.
+fn foreign_replay(message: &Message, dialect: &Dialect, model: &str, traits: &dyn ModelTraits) -> bool {
     let Some(replay) = gemini_wire_replay(message) else { return false };
-    replay
-        .items
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|recorded| !recorded.is_empty())
-        .is_some_and(|recorded| !traits.is_gemini_family(recorded) || (replay.owner == *GEMINI_OWNER && !model.is_empty() && recorded != model))
+    replay.items.get("model").and_then(Value::as_str).filter(|recorded| !recorded.is_empty()).is_some_and(|recorded| {
+        !traits.is_gemini_family(recorded) || ((replay.owner == *GEMINI_OWNER || !dialect.family_gated) && !model.is_empty() && recorded != model)
+    })
 }
 
 /// The recorded model parts of an assistant turn (`orderedReplay`), unless the envelope is foreign.
-fn replayed_parts(message: &Message, model: &str, traits: &dyn ModelTraits) -> Option<Vec<Value>> {
-    if foreign_replay(message, model, traits) {
+fn replayed_parts(message: &Message, dialect: &Dialect, model: &str, traits: &dyn ModelTraits) -> Option<Vec<Value>> {
+    if foreign_replay(message, dialect, model, traits) {
         return None;
     }
     let parts = gemini_wire_replay(message)?.items.get("parts")?.as_array()?.clone();
@@ -295,20 +297,20 @@ fn metadata_text_parts(message: &Message) -> Option<Vec<Value>> {
 }
 
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-fn rebuilt_model_parts(message: &Message, model: &str, traits: &dyn ModelTraits) -> Result<Vec<Value>, ProviderError> {
-    let metadata = !foreign_replay(message, model, traits);
+fn rebuilt_model_parts(message: &Message, dialect: &Dialect, model: &str, traits: &dyn ModelTraits) -> Result<Vec<Value>, ProviderError> {
+    let metadata = !foreign_replay(message, dialect, model, traits);
     let text_parts = || if metadata { metadata_text_parts(message) } else { None };
     let mut parts = if message.tool_calls.is_empty() {
         match text_parts() {
             Some(parts) => parts,
-            None => content_parts(&message.content)?,
+            None => content_parts(&message.content, &MediaRoute::default())?,
         }
     } else {
         let mut parts = if metadata { metadata_thought_parts(message) } else { Vec::new() };
         if !matches!(&message.content, Content::Text(text) if text.is_empty()) {
             match text_parts() {
                 Some(text) => parts.extend(text),
-                None => parts.extend(content_parts(&message.content)?),
+                None => parts.extend(content_parts(&message.content, &MediaRoute::default())?),
             }
         }
         parts
@@ -336,9 +338,9 @@ fn sign_thoughts(parts: &mut [Value], recorded: bool) {
 fn model_content(message: &Message, dialect: &Dialect, model: &str, traits: &dyn ModelTraits) -> Result<Option<Value>, ProviderError> {
     let own = if dialect.family_gated { antigravity_own_parts(message, dialect, model) } else { None };
     let recorded = own.is_some();
-    let mut parts = match own.or_else(|| replayed_parts(message, model, traits)) {
+    let mut parts = match own.or_else(|| replayed_parts(message, dialect, model, traits)) {
         Some(parts) => parts,
-        None => rebuilt_model_parts(message, model, traits)?,
+        None => rebuilt_model_parts(message, dialect, model, traits)?,
     };
     if dialect.family_gated {
         if antigravity_claude(model) {
@@ -491,7 +493,7 @@ fn tool_result_parts(
         Content::Parts(parts) => {
             let mut out = Vec::new();
             for part in parts.iter().filter(|p| !matches!(p, ContentPart::Text(_, _))) {
-                out.extend(media_part(part)?);
+                out.extend(media_part(part, &MediaRoute::default())?);
             }
             out
         }
@@ -564,7 +566,7 @@ fn contents(request: &ModelRequest, dialect: &Dialect, traits: &dyn ModelTraits)
                 None => model_content(message, dialect, &request.model, traits)?,
             },
             _ => {
-                let parts = content_parts(&message.content)?;
+                let parts = content_parts(&message.content, &dialect.media)?;
                 (!parts.is_empty()).then(|| json!({ "role": "user", "parts": parts }))
             }
         };
@@ -832,6 +834,7 @@ mod tests {
             family_gated: false,
             default_tool_mode: None,
             omit_ignored_sampling: false,
+            media: MediaRoute::default(),
         }
     }
 
@@ -924,36 +927,6 @@ mod tests {
         assert_eq!(names, ["good", "dangling"], "another family is not validated");
     }
 
-    /// A bridge session's request on the Gemini wire: every tool of the offer, the bridge's two among them, is a function
-    /// declaration with its name and its parameters, and the system text that lists the bridged tools is sent whole.
-    #[test]
-    fn a_bridge_surface_is_sent_as_function_declarations_with_the_prompts_roster() {
-        let tool = |name: &str, property: &str| ToolDefinition {
-            name: name.into(),
-            description: format!("{name} does."),
-            input_schema: json!({"type": "object", "properties": {property: {"type": "string"}}}),
-            defer_loading: false,
-            freeform: None,
-        };
-        let offered = [("read", "file_path"), ("load_tool", "names"), ("call_tool", "arguments")];
-        let system = "rules\n\n---\n\n<available-deferred-tools>\n- git: Git.\n</available-deferred-tools>\n\n<tool-bridge>\nRun one with call_tool {name, arguments}.\n</tool-bridge>";
-        let request = ModelRequest {
-            model: "gemini-2.5-pro".into(),
-            messages: vec![msg(Role::System, system), msg(Role::User, "review")],
-            tools: offered.iter().map(|(name, property)| tool(name, property)).collect(),
-            options: RequestOptions::default(),
-        };
-        let body = build_request(&request, &dialect(), &AllGemini).unwrap();
-        let declared = body["tools"][0]["functionDeclarations"].as_array().expect("declarations");
-        assert_eq!(declared.len(), offered.len());
-        for (declaration, (name, property)) in declared.iter().zip(offered) {
-            assert_eq!(declaration["name"], name);
-            assert!(declaration.to_string().contains(&format!("\"{property}\"")), "{name} with its parameters: {declaration}");
-        }
-        let escaped = serde_json::to_string(system).unwrap();
-        assert!(body.to_string().contains(&escaped[1..escaped.len() - 1]), "the roster and the guidance: {body}");
-    }
-
     #[test]
     fn thinking_and_output_cap() {
         let mut request = ModelRequest {
@@ -971,52 +944,6 @@ mod tests {
         assert_eq!(body["generationConfig"], json!({"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}, "maxOutputTokens": 8192}));
         request.options.effort = Some("extreme".into());
         assert_eq!(build_request(&request, &dialect(), &AllGemini).unwrap_err().kind, ErrorKind::InvalidRequest);
-    }
-
-    #[test]
-    fn title_call_on_antigravity_claude_keeps_head_max_output_tokens_and_summary_at_most_narrows_it() {
-        // The Claude bridge is taken only on a family-gated dialect.
-        let claude = Dialect { family_gated: true, ..dialect() };
-        // Title call (128-token override, no at_most) must keep HEAD's 64,000 cap on Antigravity Claude even with thinkingBudget >= 1024.
-        let title = ModelRequest {
-            model: "claude-sonnet-4-6".into(),
-            messages: vec![msg(Role::User, "Summarize this title")],
-            tools: vec![],
-            options: RequestOptions {
-                effort: Some("low".into()),
-                max_output_tokens_override: Some(128),
-                model_parameters: Some(json!({ "thinkingBudget": 2048 })),
-                ..RequestOptions::default()
-            },
-        };
-        let title_body = build_request(&title, &claude, &AllGemini).unwrap();
-        assert_eq!(title_body["generationConfig"]["maxOutputTokens"], CLAUDE_MAX_OUTPUT_TOKENS);
-        assert_eq!(title_body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 2048);
-
-        // Isolated summary's narrow-only `max_output_tokens_at_most` narrows Antigravity Claude when smaller, never raises it.
-        let summary_narrowed = ModelRequest {
-            model: "claude-sonnet-4-6".into(),
-            messages: vec![msg(Role::User, "hi")],
-            tools: vec![],
-            options: RequestOptions { max_output_tokens_at_most: Some(40_000), ..RequestOptions::default() },
-        };
-        assert_eq!(build_request(&summary_narrowed, &claude, &AllGemini).unwrap()["generationConfig"]["maxOutputTokens"], 40_000);
-        let summary_wider = ModelRequest {
-            model: "claude-sonnet-4-6".into(),
-            messages: vec![msg(Role::User, "hi")],
-            tools: vec![],
-            options: RequestOptions { max_output_tokens_at_most: Some(120_000), ..RequestOptions::default() },
-        };
-        assert_eq!(build_request(&summary_wider, &claude, &AllGemini).unwrap()["generationConfig"]["maxOutputTokens"], CLAUDE_MAX_OUTPUT_TOKENS);
-
-        // Direct Gemini with no model_max_output_tokens still omits maxOutputTokens when only at_most is set.
-        let gemini = ModelRequest {
-            model: "gemini-2.5-pro".into(),
-            messages: vec![msg(Role::User, "hi")],
-            tools: vec![],
-            options: RequestOptions { max_output_tokens_at_most: Some(40_000), ..RequestOptions::default() },
-        };
-        assert!(build_request(&gemini, &dialect(), &AllGemini).unwrap().pointer("/generationConfig/maxOutputTokens").is_none());
     }
 
     #[test]

@@ -19,6 +19,10 @@ use crate::run::Run;
 
 const MAX_REASON_CHARS: usize = 240;
 
+fn is_reasoning_item(item: &JsonValue) -> bool {
+    item.get("type").and_then(JsonValue::as_str) == Some("reasoning")
+}
+
 fn is_thinking_block(block: &JsonValue) -> bool {
     matches!(block.get("type").and_then(JsonValue::as_str), Some("thinking" | "redacted_thinking"))
 }
@@ -93,6 +97,52 @@ pub(crate) fn without_thinking_replay(message: &AgentMessage) -> Option<AgentMes
     })
 }
 
+/// `message` without the encrypted reasoning items of its replay, `None` when it has none.
+fn without_reasoning_items(message: &AgentMessage) -> Option<AgentMessage> {
+    let holds = |envelope: &ProviderReplay| envelope.items.as_array().is_some_and(|items| items.iter().any(is_reasoning_item));
+    if message.role() != Role::Assistant || !message.message.provider_replay().iter().any(|envelope| holds(envelope)) {
+        return None;
+    }
+    let mut repaired = message.clone();
+    repaired.message.retain_replay(|envelope| !holds(envelope));
+    for envelope in message.message.provider_replay().iter().filter(|envelope| holds(envelope)) {
+        let kept: Vec<JsonValue> = envelope.items.as_array().into_iter().flatten().filter(|item| !is_reasoning_item(item)).cloned().collect();
+        if !kept.is_empty() {
+            repaired.message.push_replay(ProviderReplay { owner: envelope.owner.clone(), items: JsonValue::Array(kept) });
+        }
+    }
+    repaired.stored = message.stored.as_ref().map(|row| {
+        let mut row = row.to_map();
+        if let Some(JsonValue::Array(items)) = row.get_mut("providerReplay").and_then(|r| r.get_mut("items")) {
+            items.retain(|item| !is_reasoning_item(item));
+        }
+        std::sync::Arc::new(row.into())
+    });
+    Some(repaired)
+}
+
+/// Drops the reasoning a refusal of `provider` ("could not be verified") for `model` can concern: that of the turns that do
+/// not say who served them, and only where there is none left, that of the turns `provider` served (under another key or
+/// organisation). What the refused request left out as another side's stays. `false` when nothing was left to drop.
+pub(crate) fn repair_rejected_reasoning(messages: &mut [AgentMessage], provider: &str, model: &str) -> bool {
+    for unsaid in [true, false] {
+        let mut changed = false;
+        for message in messages.iter_mut() {
+            if message.served_by().is_none() == unsaid
+                && let Some(repaired) = without_reasoning_items(message)
+                && mixdog_ai::registry::egress::replay_side::carries_encrypted(&message.wire(), provider, model)
+            {
+                *message = repaired;
+                changed = true;
+            }
+        }
+        if changed {
+            return true;
+        }
+    }
+    false
+}
+
 /// Everything a message puts on the wire, recorded replay included: what a
 /// later signature covers.
 fn visible(m: &AgentMessage) -> mixdog_core_api::domain::provider::Message {
@@ -116,8 +166,6 @@ fn open_round(messages: &[AgentMessage]) -> Option<(usize, usize)> {
 /// How a rebuilt transcript's trailing tool round is closed once its signed thinking no longer binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RoundEnd {
-    /// More messages follow the list (a held summary's head): the round stays open for them.
-    Open,
     /// The user's next prompt follows: the ack alone closes the round.
     Close,
     /// The turn goes on from the list: a round closed at its end is followed by the active-turn continuation.
@@ -129,7 +177,7 @@ pub(crate) fn rebind_thinking(original: &[AgentMessage], messages: &mut Vec<Agen
     // Up to `from` the result is the original message for message; a signed step from there on is gone or changed.
     let round_lost = open_round(original).is_some_and(|(start, latest)| (start.max(from)..=latest).any(|i| has_signed_thinking(&original[i])));
     let (changed, stripped) = strip_stale_thinking(messages, from, false);
-    let ended = end != RoundEnd::Open && end_open_round(messages, round_lost, &stripped, end == RoundEnd::Continue, false);
+    let ended = end_open_round(messages, round_lost, &stripped, end == RoundEnd::Continue, false);
     changed || ended
 }
 
@@ -264,7 +312,7 @@ mod tests {
         assert_eq!(roles(&body).last(), Some(&"user"), "{body}");
         let sent = body["messages"].as_array().unwrap();
         // The turn-scoped layout sends string content as one text block.
-        assert_eq!(sent[sent.len() - 2]["content"][0]["text"], ".", "the round is ended: {body}");
+        assert_eq!(sent[sent.len() - 2]["content"][0]["text"], mixdog_protocol::message_class::CONTEXT_ACK, "the round is ended: {body}");
     }
 
     /// The repair always ends an open round, even when the rejected turn carried no signed block.
@@ -274,7 +322,7 @@ mod tests {
         assert!(repair_rejected_thinking(&mut messages, false));
         let body = wire(&messages);
         assert_eq!(roles(&body), ["user", "assistant", "user", "assistant", "user"], "{body}");
-        assert_eq!(body["messages"][3]["content"][0]["text"], ".", "{body}");
+        assert_eq!(body["messages"][3]["content"][0]["text"], mixdog_protocol::message_class::CONTEXT_ACK, "{body}");
     }
 
     /// A repair in a Freedog-pinned conversation resumes with the relaxed continuation every other path sends there; any
@@ -302,7 +350,7 @@ mod tests {
         assert_eq!(roles(&body), ["user", "user", "assistant", "user", "assistant", "user"], "{body}");
         let sent = body["messages"].as_array().unwrap();
         assert_eq!(sent[2]["content"][0]["id"], sent[3]["content"][0]["tool_use_id"]);
-        assert_eq!(sent[4]["content"][0]["text"], ".");
+        assert_eq!(sent[4]["content"][0]["text"], mixdog_protocol::message_class::CONTEXT_ACK);
     }
 
     /// Turns before the rewritten prefix are valid as they are; an earlier step of the round
@@ -326,7 +374,7 @@ mod tests {
         let body = wire(&messages);
         assert_eq!(roles(&body).last(), Some(&"user"), "{body}");
         let last_assistant = body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "assistant").unwrap();
-        assert_eq!(last_assistant["content"][0]["text"], ".", "{body}");
+        assert_eq!(last_assistant["content"][0]["text"], mixdog_protocol::message_class::CONTEXT_ACK, "{body}");
     }
 }
 
@@ -369,6 +417,19 @@ impl Run {
         repaired_any
     }
 
+    /// Drops the encrypted reasoning a refusal can concern ([`repair_rejected_reasoning`]), in place and persisted. Each
+    /// call removes some or answers `false`, so the refusals of one turn end.
+    pub(crate) fn repair_reasoning_replay(&mut self) -> bool {
+        let repaired = repair_rejected_reasoning(&mut self.messages, self.provider.id().as_str(), &self.model);
+        if repaired {
+            // A gateway's stored continuation carries the same items beside the messages.
+            self.provider_state_changed |= self.provider_state.take().is_some();
+            self.rewrote_transcript();
+            self.env.sink.replace(&self.messages, &crate::env::Rewrite::default());
+        }
+        repaired
+    }
+
     /// The rejected tool of a `ToolSchemaRejected` error, when it names one of
     /// the request's own tools.
     fn rejected_tool(&self, error: &ProviderError) -> Option<String> {
@@ -398,6 +459,14 @@ impl Run {
                 "tool \"{name}\" is unavailable with the current model: the provider rejected its input schema at / ({reason}), so it was left out of the request; no call was sent. Use another tool, or ask the user to fix the tool's schema or disable it."
             ),
         );
+        if let Some(told) = &self.config.tool_dropped {
+            // The refused attempt may have gone out on another wire than the pin names (a reroute that is not reported yet), or on
+            // one no pin names; a pin of the route the run left says nothing.
+            let (provider, model) = (self.provider.id().as_str().to_owned(), self.model.clone());
+            let pin = self.config.options.wire_pin.as_ref().filter(|pin| pin.provider == provider && pin.model == model);
+            let wire = self.send_identity.wire().or(pin.map(|pin| pin.wire.as_str())).map(str::to_owned);
+            told(&crate::run::DroppedTool { provider, model, wire, name, reason });
+        }
         // The surface is rebuilt around the change (`send-phase.mjs`, `retry_tool_schema_drop`).
         self.fixed_surface = None;
         true

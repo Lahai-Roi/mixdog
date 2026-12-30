@@ -17,6 +17,8 @@ use super::nodepath;
 use super::patch::clean;
 use super::ports::SnapshotReview;
 use super::ports::WorktreeBase;
+use super::ports::check_ignore_input;
+use super::ports::ignored_paths;
 use super::review_diff::Obj;
 use super::review_diff::review_diff_too_large;
 use super::shadow::BaselineEntry;
@@ -26,6 +28,7 @@ use super::shadow::ShadowRepos;
 use super::shadow::TreeReview;
 use super::shadow::canonical_path;
 use super::shadow::nul_list;
+use super::shadow::path_arg_chunks;
 use super::shadow::pending_content;
 use super::shadow::safe_relative_path;
 use super::shadow::shadow_key;
@@ -302,12 +305,11 @@ impl ShadowSnapshot {
     }
 
     async fn ignored_among(&self, paths: &[&str]) -> R<HashSet<String>> {
-        let input = format!("{}\0", paths.join("\0")).into_bytes();
-        let out = self.root.plain_run(&["check-ignore", "--no-index", "-z", "--stdin"], input, true).await?;
+        let out = self.root.plain_run(&["check-ignore", "--no-index", "-z", "--stdin"], check_ignore_input(paths), true).await?;
         if out.code > 1 {
             return Err(format!("git check-ignore failed ({}): {}", out.code, clean(&String::from_utf8_lossy(&out.stderr))));
         }
-        Ok(nul_list(&out.stdout).iter().map(|p| shadow_key(p)).collect())
+        Ok(ignored_paths(&out.stdout).map(shadow_key).collect())
     }
 
     /// `materializeToolBaselines`: the pending first states fill what the baseline tree lacks.
@@ -320,22 +322,30 @@ impl ShadowSnapshot {
             return Ok(());
         }
         let paths: Vec<&str> = pending.iter().map(|(p, _)| p.as_str()).collect();
-        let mut args = vec!["ls-tree", "-r", "-z", "--name-only", tree.as_str(), "--"];
-        args.extend(&paths);
-        let listed = self.root.shadow_run(&args, Vec::new()).await?;
-        let present: HashSet<String> = nul_list(&listed.stdout).iter().map(|p| shadow_key(p)).collect();
-        // A leading ':' is pathspec magic to ls-tree and check-ignore.
-        let literal = paths.iter().all(|p| !p.starts_with(':'));
+        // Without `-r` a path lists one entry at most, so the answer grows with the paths, not with the repository.
+        let mut present: HashSet<String> = HashSet::new();
+        for chunk in path_arg_chunks(&paths) {
+            let mut args = vec!["ls-tree", "-z", tree.as_str(), "--"];
+            args.extend(chunk);
+            let listed = self.root.shadow_run(&args, Vec::new()).await?;
+            for entry in nul_list(&listed.stdout) {
+                if let Some((kind, path)) = entry.split_once('\t')
+                    && !kind.contains(" tree ")
+                {
+                    present.insert(shadow_key(path));
+                }
+            }
+        }
         let tracked = self.root.source_tracked();
         let asks_ignored = |(path, p): &(String, Pending)| {
             p.content.as_ref().is_some_and(|c| c.len() <= MAX_UNTRACKED_FILE_BYTES)
                 && !present.contains(&shadow_key(path))
                 && !tracked.contains(&shadow_key(path))
         };
-        let ignored = if !literal || pending.iter().any(asks_ignored) { self.ignored_among(&paths).await? } else { HashSet::new() };
+        let ignored = if pending.iter().any(asks_ignored) { self.ignored_among(&paths).await? } else { HashSet::new() };
         let missing = missing_baselines(&pending, &present, &tracked, &ignored);
-        let absent: Option<HashSet<String>> = literal.then(|| paths.iter().map(|p| shadow_key(p)).filter(|k| !present.contains(k)).collect());
-        let (next_tree, files) = self.root.apply_baseline_files(&tree, &missing, absent.as_ref()).await?;
+        let absent: HashSet<String> = paths.iter().map(|p| shadow_key(p)).filter(|k| !present.contains(k)).collect();
+        let (next_tree, files) = self.root.apply_baseline_files(&tree, &missing, Some(&absent)).await?;
         {
             let mut snap = self.snap();
             snap.baseline_tree = next_tree;

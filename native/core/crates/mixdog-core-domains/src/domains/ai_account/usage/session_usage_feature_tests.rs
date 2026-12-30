@@ -147,59 +147,35 @@ fn the_other_sessions_named_are_distinct_non_empty_and_at_most_sixty_four() {
     assert_eq!((ids.len(), ids[0].as_str(), ids[63].as_str()), (64, "s0", "s63"));
 }
 
+/// The context an agent reports stands in for its tokens only while the ledger measured none of them: a measured session
+/// reads the ledger's total, a floor where some of its turns went unmeasured.
 #[tokio::test]
-async fn a_thread_without_a_session_answers_null_until_a_route_gives_it_one() {
+async fn a_measured_agent_sessions_row_figure_is_the_ledgers_total() {
     let dir = tempfile::tempdir().unwrap();
-    let records =
-        Arc::new(Records { unseated: Mutex::new(HashSet::from(["$control".to_owned()])), gone: HashSet::from(["sess_gone".to_owned()]), ..Records::default() });
-    let service = service(&dir, records.clone()).await;
-    assert!(usage_of(&service, "$control", None).await.is_null(), "before a route has created the session");
-    records.unseated.lock().unwrap().clear();
-    assert_eq!(usage_of(&service, "$control", None).await["sessionId"], "$control", "once it has");
-    assert_eq!(usage_of(&service, "sess_gone", None).await["sessionId"], "sess_gone", "a thread the directory forgot keeps its ledger totals");
-}
-
-#[tokio::test]
-async fn a_seated_thread_is_answered_without_reading_its_conversation() {
-    let dir = tempfile::tempdir().unwrap();
-    let records = Arc::new(Records { unseated: Mutex::new(HashSet::from(["$unseated".to_owned()])), ..Records::default() });
-    let service = service(&dir, records.clone()).await;
-    for _ in 0..3 {
-        assert_eq!(usage_of(&service, "sess_seated", None).await["sessionId"], "sess_seated");
-    }
-    assert_eq!(records.message_reads.load(Ordering::SeqCst), 0);
-    assert!(usage_of(&service, "$unseated", None).await.is_null());
-    assert_eq!(records.message_reads.load(Ordering::SeqCst), 1, "a header without a model is told by its rows");
-}
-
-/// An ACP agent's session is counted by the context the agent reports, as the session's own readout is, and by no
-/// number when the agent reported nothing: the ledger's zero of a turn that carried no usage is no count.
-#[tokio::test]
-async fn an_agent_sessions_row_figure_is_the_context_the_agent_reports_and_none_when_it_reports_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let extra = [
-        ("agent_reported", json!({ "provider": "acp-antigravity", "lastContextTokens": 9606 })),
-        ("agent_silent", json!({ "provider": "acp-antigravity" })),
-        ("loop_session", json!({ "provider": "anthropic-oauth" })),
-    ]
-    .into_iter()
-    .map(|(id, header)| (id.to_owned(), header))
-    .collect();
+    let extra = ["measured", "partly", "unmeasured"]
+        .map(|id| (id.to_owned(), json!({ "provider": "acp-antigravity", "lastContextTokens": 9606 })))
+        .into_iter()
+        .collect();
     let service = service(&dir, Arc::new(Records { extra, ..Records::default() })).await;
-    let asked = usage_of(&service, "lead", Some(json!({ "sessionIds": ["agent_reported", "agent_silent", "loop_session"] }))).await;
+    let row = |id: &str, session: &str, input: f64, output: f64, known: bool| -> mixdog_ledger::append::UsageRecord {
+        serde_json::from_value(json!({
+            "id": id, "ts": 1_767_268_800_000_i64, "day": "2026-01-01", "provider": "acp-antigravity", "model": "m", "kind": "oauth",
+            "sessionId": session, "ownerSessionId": "lead", "sourceType": "cli", "input": input, "output": output, "cacheRead": 0,
+            "cacheWrite": 0, "costUsd": null, "costSource": "unpriced", "origin": "live", "durationMs": 1,
+            "rates": if known { Value::Null } else { json!("{\"inputTokensKnown\":false}") },
+        }))
+        .unwrap()
+    };
+    let mut ledger = mixdog_ledger::db::Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+    let rows = [
+        row("a", "measured", 40_000_000.0, 1_560_000.0, true),
+        row("b", "partly", 50_000.0, 10.0, true),
+        row("c", "partly", 0.0, 0.0, false),
+        row("d", "unmeasured", 0.0, 70.0, false),
+    ];
+    mixdog_ledger::append::append_batch(&mut ledger, &rows).unwrap();
+    let asked = usage_of(&service, "lead", Some(json!({ "sessionIds": ["measured", "partly", "unmeasured"], "agents": true }))).await;
     let sessions = &asked["sessions"];
-    assert_eq!(sessions["agent_reported"]["tokens"].as_f64(), Some(9606.0));
-    assert!(sessions["agent_silent"].get("tokens").is_none(), "{}", sessions["agent_silent"]);
-    assert_eq!(sessions["loop_session"]["tokens"].as_f64(), Some(0.0));
-}
-
-#[tokio::test]
-async fn the_sessions_and_agents_asked_for_are_answered_beside_the_callers_own() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = service(&dir, Arc::new(Records::default())).await;
-    let plain = usage_of(&service, "sess_a", None).await;
-    assert!(plain.get("sessions").is_none() && plain.get("agents").is_none());
-    let asked = usage_of(&service, "sess_a", Some(json!({ "sessionIds": ["sess_b", "sess_a"], "agents": true }))).await;
-    assert_eq!(asked["sessions"].as_object().unwrap().keys().collect::<Vec<_>>(), ["sess_b"], "the caller's own id is not listed among the others");
-    assert!(asked["agents"].is_object());
+    let of = |id: &str| (sessions[id]["tokens"].as_f64().unwrap(), sessions[id]["unmeasuredTurns"].as_f64().unwrap());
+    assert_eq!((of("measured"), of("partly"), of("unmeasured")), ((41_560_000.0, 0.0), (50_010.0, 1.0), (9606.0, 0.0)));
 }

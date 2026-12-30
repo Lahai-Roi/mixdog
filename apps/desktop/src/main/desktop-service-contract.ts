@@ -10,6 +10,8 @@ import type {
   DesktopCapabilityReadRequest,
   DesktopCapabilityReadResult,
   DesktopCapabilityResult,
+  DesktopInheritOptions,
+  DesktopInheritResult,
   DesktopModelCatalogOptions,
   DesktopModelOption,
   DesktopModelSelection,
@@ -124,8 +126,8 @@ export interface DesktopService {
   inheritSession(
     sourceSessionId: string,
     route?: DesktopModelSelection | null,
-    options?: { compact: boolean } | null
-  ): Promise<{ sessionId: string; snapshot: SessionSnapshot | null }>;
+    options?: DesktopInheritOptions | null
+  ): Promise<DesktopInheritResult>;
   /** Split panes use daemon-owned session addresses directly. Pane actions
    *  never fall back to whichever session happens to be focused. */
   subscribeSessionStates(listener: (update: DesktopSessionStateUpdate) => void): () => void;

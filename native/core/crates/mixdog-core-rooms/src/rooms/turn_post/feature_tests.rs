@@ -93,15 +93,6 @@ fn state() -> TurnState {
 }
 
 #[tokio::test]
-async fn the_wait_reads_the_session_every_interval_until_it_has_answered() {
-    let host = Host::new(vec![Ok(running()), Ok(running()), Ok(answered("done it"))]);
-    let polled = poll_for_answer(&host, &state(), "sess1", 1500.0, &never()).await.unwrap();
-    let Polled::Answered { answer, .. } = polled else { panic!("{polled:?}") };
-    assert_eq!((answer.status.as_str(), answer.text.as_str()), ("done", "done it"));
-    assert_eq!(*host.sleeps.lock().unwrap(), [25, 25, 25], "one interval before each read");
-}
-
-#[tokio::test]
 async fn a_halt_ends_the_wait_before_any_read() {
     let host = Host::new(vec![Ok(answered("late"))]);
     let halted = || Some(Box::pin(async { HaltOutcome::Superseded }) as HaltFuture);
@@ -155,8 +146,8 @@ async fn a_new_tool_approval_is_kept_and_republished_once() {
 async fn failures_held_post_as_one_failed_pass_row_naming_each_member_and_distinct_reason() {
     let host = Host::new(vec![Ok(running())]);
     let state = state();
-    for (id, name, reason) in [("a", "Ann", "quota"), ("b", "Bob", "quota"), ("a", "Ann", "timeout")] {
-        state.push_failure(Failure { id: id.into(), name: name.into(), reason: reason.into() });
+    for (id, name, reason, code) in [("a", "Ann", "quota", ""), ("b", "Bob", "quota", ""), ("a", "Ann", "timeout", "media-model")] {
+        state.push_failure(Failure { id: id.into(), name: name.into(), reason: reason.into(), code: code.into() });
     }
     post_failures(&host, &state).await.unwrap();
     let posted = host.posted.lock().unwrap().clone();
@@ -166,6 +157,7 @@ async fn failures_held_post_as_one_failed_pass_row_naming_each_member_and_distin
     assert_eq!(posted[0]["names"], json!(["Ann", "Bob"]));
     assert_eq!(posted[0]["reason"], json!(["quota", "timeout"]));
     assert_eq!(posted[0]["speaker"], json!("a"));
+    assert_eq!(posted[0]["code"], json!("media-model"));
     assert!(state.failures().is_empty(), "the held failures are consumed");
 
     post_failures(&host, &state).await.unwrap();

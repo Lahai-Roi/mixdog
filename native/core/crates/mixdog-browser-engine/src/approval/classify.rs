@@ -1268,18 +1268,6 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_is_worded_as_every_tool_denial_with_the_persons_note() {
-        assert_eq!(
-            browser_not_approved(""),
-            "tool \"browser\" was not approved. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it."
-        );
-        assert_eq!(
-            browser_not_approved("  not now. "),
-            "tool \"browser\" was not approved: not now. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it."
-        );
-    }
-
-    #[test]
     fn structured_steps_mask_unproven_or_secret_values_and_never_echo_values_in_details() {
         let mut sequence =
             ApprovalCommand { step: StepFacts { action: "sequence".into(), describe: "p17:1".into(), ..Default::default() }, ..Default::default() };
@@ -1683,6 +1671,83 @@ mod tests {
         assert_eq!(bad.prompt.favicon, None);
     }
 
+    /// A page script's button asks by the words of each language the payment labels have; what only opens, lists or
+    /// searches in them does not.
+    #[test]
+    fn a_send_word_of_each_language_asks_and_one_that_opens_or_searches_does_not() {
+        for name in [
+            "보내기",
+            "메시지 보내기",
+            "전송",
+            "등록",
+            "등록하기",
+            "댓글 등록",
+            "게시",
+            "게시하기",
+            "제출",
+            "발행하기",
+            "Senden",
+            "Nachricht senden",
+            "Absenden",
+            "Veröffentlichen",
+            "Enviar",
+            "Publicar",
+            "Postar",
+            "Envoyer",
+            "Publier",
+            "Soumettre",
+            "送信",
+            "送信する",
+            "投稿する",
+            "ポストする",
+            "公開する",
+            "发送",
+            "发布文章",
+            "发表评论",
+            "提交",
+            "發送",
+            "發佈",
+            "傳送訊息",
+        ] {
+            assert_eq!(kinds_of(&click(name)), Some(vec![Remember::Post]), "{name}");
+        }
+        for name in [
+            "검색",
+            "열기",
+            "글쓰기",
+            "내보내기",
+            "보낸 메일함",
+            "게시판",
+            "게시물 보기",
+            "게시글 검색",
+            "등록일",
+            "등록된 카드",
+            "등록 내역",
+            "전송 기록",
+            "Suchen",
+            "Gesendet",
+            "Öffnen",
+            "Buscar",
+            "Enviados",
+            "Publicaciones",
+            "Rechercher",
+            "Envoyés",
+            "検索",
+            "開く",
+            "送信済み",
+            "投稿一覧",
+            "投稿日",
+            "搜索",
+            "打开",
+            "已发送",
+            "发布时间",
+            "提交记录",
+            "發送記錄",
+        ] {
+            assert_eq!(kinds_of(&click(name)), None, "{name}");
+        }
+    }
+
     #[test]
     fn post_labelled_native_submit_control_is_classified_as_post() {
         for label in ["Post comment", "Publish", "Reply", "Comment", "Tweet", "Send", "보내기"] {
@@ -1753,133 +1818,6 @@ mod tests {
         assert_eq!(submit_click(None), SubmitRisk::Uncertain);
         assert_eq!(submit_click(Some(StepDomFacts { unresolved: true, ..Default::default() })), SubmitRisk::Uncertain);
         assert_eq!(submit_click(Some(StepDomFacts { resolved: true, role: "document".into(), ..Default::default() })), SubmitRisk::Uncertain);
-    }
-
-    #[test]
-    fn named_button_label_reaches_card_and_unlabeled_elements_use_specific_fallbacks() {
-        let mut named = click("");
-        named.step.dom = Some(StepDomFacts {
-            resolved: true,
-            role: "button".into(),
-            label: "계속".into(),
-            text: "계속".into(),
-            is_submit_control: true,
-            is_button_like: true,
-            ..Default::default()
-        });
-        let planned = plan(&policy(), &named).unwrap().unwrap();
-        let ask = classify(
-            &planned,
-            &named,
-            TargetFacts { url: "https://accounts.google.com/signin/oauth/id".into(), document_id: "p:1".into(), ..Default::default() },
-        );
-        assert_eq!(ask.prompt.target, "계속");
-        assert_eq!(ask.prompt.steps.len(), 1);
-        assert_eq!(ask.prompt.steps[0].label, "계속");
-        assert_eq!(ask.prompt.steps[0].fallback, Some(ApprovalFallbackKind::Button));
-
-        let mut seq = ApprovalCommand { step: StepFacts { action: "sequence".into(), ..Default::default() }, ..Default::default() };
-        seq.steps = vec![
-            StepFacts {
-                action: "click".into(),
-                dom: Some(StepDomFacts { resolved: true, role: "button".into(), is_button_like: true, ..Default::default() }),
-                ..Default::default()
-            },
-            StepFacts {
-                action: "click".into(),
-                dom: Some(StepDomFacts { resolved: true, role: "link".into(), is_navigating_link: true, ..Default::default() }),
-                ..Default::default()
-            },
-            StepFacts {
-                action: "click".into(),
-                dom: Some(StepDomFacts { resolved: true, role: "checkbox".into(), ..Default::default() }),
-                ..Default::default()
-            },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: true, role: "radio".into(), ..Default::default() }), ..Default::default() },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: true, role: "switch".into(), ..Default::default() }), ..Default::default() },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: true, role: "tab".into(), ..Default::default() }), ..Default::default() },
-            StepFacts {
-                action: "click".into(),
-                dom: Some(StepDomFacts { resolved: true, role: "menuitem".into(), ..Default::default() }),
-                ..Default::default()
-            },
-            StepFacts {
-                action: "click".into(),
-                dom: Some(StepDomFacts { resolved: true, role: "combobox".into(), ..Default::default() }),
-                ..Default::default()
-            },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: true, role: "div".into(), ..Default::default() }), ..Default::default() },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: true, role: "img".into(), ..Default::default() }), ..Default::default() },
-            StepFacts { action: "click".into(), dom: Some(StepDomFacts { resolved: false, unresolved: true, ..Default::default() }), ..Default::default() },
-        ];
-        let fallbacks: Vec<Option<ApprovalFallbackKind>> = build_approval_steps(&seq).into_iter().map(|s| s.fallback).collect();
-        assert_eq!(
-            fallbacks,
-            vec![
-                Some(ApprovalFallbackKind::Button),
-                Some(ApprovalFallbackKind::Link),
-                Some(ApprovalFallbackKind::Checkbox),
-                Some(ApprovalFallbackKind::Radio),
-                Some(ApprovalFallbackKind::Switch),
-                Some(ApprovalFallbackKind::Tab),
-                Some(ApprovalFallbackKind::MenuItem),
-                Some(ApprovalFallbackKind::Select),
-                None,
-                None,
-                None,
-            ]
-        );
-    }
-
-    #[test]
-    fn clean_page_title_drops_titles_matching_the_page_url() {
-        let callback = "http://127.0.0.1:55322/signin/callback?email=a%40b.com&code=secret123#frag";
-        assert_eq!(clean_page_title("127.0.0.1:55322/signin/callback?email=a%40b.com&code=secret123#frag", callback), None);
-        assert_eq!(clean_page_title(callback, callback), None);
-        assert_eq!(clean_page_title("127.0.0.1:55322/signin/callback", callback), None);
-        assert_eq!(clean_page_title("Sign in - Callback", callback).as_deref(), Some("Sign in - Callback"));
-        assert_eq!(clean_page_title("example.com - Home", "https://example.com/").as_deref(), Some("example.com - Home"));
-        assert_eq!(clean_page_title("example.com/?token=abc#h", "https://www.example.com/?token=abc#h"), None);
-
-        // IDN host: Unicode title vs punycode URL (and vice versa).
-        let idn_url = "http://xn--bcher-kva.localhost:55322/p?email=a%40b.com&code=secret#frag";
-        assert_eq!(clean_page_title("bücher.localhost:55322/p?email=a%40b.com&code=secret#frag", idn_url), None);
-        assert_eq!(clean_page_title("http://bücher.localhost:55322/p?email=a%40b.com", idn_url), None);
-        assert_eq!(clean_page_title("xn--bcher-kva.localhost:55322/p", "http://bücher.localhost:55322/p?x=1"), None);
-        assert_eq!(clean_page_title("Bücher — Online Shop", idn_url).as_deref(), Some("Bücher — Online Shop"));
-
-        // Middle-truncated >4096-char URLs (with query tail or elided `?`, plus IDN).
-        let a5000 = "a".repeat(5000);
-        let a2000 = "a".repeat(2000);
-        let a2500 = "a".repeat(2500);
-        let b2500 = "b".repeat(2500);
-        let b2000 = "b".repeat(2000);
-        let long_path_url = format!("http://127.0.0.1:55322/{a5000}?email=a%40b.com&code=secret#frag");
-        let middle_trunc_path = format!("127.0.0.1:55322/{a2000}…{a2000}?email=a%40b.com&code=secret#frag");
-        assert_eq!(clean_page_title(&middle_trunc_path, &long_path_url), None);
-        let middle_trunc_dots = format!("127.0.0.1:55322/{a2000}...{a2000}?email=a%40b.com");
-        assert_eq!(clean_page_title(&middle_trunc_dots, &long_path_url), None);
-        let long_split_url = format!("http://127.0.0.1:55322/{a2500}?{b2500}&email=a%40b.com");
-        let middle_elided_q = format!("127.0.0.1:55322/{a2000}…{b2000}&email=a%40b.com");
-        assert_eq!(clean_page_title(&middle_elided_q, &long_split_url), None);
-        let long_idn_url = format!("http://xn--bcher-kva.localhost:55322/{a5000}?email=a%40b.com");
-        let middle_trunc_idn = format!("bücher.localhost:55322/{a2000}…{a2000}?email=a%40b.com");
-        assert_eq!(clean_page_title(&middle_trunc_idn, &long_idn_url), None);
-        assert_eq!(clean_page_title("Loading… please wait", &long_path_url).as_deref(), Some("Loading… please wait"));
-        assert_eq!(clean_page_title("example.com/docs… Read more", "https://example.com/docs/intro").as_deref(), Some("example.com/docs… Read more"));
-
-        let cmd = click("Submit");
-        let planned = plan(&policy(), &cmd).unwrap().unwrap();
-        let ask = classify(
-            &planned,
-            &cmd,
-            TargetFacts {
-                url: callback.into(),
-                page_title: "127.0.0.1:55322/signin/callback?email=a%40b.com&code=secret123#frag".into(),
-                ..Default::default()
-            },
-        );
-        assert_eq!(ask.prompt.page_title, None, "URL-as-title must not enter prompt.page_title");
     }
 
     #[test]

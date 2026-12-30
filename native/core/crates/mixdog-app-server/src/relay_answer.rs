@@ -23,7 +23,7 @@ const MAX_PARAM_LENGTH: usize = 200;
 
 /// The methods whose arguments carry secrets: the wire methods of Node's `SECRET_CAPABILITY_NAMES` (API keys, session keys, auth
 /// codes, pasted redirect URLs, a connector account's key or app password, an MCP config's header credentials).
-const SECRET_METHODS: [&str; 23] = [
+const SECRET_METHODS: [&str; 24] = [
     "account/saveProviderApiKey",
     "account/saveOpenAIUsageSessionKey",
     "account/saveCustomProvider",
@@ -37,6 +37,7 @@ const SECRET_METHODS: [&str; 23] = [
     "mcp/addMcpServer",
     "connector/addConnectorAccount",
     "mcp/saveMcpServer",
+    "config/setAutoEffortJudge",
     "config/setDeveloperOption",
     "account/forgetProviderAuth",
     "account/beginOAuthProviderLogin",
@@ -49,7 +50,7 @@ const SECRET_METHODS: [&str; 23] = [
     "mcp/probeMcpServerAuth",
 ];
 /// A phone's handoff secret (`provideSecretInput`).
-const PROVIDE_SECRET: &str = "approval/provideSecret";
+const PROVIDE_SECRET: [&str; 2] = ["approval/provideSecret", "shell/prompt/provideSecret"];
 
 /// The answer of one request to a relay client, cleaned of what that client must not read.
 pub(crate) struct RelayAnswer {
@@ -106,6 +107,7 @@ impl RelayAnswer {
             DomainErrorDetail::ScheduleCronInvalid { expression, reason } => {
                 public(&expression).map(|expression| DomainErrorDetail::ScheduleCronInvalid { expression, reason })
             }
+            detail @ DomainErrorDetail::DiskCritical { .. } => Some(detail),
             _ => None,
         }
     }
@@ -120,7 +122,7 @@ impl RelayAnswer {
 /// arguments; any other has its fields beside the envelope's (`opId`, `threadId`).
 fn secret_strings(method: &str, params: Option<&Value>) -> Vec<String> {
     let Some(params) = params else { return Vec::new() };
-    if method == PROVIDE_SECRET {
+    if PROVIDE_SECRET.contains(&method) {
         return params.get("secret").and_then(Value::as_str).filter(|secret| !secret.is_empty()).map(str::to_owned).into_iter().collect();
     }
     if !SECRET_METHODS.contains(&method) {

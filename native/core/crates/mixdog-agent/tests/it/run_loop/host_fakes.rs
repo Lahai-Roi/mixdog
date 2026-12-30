@@ -47,6 +47,13 @@ impl Steer {
     pub(super) fn push(&self, stage: DrainStage, text: &str) {
         self.push_at(stage, Priority::Next, text);
     }
+    /// The runtime's notice of execution `id`.
+    pub(super) fn push_notice(&self, stage: DrainStage, id: &str) {
+        self.push(stage, "notice");
+        let mut queue = self.0.lock().unwrap();
+        let (_, _, entry) = queue.last_mut().unwrap();
+        (entry.mode, entry.execution) = (SteerMode::TaskNotification, Some(json!({ "id": id })));
+    }
     pub(super) fn push_at(&self, stage: DrainStage, priority: Priority, text: &str) {
         self.0.lock().unwrap().push((
             stage,
@@ -118,12 +125,6 @@ impl Observer {
             handed_on: Mutex::default(),
         })
     }
-    /// Resolves when the observer is given its first `requesting` stage.
-    pub(super) fn on_requesting(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (told, seen) = tokio::sync::oneshot::channel();
-        *self.requesting.lock().unwrap() = Some(told);
-        seen
-    }
     pub(super) fn events(&self) -> Vec<RunEvent> {
         self.events.lock().unwrap().clone()
     }
@@ -184,6 +185,9 @@ pub(super) struct Sink {
     pub(super) refuse_source: Option<Source>,
     /// The save of every rewrite fails.
     pub(super) unstored: std::sync::atomic::AtomicBool,
+    /// Messages wait for a full disk; and a fresh save of them fails too.
+    pub(super) disk_full: std::sync::atomic::AtomicBool,
+    pub(super) still_full: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -212,6 +216,12 @@ impl TranscriptSink for Sink {
     async fn replaced(&self) -> bool {
         !self.unstored.load(Ordering::Relaxed)
     }
+    fn disk_full(&self) -> bool {
+        self.disk_full.load(Ordering::Relaxed)
+    }
+    async fn still_full(&self) -> bool {
+        self.still_full.load(Ordering::Relaxed)
+    }
 }
 
 /// Estimates 100 tokens per message; compaction keeps a summary and the tail.
@@ -228,6 +238,9 @@ pub(super) struct Compactor100 {
     pub(super) takes: Option<(Arc<FixedClock>, i64)>,
     /// The attachment preflight rewrites a user message reading "attached" to "referenced".
     pub(super) preflight: bool,
+    /// That rewrite is made only once a request was refused for its size.
+    pub(super) shrinks: bool,
+    pub(super) refused: std::sync::atomic::AtomicBool,
     /// The pass wrote a summary that took this long; its answer reported no usage.
     pub(super) summary_ms: Option<f64>,
     /// The usage the pass's summary sender reported, and whether that sender's input leaves the cache out.
@@ -253,6 +266,9 @@ impl Compactor for Compactor100 {
     fn estimate_tokens(&self, messages: &[AgentMessage]) -> u64 {
         messages.len() as u64 * 100
     }
+    fn held_tokens(&self, _: &[AgentMessage]) -> u64 {
+        0
+    }
     async fn session_pressure(&self, _: &[AgentMessage], _: &[mixdog_core_api::domain::provider::ToolDefinition]) -> SessionPressure {
         SessionPressure {
             tokens: self.session_reading,
@@ -264,7 +280,7 @@ impl Compactor for Compactor100 {
     }
     async fn preflight_attachments(&self, messages: &[AgentMessage]) -> Option<mixdog_agent::compact::fresh::Preflight> {
         let attached = Content::Text("attached".into());
-        if !self.preflight || !messages.iter().any(|m| m.message.content == attached) {
+        if !(self.preflight || self.refused.load(Ordering::Relaxed)) || !messages.iter().any(|m| m.message.content == attached) {
             return None;
         }
         let next = messages.iter().map(|m| if m.message.content == attached { AgentMessage::user("referenced") } else { m.clone() }).collect();
@@ -275,6 +291,10 @@ impl Compactor for Compactor100 {
     }
     fn request_media(&self, _: &[AgentMessage]) -> bool {
         self.request_media
+    }
+    fn refused_for_size(&self, _: &[AgentMessage]) -> bool {
+        self.refused.store(self.shrinks, Ordering::Relaxed);
+        self.shrinks
     }
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
         self.requests.lock().unwrap().push((request.messages.len(), request.trigger.clone()));
@@ -392,39 +412,6 @@ impl mixdog_agent::env::McpCatalog for FailingFoldMcp {
     }
 }
 
-/// Records every [`Resolution`] handed back by `cold_pass`.
-#[derive(Default)]
-pub(super) struct RecordingOwnsRewrite(pub(super) Mutex<Vec<mixdog_core_api::domain::cache_tail::Resolution>>);
-
-impl mixdog_core_api::domain::cache_tail::TailGate for RecordingOwnsRewrite {
-    fn admit<'a>(
-        &'a self,
-        _: mixdog_core_api::domain::cache_tail::Admission<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = mixdog_core_api::domain::cache_tail::Verdict> + Send + 'a>> {
-        unreachable!("the scripted provider asks no gate")
-    }
-    fn settle(&self, _: &mixdog_core_api::domain::cache_tail::Permit, _: Option<mixdog_core_api::domain::cache_tail::Counters>) {}
-    fn claim(&self, _: mixdog_core_api::domain::cache_tail::ColdRequest) -> mixdog_core_api::domain::cache_tail::Claim {
-        mixdog_core_api::domain::cache_tail::Claim::Owner
-    }
-    fn resolve(&self, _: u64, resolution: mixdog_core_api::domain::cache_tail::Resolution) -> Option<mixdog_core_api::domain::cache_tail::Unreduced> {
-        self.0.lock().unwrap().push(resolution);
-        None
-    }
-    fn rebuilt(&self) -> u64 {
-        2
-    }
-    fn snapshot(&self) -> Option<serde_json::Value> {
-        None
-    }
-    fn generation(&self) -> u64 {
-        2
-    }
-    fn wait_for(&self, _: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        unreachable!("the run owns the rewrite")
-    }
-}
-
 /// The `traceCacheBreak` records the loop hands its host.
 #[derive(Default)]
 pub(super) struct CacheBreaks(pub(super) Mutex<Vec<serde_json::Map<String, JsonValue>>>);
@@ -455,69 +442,6 @@ impl mixdog_agent::effort::EffortAdapter for RecordingEffort {
     ) -> Result<Box<dyn ModelStream>, ProviderError> {
         self.seen.lock().unwrap().push(effort);
         self.provider.attempt(request).await
-    }
-}
-
-/// The side-question capture of each logical send: opened with the request, settled with its reply.
-#[derive(Default)]
-pub(super) struct SideLog(pub(super) Mutex<Vec<String>>);
-
-pub(super) struct SideTicket(pub(super) Arc<SideLog>);
-
-impl mixdog_agent::env::SendTicket for SideTicket {
-    fn settle(self: Box<Self>, response: &mixdog_agent::response::ModelResponse) {
-        self.0.0.lock().unwrap().push(format!("settle:{}", response.content));
-    }
-
-    fn discard(self: Box<Self>) {
-        self.0.0.lock().unwrap().push("discard".to_owned());
-    }
-}
-
-/// The model responses whose results the loop reports as cut short.
-#[derive(Default)]
-pub(super) struct Cuts(pub(super) Mutex<Vec<u64>>);
-
-#[async_trait]
-impl ResultReuse for Cuts {
-    async fn lookup(&self, _call: &ToolCall, _cwd: &Path, _touch: bool) -> Option<Reused> {
-        None
-    }
-    fn results_cut(&self, response: u64, calls: &[String]) {
-        assert_eq!(calls, ["c1"], "the call whose result was offloaded, and no other");
-        self.0.lock().unwrap().push(response);
-    }
-}
-
-/// Every step of a call's post-processing as one sequence: its failure row and its cache write.
-#[derive(Default)]
-pub(super) struct Steps(pub(super) Arc<Mutex<Vec<String>>>);
-
-impl mixdog_agent::env::ToolFailureLog for Steps {
-    fn failed(&self, call: mixdog_agent::env::FailedCall) {
-        self.0.lock().unwrap().push(format!("failed {}", call.tool_name));
-    }
-    fn stall_abort(&self, _ctx: serde_json::Map<String, serde_json::Value>) {
-        panic!("the agent loop never records a watchdog stop");
-    }
-}
-
-#[async_trait]
-impl ResultReuse for Steps {
-    async fn lookup(&self, _call: &ToolCall, _cwd: &Path, _touch: bool) -> Option<Reused> {
-        None
-    }
-    async fn prepare(&self, call: &ToolCall, _cwd: &Path) -> Option<Box<dyn ReuseWrite>> {
-        Some(Box::new(StepWrite(self.0.clone(), call.id.clone())))
-    }
-}
-
-pub(super) struct StepWrite(pub(super) Arc<Mutex<Vec<String>>>, pub(super) String);
-
-#[async_trait]
-impl ReuseWrite for StepWrite {
-    async fn store(self: Box<Self>, _content: &str, _output: &ToolOutput) {
-        self.0.lock().unwrap().push(format!("stored {}", self.1));
     }
 }
 

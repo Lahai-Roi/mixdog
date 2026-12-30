@@ -127,7 +127,7 @@ const CATEGORY_COPY = new Map([
   ['Git', { active: 'Running', done: 'Ran', noun: 'Git command' }],
   ['Shell', { active: 'Running', done: 'Ran', noun: 'command' }],
   ['Agent', { active: 'Calling', done: 'Called', noun: 'agent' }],
-  ['Task', { active: 'Checking', done: 'Checked', noun: 'task' }],
+  ['Task', { active: 'Checking', done: 'Checked', noun: 'result' }],
   ['Setup', { active: 'Setting up', done: 'Set up', noun: 'item' }],
   ['Goal', { active: 'Updating', done: 'Updated', noun: 'goal' }],
   ['Browser', { active: 'Browsing', done: 'Browsed', noun: 'action' }],
@@ -550,16 +550,33 @@ function agentUnit(a) {
   return unitDescriptor('Agent', { count, noun: 'agent' });
 }
 
+/** What a `task` call does, as its row opens; '' for one that controls no task. A stop's words name the kind of the task
+ *  where it is known (`taskControlTitle`). */
+export function taskControlLabel(a) {
+  switch (String(a?.action || a?.type || '').toLowerCase()) {
+    case 'list':
+      return 'Check running tasks';
+    case 'read':
+    case 'status':
+      return 'Check result';
+    case 'cancel':
+      return 'Stop background task';
+    default:
+      return '';
+  }
+}
+
 function taskUnit(a) {
   const action = String(a.action || '').toLowerCase();
-  const taskCount = queryCount(a, 'task_id', 'task_ids', 'id', 'ids') || 1;
-  // Enumerating tasks and cancelling one are distinct work; only
-  // `read`/`status` falls through to the neutral check verb.
-  if (action === 'cancel')
-    return unitDescriptor('Task', { count: taskCount, active: 'Cancelling', done: 'Cancelled', noun: 'task' });
-  if (action === 'list')
-    return unitDescriptor('Task', { count: taskCount, active: 'Listing', done: 'Listed', noun: 'task' });
-  return unitDescriptor('Task', { count: taskCount, noun: 'task' });
+  const count = queryCount(a, 'task_id', 'task_ids', 'id', 'ids') || 1;
+  if (action === 'cancel') {
+    return unitDescriptor('Task', { count, active: 'Stopping', done: 'Stopped', noun: 'background task' });
+  }
+  if (action === 'list') return unitDescriptor('Task', { noun: 'running task list' });
+  if (!action && String(a.type || '').toLowerCase() === 'result') {
+    return unitDescriptor('Task', { count, active: 'Finishing', done: 'Finished', noun: 'background task' });
+  }
+  return unitDescriptor('Task', { count });
 }
 
 function skillUnit(a) {

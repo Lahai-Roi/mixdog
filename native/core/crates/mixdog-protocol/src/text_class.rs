@@ -8,12 +8,16 @@ use std::sync::LazyLock;
 
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
+use serde_json::Value;
 
 fn re(pattern: &str, flags: &str) -> JsRegex {
     JsRegex::new_static(pattern, flags)
 }
 
 static NOTIFICATION_FIELD: LazyLock<JsRegex> = LazyLock::new(|| re(r"^<([\w-]+)>([^<]*)<\/\1>$", "gm"));
+/// A summary that only names the task, its outcome left to the other fields.
+static SHELL_NAMED: LazyLock<JsRegex> = LazyLock::new(|| re(r#"^Shell task "([\s\S]*)"$"#, ""));
+static ROW_NAMED: LazyLock<JsRegex> = LazyLock::new(|| re(r#"^((Agent|Tool call) "([^"]*)")( \([\s\S]*\))?$"#, ""));
 static SURFACE_TASK: LazyLock<JsRegex> = LazyLock::new(|| re(r"^(\S+) task ", ""));
 static BRACKETED_SHELL_STATUS: LazyLock<JsRegex> =
     LazyLock::new(|| re(r"^\[status:\s*(?:running|pending|queued|completed|failed|cancelled|canceled|error|timeout|done|success)\]", "im"));
@@ -60,8 +64,48 @@ pub struct TaskNotification {
     pub error: String,
 }
 
-/// `parseTaskNotification`: only the outer fields; a result may itself hold tags.
-pub fn parse_task_notification(text: &str) -> Option<TaskNotification> {
+/// `namedTask`: the whole sentence of a summary that only names the task, and the tag of an agent named by it.
+/// `tag`: the tag field, written where the name in the summary cannot be read back.
+fn named_task(id: &str, tag: &str, status: &str, exit: &str, summary: &str) -> Option<(String, String)> {
+    let outcome = if status == "cancelled" { "was cancelled" } else { status };
+    if !tag.is_empty()
+        && let Some(detail) = summary.strip_prefix(&format!("Agent \"{tag}\""))
+        && (detail.is_empty() || (detail.starts_with(" (") && detail.ends_with(')')))
+    {
+        return Some((format!("Agent \"{tag}\" {outcome}{detail}"), tag.to_owned()));
+    }
+    if let Some(shell) = SHELL_NAMED.captures(summary) {
+        let exit = if !exit.is_empty() {
+            exit
+        } else if status == "completed" {
+            "0"
+        } else {
+            "n/a"
+        };
+        let label = shell.get(1).filter(|label| !label.is_empty()).map_or(String::new(), |label| format!(": {label}"));
+        return Some((format!("Shell task {outcome} (exit {exit}){label}"), String::new()));
+    }
+    let row = ROW_NAMED.captures(summary)?;
+    let name = row.get(3).unwrap_or_default();
+    let tag = if row.get(2) == Some("Agent") && name != id { name } else { "" };
+    Some((format!("{} {outcome}{}", row.get(1).unwrap_or_default(), row.get(4).unwrap_or_default()), tag.to_owned()))
+}
+
+/// The parts of a `<task-notification>` envelope: its outer fields, the result between them, and the lines that are neither.
+pub(crate) struct Envelope {
+    fields: HashMap<String, String>,
+    pub(crate) result: String,
+    pub(crate) loose: Vec<String>,
+}
+
+impl Envelope {
+    pub(crate) fn field(&self, name: &str) -> &str {
+        self.fields.get(name).map_or("", String::as_str)
+    }
+}
+
+/// Only the outer fields are read; a result may itself hold tags.
+pub(crate) fn envelope(text: &str) -> Option<Envelope> {
     const OPEN: &str = "<task-notification>\n";
     const CLOSE: &str = "\n</task-notification>";
     let value = js_trim(text);
@@ -81,10 +125,17 @@ pub fn parse_task_notification(text: &str) -> Option<TaskNotification> {
     }
     let mut fields: HashMap<String, String> = HashMap::new();
     for caps in NOTIFICATION_FIELD.captures_iter(&fields_text) {
-        let decoded = caps.get(2).unwrap_or_default().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
-        fields.insert(caps.get(1).unwrap_or_default().to_owned(), decoded);
+        fields.insert(caps.get(1).unwrap_or_default().to_owned(), unescaped(caps.get(2).unwrap_or_default()));
     }
-    let field = |name: &str| fields.get(name).cloned().unwrap_or_default();
+    let loose =
+        NOTIFICATION_FIELD.replace_all_with(&fields_text, |_| String::new()).split('\n').filter(|line| !line.trim().is_empty()).map(str::to_owned).collect();
+    Some(Envelope { fields, result, loose })
+}
+
+/// `parseTaskNotification`: a completion's envelope.
+pub fn parse_task_notification(text: &str) -> Option<TaskNotification> {
+    let envelope = envelope(text)?;
+    let field = |name: &str| envelope.field(name).to_owned();
     let status = field("status");
     let summary = field("summary");
     if field("task-id").is_empty() || !matches!(status.as_str(), "completed" | "failed" | "cancelled") || summary.is_empty() {
@@ -97,7 +148,205 @@ pub fn parse_task_notification(text: &str) -> Option<TaskNotification> {
     } else {
         SURFACE_TASK.captures(&summary).and_then(|c| c.get(1)).unwrap_or("tool").to_owned()
     };
-    Some(TaskNotification { task_id: field("task-id"), tag: field("tag"), surface, status, summary, result, error: field("error") })
+    let (summary, named_tag) = named_task(&field("task-id"), &field("tag"), &status, &field("exit-code"), &summary).unwrap_or((summary, String::new()));
+    let tag = Some(field("tag")).filter(|tag| !tag.is_empty()).unwrap_or(named_tag);
+    Some(TaskNotification { task_id: field("task-id"), tag, surface, status, summary, result: envelope.result.clone(), error: field("error") })
+}
+
+/// What follows the element `<name>` that opens `text`, its line's end included.
+fn after_element<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let inner = text.strip_prefix(&format!("<{name}>"))?;
+    let close = format!("</{name}>\n");
+    Some(&inner[inner.find(&close)? + close.len()..])
+}
+
+fn element(name: &str, value: &str) -> String {
+    format!("<{name}>{}</{name}>\n", value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
+}
+
+/// The value [`element`] wrote.
+fn unescaped(value: &str) -> String {
+    value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Where `one`, an entry of a batch row's `completions`, sits in the row's text (`units`), and the text there.
+pub(crate) fn completion_in(units: &[u16], one: &Value) -> Option<(std::ops::Range<usize>, String)> {
+    let offset = |key: &str| one.get(key).and_then(Value::as_u64).and_then(|at| usize::try_from(at).ok());
+    let span = offset("start")?..offset("end")?;
+    let text = String::from_utf16(units.get(span.clone())?).ok()?;
+    Some((span, text))
+}
+
+/// The characters of its command a shell completion names its task by.
+const SHELL_NAME_CHARS: usize = 60;
+
+/// What a shell completion's `<summary>` names: the command's start, which tells apart tasks that ran together. The status
+/// and the exit are their own fields; the readers put the card's sentence together ([`parse_task_notification`]).
+pub fn shell_task_name(command: &str) -> String {
+    let flat = mixdog_js::js_words(command).collect::<Vec<_>>().join(" ");
+    let short = mixdog_js::slice_utf16(&flat, SHELL_NAME_CHARS);
+    let more = if short.len() < flat.len() { "…" } else { "" };
+    format!("Shell task \"{short}{more}\"")
+}
+
+const RESULT: &str = "<result>\n";
+
+/// A shell completion as its card shows it: the note `text` the model reads with the facts of `card`, which travel beside it
+/// and never reach the model (`summary`: the whole sentence with the command, `exitCode`, `outputFile`, `lead`: the exit and
+/// duration line that opens the result). `None` for any other text.
+pub fn completion_card_text(text: &str, card: &Value) -> Option<String> {
+    let field = |name: &str| card.get(name).and_then(Value::as_str).filter(|value| !value.is_empty());
+    let summary = field("summary")?;
+    let (head, rest) = js_trim(text).split_once("</status>\n")?;
+    if !head.starts_with("<task-notification>\n") {
+        return None;
+    }
+    let rest = after_element(after_element(rest, "exit-code").unwrap_or(rest), "summary")?;
+    let rest = after_element(rest, "output-file").unwrap_or(rest);
+    let mut out = format!("{head}</status>\n");
+    for (name, value) in [("exit-code", field("exitCode")), ("summary", Some(summary)), ("output-file", field("outputFile"))] {
+        if let Some(value) = value {
+            out.push_str(&element(name, value));
+        }
+    }
+    let Some(lead) = field("lead") else { return Some(out + rest) };
+    match rest.split_once(RESULT) {
+        Some((notes, body)) => {
+            // A long run's duration opens the note's result; the lead says it.
+            let duration = lead.rfind("duration: ").map_or("", |at| &lead[at..]);
+            let body = body.strip_prefix(duration).and_then(|body| body.strip_prefix('\n')).filter(|_| !duration.is_empty()).unwrap_or(body);
+            out.push_str(&format!("{notes}{RESULT}{lead}\n{body}"));
+        }
+        None => {
+            let (notes, end) = rest.split_at(rest.find("<error>").or_else(|| rest.find("</task-notification>"))?);
+            out.push_str(&format!("{notes}{RESULT}{lead}\n</result>\n{end}"));
+        }
+    }
+    Some(out)
+}
+
+pub(crate) static SHELL_SENTENCE: LazyLock<JsRegex> = LazyLock::new(|| re(r"^Shell task (?:was )?\w+ \(exit (-?\d+|n/a)\)(?:: ([\s\S]*))?$", ""));
+
+/// The note the model read for `shown`, the text of a completion's card ([`completion_card_text`]). `None`: no shell completion's
+/// card, whose text is the note.
+pub fn completion_note(shown: &str) -> Option<String> {
+    let (head, rest) = js_trim(shown).split_once("</status>\n")?;
+    let status = head.strip_prefix("<task-notification>\n")?.rsplit_once("<status>")?.1;
+    let rest = after_element(rest, "exit-code").unwrap_or(rest);
+    let after = after_element(rest, "summary")?;
+    let sentence = unescaped(rest.strip_prefix("<summary>")?.split_once("</summary>")?.0);
+    let sentence = SHELL_SENTENCE.captures(&sentence)?;
+    let exit = sentence.get(1).unwrap_or_default();
+    let mut out = format!("{head}</status>\n");
+    if !matches!((status, exit), ("completed", "0") | ("failed" | "cancelled", "n/a")) {
+        out.push_str(&element("exit-code", exit));
+    }
+    out.push_str(&element("summary", &shell_task_name(sentence.get(2).unwrap_or_default())));
+    let own = after_element(after, "output-file").unwrap_or(after);
+    let Some((notes, body)) = own.split_once(RESULT) else { return Some(out + after) };
+    let (lead, body) = body.split_once('\n').filter(|(lead, _)| lead.starts_with("exit code: ") || lead.starts_with("duration: ")).unwrap_or(("", body));
+    // The model reads the time of a run of a minute or more, which alone is written in minutes.
+    let long = lead.rfind("duration: ").map(|at| &lead[at..]).filter(|time| time.contains("m "));
+    if ["</result>", "(no output)\n</result>", "(no new output)\n</result>"].iter().any(|empty| body.starts_with(empty)) {
+        out.push_str(&after[..after.len() - own.len()]);
+    }
+    out.push_str(notes);
+    match (long, body.strip_prefix("</result>\n")) {
+        (None, Some(end)) => out.push_str(end),
+        (long, _) => out.push_str(&format!("{RESULT}{}{body}", long.map(|time| format!("{time}\n")).unwrap_or_default())),
+    }
+    Some(out)
+}
+
+static START_NOTE: LazyLock<JsRegex> = LazyLock::new(|| {
+    re(
+        r"^(?:started in the background|moved to background (?:at timeout|on new user input) after \d+s|moved to background after (?:the \d+s hold|\d+s because a notification arrived \(delivered to you now\)))$",
+        "",
+    )
+});
+const STILL_RUNNING: &str = "; still running. Its result is delivered automatically when it finishes.";
+pub(crate) const NOT_AN_ERROR: &str = " — still running, not an error";
+
+/// `shownTaskStart`: a start note as its card shows it, with the sentences the model's text leaves out. `None` for any other
+/// text, a command's own output among them.
+pub fn shown_task_start(text: &str) -> Option<String> {
+    let (head, body) = text.split_once("\n\n").map_or((text, None), |(head, body)| (head, Some(body)));
+    let mut lines: Vec<String> = head.split('\n').map(str::to_owned).collect();
+    let told = if head.starts_with("agent task: ") {
+        "notification: completion will be delivered automatically."
+    } else if lines[0] == "agent message queued" {
+        "notification: completion of the turn that takes this message will be delivered automatically."
+    } else {
+        ""
+    };
+    let mut body = body.map(str::to_owned);
+    if !told.is_empty() {
+        let at = lines.iter().position(|line| line == "notification: on completion")?;
+        told.clone_into(&mut lines[at]);
+    } else {
+        if lines[0] != "background task" || !lines.iter().any(|line| line == "status: running") {
+            return None;
+        }
+        if let Some(line) = lines.iter_mut().find(|line| START_NOTE.is_match(line)) {
+            line.push_str(STILL_RUNNING);
+            if let Some(body) = body.as_mut().filter(|body| body.starts_with("[progress] ")) {
+                let end = body.find('\n').unwrap_or(body.len());
+                if !body[..end].ends_with(NOT_AN_ERROR) {
+                    body.insert_str(end, NOT_AN_ERROR);
+                }
+            }
+        } else {
+            let body = body.as_mut().filter(|_| lines.iter().any(|line| line == "surface: tool"))?;
+            let end = body.find('\n').unwrap_or(body.len());
+            if !START_NOTE.is_match(&body[..end]) {
+                return None;
+            }
+            body.insert_str(end, STILL_RUNNING);
+        }
+    }
+    let head = lines.join("\n");
+    Some(body.map_or(head.clone(), |body| format!("{head}\n\n{body}")))
+}
+
+/// A shell result cut at the block that opens with `head`: what stands before it, the block's lines, and what follows them.
+pub(crate) fn task_block<'a>(text: &'a str, head: &str) -> Option<(&'a str, Vec<&'a str>, &'a str)> {
+    let at = text.match_indices(head).map(|(at, _)| at).find(|at| *at == 0 || text[..*at].ends_with('\n'))?;
+    let (before, block) = text.split_at(at);
+    let (lines, rest) = block.split_at(block.find("\n\n").unwrap_or(block.len()));
+    Some((before, lines.split('\n').collect(), rest))
+}
+
+/// The result that started shell task `id` as its card shows it: with the facts of `card`, which travel beside it and never
+/// reach the model (`label`: the command, `started`), and the sentences the model's text leaves out. `None`: it names no such
+/// task.
+pub fn task_start_card_text(text: &str, id: &str, card: &Value) -> Option<String> {
+    let (before, mut lines, rest) = task_block(text, &format!("background task\ntask_id: {id}\n"))?;
+    let status = lines.iter().position(|line| line.starts_with("status: "))?;
+    let field = |name: &str| card.get(name).and_then(Value::as_str).filter(|value| !value.is_empty()).map(|value| format!("{name}: {value}"));
+    let (label, started) = (field("label"), field("started").filter(|_| !lines.iter().any(|line| line.starts_with("started: "))));
+    if let Some(started) = &started {
+        lines.insert(status + 1, started);
+    }
+    if let Some(label) = &label {
+        lines.insert(status, label);
+    }
+    let block = lines.join("\n") + rest;
+    Some(format!("{before}{}", shown_task_start(&block).unwrap_or(block)))
+}
+
+/// The text the model read for `shown`, a start card's text ([`task_start_card_text`]).
+pub fn task_start_note(shown: &str) -> String {
+    let Some((before, lines, rest)) = task_block(shown, "background task\ntask_id: ") else { return shown.to_owned() };
+    // The model reads the start time of a task that has already ended.
+    let ended = lines.iter().any(|line| line.starts_with("finished: "));
+    let lines: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !line.starts_with("label: ") && (ended || !line.starts_with("started: ")))
+        .map(|line| line.strip_suffix(STILL_RUNNING).filter(|note| START_NOTE.is_match(note)).unwrap_or(line))
+        .collect();
+    let (progress, after) =
+        rest.split_at(rest.strip_prefix("\n\n[progress] ").map_or(0, |body| rest.len() - body.len() + body.find('\n').unwrap_or(body.len())));
+    format!("{before}{}{}{after}", lines.join("\n"), progress.strip_suffix(NOT_AN_ERROR).unwrap_or(progress))
 }
 
 fn is_bracketed_shell_notification_envelope(value: &str) -> bool {
@@ -208,4 +457,21 @@ pub fn is_process_restart_status_text(text: &str) -> bool {
 /// `isTranscriptCancelledStatusText(text)`.
 pub fn is_transcript_cancelled_status_text(text: &str) -> bool {
     CANCELLED_STATUS.is_match(js_trim(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tag the summary cannot carry exactly comes back from its own field, with the same sentence.
+    #[test]
+    fn a_tag_that_holds_a_quote_comes_back_exactly() {
+        for (tag, detail) in [("a\"b", ""), ("a\" (b", " (closed)"), ("t1", "")] {
+            let text = format!(
+                "<task-notification>\n<task-id>t1</task-id>\n<tag>{tag}</tag>\n<status>cancelled</status>\n<summary>Agent \"{tag}\"{detail}</summary>\n</task-notification>"
+            );
+            let parsed = parse_task_notification(&text).expect(tag);
+            assert_eq!((parsed.tag.as_str(), parsed.summary.as_str()), (tag, format!("Agent \"{tag}\" was cancelled{detail}").as_str()));
+        }
+    }
 }

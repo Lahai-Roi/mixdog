@@ -17,6 +17,7 @@ import type {
 } from '../shared/contract';
 import { t } from './i18n';
 import { describeError, ErrorMarker, ErrorNotice, errorWithKind, WordedError } from './ErrorNotice';
+import { mediaRefusalText } from './localized-error';
 import { localizeSessionNotice } from './session-notice';
 import { requestOpenModelPicker } from './model-picker-event';
 import { quotaResetLabel } from './quota-continue';
@@ -27,22 +28,23 @@ import type { TranscriptItem } from './desktop-types';
 import { ImageRefusalActions } from './ImageRefusalActions';
 import { imageRefusalOf } from './image-refusal';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
-import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
+import {
+  groupSteps,
+  isUnsaid,
+  submissionIdentity,
+  transcriptRowArchived,
+  turnPromptText,
+  type TranscriptRowModel,
+} from './transcript-rows';
 import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
-import { completionActivityKey, LiveActivity } from './transcript-status';
+import { LiveActivity } from './transcript-status';
 import { controlTakesKey, dropTranscriptScrollDeviation, gestureScroller } from './transcript-follow-rules';
 import { ToolActivityGroup } from './transcript-tool-ui';
+import { TurnWorkLine } from './turn-work-line';
 import { HeightSeat } from './transcript-height-motion';
 import { BAND_REST, fitBandRest } from './transcript-list-geometry';
 import { declareDrawnFromProps } from './transcript-list-row-equality';
-import {
-  AskUserRecord,
-  askUserCardKey,
-  isSettledQuestionCard,
-  questionCardCallId,
-  splitAskUser,
-  toolCallsOf,
-} from './ask-user-record';
+import { AskUserRecord, isSettledQuestionCard, splitAskUser, toolCallsOf } from './ask-user-record';
 import type { TurnPreviewContext } from './trailing-turn-key';
 import { PreviewedTurnChangesCard, ToolTurnProvider, TurnChangesFooterPill } from './TurnChangesCard';
 import { turnRecordOf, type TurnChangesRef } from './turn-changes-model';
@@ -52,6 +54,7 @@ import {
   nextComposerSubmissionId,
   noteUnsentPrompt,
   resolveComposerSubmissionRecovery,
+  submissionHasComposer,
   trackSendingPrompt,
 } from './composer-draft';
 
@@ -249,10 +252,13 @@ export function useConversationComposerActions({
   // biome-ignore lint/correctness/useExhaustiveDependencies: stable refs and state setters, read at call time.
   const composerSubmit = useCallback(async (content: DesktopPromptContent, options?: DesktopSubmitOptions) => {
     const submissionId = String(options?.id || '').trim() || nextComposerSubmissionId();
-    const optimistic = optimisticPromptFor(content, options, {
-      id: submissionId,
-      queuedBehindTurn: queuedBehindTurnAtSubmit.current,
-    });
+    const queuedBehindTurn = queuedBehindTurnAtSubmit.current;
+    const retry = { content, options: { ...options, id: submissionId } };
+    const optimistic: PendingPromptItem = {
+      ...optimisticPromptFor(content, options, { id: submissionId, queuedBehindTurn }),
+      // "Send again" on a bubble: the bubble alone holds the message.
+      ...(options?.retryFailedTurn || submissionHasComposer(submissionId) ? {} : { retry }),
+    };
     const trackedSubmittedAt = optimistic.submittedAt;
     const materializingDraft = draftModeRef.current;
     if (materializingDraft) suppressDraftSubmitPaintHandoff.current = true;
@@ -269,7 +275,6 @@ export function useConversationComposerActions({
     // The bubble owns the failed message (and its retry); the composer treats
     // it as sent.
     const sentInto = routeSessionIdRef.current;
-    const retry = { content, options: { ...options, id: submissionId } };
     const unsent = { ...optimistic, queuedBehindTurn: true, steer: 'failed' as const, retry };
     const sentFromBubble = noteUnsentPrompt(unsent);
     const keepFailedSteer = () => {
@@ -285,17 +290,13 @@ export function useConversationComposerActions({
     };
     let accepted: unknown;
     try {
-      const send = () =>
-        composerActions.current.submit(content, {
-          ...options,
-          id: submissionId,
-          submittedAt: trackedSubmittedAt,
-        });
+      const sentOptions = { ...retry.options, submittedAt: trackedSubmittedAt };
+      const send = () => composerActions.current.submit(content, sentOptions);
       // An idle refusal belongs to the composer that restores the draft; the
       // global invocation handler would announce it and turn it into a second refusal.
       const result =
         optimistic.queuedBehindTurn || options?.retryFailedTurn ? composerActions.current.invokeResult(send) : send();
-      if (!materializingDraft && !optimistic.queuedBehindTurn) trackSendingPrompt(optimistic, result);
+      if (!materializingDraft) trackSendingPrompt({ prompt: optimistic, content, options: sentOptions }, result);
       accepted = await result;
     } catch (error) {
       rollbackPendingFlags();
@@ -564,14 +565,20 @@ function errorRowNode(
   const failureNotices = row.failures.map(({ item }) =>
     localizeSessionNotice((item?.errorKind as { failureNotice?: unknown } | undefined)?.failureNotice)
   );
-  const latestFailureNotice = failureNotices.at(-1);
+  const lastItem = row.failures.at(-1)?.item;
+  const summary =
+    failureNotices.at(-1)?.text ||
+    mediaRefusalText(
+      (lastItem?.errorKind as { code?: unknown } | undefined)?.code,
+      String(lastItem?.detail || lastItem?.errorDetails || '')
+    ) ||
+    undefined;
   // When every failure in the group carries a coded notice without a separate raw cause,
   // wrap as WordedError so the English fallback is not exposed under "Show details".
   const displayErrors =
     failureNotices.length > 0 && failureNotices.every((entry) => entry != null && !entry.detail)
       ? failureNotices.map((entry) => new WordedError(entry?.text ?? ''))
       : errors;
-  const lastItem = row.failures.at(-1)?.item;
   const hasRetryInput =
     lastItem?.retryContinuation === true ||
     row.failures.some((failure) => turnPromptText(settledItems, settledTurnKeys, failure.turnKey));
@@ -590,7 +597,7 @@ function errorRowNode(
         className="transcript-error-notice"
         label={stopLabel ?? t('Turn failed')}
         errors={displayErrors}
-        summary={latestFailureNotice?.text}
+        summary={summary}
         reason={reason}
       />
     );
@@ -617,7 +624,7 @@ function errorRowNode(
       <ErrorNotice
         className="transcript-error-notice"
         errors={displayErrors}
-        summary={latestFailureNotice?.text}
+        summary={summary}
         reason={reason}
         collapsed
         provider={typeof providerName === 'string' ? providerName : undefined}
@@ -686,37 +693,36 @@ function toolActivityPartKey(part: ToolActivityPart, cardKey: string | undefined
   return count === 0 ? base : `${base}#${count}`;
 }
 
+/** The parts of a row of calls that show. */
+const shownParts = (steps: readonly TranscriptItem[], cardKey?: string): ToolActivityPart[] =>
+  toolActivityParts(steps, cardKey !== undefined, cardKey).filter((part) => !part.tools?.every(isUnsaid));
+
 function toolActivityRowNode(
   row: Extract<TranscriptRowModel, { _tag: 'ToolActivity' }>,
   {
     disclosureScope,
     settledItems,
     settledTurnKeys,
-    liveItems,
-    snapshot,
     liveOutput,
     questionCard,
+    cardKey,
     quietTools,
     turnCards,
   }: {
     disclosureScope: string;
     settledItems: readonly TranscriptItem[];
     settledTurnKeys: readonly string[];
-    liveItems: readonly TranscriptItem[];
-    snapshot: ConversationView;
     liveOutput?: LiveShellOutput;
     questionCard?: ReactNode;
+    cardKey?: string;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
   }
 ): ReactNode {
   // Questions leave the tool roll-up: a waiting one is the live card, an
   // answered one stays as its summary.
-  // Exactly one call holds the card (askUserCardKey).
-  const cardKey = questionCard
-    ? askUserCardKey(liveItems, questionCardCallId(questionCard, String(snapshot.toolApproval?.toolCallId ?? '')))
-    : undefined;
-  const parts = toolActivityParts(row.items, cardKey !== undefined, cardKey);
+  const steps = groupSteps(row);
+  const parts = shownParts(steps, cardKey);
   const record = turnRecordOf(settledItems, settledTurnKeys, row.turnKey);
   // The row's questions as it shows them: a card coming, leaving or turning into its record (drawn from an accepted
   // answer or brought by the state) eases the row.
@@ -726,21 +732,28 @@ function toolActivityRowNode(
   const only = parts.length === 1 ? parts[0]?.tools : undefined;
   if (only) {
     // A question left out of the row (no card of its own) leaves its calls without it; an untouched row keeps its array.
-    const kept = only.length === row.items.length && only.every((item, at) => item === row.items[at]);
+    const kept = only.length === steps.length && only.every((item, at) => item === steps[at]);
     return quietTools ? null : (
       <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
         <HeightSeat motionKey={shape}>
           <ToolActivityGroup
-            items={kept ? row.items : only}
+            items={kept ? steps : only}
+            groupKey={row.key}
             disclosureScope={disclosureScope}
             turnKey={row.turnKey}
             liveOutput={row.open === true ? liveOutput : undefined}
+            running={row.open === true}
+            made={row.made}
+            bare={row.bare || row.apart}
+            alone={row.alone}
+            cardless={row.cardless}
           />
         </HeightSeat>
       </ToolTurnProvider>
     );
   }
   const lastPart = parts.at(-1);
+  const firstTools = parts.find((part) => part.tools);
   const seenKeys = new Map<string, number>();
   return (
     <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
@@ -752,9 +765,11 @@ function toolActivityRowNode(
               <ToolActivityGroup
                 key={key}
                 items={part.tools}
+                groupKey={part === firstTools ? row.key : undefined}
                 disclosureScope={disclosureScope}
                 turnKey={row.turnKey}
                 liveOutput={row.open === true && part === lastPart ? liveOutput : undefined}
+                running={row.open === true && part === lastPart}
               />
             );
           }
@@ -775,25 +790,19 @@ function toolActivityRowNode(
 function assistantRowNode(
   row: Extract<TranscriptRowModel, { _tag: 'AssistantPart' }>,
   {
-    disclosureScope,
     renderAssistantRow,
-    snapshot,
     quietTools,
     turnCards,
     dayDividerAt,
     tail,
   }: {
-    disclosureScope: string;
     renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
-    snapshot: ConversationView;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
     dayDividerAt?: number;
     tail: boolean;
   }
 ): ReactNode {
-  const sessionId = String(snapshot.sessionId || '').trim();
-  const turnIdentity = submissionIdentity(row.turnKey);
   const assistantProps: TranscriptAssistantRowProps = {
     item: row.item,
     live: Boolean(row.live),
@@ -803,10 +812,9 @@ function assistantRowNode(
     // text shows whole in that commit and the row lands below it.
     followed: !tail,
     completion: row.completion,
-    completionActivityKey: completionActivityKey(sessionId, turnIdentity),
-    disclosureScope,
     ...(row.copyText !== undefined ? { responseCopyText: row.copyText } : {}),
     ...(row.toolless ? { toolless: true } : {}),
+    ...(row.intermediate ? { intermediate: true } : {}),
     ...(dayDividerAt ? { dayDividerAt } : {}),
     // A chat times its own bubbles.
     showTime: !quietTools,
@@ -838,7 +846,6 @@ function assistantRowNode(
           revealKey={assistantProps.revealKey}
           item={row.item}
           completion={row.completion}
-          completionActivityKey={assistantProps.completionActivityKey}
           copyText={row.copyText}
           toolless={row.toolless}
           trailingAction={
@@ -864,12 +871,12 @@ export function transcriptRowNode(
     retryDisabled,
     settledItems,
     settledTurnKeys,
-    liveItems = settledItems,
     snapshot,
     liveOutput,
     onRetryTurn,
     onOpenSettings,
     questionCard,
+    cardKey,
     quietTools = false,
     turnCards,
     dayDividerAt,
@@ -892,8 +899,6 @@ export function transcriptRowNode(
     /** The rows shown and their own turn keys: a row's retry and turn record are read from them. */
     settledItems: readonly TranscriptItem[];
     settledTurnKeys: readonly string[];
-    /** The live rows, when the rows shown are a history window: the pending question's call is among them. */
-    liveItems?: readonly TranscriptItem[];
     snapshot: ConversationView;
     /** What the running shell call prints, heard by its own row (desktop-snapshot-store.ts paneShellOutput). */
     liveOutput?: LiveShellOutput;
@@ -901,6 +906,8 @@ export function transcriptRowNode(
     onOpenSettings(section?: SettingsSection | null): void;
     /** The pending ask_user card, shown where its tool call sits. */
     questionCard?: ReactNode;
+    /** The one call that card sits at (askUserCardKey); undefined: it has no place. */
+    cardKey?: string;
   }
 ): ReactNode {
   if (row._tag === 'TurnGap') {
@@ -930,45 +937,40 @@ export function transcriptRowNode(
       sessionId: String(snapshot.sessionId || ''),
     });
   }
+  if (row._tag === 'TurnWork') return <TurnWorkLine row={row} sessionId={disclosureScope} />;
   if (row._tag === 'Thinking') {
+    const headed = !quietTools && row.work && shownParts(groupSteps(row.work), cardKey).at(-1)?.tools !== undefined;
     return (
       <div className="live-activity-slot" data-busy="true">
         <LiveActivity
           snapshot={snapshot}
           optimisticStartedAt={optimisticActivityStartedAt}
           turnKey={submissionIdentity(row.turnKey)}
+          work={row.work}
+          writing={row.writing}
+          fold={row.fold}
+          headed={row.fold ? row.fold.over !== true : headed === true}
         />
       </div>
     );
   }
   if (row._tag === 'UserMessage') {
-    return (
-      <TranscriptRow
-        item={row.item}
-        disclosureScope={disclosureScope}
-        attachedUser={row.attachedUser}
-        dayDividerAt={dayDividerAt}
-        showTime={!quietTools}
-      />
-    );
+    return <TranscriptRow item={row.item} dayDividerAt={dayDividerAt} showTime={!quietTools} />;
   }
   if (row._tag === 'ToolActivity') {
     return toolActivityRowNode(row, {
       disclosureScope,
       settledItems,
       settledTurnKeys,
-      liveItems,
-      snapshot,
       liveOutput,
       questionCard,
+      cardKey,
       quietTools,
       turnCards,
     });
   }
   return assistantRowNode(row, {
-    disclosureScope,
     renderAssistantRow,
-    snapshot,
     quietTools,
     turnCards,
     dayDividerAt,

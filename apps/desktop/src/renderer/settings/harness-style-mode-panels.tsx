@@ -4,7 +4,7 @@ import { ErrorNotice } from '../ErrorNotice';
 import { t } from '../i18n';
 import { publishInheritedOrchestrationMode, useInheritedOrchestrationMode } from '../orchestration-mode-store';
 import { record } from '../record-utils';
-import { Group, ListEmpty } from './capability-controls';
+import { ListEmpty } from './capability-controls';
 import { type PanelContext, rows, sectionError, sectionLoaded } from './capability-data';
 import { HarnessAccordionRow, HarnessMarkdownEditor, HarnessPageShell, type HarnessRowRadio } from './harness-shared';
 import { type HarnessMutationOutcome, useHarnessController } from './harness-state';
@@ -12,6 +12,7 @@ import { HarnessInstructionRow } from './harness-system-panel';
 import type { InstructionFile } from './harness-types';
 import { InstructionBadges } from './instruction-editor';
 import './harness-panels-core.css';
+import { Group } from '../ui/group';
 
 const OUTPUT_STYLE_IDS = ['detailed', 'simple', 'minimal', 'extreme-minimal'] as const;
 type OutputStyleId = (typeof OUTPUT_STYLE_IDS)[number];
@@ -19,13 +20,13 @@ type OutputStyleId = (typeof OUTPUT_STYLE_IDS)[number];
 function outputStyleLabel(id: OutputStyleId): string {
   switch (id) {
     case 'detailed':
-      return 'Detailed';
+      return t('Detailed');
     case 'simple':
-      return 'Simple';
+      return t('Simple');
     case 'minimal':
-      return 'Minimal';
+      return t('Minimal');
     case 'extreme-minimal':
-      return 'Extreme Minimal';
+      return t('Extreme Minimal');
   }
 }
 
@@ -120,7 +121,7 @@ export function HarnessOutputStylePanel(context: PanelContext) {
     >
       {styles.error && <ErrorNotice failed={t("Couldn't load output styles.")} error={styles.error} role="status" />}
       {(!styles.error || styles.stale) && (
-        <Group title={t('Response style')}>
+        <Group title={t('Output style')}>
           {visibleStyles.length === 0 ? (
             <ListEmpty
               loading={!styles.loaded}

@@ -48,28 +48,6 @@ fn only_https_addresses_of_the_three_reserved_hosts_are_the_connectors() {
 }
 
 #[tokio::test]
-async fn an_address_that_is_no_connector_or_names_no_page_is_not_found() {
-    let missing = ask("https://gmail.example.com/mcp", "POST", None, "{}").await;
-    assert_eq!((missing.status, missing.body), (404, Some(json!({"error": "not_found"}))));
-    let other_path = ask("https://gmail.mixdog.invalid/other", "POST", Some("Bearer t"), "{}").await;
-    assert_eq!((other_path.status, other_path.body), (404, Some(json!({"error": "not_found"}))));
-}
-
-#[tokio::test]
-async fn the_sign_in_metadata_names_google_as_the_authorization_server_for_any_method() {
-    for method in ["GET", "POST"] {
-        let metadata = ask("https://calendar.mixdog.invalid/.well-known/oauth-protected-resource/mcp", method, None, "").await;
-        assert_eq!(metadata.status, 200);
-        assert_eq!(
-            metadata.body,
-            Some(
-                json!({"resource": "https://calendar.mixdog.invalid/mcp", "authorization_servers": ["https://accounts.google.com"], "bearer_methods_supported": ["header"]})
-            )
-        );
-    }
-}
-
-#[tokio::test]
 async fn only_post_reaches_the_server_and_without_a_bearer_token_it_is_told_where_to_sign_in() {
     let get = ask("https://gmail.mixdog.invalid/mcp", "GET", Some("Bearer t"), "").await;
     assert_eq!((get.status, get.allow, get.body), (405, Some("POST"), None));

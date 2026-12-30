@@ -4,12 +4,14 @@
 //! - A legacy binary file (`.doc`, `.xls`, `.ppt`) is saved once as its package beside the original, the step a user would
 //!   take by hand, and that package is what the session reads and edits. An earlier conversion, or a file of the same name, is
 //!   never overwritten: the caller is sent to it instead.
-//! - A read opens the file itself; an edit works on `<name>.mixdog-edit.<ext>` (or the `output` the caller named), so the user's
-//!   document is never written in place. A working copy that is already there is never written over: the new one takes the next
-//!   number. A file at the named `output` is replaced only with `overwrite:true`, and the opened session carries what it was.
+//! - A read opens the file itself; an edit works on `<name>.mixdog-edit.<ext>`, the next free name beside it when an earlier copy holds
+//!   an edit, or the `output` the caller named, so the user's document is never written in place. At a named `output` an earlier copy is
+//!   set aside; any other file is replaced only with `overwrite:true`, and the opened session carries what it was.
 //! - A second open of the same path, to read or to edit, answers the session on a working copy of it, or the one that holds it. A
 //!   call that asks for a backend by its `mode` gets that one.
 //! - A document held by Microsoft Office is attached through the host, and the host's identity of it rides on the session.
+//! - A Hangul document is opened by its engine first, so one it cannot read is refused here; its copy is written in the format of
+//!   the name the caller gave it.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -22,18 +24,22 @@ use mixdog_office_base::formats::{document_file_kind, document_format, legacy_pa
 use mixdog_office_base::ids::office_session_id;
 use mixdog_office_base::values::truthy;
 use mixdog_office_base::working_copy::{Earlier, fingerprint, with_sentence};
-use mixdog_office_base::write_note::WriteNote;
+use mixdog_office_base::write_note::{NoWriteNote, WriteNote};
 use mixdog_office_com::office::NEEDS_PASSWORD;
 use mixdog_office_design::library::{Context, Environment, iso_string};
 use mixdog_ooxml::soffice::{ScratchHooks, Soffice};
 use mixdog_rt::CancellationToken;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::design::{DesignContext, resolve_office_design_context};
 use super::mode::{OfficeHost, Selected, requested_mode, select_mode};
 use super::registry::{Registry, document_session_key, lock};
-use super::working_copy::{OwnCopy, dirname, exists, full_path, join, named_output, new_working_copy, output_exists, place_copy, stem};
+use super::working_copy::{
+    CopySource, Placed, bring_back, dirname, exists, full_path, join, named_output, new_working_copy, notice_foreign_change, output_exists, place_copy,
+    remember_copy, stem,
+};
 use super::{Backend, DesignState, Mode, Session, SessionHandle, SessionInit};
+use crate::hwp;
 use crate::tabular;
 
 /// What saves a legacy binary file as its package (`convertLegacyOffice(path, output, { signal })`). The file is converted to
@@ -259,7 +265,7 @@ pub async fn open_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, 
     let format = document_format(&source)?;
     let selected = select_mode(env.host, args.get("mode"), format, &source).await?;
     // Reading a document does not need a copy of it. A read opens the file itself; the working copy appears when an edit does.
-    let reads = read_only && matches!(selected.backend, Backend::MixdogOoxml | Backend::MixdogPdf | Backend::MixdogTabular);
+    let reads = read_only && matches!(selected.backend, Backend::MixdogOoxml | Backend::MixdogPdf | Backend::MixdogTabular | Backend::MixdogHwp);
     let copies = !reads && matches!(selected.mode, Mode::Background | Mode::Portable);
     // The `output` of a read is what that read writes (the PDF of a render, the folder of a query), not the name of a copy.
     let named = if copies && !read_only { named_output(proof, args, env.cwd, &source)? } else { None };
@@ -277,40 +283,60 @@ pub async fn open_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, 
         }
     };
     if let Some(existing) = existing {
+        notice_foreign_change(proof, env.design.env, &existing);
         return Ok(OpenedSession::reused(existing));
     }
     if copies && let Some(delimited) = tabular::Format::from_name(format) {
         // Refused under the name the caller knows, and before there is a copy.
         tabular::assert_readable(proof, Path::new(&source), delimited)?;
     }
-    // The file the session works on, whether this call brought it into being, and what it replaced.
-    let (target, made, earlier) = match named {
-        Some(output) => {
-            let earlier = place_copy(proof, env.note, &source, &output, overwrite)?;
-            (output, earlier.is_none(), earlier)
+    let hangul = selected.backend == Backend::MixdogHwp;
+    // Refused here when the engine cannot read it, before there is a copy.
+    let mut known_files = if hangul { hwp::open_source(proof, Path::new(&source))? } else { hwp::KnownFiles::default() };
+    let mut lost = Vec::new();
+    let fill = |built: &Path| -> Result<(), String> {
+        if hangul {
+            lost = hwp::save_as(proof, &NoWriteNote, &mut hwp::KnownFiles::default(), Path::new(&source), built)?;
+            return Ok(());
         }
-        None if copies => (new_working_copy(proof, env.note, &source)?, true, None),
-        None => (source.clone(), false, None),
+        mixdog_fsio::copy(proof, &source, built).map(drop).map_err(|error| error.to_string())
+    };
+    let of = CopySource { env: env.design.env, registry: env.registry, data_dir: env.data_dir, source: &source };
+    let unasked = copies && named.is_none();
+    // The file the session works on, whether this call brought it into being, and what was there.
+    let Placed { target, made, earlier, aside } = match named {
+        Some(output) => place_copy(proof, env.note, &of, output, overwrite, fill)?,
+        None if copies => new_working_copy(proof, env.note, &of, fill)?,
+        None => Placed { target: source.clone(), made: false, earlier: None, aside: None },
     };
     let written = if copies { fingerprint(proof, Path::new(&target)) } else { None };
-    let own_copy = made.then(|| OwnCopy { source: source.clone(), target: target.clone() });
+    if copies {
+        remember_copy(proof, env.design.env, env.data_dir, &source, &target);
+        if hangul && let Ok(bytes) = mixdog_fsio::read(proof, &target) {
+            known_files.learn(Path::new(&target), &bytes);
+        }
+    }
     // An open that fails leaves no copy behind, and the file that was there.
     let given_up = |error: String| {
-        if let Some(copy) = &own_copy {
-            copy.remove(proof);
+        if made && written.is_some() && fingerprint(proof, Path::new(&target)) == written {
+            let _ = mixdog_fsio::remove_file(proof, &target);
+        }
+        if let Some(aside) = &aside {
+            bring_back(proof, env.design.env, env.data_dir, &source, aside, &target);
         }
         match &earlier {
             Some(earlier) => with_put_back(error, earlier.put_back(proof, written.as_deref())),
             None => error,
         }
     };
+    let file_kind = if hangul { document_file_kind(&target).map_err(&given_up)? } else { file_kind };
     let design_context = resolve_office_design_context(env.design, env.data_dir, args, &target, &source, format, false).map_err(&given_up)?;
     let design_state = review_design_state(&design_context.design, format);
     let mut session = build_session(
         env,
         Record {
             id: office_session_id(),
-            source,
+            source: source.clone(),
             target: target.clone(),
             file_kind,
             format: format.to_owned(),
@@ -328,8 +354,20 @@ pub async fn open_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, 
     // The session reads the file itself; the first edit gives it a working copy so the user's document is never written in place.
     session.reads_source = reads;
     session.working_copy_created = made;
+    session.working_copy_unasked = unasked;
     session.written = written.clone();
     session.converted_from = converted_from;
+    session.known_files = known_files;
+    let mut receipt = Map::new();
+    if !lost.is_empty() {
+        receipt.insert("lost".to_owned(), json!(lost));
+    }
+    if let Some(aside) = &aside {
+        receipt.insert("setAside".to_owned(), Value::String(aside.clone()));
+    }
+    if !receipt.is_empty() {
+        session.create_receipt = Some(Value::Object(receipt));
+    }
     if selected.backend == Backend::MicrosoftOfficeCom {
         attach_microsoft_office(env.host, &mut session, None, env.cancel).await.map_err(&given_up)?;
     }
@@ -352,7 +390,7 @@ pub(crate) fn free_output(registry: &Registry, env: &Environment, output: &str) 
 }
 
 /// The live session that goes on with the file at a named `output`: the one that made it from the same document. Another session on
-/// that file is no leave to replace it.
+/// that file is no leave to replace it, and one that was saved there only reads it now, so it ends.
 fn session_on_output<P: WriteProof, H: OfficeHost>(
     env: &SessionEnv<'_, P, H>,
     source: &str,
@@ -361,16 +399,15 @@ fn session_on_output<P: WriteProof, H: OfficeHost>(
     wanted: Option<Selected>,
 ) -> Result<Option<SessionHandle>, String> {
     let Some(held) = env.registry.for_document(env.design.env, output) else { return Ok(None) };
-    let goes_on = {
+    let (ours, saved_there, wanted) = {
         let session = lock(&held);
-        session.has_working_copy()
-            && document_session_key(env.design.env, &session.source) == document_session_key(env.design.env, source)
-            && wanted.is_none_or(|wanted| wanted.is_of(&session))
+        let ours = session.has_working_copy() && document_session_key(env.design.env, &session.source) == document_session_key(env.design.env, source);
+        (ours, session.reads_source, wanted.is_none_or(|wanted| wanted.is_of(&session)))
     };
-    if goes_on {
+    if ours && !saved_there && wanted {
         return Ok(Some(held));
     }
-    if !overwrite && exists(env.design.lane, output) {
+    if !(overwrite || ours && saved_there) && exists(env.design.lane, output) {
         return Err(output_exists(output));
     }
     free_output(env.registry, env.design.env, output).map(|()| None)
@@ -390,12 +427,18 @@ pub async fn resolve_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, 
         let Some(handle) = env.registry.get(&id) else {
             return Err(format!("Unknown or closed Office Use session: {id}"));
         };
+        notice_foreign_change(env.design.lane, env.design.env, &handle);
         return Ok(ResolvedSession { opened: OpenedSession::fresh(handle), implicit: false });
     }
     if !args.get("path").is_some_and(truthy) {
         return Err("session or path is required".to_owned());
     }
-    Ok(ResolvedSession { opened: open_session(env, args, read_only).await?, implicit: true })
+    let mut args = args.clone();
+    if read_only && let Some(fields) = args.as_object_mut() {
+        // The `output` of an action that only looks is what that action writes (a rendered file), not the document's copy.
+        fields.shift_remove("output");
+    }
+    Ok(ResolvedSession { opened: open_session(env, &args, read_only).await?, implicit: true })
 }
 
 /// A future that answers a session's close (`closeSession(session)` of the finalize stage): the Office document saved and

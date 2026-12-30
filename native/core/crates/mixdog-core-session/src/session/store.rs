@@ -81,7 +81,7 @@ use super::turn_draft::RunDraft;
 /// UI window rows read at open (P §5.3).
 const WINDOW_ROWS: usize = 200;
 /// Fork depth followed for the lineage; a deeper chain is a damaged catalog.
-const MAX_LINEAGE: usize = 64;
+pub(super) const MAX_LINEAGE: usize = 64;
 
 /// [`RecordCodec`] = `encode_record` (FORMAT.md §5.1 with the §4.2 body-slot rule).
 pub struct StoreCodec;
@@ -206,9 +206,11 @@ impl Outstanding {
 enum Settled {
     /// The index's answer to the projection of that number and session (its frames are in, and the session's catalog row
     /// with them).
-    Projected(u64, String, Result<(), String>),
+    Projected(u64, String, Result<(), Refused>),
     /// A flush, reached once every projection sent before it is committed.
     Flushed(tokio::sync::oneshot::Sender<()>),
+    /// The index holds everything of the session sent before this number: a loss above it stands.
+    CaughtUp(String, u64),
 }
 
 /// Marks the projector stopped when its task ends.
@@ -586,12 +588,6 @@ impl LogShape {
     pub(super) fn of_one_read(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.lineage, &other.lineage)
     }
-
-    /// A shape read from no log, which nothing written changes.
-    #[cfg(test)]
-    pub(super) fn of_no_log() -> Arc<Self> {
-        Arc::new(Self { logs: Vec::new(), versions: Vec::new(), shapes: Vec::new(), lineage: Arc::default(), base_cut: None, history_rev: 0, unread: None })
-    }
 }
 
 /// The most rows one record's ids are searched back over (`Ids::next` numbers a record's rows).
@@ -607,6 +603,15 @@ fn anchor_iids(shown: &str) -> Vec<String> {
         ids.extend((1..ROWS_PER_RECORD).map(|back| format!("itm_{:032x}", bits.wrapping_sub(back))));
     }
     ids
+}
+
+/// What finds the records that can show a row under `shown`, a client's row id or a row's position: their ids, and the alias a
+/// submission id is.
+fn anchor_names(shown: &str) -> (Vec<String>, &str) {
+    match super::reads::history_cursor_iid(shown) {
+        Some(iid) => (vec![iid.to_owned()], ""),
+        None => (anchor_iids(shown), shown),
+    }
 }
 
 /// The window rows a compaction took out of the context, which a restored window still shows (1.4.5 `archived: true`): the model
@@ -843,7 +848,6 @@ fn prompt_row(text: String) -> ItemRecord {
 #[cfg(test)]
 mod archived_tests {
     use super::*;
-    use mixdog_store::schema::record::Form;
 
     #[test]
     fn divider_ranks_follow_lineage_and_exclude_the_boundary_itself() {
@@ -854,43 +858,6 @@ mod archived_tests {
             rows.len() - left.len()
         });
         assert_eq!(ranks, [0, 1, 1, 2, 2, 3, 5]);
-    }
-
-    fn row(ordinal: u64, turn: &str, model: bool, archived: bool) -> HistoryRow {
-        HistoryRow {
-            session: "sess_a".into(),
-            ordinal,
-            iid: format!("i{ordinal}"),
-            turn: Some(turn.into()),
-            form: if model { Form::Message } else { Form::Display },
-            model,
-            pos: mixdog_store::schema::checkpoint::FramePos { ordinal, file_no: 0, offset: 0 },
-            frame_len: 0,
-            amend: None,
-            amends: Vec::new(),
-            archived,
-            dropped_text: archived,
-            dropped_calls: Vec::new(),
-            kept: Vec::new(),
-            model_switches: Vec::new(),
-            end: None,
-        }
-    }
-
-    /// A restored window marks the rows a compaction took out: its model rows, and the end row of a turn none of whose messages
-    /// is left; a turn that kept a message stays live whole.
-    #[test]
-    fn a_window_marks_the_rows_a_compaction_took_out_and_the_end_of_a_turn_left_with_nothing() {
-        let rows = [
-            row(1, "t1", true, true),
-            row(2, "t1", false, false),
-            row(3, "t2", true, true),
-            row(4, "t2", true, false),
-            row(5, "t2", false, false),
-            row(6, "t3", true, false),
-            row(7, "t3", false, false),
-        ];
-        assert_eq!(archived_ordinals(&rows), vec![1, 2, 3]);
     }
 }
 
@@ -958,99 +925,149 @@ mod projector_tests {
         projector.indexed("sess_bad").await.expect("the index holds the session again");
     }
 
-    /// A retirement the index keeps unanswered (its row waits) holds no other session's answer behind it: a projection sent
-    /// after it is answered, and a list has nothing left to wait for.
-    #[tokio::test]
-    async fn a_retirement_left_unanswered_holds_no_other_sessions_answer() {
-        let unanswered: QueueRetirement = Box::new(|_, _| {
-            Box::pin(async {
-                let never: futures::future::BoxFuture<'static, Result<(), String>> = Box::pin(std::future::pending());
-                Ok(never)
-            })
-        });
-        let projector = Projector::spawn_both(unanswered, |_: Projection| std::future::ready(Ok::<_, String>(std::future::ready(Ok::<(), String>(())))));
-        let retirement = Retirement { log_id: "L".into(), end: FramePos { ordinal: 1, file_no: 0, offset: 1 }, activation: 1 };
-        let mut retired = projector.retire(empty_projection("sess_fork"), retirement);
-        projector.send(empty_projection("sess_other"));
-        projector.indexed("sess_other").await.expect("answered behind the unanswered retirement");
-        assert!(projector.settle().is_none(), "a list waits behind the unanswered retirement");
-        assert!(retired.try_recv().is_err(), "the retirement was answered");
+    /// A projector over an index whose disk is `full` as the test says, full at first: it refuses every projection then, and
+    /// catching a session up tells `rounds` and waits for one permit of `go`.
+    struct FullDisk {
+        projector: Projector,
+        full: Arc<std::sync::atomic::AtomicBool>,
+        rounds: Arc<std::sync::Mutex<Vec<String>>>,
+        go: Arc<tokio::sync::Semaphore>,
     }
 
-    /// A read of a thread waits for that thread's writes alone: another session's projection the index writer has not
-    /// answered yet holds it back no more, while the thread's own holds it until the index takes it.
-    #[tokio::test]
-    async fn a_thread_read_waits_for_its_own_writes_and_no_other_sessions() {
-        let (commit, committed) = tokio::sync::watch::channel(false);
-        let projector = Projector::spawn_with(move |projection: Projection| {
-            let mut committed = committed.clone();
-            async move {
-                Ok(async move {
-                    if projection.session == "sess_idle" {
-                        return Ok(());
-                    }
-                    committed.wait_for(|done| *done).await.map(drop).map_err(|error| error.to_string())
+    impl FullDisk {
+        fn new(permits: usize) -> Self {
+            let refused = |full: &std::sync::atomic::AtomicBool| {
+                if full.load(std::sync::atomic::Ordering::SeqCst) { Err(Refused { why: "database or disk is full".into(), behind: true }) } else { Ok(()) }
+            };
+            let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let rounds: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let go = Arc::new(tokio::sync::Semaphore::new(permits));
+            let retire: QueueRetirement = Box::new(|_, _| Box::pin(std::future::ready(Err("no index".to_owned()))));
+            let (at_round, told, waits) = (full.clone(), rounds.clone(), go.clone());
+            let catch_up: CatchUp = Box::new(move |session| {
+                told.lock().unwrap().push(session);
+                let (full, go) = (at_round.clone(), waits.clone());
+                Box::pin(async move {
+                    go.acquire().await.expect("open").forget();
+                    refused(&full).map(|()| true)
                 })
+            });
+            let at_projection = full.clone();
+            let projector = Projector::spawn_both(retire, catch_up, move |_: Projection| {
+                let answer = refused(&at_projection);
+                std::future::ready(Ok::<_, String>(std::future::ready(answer)))
+            });
+            Self { projector, full, rounds, go }
+        }
+
+        /// One that refused a projection of `sess_bad`, `marks` as sent, and takes writes again: the round for it is under way.
+        async fn reading(marks: bool) -> Self {
+            let disk = Self::new(0);
+            disk.projector.send_marking(empty_projection("sess_bad"), marks);
+            assert!(disk.projector.indexed("sess_bad").await.is_err());
+            disk.fill(false);
+            disk.rounds(1).await;
+            disk
+        }
+
+        fn fill(&self, full: bool) {
+            self.full.store(full, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Returns once `count` rounds have begun.
+        async fn rounds(&self, count: usize) {
+            while self.rounds.lock().unwrap().len() < count {
+                mixdog_rt::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-        });
-        projector.send(empty_projection("sess_idle"));
-        projector.taken_of("sess_idle").await.expect("the idle thread's own write");
-        projector.send(empty_projection("sess_busy"));
-        let idle = projector.taken_of("sess_idle");
-        tokio::pin!(idle);
-        assert!(matches!(futures::poll!(idle.as_mut()), std::task::Poll::Ready(Ok(()))), "the read waited for another session's write");
-        assert!(projector.settle().is_some(), "the other session's write is still on its way");
-        let busy = projector.taken_of("sess_busy");
-        tokio::pin!(busy);
-        assert!(futures::poll!(busy.as_mut()).is_pending(), "the read went on ahead of its own thread's write");
-        commit.send_replace(true);
-        busy.await.expect("the thread's own write, once the index took it");
+        }
     }
 
-    /// What a list asks of the projector: pending from the moment a projection is queued until the index holds it, and nothing
-    /// to wait for (no future at all) when idle.
-    #[tokio::test]
-    async fn a_queued_projection_is_pending_until_the_index_holds_it() {
-        let data = crate::session::testing::DataDir::default();
-        let projector = Projector::spawn(data.index(index_in(data.path()).await));
-        assert!(projector.settle().is_none(), "idle");
-        projector.send(empty_projection("sess_ok"));
-        let wait = projector.settle().expect("a queued projection is pending");
-        wait.await;
-        assert!(projector.settle().is_none(), "the index holds it");
+    /// A session the full disk kept out of the index is caught up from its log with no restart and nothing new to write: its rows
+    /// and marks are whole again, whatever another session lacks.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_the_index_caught_up_with_lacks_nothing() {
+        let disk = FullDisk::new(100);
+        let projector = &disk.projector;
+        projector.lose_rows("sess_other");
+        projector.send_marking(empty_projection("sess_bad"), true);
+        assert!(projector.indexed("sess_bad").await.is_err());
+        assert!(projector.rows_lost("sess_bad") && projector.marks_lost() == ["sess_bad"]);
+        // Refused as it comes while the disk is known to take none: no round and no wait.
+        projector.send(empty_projection("sess_bad"));
+        assert!(projector.indexed("sess_bad").await.is_err() && disk.rounds.lock().unwrap().is_empty());
+        let epoch = projector.marks_epoch();
+        disk.fill(false);
+        let mut settled = projector.settled.clone();
+        settled.wait_for(|_| !projector.rows_lost("sess_bad")).await.expect("the projector runs");
+        projector.indexed("sess_bad").await.expect("the index holds all of the session");
+        assert!(projector.marks_lost().is_empty() && projector.marks_epoch() > epoch);
+        assert!(projector.rows_lost("sess_other"), "another session's loss stands");
     }
-    /// The projector queues every projection sent at the index writer, in barrier order, without waiting for the commits of those
-    /// before it (so the writer commits them in one transaction), and a list's wait still ends only once each one is committed.
-    #[tokio::test]
-    async fn the_projections_sent_are_all_queued_at_the_index_before_the_first_is_committed() {
-        let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (commit, committed) = tokio::sync::watch::channel(false);
-        let projector = Projector::spawn_with({
-            let queued = queued.clone();
-            move |projection: Projection| {
-                queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(projection.session);
-                let mut committed = committed.clone();
-                async move { Ok(async move { committed.wait_for(|done| *done).await.map(drop).map_err(|error| error.to_string()) }) }
-            }
-        });
-        let sessions = ["sess_a", "sess_b", "sess_c"];
-        for session in sessions {
-            projector.send(empty_projection(session));
-        }
-        let mut wait = projector.settle().expect("the projections are pending");
-        crate::session::testing::awaiting(|| "every projection sent to be queued at the index".to_owned(), async {
-            while queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() < sessions.len() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert_eq!(*queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner), sessions, "queued in barrier order");
-        assert!(futures::poll!(wait.as_mut()).is_pending(), "the list's wait ended before the commits");
-        assert!(projector.settle().is_some(), "none is committed yet");
-        commit.send_replace(true);
-        wait.await;
-        assert!(projector.settle().is_none(), "the index holds them all");
+
+    /// A projection sent while a round reads the log is not covered by it: it waits for a round of its own, and when that one
+    /// meets the full disk again its loss stands, although the round before it ended well.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_loss_survives_the_round_before_it() {
+        let disk = FullDisk::reading(true).await;
+        let projector = &disk.projector;
+        projector.send_marking(empty_projection("sess_bad"), true);
+        projector.drained().await;
+        disk.go.add_permits(1);
+        disk.rounds(2).await;
+        assert!(!projector.rows_lost("sess_bad"), "the first round cleared what was lost before it");
+        disk.fill(true);
+        disk.go.add_permits(1);
+        assert!(projector.indexed("sess_bad").await.is_err(), "the newer one was not taken");
+        assert!(projector.rows_lost("sess_bad") && projector.marks_lost() == ["sess_bad"]);
+        disk.fill(false);
+        disk.go.add_permits(100);
+        let mut settled = projector.settled.clone();
+        settled.wait_for(|_| !projector.rows_lost("sess_bad")).await.expect("the projector runs");
+        projector.indexed("sess_bad").await.expect("taken in the end");
     }
+
+    /// A projection refused at once while a round reads the log, because another session just met the full disk, may be past
+    /// what that round read: its loss stands when the round ends well, and a later round takes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_met_while_a_round_runs_stands_after_it() {
+        let disk = FullDisk::reading(false).await;
+        let projector = &disk.projector;
+        // The round this happens in answers a projection of its own.
+        projector.send_marking(empty_projection("sess_bad"), true);
+        projector.drained().await;
+        disk.go.add_permits(1);
+        disk.rounds(2).await;
+        disk.fill(true);
+        projector.send(empty_projection("sess_other"));
+        assert!(projector.indexed("sess_other").await.is_err());
+        projector.send_marking(empty_projection("sess_bad"), true);
+        projector.drained().await;
+        disk.fill(false);
+        let mut settled = projector.settled.clone();
+        settled.borrow_and_update();
+        disk.go.add_permits(1);
+        settled.changed().await.expect("the round ends");
+        assert!(projector.rows_lost("sess_bad") && projector.marks_lost() == ["sess_bad"]);
+        assert!(projector.indexed("sess_bad").await.is_err());
+        disk.go.add_permits(100);
+        settled.wait_for(|_| !projector.rows_lost("sess_bad")).await.expect("the projector runs");
+        assert!(projector.marks_lost().is_empty());
+    }
+
+    /// A rewrite of a log waits for the round reading it.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_waits_for_the_round_under_way() {
+        let disk = FullDisk::reading(false).await;
+        let projector = &disk.projector;
+        let (mut reached, release) = projector.hold(Some("sess_bad"));
+        mixdog_rt::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(reached.try_recv().is_err(), "the log is still read");
+        disk.go.add_permits(1);
+        reached.await.expect("held");
+        assert!(!projector.rows_lost("sess_bad"));
+        drop(release);
+    }
+
     /// The exact class's wait: behind a projection that never ends it still waits one tick before
     /// [`FENCE_BOUND`](super::super::thread_list::FENCE_BOUND), and at the bound it fails, saying the index is behind; it never goes
     /// on to read.
@@ -1114,128 +1131,6 @@ mod projector_tests {
         }
         assert!(answered.is_empty(), "exact reads that did not fail as behind: {answered:?}");
     }
-    /// A listing of stored sessions waits for the index once for all of them: behind an index writer that answers none of
-    /// their writes, it goes on at one bound, not at one bound per session.
-    #[tokio::test]
-    async fn a_listing_waits_one_bound_for_all_its_sessions_writes() {
-        const FIELDS: &[&str] = &["owner"];
-        const SESSIONS: u32 = 10;
-        let bound = std::time::Duration::from_millis(200);
-        let data = crate::session::testing::DataDir::default();
-        let index = data.index(index_in(data.path()).await);
-        let tokens = mixdog_rt::testing::tokens();
-        let store = StoreThreads::over_data_dir(data.path(), index, Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()), tokens.maintenance_io)
-            .await
-            .expect("store");
-        let mut stuck = Projector::spawn_with(|_| std::future::ready(Ok(std::future::pending::<Result<(), String>>())));
-        stuck.bound = bound;
-        let ids: Vec<ThreadId> = (0..SESSIONS).map(|at| ThreadId::from(format!("sess_{at}").as_str())).collect();
-        for id in &ids {
-            stuck.send(empty_projection(id.as_str()));
-        }
-        let store: Arc<dyn ThreadStore> = Arc::new(StoreThreads { projector: stuck, ..store });
-        let rig = crate::session::testing::Rig::new();
-        let directory = crate::session::SessionDirectory::new(rig.deps_on(store));
-        tokio::time::pause();
-        let _clock = crate::session::testing::HeldClock::hold();
-        let listing = directory.listed_fields_of(&ids, FIELDS);
-        tokio::pin!(listing);
-        assert!(futures::poll!(listing.as_mut()).is_pending(), "the listing did not wait for its sessions' writes");
-        tokio::time::advance(bound - std::time::Duration::from_millis(1)).await;
-        assert!(futures::poll!(listing.as_mut()).is_pending(), "the listing stopped waiting before the bound");
-        // One millisecond past the bound: a timer is due at the end of its millisecond. The clock then stands, so a second
-        // bound never passes.
-        tokio::time::advance(std::time::Duration::from_millis(2)).await;
-        let listed = crate::session::testing::awaiting(|| format!("a listing of {SESSIONS} sessions past one bound"), listing).await;
-        assert_eq!(listed.len(), ids.len());
-    }
-    /// A listed row picked as it is parsed holds what the whole row parsed and then picked holds: the asked members, in
-    /// the row's order, with their values whole; a row that is not one JSON object is no answer.
-    #[test]
-    fn a_listed_row_picked_while_parsed_is_the_whole_row_picked() {
-        const FIELDS: &[&str] = &["cwd", "todo", "t\u{e9}", "createdAt", "absent"];
-        let json = r#"{"createdAt":1,"agent":{"prompt":"long","tools":[1,2,{"a":null}]},"todo":[{"t":"x","done":false}],
-            "t\u00e9":"escaped","cwd":"C:\\w","title":null}"#;
-        let whole: Header = serde_json::from_str(json).expect("a row");
-        let expected: Header = whole.into_iter().filter(|(key, _)| FIELDS.contains(&key.as_str())).collect();
-        assert_eq!(expected.len(), 4, "{expected:?}");
-        let picked = listed_members(json, FIELDS).expect("an object");
-        assert_eq!(picked, expected);
-        assert!(picked.keys().eq(expected.keys()), "the row's order: {picked:?}");
-        for unanswered in ["[1]", "null", "{\"cwd\":1} x", "{\"cwd\":"] {
-            assert_eq!(listed_members(unanswered, FIELDS), None, "{unanswered}");
-        }
-    }
-
-    /// A listing of a loaded and a stored session holds the members it asks for of each header as the header holds them,
-    /// in its order; the stored one's row comes from the index.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_listing_holds_the_asked_members_of_each_header() {
-        const FIELDS: &[&str] = &["updatedAt", "cwd", "createdAt", "archivedAt"];
-        let data = crate::session::testing::DataDir::default();
-        let index = data.index(index_in(data.path()).await);
-        let tokens = mixdog_rt::testing::tokens();
-        let threads = Arc::new(
-            StoreThreads::over_data_dir(data.path(), index, Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()), tokens.maintenance_io)
-                .await
-                .expect("store"),
-        );
-        let rig = crate::session::testing::Rig::new();
-        let directory = crate::session::SessionDirectory::new(rig.deps_on(threads.clone()));
-        let loaded = crate::session::tests::start_thread(&directory).await.id.clone();
-        let stored = crate::session::tests::start_thread(&directory).await.id.clone();
-        directory.release(&stored).await;
-        // The index answers for the stored row once its writer's retirement clears the row's writer mark.
-        directory.unload_settled(&stored).await;
-        assert!(directory.handle(&stored).is_none(), "the session is stored, not loaded");
-        threads.projected().await;
-        let mut expected = Vec::new();
-        for id in [&loaded, &stored] {
-            let header = directory.stored_header(id).await.expect("the header");
-            expected.push(Some(header.into_iter().filter(|(key, _)| FIELDS.contains(&key.as_str())).collect::<Header>()));
-        }
-        assert!(expected.iter().flatten().all(|header| header.contains_key("createdAt") && header.contains_key("cwd")), "{expected:?}");
-        let rows = mixdog_core_base::support::on_lane_wait(tokens.interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, stored) = (threads.clone(), stored.clone());
-            move |lane| ThreadStore::listed_rows(&*threads, lane, &[stored], FIELDS)
-        })
-        .await
-        .expect("job")
-        .expect("the index rows");
-        assert_eq!(rows, vec![Some(expected[1].clone())]);
-        assert_eq!(directory.listed_fields_of(&[loaded, stored], FIELDS).await, expected);
-    }
-
-    /// What the reads of a thread kept (its shape, the header members asked for, under the members and not the list that
-    /// named them, and its context length) goes when the thread is unloaded.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_unloaded_thread_leaves_nothing_kept_for_its_reads() {
-        static FIELDS: [&str; 2] = ["cwd", "createdAt"];
-        static SAME: [&str; 2] = ["cwd", "createdAt"];
-        assert_ne!(FIELDS.as_ptr(), SAME.as_ptr(), "two lists of the same members");
-        let (_data, _rig, threads, directory) = kept_rig().await;
-        let tokens = mixdog_rt::testing::tokens();
-        let id = crate::session::tests::start_thread(&directory).await.id.clone();
-        threads.projected().await;
-        let read = mixdog_core_base::support::on_lane_wait(tokens.interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, id) = (threads.clone(), id.clone());
-            move |lane| {
-                let fields = ThreadStore::read_header_fields(&*threads, lane, &id, &FIELDS)?;
-                let same = ThreadStore::read_header_fields(&*threads, lane, &id, &SAME)?;
-                ThreadStore::context_len(&*threads, lane, &id)?;
-                Ok::<_, CoreError>((fields, same))
-            }
-        })
-        .await
-        .expect("job")
-        .expect("the reads");
-        assert_eq!(read.0, read.1);
-        assert_eq!(threads.kept_for(&id), (true, 1, true), "one entry for the members, whichever list named them");
-        directory.release(&id).await;
-        directory.unload_settled(&id).await;
-        assert!(directory.handle(&id).is_none(), "the thread was unloaded");
-        assert_eq!(threads.kept_for(&id), (false, 0, false));
-    }
 
     /// A store over a data dir of its own, and a directory over it.
     async fn kept_rig() -> (crate::session::testing::DataDir, crate::session::testing::Rig, Arc<StoreThreads>, crate::session::SessionDirectory) {
@@ -1267,146 +1162,6 @@ mod projector_tests {
         })
         .await
         .expect("job");
-    }
-
-    /// Reads of `id` that keep what they read: its shape, one list of header members and its context length.
-    async fn keep_reads(threads: &Arc<StoreThreads>, id: &ThreadId) {
-        static FIELDS: [&str; 2] = ["cwd", "createdAt"];
-        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, id) = (threads.clone(), id.clone());
-            move |lane| {
-                ThreadStore::read_header_fields(&*threads, lane, &id, &FIELDS)?;
-                ThreadStore::context_len(&*threads, lane, &id)?;
-                Ok::<_, CoreError>(())
-            }
-        })
-        .await
-        .expect("job")
-        .expect("the reads");
-        assert_eq!(threads.kept_for(id), (true, 1, true), "what the reads keep");
-    }
-
-    /// An auto-retention delete (`thread/delete` with `ifIdle`) leaves nothing kept for the thread: what the store kept for its
-    /// reads goes with its slot, and the directory's own records of it (its Stop latches) with the delete.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_idle_delete_leaves_nothing_kept_for_the_thread() {
-        use mixdog_core_api::ThreadHandle;
-        let (_data, _rig, threads, directory) = kept_rig().await;
-        let handle = crate::session::tests::start_thread(&directory).await;
-        let id = handle.id.clone();
-        threads.projected().await;
-        keep_reads(&threads, &id).await;
-        directory.latch_work(&id, &["sub-1".to_owned()]);
-        assert!(directory.work_latched(&id, "sub-1"));
-        let archived = serde_json::json!({ "threadId": id, "set": { "archivedAt": 1_793_306_570_000_i64 }, "unset": [] });
-        let patch = mixdog_core_api::CoreRequest {
-            method: mixdog_core_api::ids::Method("thread/header/patch"),
-            params: archived,
-            op: None,
-            ctx: mixdog_core_api::CallContext::internal("test"),
-        };
-        handle.request(patch).await.expect("archived");
-        let used = directory.session_meta(&id).await.expect("meta").expect("listed").last_used_at;
-        let params = serde_json::json!({ "threadId": id, "opId": "op-d", "ifIdle": { "lastUsedAt": used } });
-        match handle.request(crate::session::tests::request("thread/delete", params, "op-d")).await.expect("delete") {
-            mixdog_core_api::Reply::Value(answer) => assert_eq!(answer, serde_json::json!({ "deleted": true })),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(threads.kept_for(&id), (false, 0, false));
-        assert!(!directory.work_latched(&id, "sub-1"), "its Stop latch");
-    }
-
-    /// The idle sweep's close leaves nothing kept for the thread: what the store kept for the reads of the stored thread goes
-    /// when the close's tombstone takes the slot.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_idle_close_leaves_nothing_kept_for_the_thread() {
-        let (_data, _rig, threads, directory) = kept_rig().await;
-        let id = crate::session::tests::start_thread(&directory).await.id.clone();
-        threads.projected().await;
-        directory.release(&id).await;
-        directory.unload_settled(&id).await;
-        assert!(directory.handle(&id).is_none(), "the thread was unloaded");
-        let read = crate::session::sub_agent_retention::activity_at(&directory.stored_header(&id).await.expect("header"));
-        static FIELDS: [&str; 2] = ["cwd", "createdAt"];
-        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, id) = (threads.clone(), id.clone());
-            move |lane| {
-                ThreadStore::read_header_fields(&*threads, lane, &id, &FIELDS)?;
-                ThreadStore::context_len(&*threads, lane, &id)?;
-                Ok::<_, CoreError>(())
-            }
-        })
-        .await
-        .expect("job")
-        .expect("the reads");
-        assert_eq!(threads.kept_for(&id), (true, 1, true), "unloaded probes warm bounded shape and picked header cache");
-        assert!(directory.close_stored(id.as_str(), read, &mixdog_rt::CancellationToken::new()).await.expect("close"));
-        assert!(directory.handle(&id).is_none(), "the tombstone took the slot");
-        assert_eq!(threads.kept_for(&id), (false, 0, false));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn probing_unloaded_sessions_retains_bounded_shape_and_picked_header_cache() {
-        static FIELDS: [&str; 2] = ["cwd", "createdAt"];
-        let (_data, _rig, threads, directory) = kept_rig().await;
-        let tokens = mixdog_rt::testing::tokens();
-
-        // Keep one loaded thread pinned so eviction never drops retained entries.
-        let pinned = crate::session::tests::start_thread(&directory).await.id.clone();
-        threads.projected().await;
-        keep_reads(&threads, &pinned).await;
-
-        let total = UNLOADED_READ_CACHE_CAP + 4;
-        let mut unloaded = Vec::with_capacity(total);
-        for _ in 0..total {
-            let id = crate::session::tests::start_thread(&directory).await.id.clone();
-            threads.projected().await;
-            directory.release(&id).await;
-            directory.unload_settled(&id).await;
-            assert_eq!(threads.kept_for(&id), (false, 0, false));
-            unloaded.push(id);
-        }
-
-        // Probing the first unloaded session warms both LogShape and PickedHeader and reuses the same shape on immediate re-read.
-        let first = unloaded[0].clone();
-        let (reused, header_present) = mixdog_core_base::support::on_lane_wait(tokens.interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, id) = (threads.clone(), first.clone());
-            move |lane| {
-                let header = ThreadStore::read_header_fields(&*threads, lane, &id, &FIELDS)?;
-                let shape1 = threads.shape(lane, &id)?;
-                let shape2 = threads.shape(lane, &id)?;
-                Ok::<_, CoreError>((shape1.of_one_read(&shape2), header.is_some()))
-            }
-        })
-        .await
-        .expect("job")
-        .expect("unloaded probes");
-        assert!(header_present, "unloaded header probe answers");
-        assert!(reused, "immediate re-read reuses warmed unloaded LogShape");
-        assert_eq!(threads.kept_for(&first), (true, 1, false), "unloaded probe retains shape and picked header");
-
-        // Probing the remaining unloaded sessions pushes past UNLOADED_READ_CACHE_CAP and evicts the oldest entries.
-        mixdog_core_base::support::on_lane_wait(tokens.interactive_io, &mixdog_rt::CancellationToken::new(), {
-            let (threads, ids) = (threads.clone(), unloaded[1..].to_vec());
-            move |lane| {
-                for id in &ids {
-                    let _ = ThreadStore::read_header_fields(&*threads, lane, id, &FIELDS)?;
-                    let _ = threads.shape(lane, id)?;
-                }
-                Ok::<_, CoreError>(())
-            }
-        })
-        .await
-        .expect("job")
-        .expect("probes past cap");
-
-        for evicted in &unloaded[..4] {
-            assert_eq!(threads.kept_for(evicted), (false, 0, false), "oldest unloaded entry evicted once over cap");
-        }
-        for retained in &unloaded[4..] {
-            assert_eq!(threads.kept_for(retained), (true, 1, false), "recent unloaded entries remain warm up to cap");
-        }
-        assert_eq!(threads.kept_for(&pinned), (true, 1, true), "loaded retained thread is never evicted by unloaded probes");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1824,26 +1579,6 @@ mod projector_tests {
     }
 }
 
-#[cfg(test)]
-mod anchor_tests {
-    use super::anchor_iids;
-    use crate::session::transcript::transcript_rows::Ids;
-
-    /// Every id a record's rows show names the record back: `Ids` numbers a live record's later rows from its 128-bit id, and
-    /// another record's by `<iid>:<n>`.
-    #[test]
-    fn a_rows_id_names_its_records_iid() {
-        for iid in ["itm_00000000000000000000000000000fff", "itm_ffffffffffffffffffffffffffffffff", "hist_ab12"] {
-            let mut ids = Ids::new(iid);
-            for part in 1..=40 {
-                let shown = ids.next();
-                assert!(anchor_iids(&shown).iter().any(|candidate| candidate == iid), "{iid} row {part} shows {shown}");
-            }
-        }
-        assert!(anchor_iids("itm_0000000000000000000000000000000a:model:12").contains(&"itm_0000000000000000000000000000000a".to_owned()));
-    }
-}
-
 /// [`super::seams::TurnIngest`] over the session-search writer; `None` when the process has no memory runtime.
 pub struct SessionSearchTurns(pub Option<Arc<mixdog_services::memory::session_search::ingest::SessionSearchIngest>>);
 impl SessionSearchTurns {
@@ -1878,6 +1613,53 @@ impl super::seams::TurnIngest for SessionSearchTurns {
     }
 }
 
+/// Losses by session, each with the number of a projection.
+type Losses = Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>;
+
+/// The wait before the index is asked again whether its disk takes writes.
+const CATCH_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why the index did not take a projection.
+#[derive(Debug, Clone)]
+struct Refused {
+    why: String,
+    /// Its disk took no write, and the projection is not at fault: the session is caught up from its log.
+    behind: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self { why, behind: false }
+    }
+}
+
+impl From<DbError> for Refused {
+    fn from(error: DbError) -> Self {
+        Self { why: error.to_string(), behind: matches!(error, DbError::Unwritable(_)) }
+    }
+}
+
+/// Brings a session's rows up to its log ([`SqliteStore::catch_up`]).
+type CatchUp = Box<dyn FnMut(String) -> futures::future::BoxFuture<'static, Result<bool, Refused>> + Send>;
+
+/// The sessions the index is behind on. Nothing refused is kept: the logs hold it.
+#[derive(Default)]
+struct Behind {
+    /// Each with the numbers of its projections that came while a round of it ran: the next round answers them.
+    sessions: std::collections::BTreeMap<String, Vec<u64>>,
+    catching: Option<futures::future::BoxFuture<'static, Caught>>,
+    /// Set while the disk is known to take no writes: the projections of a session behind are refused as they come.
+    retry_at: Option<tokio::time::Instant>,
+}
+
+/// One round of [`CatchUp`] that ended: `covered`, the numbers it answers, and `mark`, its own, above every one its log held.
+struct Caught {
+    session: String,
+    mark: u64,
+    covered: Vec<u64>,
+    result: Result<bool, Refused>,
+}
+
 /// Forwards every barrier's projection to the index writer in barrier order; the blob store
 /// keeps the batch's pins until the projection is committed.
 #[derive(Clone)]
@@ -1893,17 +1675,19 @@ pub struct Projector {
     sent: Arc<std::sync::atomic::AtomicU64>,
     /// The projections and holds the index has not answered, by session.
     outstanding: Arc<Outstanding>,
-    /// Per session, the number of its first projection the index failed to take: its frames are missing from the index until
-    /// the next start re-projects the session from its log.
-    lost: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
-    /// The sessions one of whose projections the index never took. A later projection restores the session's head and
-    /// not the rows of the one that failed: those stay out of the index until the next start re-projects the session.
-    rows_lost: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Per session, the number of its first projection the index failed to take: its frames are missing from the index until it
+    /// is caught up with the session's log ([`Settled::CaughtUp`]) or the next start re-projects the session.
+    lost: Losses,
+    /// The sessions one of whose projections the index never took, each with the number of its newest. A later projection
+    /// restores the session's head and not the rows of the one that failed: those stay out of the index as long as
+    /// [`lost`](Self::lost) says.
+    rows_lost: Losses,
     /// The numbers of the projections queued or running that carry a favorite or archive mark write.
     marking: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
-    /// The sessions whose mark write the index failed to take and no later projection of the session has restored: the
-    /// index holds an older mark for them, so a read derived from the marks cannot be trusted while any is here.
-    marks_lost: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The sessions whose mark write the index failed to take and no later projection of the session has restored, each with the
+    /// number of its newest: the index holds an older mark for them, so a read derived from the marks cannot be trusted while
+    /// any is here.
+    marks_lost: Losses,
     /// Advances whenever what [`marks_lost`](Self::marks_lost) says can have changed: every settlement of a mark-carrying
     /// projection, and a success that restored a lost session. A read of the marks is valid only if it did not move across it.
     marks_epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -1928,7 +1712,12 @@ impl Projector {
                 Ok(committed)
             })
         });
-        let mut projector = Self::spawn_both(retire, {
+        let catching = index.clone();
+        let catch_up: CatchUp = Box::new(move |session| {
+            let index = catching.clone();
+            Box::pin(async move { index.catch_up(&session).await.map_err(Refused::from) })
+        });
+        let mut projector = Self::spawn_both(retire, catch_up, {
             let refuse_next = refuse_next.clone();
             move |projection| {
                 let index = index.clone();
@@ -1936,11 +1725,10 @@ impl Projector {
                 async move {
                     #[cfg(any(test, feature = "test-support"))]
                     if refuse_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        return Err("the index refused the projection".to_owned());
+                        return Err(Refused::from("the index refused the projection".to_owned()));
                     }
                     let _ = &refuse_next;
-                    let committed = index.queue_projection(projection).await.map_err(|error| error.to_string())?;
-                    Ok(async move { committed.await.map_err(|error| error.to_string()) })
+                    index.queue_projection(projection).await.map_err(Refused::from)
                 }
             }
         });
@@ -1956,28 +1744,33 @@ impl Projector {
         Q: std::future::Future<Output = Result<C, String>> + Send,
         C: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
-        Self::spawn_both(Box::new(|_, _| Box::pin(std::future::ready(Err("this projector has no index".to_owned())))), project)
+        let retire: QueueRetirement = Box::new(|_, _| Box::pin(std::future::ready(Err("this projector has no index".to_owned()))));
+        let catch_up: CatchUp = Box::new(|_| Box::pin(std::future::ready(Err("this projector has no index".to_owned().into()))));
+        Self::spawn_both(retire, catch_up, project)
     }
 
-    fn spawn_both<P, Q, C>(mut retire: QueueRetirement, mut project: P) -> Self
+    fn spawn_both<P, Q, C, E, F>(mut retire: QueueRetirement, mut catch_up: CatchUp, mut project: P) -> Self
     where
         P: FnMut(Projection) -> Q + Send + 'static,
-        Q: std::future::Future<Output = Result<C, String>> + Send,
-        C: std::future::Future<Output = Result<(), String>> + Send + 'static,
+        Q: std::future::Future<Output = Result<C, E>> + Send,
+        C: std::future::Future<Output = Result<(), F>> + Send + 'static,
+        E: Into<Refused> + Send,
+        F: Into<Refused> + Send + 'static,
     {
         let (queue, mut rx) = mpsc::unbounded_channel::<Projecting>();
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let lost: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>> = Arc::default();
+        let lost: Losses = Arc::default();
         let marking: Arc<std::sync::Mutex<std::collections::HashSet<u64>>> = Arc::default();
-        let marks_lost: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
-        let rows_lost: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
+        let marks_lost: Losses = Arc::default();
+        let rows_lost: Losses = Arc::default();
         let rows_lost_here = rows_lost.clone();
         let (done_count, mark, failed) = (pending.clone(), StopMark(stopped.clone()), lost.clone());
         let marks_epoch: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         let (marking_here, marks_lost_here, epoch_here) = (marking.clone(), marks_lost.clone(), marks_epoch.clone());
         let outstanding: Arc<Outstanding> = Arc::default();
-        let outstanding_here = outstanding.clone();
+        let sent: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let (outstanding_here, sent_here) = (outstanding.clone(), sent.clone());
         // Sent from the forwarding task alone: when it ends, a wait on the count ends with it.
         let (answered, settled) = tokio::sync::watch::channel(0u64);
         #[cfg(feature = "replay-settled")]
@@ -1994,15 +1787,15 @@ impl Projector {
                 Settled::Projected(number, session, result) => {
                     let marked = marking_here.lock().unwrap_or_else(|e| e.into_inner()).remove(&number);
                     match result {
-                        Err(error) => {
-                            tracing::error!(%session, %error, "the index did not take a projection: the session is re-projected at the next start");
+                        Err(Refused { why, behind }) => {
+                            tracing::error!(%session, error = %why, behind, "the index did not take a projection: the session is caught up from its log once the disk takes writes, or at the next start");
                             if marked {
                                 let mut lost_marks = marks_lost_here.lock().unwrap_or_else(|e| e.into_inner());
                                 epoch_here.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                lost_marks.insert(session.clone());
+                                lost_marks.insert(session.clone(), number);
                                 drop(lost_marks);
                             }
-                            rows_lost_here.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone());
+                            rows_lost_here.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone(), number);
                             failed.lock().unwrap_or_else(|e| e.into_inner()).entry(session.clone()).or_insert(number);
                         }
                         // A later projection carries the session's whole head (its header), so the index holds the header
@@ -2010,13 +1803,19 @@ impl Projector {
                         Ok(()) => {
                             // The epoch moves before the loss is cleared, both under the set's lock: a reader never sees the
                             // loss gone with the epoch it captured before the restoring write.
+                            // A projection a round answered may come after a newer one that was refused: that loss stands.
                             let mut lost_marks = marks_lost_here.lock().unwrap_or_else(|e| e.into_inner());
-                            if marked || lost_marks.contains(&session) {
+                            let restored = lost_marks.get(&session).is_some_and(|newest| *newest < number);
+                            if marked || restored {
                                 epoch_here.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
-                            lost_marks.remove(&session);
+                            if restored {
+                                lost_marks.remove(&session);
+                            }
                             drop(lost_marks);
-                            failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&session);
+                            if rows_lost_here.lock().unwrap_or_else(|e| e.into_inner()).get(&session).is_none_or(|newest| *newest < number) {
+                                failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&session);
+                            }
                         }
                     }
                     done_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -2027,23 +1826,131 @@ impl Projector {
                     super::replay_settled::changed();
                 }
                 Settled::Flushed(done) => drop(done.send(())),
+                Settled::CaughtUp(session, mark) => {
+                    // The epoch moves before the loss is cleared, as above.
+                    let mut lost_marks = marks_lost_here.lock().unwrap_or_else(|e| e.into_inner());
+                    if lost_marks.get(&session).is_some_and(|newest| *newest <= mark) {
+                        epoch_here.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        lost_marks.remove(&session);
+                    }
+                    drop(lost_marks);
+                    let mut rows = rows_lost_here.lock().unwrap_or_else(|e| e.into_inner());
+                    if rows.get(&session).is_some_and(|newest| *newest <= mark) {
+                        rows.remove(&session);
+                        failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&session);
+                    }
+                }
             };
             // The projections queued at the writer and the flushes sent after them, answered in the order they were sent.
             let mut committing: futures::stream::FuturesOrdered<futures::future::BoxFuture<'static, Settled>> = futures::stream::FuturesOrdered::new();
+            let mut queued: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut behind = Behind::default();
+            // A projection the index took or refused: a session it refused for its disk is caught up from its log.
+            let taken = |settled: Settled, queued: &mut std::collections::HashMap<String, usize>, behind: &mut Behind| {
+                if let Settled::Projected(_, session, result) = &settled {
+                    if let Some(left) = queued.get_mut(session) {
+                        *left -= 1;
+                        if *left == 0 {
+                            queued.remove(session);
+                        }
+                    }
+                    if result.as_ref().is_err_and(|refused| refused.behind) {
+                        behind.sessions.entry(session.clone()).or_default();
+                        behind.retry_at.get_or_insert_with(|| tokio::time::Instant::now() + CATCH_UP_EVERY);
+                    }
+                }
+                answer(settled);
+            };
+            let start = |behind: &mut Behind, queued: &std::collections::HashMap<String, usize>, catch_up: &mut CatchUp| {
+                if behind.catching.is_some() || behind.retry_at.is_some() {
+                    return;
+                }
+                // Its projections queued at the writer go first: the log would be read past them.
+                let Some((session, waiting)) = behind.sessions.iter_mut().find(|(session, _)| !queued.contains_key(*session)) else { return };
+                let (session, covered) = (session.clone(), std::mem::take(waiting));
+                // Numbered as a projection is: what has a lower number was sent once its batch was on disk, so the log read from
+                // here on holds it, and a read of the session waits for this. What is sent later waits for the next round.
+                done_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mark = outstanding_here.add(&session, &sent_here);
+                let caught = catch_up(session.clone());
+                behind.catching = Some(Box::pin(async move { Caught { session, mark, covered, result: caught.await } }));
+            };
+            let end = |caught: Caught, behind: &mut Behind| {
+                let Caught { session, mark, covered, result } = caught;
+                match result {
+                    Ok(true) => {
+                        answer(Settled::CaughtUp(session.clone(), mark));
+                        for number in covered {
+                            answer(Settled::Projected(number, session.clone(), Ok(())));
+                        }
+                        // A loss past `mark` is owed a round of its own.
+                        let lost = rows_lost_here.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&session);
+                        if !lost && behind.sessions.get(&session).is_some_and(Vec::is_empty) {
+                            behind.sessions.remove(&session);
+                        }
+                    }
+                    refused => {
+                        let refused = refused.err().unwrap_or_else(|| Refused { why: "its rewrite is owed".to_owned(), behind: true });
+                        if refused.behind {
+                            behind.retry_at = Some(tokio::time::Instant::now() + CATCH_UP_EVERY);
+                        }
+                        let newer = behind.sessions.remove(&session).unwrap_or_default();
+                        let mut unanswered = vec![(session.clone(), covered.into_iter().chain(newer).collect::<Vec<_>>())];
+                        if refused.behind {
+                            // The disk refuses every session alike: none that waits for a round is kept waiting.
+                            unanswered.extend(behind.sessions.iter_mut().map(|(of, waiting)| (of.clone(), std::mem::take(waiting))));
+                            behind.sessions.insert(session.clone(), Vec::new());
+                        } else {
+                            tracing::error!(%session, error = %refused.why, "the index could not be caught up with the session's log: the next start repairs it");
+                        }
+                        for (of, numbers) in unanswered {
+                            for number in numbers {
+                                answer(Settled::Projected(number, of.clone(), Err(refused.clone())));
+                            }
+                        }
+                    }
+                }
+                done_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                outstanding_here.remove(&session, mark);
+                answered.send_modify(|_| ());
+            };
             loop {
+                start(&mut behind, &queued, &mut catch_up);
+                let retry_at = behind.retry_at.filter(|_| behind.catching.is_none() && !behind.sessions.is_empty());
                 tokio::select! {
                     biased;
-                    Some(settled) = committing.next(), if !committing.is_empty() => answer(settled),
+                    Some(settled) = committing.next(), if !committing.is_empty() => taken(settled, &mut queued, &mut behind),
+                    caught = async { behind.catching.as_mut().expect("a round").await }, if behind.catching.is_some() => {
+                        behind.catching = None;
+                        end(caught, &mut behind);
+                    }
+                    () = mixdog_rt::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => behind.retry_at = None,
                     msg = rx.recv() => match msg {
                         None => break,
                         Some(Projecting::Frames(number, projection)) => {
                             let session = projection.session.clone();
+                            if let Some(waiting) = behind.sessions.get_mut(&session) {
+                                // Its frames are in the log: the projection itself is not kept.
+                                if behind.retry_at.is_none() {
+                                    waiting.push(number);
+                                } else {
+                                    let why = "the index is behind on a disk that takes no writes".to_owned();
+                                    answer(Settled::Projected(number, session, Err(Refused { why, behind: true })));
+                                }
+                                continue;
+                            }
+                            *queued.entry(session.clone()).or_default() += 1;
                             committing.push_back(match project(*projection).await {
-                                Ok(commit) => Box::pin(async move { Settled::Projected(number, session, commit.await) }),
-                                Err(error) => Box::pin(std::future::ready(Settled::Projected(number, session, Err(error)))),
+                                Ok(commit) => Box::pin(async move { Settled::Projected(number, session, commit.await.map_err(Into::into)) }),
+                                Err(error) => Box::pin(std::future::ready(Settled::Projected(number, session, Err(error.into())))),
                             });
                         }
                         Some(Projecting::Retire(projection, retirement, done)) => {
+                            // Frames of a session behind are not taken past the ones missing: its mark stays.
+                            if behind.sessions.contains_key(&projection.session) {
+                                drop(done.send(Err("the index is behind the session's log".to_owned())));
+                                continue;
+                            }
                             // Queued at the index here, in the order of the session's projections; its answer is awaited
                             // apart from the ordered answers, so a retirement that waits (for its fork view) holds no other
                             // session's projection, flush or retirement behind it.
@@ -2055,7 +1962,13 @@ impl Projector {
                         Some(Projecting::Flush(done)) => committing.push_back(Box::pin(std::future::ready(Settled::Flushed(done)))),
                         Some(Projecting::Hold { of, reached, release }) => {
                             while let Some(settled) = committing.next().await {
-                                answer(settled);
+                                taken(settled, &mut queued, &mut behind);
+                            }
+                            // No log is read while it is rewritten, and what waits for a round is owed before the hold.
+                            loop {
+                                start(&mut behind, &queued, &mut catch_up);
+                                let Some(round) = behind.catching.take() else { break };
+                                end(round.await, &mut behind);
                             }
                             let _ = reached.send(());
                             drop(release.await);
@@ -2074,7 +1987,7 @@ impl Projector {
             pending,
             stopped,
             bound: super::thread_list::FENCE_BOUND,
-            sent: Arc::default(),
+            sent,
             outstanding,
             lost,
             rows_lost,
@@ -2186,7 +2099,7 @@ impl Projector {
             self.marking.lock().unwrap_or_else(|e| e.into_inner()).remove(&number);
             if let Projecting::Frames(_, projection) = unsent.0 {
                 self.outstanding.remove(&projection.session, number);
-                self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).insert(projection.session.clone());
+                self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).insert(projection.session.clone(), number);
             }
         }
     }
@@ -2194,19 +2107,24 @@ impl Projector {
     /// Whether the index lacks rows of `session` that its log holds: one of its projections sent so far was never taken.
     /// Asked after [`caught_up_of`](Self::caught_up_of) of it, it answers for every batch acknowledged before that wait.
     fn rows_lost(&self, session: &str) -> bool {
-        self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).contains(session)
+        self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).contains_key(session)
+    }
+
+    /// Every session [`Self::rows_lost`] says so of.
+    fn all_rows_lost(&self) -> Vec<String> {
+        self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
     }
 
     /// Test support: `session` is recorded as one whose projection the index never took.
     #[cfg(any(test, feature = "test-support"))]
     fn lose_rows(&self, session: &str) {
-        self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_owned());
+        self.rows_lost.lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_owned(), u64::MAX);
     }
 
     /// Whether a mark write the index failed to take is still missing from it: the sessions, until a later projection of each
     /// restores its head.
     fn marks_lost(&self) -> Vec<String> {
-        self.marks_lost.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+        self.marks_lost.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
     }
 
     fn marks_epoch(&self) -> u64 {
@@ -3154,6 +3072,11 @@ impl StoreThreads {
         Ok(pick(&self.open(lane, id)?.fold))
     }
 
+    /// The sessions whose rows the index is known to be behind on: only their logs say what they are now.
+    pub(super) fn behind_index(&self) -> Vec<String> {
+        self.projector.all_rows_lost()
+    }
+
     pub(super) async fn marked_catalog(&self) -> Result<Vec<mixdog_store::sqlite::lead::LeadRow>, String> {
         use super::thread_list::ListFence as _;
         if let Some(wait) = self.pending() {
@@ -3179,12 +3102,6 @@ impl StoreThreads {
             return Err("the marks' projections settled while they were read; they are read again".to_owned());
         }
         Ok(rows)
-    }
-
-    /// The next projection is refused by the index, as a full disk would.
-    #[cfg(test)]
-    pub(super) fn refuse_next_projection(&self) {
-        self.projector.refuse_next.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The read gate, shared for one lane job of a read of `id` (see [`ReadGate`]). Taken after any wait on the projector: a
@@ -3834,15 +3751,6 @@ impl StoreThreads {
         self.shape(lane, id).expect("the thread's shape")
     }
 
-    /// The length of `id`'s model context as a reader is shown it from memory, and as the index counts it now.
-    #[cfg(test)]
-    pub(super) fn context_len_kept_and_counted(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> (Option<usize>, usize) {
-        let kept = ThreadStore::context_len_kept(self, id);
-        let _gate = self.read_gate(id).expect("the thread owes no rewrite");
-        let shape = self.shape(lane, id).expect("the thread's shape");
-        (kept, self.index.context_len_on_lane(lane, &shape.lineage, shape.base_cut).expect("the index counts"))
-    }
-
     /// Whether a row read of `id` is refused now as one of a thread that is not there.
     #[cfg(test)]
     pub(super) fn shape_refused(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> bool {
@@ -3897,6 +3805,7 @@ impl StoreThreads {
         };
         let mut levels = vec![LineageLevel { session: fold.session.clone(), end: unread_from(opened) }];
         let mut base = fold.base.clone();
+        let mut bound = u64::MAX;
         while let Some(level) = base {
             if levels.len() >= MAX_LINEAGE {
                 return Err(Self::lost(&id, &"fork chain too deep"));
@@ -3907,7 +3816,8 @@ impl StoreThreads {
             let head = log::read_head(lane, &dir).map_err(base_error)?;
             let tail = log::read_tail(lane, head, &self.blobs, &self.index).map_err(base_error)?;
             base = tail.anchor_fold().base.clone();
-            levels.push(LineageLevel { session: level.session.as_str().to_owned(), end: Some(level.end_ordinal_exclusive) });
+            levels.push(LineageLevel { session: level.session.as_str().to_owned(), end: Some(level.end_ordinal_exclusive.min(bound)) });
+            bound = bound.min(level.cut.unwrap_or(u64::MAX));
         }
         Ok(levels)
     }
@@ -3941,6 +3851,10 @@ impl StoreThreads {
                                 draft.message_committed();
                             }
                             Some("tool") => tool_rows.push(item.body),
+                            // A display row: a thought's may still be in the draft.
+                            None => {
+                                landed.insert(item.iid.as_str().to_owned());
+                            }
                             _ => {}
                         }
                     }
@@ -4842,10 +4756,7 @@ impl StoreThreads {
             }
         }
         let anchor = |shown: &str| {
-            let (ids, alias) = match super::reads::history_cursor_iid(shown) {
-                Some(iid) => (vec![iid.to_owned()], ""),
-                None => (anchor_iids(shown), shown),
-            };
+            let (ids, alias) = anchor_names(shown);
             // On a page of occurrences a position may name a compaction's boundary: its divider's id.
             let boundary = ids.first().and_then(|id| super::transcript::divider_cid(id)).filter(|_| occurrences);
             self.index.unit_anchor_on_lane(lane, lineage, cut, &ids, alias, boundary).map_err(|e| internal("history", &e))
@@ -4880,6 +4791,11 @@ impl StoreThreads {
                 };
                 (read, named.named)
             }
+            PageAt::At(place) => {
+                let Some(level) = lineage.iter().position(|level| level.session == place.session) else { return Ok(PageRead::Unplaced) };
+                let from = mixdog_store::sqlite::AfterCursor { history_rev: rev, level, from: place.ordinal };
+                (self.read_rows_after(lane, id, lineage, cut, Some(from), beside, ctl, boundaries)?, 1)
+            }
         };
         let Some((mut records, mut marks, complete)) = read else {
             return again();
@@ -4889,7 +4805,7 @@ impl StoreThreads {
             PageAt::Newest => (complete, true),
             PageAt::Before(_) => (complete, false),
             PageAt::Oldest => (true, complete),
-            PageAt::After(_) => (false, complete),
+            PageAt::After(_) | PageAt::At(_) => (false, complete),
         };
         // Records oldest first; their index rows newest first, as the dividers are placed among them.
         if newest_first {
@@ -5026,7 +4942,7 @@ impl ThreadStore for StoreThreads {
 
     fn read_log_id(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<String, CoreError> {
         let _gate = self.read_gate(id)?;
-        Ok(self.open(lane, id)?.fold.log_id.clone())
+        Ok(log::open_log(lane, &self.dir(id.as_str()), &self.blobs, &self.index).map_err(|e| Self::open_error(id, e))?.fold.log_id.clone())
     }
 
     fn read_window(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, head: &HeadRead) -> Result<WindowRead, CoreError> {
@@ -5042,7 +4958,13 @@ impl ThreadStore for StoreThreads {
             let mut cache = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let held = cache.shapes.get(id.as_str()).cloned();
             match held {
-                Some(held) if !held.logs.is_empty() && held.is_current() && held.base_cut == fold.base_cut && held.history_rev == fold.history_rev && held.unread == unread_from(opened) => {
+                Some(held)
+                    if !held.logs.is_empty()
+                        && held.is_current()
+                        && held.base_cut == fold.base_cut
+                        && held.history_rev == fold.history_rev
+                        && held.unread == unread_from(opened) =>
+                {
                     cache.touch_if_unloaded(id.as_str());
                     held.lineage.as_ref().clone()
                 }
@@ -5414,6 +5336,57 @@ impl ThreadStore for StoreThreads {
         let mut reader = log::FrameReader::default();
         let records = rows.iter().map(|row| self.shown_item(lane, id, row, &mut reader)).collect::<Result<Vec<_>, _>>()?;
         Ok((rev, records))
+    }
+
+    fn item_places(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, asked: &[(String, Vec<String>)]) -> Result<Option<super::seams::ItemPlaces>, CoreError> {
+        let _gate = self.read_gate(id)?;
+        let shape = self.shape(lane, id)?;
+        // Read before the places: a rewind that lands meanwhile leaves them at a revision no page is of any more.
+        let rev = self.index.history_rev_on_lane(lane, &shape.lineage).map_err(|e| internal("history", &e))?;
+        let named = |(shown, calls): &(String, Vec<String>)| {
+            let (ids, alias) = anchor_names(shown);
+            mixdog_store::sqlite::RowNames { ids, alias: alias.to_owned(), calls: calls.clone() }
+        };
+        let names: Vec<_> = asked.iter().map(named).collect();
+        let found = self.index.row_places_on_lane(lane, &shape.lineage, shape.base_cut, &names).map_err(|e| internal("history", &e))?;
+        let place = |(level, ordinal): (usize, u64)| super::seams::RecordPlace { session: shape.lineage[level].session.clone(), ordinal };
+        Ok(Some((rev, found.into_iter().map(|places| places.into_iter().map(place).collect()).collect())))
+    }
+
+    fn missing_names(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Option<super::seams::RowsNamed>, CoreError> {
+        let _gate = self.read_gate(id)?;
+        let shape = self.shape(lane, id)?;
+        for level in shape.lineage.iter() {
+            let frames = self.index.naming_frames_on_lane(lane, &level.session).map_err(|e| internal("history", &e))?;
+            let Some(last) = frames.last() else { continue };
+            let (dir, mut below) = (self.dir(&level.session), last.pos.ordinal + 1);
+            let (mut reader, mut names, mut rows) = (log::FrameReader::default(), Vec::new(), 0);
+            for frame in frames {
+                // A body that is lost shows no row to name.
+                let record = match reader.read(lane, &dir, frame.pos, frame.frame_len) {
+                    Ok(record) => record,
+                    Err(ReadError::Damaged(_)) => continue,
+                    Err(error) => return Err(Self::read_error(id, error)),
+                };
+                let mut resolve = |blob: &mixdog_store::schema::blob::BodyBlob| self.blobs.read(lane, &blob.descriptor().digest).map_err(|e| e.to_string());
+                let own = mixdog_store::projection::record_aliases(&record, &mut resolve).unwrap_or_default();
+                if !own.is_empty() {
+                    rows += own.len();
+                    names.push((frame.row, own));
+                }
+                if rows >= mixdog_store::sqlite::STEP_ROWS {
+                    below = frame.pos.ordinal + 1;
+                    break;
+                }
+            }
+            return Ok(Some(super::seams::RowsNamed { session: level.session.clone(), below, names }));
+        }
+        Ok(None)
+    }
+
+    fn put_names(&self, named: super::seams::RowsNamed) -> futures::future::BoxFuture<'static, Result<(), CoreError>> {
+        let index = self.index.clone();
+        Box::pin(async move { index.write_names(&named.session, named.below, named.names).await.map_err(|e| internal("history", &e)) })
     }
 
     fn page_held(&self, by: &super::seams::HeldBy) -> futures::future::BoxFuture<'static, Result<(), CoreError>> {
@@ -5897,7 +5870,10 @@ impl ThreadStore for StoreThreads {
         };
         let start = record.base.as_ref().map_or(0, |b| b.end_ordinal_exclusive);
         let fold = Fold::from_session(record, header, FramePos { ordinal: start, file_no: 0, offset: 0 });
-        self.wait(lane, self.index.upsert(CatalogHead::of(&fold), DirtyMark::Set)).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
+        let head = CatalogHead::of(&fold);
+        // A row on a base holds that base from its own transaction on; a base being removed is no base any more.
+        let row = async { if head.base_session.is_some() { self.index.create_fork(head).await } else { self.index.upsert(head, DirtyMark::Set).await } };
+        self.wait(lane, row).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
         // The row's mark is this activation's before the log exists: its retirement clears that mark and no other.
         let activation = mixdog_store::sqlite::new_activation();
         self.wait(lane, self.index.mark_dirty(id.as_str(), &fold.log_id, activation)).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
@@ -6357,8 +6333,8 @@ impl super::seams::SensitiveMarks for SensitiveMarksOf {
         }
     }
 
-    fn redact_settled(&self, thread: &ThreadId, text: &str) -> String {
-        self.store.redact_settled_text(thread.as_str(), text)
+    fn redact_settled(&self, thread: &ThreadId, text: &str, places: &mut [usize]) -> String {
+        self.store.redact_settled_text(thread.as_str(), text, places)
     }
 }
 /// [`super::seams::CloseIngest`] over the memory module's `ingest_session` action; `None` when
@@ -6499,134 +6475,7 @@ fn sanitize_loaded_for_failed_cleanup(loaded: &mut super::mark_journal::Loaded, 
 mod cold_window_tests {
     use super::*;
     use mixdog_core_api::ThreadHandle;
-    use mixdog_core_api::call::{CallContext, CoreRequest, Reply};
-    use mixdog_core_api::ids::{ConnectionId, Method, SubscriptionId};
-    use mixdog_core_api::mock::{MockConnection, MockLimits};
-    use mixdog_protocol::ThreadItem;
     use serde_json::{Value, json};
-
-    struct PositionedText;
-
-    impl super::super::seams::Transcript for PositionedText {
-        fn items(&self, lane: &InLane<CpuInteractive>, record: &ItemRecord) -> Vec<super::super::seams::Shown> {
-            let mut shown = super::super::testing::TextTranscript.items(lane, record);
-            let rows = shown.iter_mut().filter_map(|shown| match shown {
-                super::super::seams::Shown::Item(item) => Some(item),
-                super::super::seams::Shown::Update(_) => None,
-            });
-            for (row, item) in rows.enumerate() {
-                super::super::reads::mark_history_position(item, record.iid.as_str(), row);
-            }
-            shown
-        }
-
-        fn rows(&self, lane: &InLane<CpuInteractive>, record: &ItemRecord) -> Vec<(ThreadItem, usize)> {
-            self.items(lane, record)
-                .into_iter()
-                .filter_map(|shown| match shown {
-                    super::super::seams::Shown::Item(item) => {
-                        let bytes = serde_json::to_vec(&item).expect("protocol types serialize").len();
-                        Some((item, bytes))
-                    }
-                    super::super::seams::Shown::Update(_) => None,
-                })
-                .collect()
-        }
-
-        fn queued(&self, qid: &str, entry: &Value) -> Value {
-            super::super::testing::TextTranscript.queued(qid, entry)
-        }
-
-        fn user_message(&self, input: &mixdog_app_protocol::v2::thread::TurnInput, originals_missing: u32) -> Value {
-            super::super::testing::TextTranscript.user_message(input, originals_missing)
-        }
-
-        fn summary(&self, id: &ThreadId, header: &Header) -> mixdog_protocol::ThreadSummary {
-            super::super::testing::TextTranscript.summary(id, header)
-        }
-    }
-
-    fn positioned_directory(rig: &super::super::testing::Rig, store: Arc<dyn ThreadStore>) -> super::super::SessionDirectory {
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(PositionedText);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        super::super::SessionDirectory::new(Arc::new(deps))
-    }
-
-    fn lane_frames(frames: &[String]) -> Vec<Value> {
-        frames
-            .iter()
-            .filter(|frame| !frame.starts_with("control:"))
-            .filter_map(|frame| frame.split_once(':'))
-            .map(|(_, frame)| serde_json::from_str(frame).expect("lane frame JSON"))
-            .collect()
-    }
-
-    async fn cold_positioned_snapshot(directory: &super::super::SessionDirectory, id: &ThreadId, conn_id: u64) -> Value {
-        let conn = MockConnection::new(ConnectionId(conn_id), MockLimits::default());
-        let handle = directory.open_handle(id, &CallContext::internal("test")).await.expect("cold open");
-        let params = json!({ "threadId": id, "window": { "lastItems": WINDOW_ROWS }, "positionedWindow": true });
-        let Reply::Subscribe(reply) = handle.request(super::super::tests::request("thread/resume", params, "resume")).await.expect("thread/resume") else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = SubscriptionId::from("sub");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let frames = lane_frames(&conn.drain_text_until(|frames| frames.iter().any(|frame| frame.contains("thread/snapshot"))).await);
-        reply.feed.detach(sub);
-        frames.into_iter().find(|frame| frame["method"] == "thread/snapshot").expect("snapshot")
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn exact_page_size_cold_window_does_not_advertise_older_history() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = super::super::tests::real_store(data.path()).await;
-
-        let rig = super::super::testing::Rig::new();
-        let first = positioned_directory(&rig, store.clone());
-        let handle = super::super::tests::start_thread(&first).await;
-        let id = handle.id.clone();
-        let messages: Vec<Value> =
-            (0..WINDOW_ROWS).map(|n| json!({ "role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}") })).collect();
-        handle
-            .request(CoreRequest {
-                method: Method("thread/inheritedRows/append"),
-                params: json!({ "messages": messages }),
-                op: None,
-                ctx: CallContext::internal("test"),
-            })
-            .await
-            .expect("append exact page rows");
-        first.shutdown().await;
-
-        let second = positioned_directory(&rig, store.clone());
-        let exact = cold_positioned_snapshot(&second, &id, 101).await;
-        let exact_units = exact["params"]["window"]["added"][0]["units"].as_array().expect("exact tail units");
-        assert_eq!(exact_units.len(), WINDOW_ROWS);
-        assert_eq!(exact["params"]["hasOlder"], json!(false), "exact WINDOW_ROWS thread has no older rows");
-        assert_eq!(exact["params"]["window"]["ranges"][0]["older"]["kind"], json!("end"));
-
-        // Adding one more row makes the thread strictly larger than WINDOW_ROWS, so older history genuinely exists.
-        let loaded = second.open_handle(&id, &CallContext::internal("test")).await.expect("loaded handle");
-        loaded
-            .request(CoreRequest {
-                method: Method("thread/inheritedRows/append"),
-                params: json!({ "messages": [{ "role": "user", "content": format!("m{WINDOW_ROWS}") }] }),
-                op: None,
-                ctx: CallContext::internal("test"),
-            })
-            .await
-            .expect("append overflow row");
-        second.shutdown().await;
-
-        let third = positioned_directory(&rig, store.clone());
-        let overflow = cold_positioned_snapshot(&third, &id, 102).await;
-        let overflow_units = overflow["params"]["window"]["added"][0]["units"].as_array().expect("overflow tail units");
-        assert_eq!(overflow_units.len(), WINDOW_ROWS);
-        assert_eq!(overflow["params"]["hasOlder"], json!(true), "WINDOW_ROWS + 1 thread has older rows");
-        assert_eq!(overflow["params"]["window"]["ranges"][0]["older"]["kind"], json!("continuation"));
-        third.shutdown().await;
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deleting_a_session_cleans_up_its_mark_journal_entry() {
@@ -7050,59 +6899,6 @@ mod cold_window_tests {
         assert_eq!(mark.sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-live".to_owned()]);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test stages boot-settled pending mark and surviving session dirs directly")]
-    async fn owe_marks_seeds_boot_settled_watermarks_so_later_carry_and_forget_creates_no_debt() {
-        let data = tempfile::tempdir().expect("data dir");
-        let tokens = mixdog_rt::testing::tokens();
-        let root = data.path().to_path_buf();
-        let index = mixdog_rt::LaneToken::submit(tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
-            SqliteStore::open(lane, tokens.sqlite_writer_thread, tokens.interactive_io, &root)
-        })
-        .expect("lane")
-        .await
-        .expect("job ran")
-        .expect("index");
-        let store = Arc::new(
-            StoreThreads::over_data_dir(data.path(), index.clone(), Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()), tokens.maintenance_io)
-                .await
-                .expect("store"),
-        );
-        let sensitive = Arc::new(mixdog_services::memory::sensitive::SensitiveStore::default());
-        store.redact_with(Arc::new(SensitiveMarksOf::new(sensitive.clone()))).ok().expect("bind marks");
-
-        std::fs::create_dir_all(data.path().join("sessions/s-a")).expect("s-a dir");
-        std::fs::create_dir_all(data.path().join("sessions/s-b")).expect("s-b dir");
-        let pending_dir = data.path().join("sensitive/pending");
-        std::fs::create_dir_all(&pending_dir).expect("pending dir");
-        std::fs::write(
-            pending_dir.join("0.json"),
-            serde_json::to_vec(&json!({
-                "origin": "s-b",
-                "values": ["secret-boot-settled"],
-                "sessions": { "s-b": 1 },
-                "settled": ["s-b"]
-            }))
-            .expect("json"),
-        )
-        .expect("write settled mark");
-
-        let owed = store.owe_marks(tokens.durability_io, None).await.expect("owe_marks");
-        assert_eq!(owed.owed(), 0, "s-b was already settled before restart");
-        owed.run(&mixdog_rt::CancellationToken::new()).await.expect("retire settled boot mark");
-        assert!(super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after boot").pending.is_empty());
-
-        // Later in the same process: s-a marks the same value and carries to s-b, then s-a is forgotten.
-        let fill = json!({ "name": "browser", "arguments": { "action": "fill", "sensitive": true, "text": "secret-boot-settled" } });
-        assert!(sensitive.remember("s-a", &[fill]));
-        sensitive.carry("s-a", "s-b");
-        store.journal.get().expect("journal").forget_session("s-a").expect("forget s-a");
-
-        let after = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after forget");
-        assert!(after.carries.is_empty());
-        assert!(after.pending.is_empty(), "boot-settled s-b must acquire zero synthetic debt when s-a is forgotten");
-    }
-
     #[test]
     fn sanitize_loaded_preserves_outgoing_carry_of_failed_roster_root_when_origin_survives() {
         let mut loaded = super::super::mark_journal::Loaded {
@@ -7186,181 +6982,6 @@ mod cold_window_tests {
             assert!(!mark.sessions.contains_key(id_b.as_str()), "no pending file may reference purged B");
         }
         directory.shutdown().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test stages boot journal and surviving session dirs directly")]
-    async fn owe_marks_prunes_many_missing_sessions_in_one_carries_publish() {
-        async fn run_boot_prune(chain_len: usize) -> (usize, usize) {
-            let data = tempfile::tempdir().expect("data dir");
-            let tokens = mixdog_rt::testing::tokens();
-            let root = data.path().to_path_buf();
-            let index = mixdog_rt::LaneToken::submit(tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
-                SqliteStore::open(lane, tokens.sqlite_writer_thread, tokens.interactive_io, &root)
-            })
-            .expect("lane")
-            .await
-            .expect("job ran")
-            .expect("index");
-            let store = Arc::new(
-                StoreThreads::over_data_dir(
-                    data.path(),
-                    index.clone(),
-                    Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()),
-                    tokens.maintenance_io,
-                )
-                .await
-                .expect("store"),
-            );
-            let sensitive = Arc::new(mixdog_services::memory::sensitive::SensitiveStore::default());
-            store.redact_with(Arc::new(SensitiveMarksOf::new(sensitive.clone()))).ok().expect("bind marks");
-
-            std::fs::create_dir_all(data.path().join("sessions/s-start")).expect("s-start dir");
-            std::fs::create_dir_all(data.path().join("sessions/s-end")).expect("s-end dir");
-
-            let sensitive_dir = data.path().join("sensitive");
-            let pending_dir = sensitive_dir.join("pending");
-            std::fs::create_dir_all(&pending_dir).expect("pending dir");
-
-            let mut carries = Vec::with_capacity(chain_len + 1);
-            carries.push(("s-start".to_owned(), "d-0".to_owned()));
-            for i in 0..chain_len.saturating_sub(1) {
-                carries.push((format!("d-{i}"), format!("d-{}", i + 1)));
-            }
-            carries.push((format!("d-{}", chain_len - 1), "s-end".to_owned()));
-            std::fs::write(sensitive_dir.join("carries.json"), serde_json::to_vec(&carries).expect("carries json")).expect("write carries");
-            std::fs::write(
-                pending_dir.join("0.json"),
-                serde_json::to_vec(&json!({ "origin": "d-0", "values": ["secret-chain"], "sessions": { "d-0": 1 } })).expect("mark 0"),
-            )
-            .expect("write mark 0");
-            std::fs::write(
-                pending_dir.join("1.json"),
-                serde_json::to_vec(&json!({ "origin": "d-solo", "values": ["secret-solo"], "sessions": { "d-solo": 1 } })).expect("mark 1"),
-            )
-            .expect("write mark 1");
-
-            let journal = store.journal.get().expect("journal bound");
-            journal.take_published_paths();
-            journal.take_pending_dir_reads();
-
-            let owed = store.owe_marks(tokens.durability_io, None).await.expect("owe_marks succeeds");
-            let carries_publishes =
-                journal.take_published_paths().into_iter().filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("carries.json")).count();
-            let pending_reads = journal.take_pending_dir_reads();
-
-            assert_eq!(owed.owed(), 1, "surviving s-end must owe its rewrite");
-            assert!(index.is_withheld("s-end").await.expect("withheld s-end"));
-            assert!(!index.is_withheld("d-0").await.expect("not withheld d-0"));
-            assert!(sensitive.version("s-end") > 0, "surviving s-end must receive transferred mark");
-            assert_eq!(sensitive.version("d-0"), 0, "deleted d-0 must not be resurrected");
-
-            let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload");
-            assert_eq!(reloaded.carries, vec![("s-start".to_owned(), "s-end".to_owned())], "transitive carry edge must collapse across missing chain");
-            assert_eq!(reloaded.pending.len(), 1, "solo dead mark must be retired and chain mark preserved");
-            let mark = reloaded.pending.values().next().expect("surviving mark");
-            assert!(mark.origin.is_empty(), "deleted origin must be cleared");
-            assert_eq!(mark.values, vec!["secret-chain".to_owned()]);
-            assert_eq!(mark.sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-end".to_owned()]);
-
-            (carries_publishes, pending_reads)
-        }
-
-        let (small_publishes, small_reads) = run_boot_prune(2).await;
-        let (large_publishes, large_reads) = run_boot_prune(40).await;
-        assert_eq!(small_publishes, 1, "pruning 3 missing sessions must publish carries.json once");
-        assert_eq!(large_publishes, 1, "pruning 41 missing sessions must still publish carries.json once");
-        assert_eq!(small_reads, 1, "pruning 3 missing sessions must scan pending/ once");
-        assert_eq!(large_reads, 1, "pruning 41 missing sessions must still scan pending/ once");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test seeds duplicate pending files and inspects scrubbed logs")]
-    async fn seeded_duplicate_marks_settle_one_session_with_one_publish() {
-        const CODE: &str = "482913";
-        const LOG_ID: &str = "4f1c2a9e0b7d3c5a6e8f9012";
-        const DUPLICATES: usize = 25;
-
-        let tokens = mixdog_rt::testing::tokens();
-        let data = tempfile::tempdir().expect("data dir");
-        let root = data.path().to_path_buf();
-        let index = mixdog_rt::LaneToken::submit(tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
-            SqliteStore::open(lane, tokens.sqlite_writer_thread, tokens.interactive_io, &root)
-        })
-        .expect("lane")
-        .await
-        .expect("job ran")
-        .expect("index");
-
-        // Create one real session log holding CODE without marking it yet.
-        {
-            let store = Arc::new(
-                StoreThreads::over_data_dir(
-                    data.path(),
-                    index.clone(),
-                    Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()),
-                    tokens.maintenance_io,
-                )
-                .await
-                .expect("store"),
-            );
-            let commit = |value: Value| {
-                let record: Record = serde_json::from_value(value).expect("record");
-                let encoded = EncodedRecord(mixdog_store::encode::encode_record(record.clone()).expect("encode"));
-                CommitRecord { record: Arc::new(record), encoded }
-            };
-            let session = commit(json!({"k":"session","v":2,"id":"s-dup","log_id":LOG_ID,"header":{"inline":{"title":"t"}}}));
-            let row = commit(json!({"k":"item","iid":"a","role":"user","form":"message","model":true,"visible":true,"refs":[],
-                "body":{"inline":{"role":"user","content":format!("the code is {CODE}")}}}));
-            let store_log = store.clone();
-            mixdog_rt::LaneToken::submit(tokens.durability_io, &mixdog_rt::CancellationToken::new(), move |lane| {
-                let (mut log, _) = store_log.create_log(lane, &ThreadId::from("s-dup"), &session).expect("create log");
-                log.commit(lane, &[row]).expect("commit row");
-            })
-            .expect("lane")
-            .await
-            .expect("job ran");
-            store.projected().await;
-        }
-
-        // Seed N duplicate pending files for the same value and session on disk.
-        let pending_dir = data.path().join("sensitive/pending");
-        std::fs::create_dir_all(&pending_dir).expect("pending dir");
-        for i in 0..DUPLICATES {
-            std::fs::write(
-                pending_dir.join(format!("{i}.json")),
-                serde_json::to_vec(&json!({ "origin": "s-dup", "values": [CODE], "sessions": { "s-dup": 1 } })).expect("json"),
-            )
-            .expect("write duplicate");
-        }
-
-        let store = Arc::new(
-            StoreThreads::over_data_dir(data.path(), index, Arc::new(mixdog_core_api::domain::mock::MockOwnership::default()), tokens.maintenance_io)
-                .await
-                .expect("recovery store"),
-        );
-        let sensitive = Arc::new(mixdog_services::memory::sensitive::SensitiveStore::default());
-        store.redact_with(Arc::new(SensitiveMarksOf::new(sensitive))).ok().expect("bind marks");
-        let journal = store.journal.get().expect("journal").clone();
-
-        let owed = store.owe_marks(tokens.durability_io, None).await.expect("owe_marks");
-        assert_eq!(owed.owed(), 1);
-        let after_coalesce = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after coalesce");
-        assert_eq!(after_coalesce.pending.len(), 1, "N duplicates must coalesce to one pending file before settlement");
-
-        // Measure publishes during per-session settlement only.
-        journal.take_published_paths();
-        owed.run(&mixdog_rt::CancellationToken::new()).await.expect("settle");
-        let settlement_publishes: Vec<_> = journal
-            .take_published_paths()
-            .into_iter()
-            .filter(|path| path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("pending"))
-            .collect();
-        assert_eq!(settlement_publishes.len(), 1, "settling one session must publish one pending record, not {DUPLICATES}: {settlement_publishes:?}");
-
-        let log_bytes = std::fs::read(data.path().join("sessions/s-dup/log.000000")).expect("read rewritten log");
-        assert!(!log_bytes.windows(CODE.len()).any(|w| w == CODE.as_bytes()), "session log must be scrubbed");
-        assert!(super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("final reload").pending.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

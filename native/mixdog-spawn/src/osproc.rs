@@ -6,6 +6,9 @@
 use std::io;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+pub(crate) use sys::reads_terminal;
+
 use crate::tree::Clock;
 use crate::tree::Identity;
 use crate::tree::Reader;
@@ -165,7 +168,9 @@ mod sys {
         let pgid = fields.next().ok_or_else(unreadable)?.parse().map_err(|_| unreadable())?;
         // Fields 4..19 (session ... itrealvalue) follow the group; the 20th is the start time.
         let token = fields.nth(16).ok_or_else(unreadable)?.to_owned();
-        Ok((state != "Z" && state != "X").then_some(Proc { pid, ppid, pgid, token }))
+        let name = stat.iter().position(|&byte| byte == b'(').and_then(|open| stat.get(open + 1..close)).unwrap_or_default();
+        let name = String::from_utf8_lossy(name).into_owned();
+        Ok((state != "Z" && state != "X").then_some(Proc { pid, ppid, pgid, token, name }))
     }
 
     pub(super) fn table() -> io::Result<Table> {
@@ -176,6 +181,23 @@ mod sys {
             }
         }
         Table::scan(pids, super::row_of)
+    }
+
+    /// Whether a process of `group` blocks in a read of a terminal: `/proc/<pid>/syscall` names the call and its descriptor, for
+    /// what we may trace.
+    pub(crate) fn reads_terminal(group: u32) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+        let pids = entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok());
+        pids.filter(|&pid| matches!(proc_of(pid), Ok(Some(proc)) if proc.pgid == group)).any(|pid| {
+            let call = std::fs::read_to_string(format!("/proc/{pid}/syscall")).unwrap_or_default();
+            let mut words = call.split(' ');
+            words.next().and_then(|call| call.parse().ok()) == Some(libc::SYS_read)
+                && words
+                    .next()
+                    .and_then(|fd| u32::from_str_radix(fd.trim_start_matches("0x"), 16).ok())
+                    .and_then(|fd| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok())
+                    .is_some_and(|file| file.starts_with("/dev/pts") || file == std::path::Path::new("/dev/tty"))
+        })
     }
 
     fn pidfd_open(pid: u32) -> Result<OwnedFd, i32> {
@@ -369,7 +391,9 @@ mod sys {
                 return Ok(None);
             };
             if after.unique_id == before.unique_id {
-                return Ok(Some(Proc { pid, ppid: info.pbsi_ppid, pgid: info.pbsi_pgid, token: before.unique_id.to_string() }));
+                let name: Vec<u8> = info.pbsi_comm.iter().map(|&byte| byte as u8).take_while(|&byte| byte != 0).collect();
+                let name = String::from_utf8_lossy(&name).into_owned();
+                return Ok(Some(Proc { pid, ppid: info.pbsi_ppid, pgid: info.pbsi_pgid, token: before.unique_id.to_string(), name }));
             }
         }
     }

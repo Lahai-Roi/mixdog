@@ -1,8 +1,9 @@
 import { Blocks, ChevronDown, ChevronRight, Plug } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { CapabilityIcon } from '../CapabilityIcon';
 import { ErrorNotice } from '../ErrorNotice';
+import { ChangedElsewhere } from '../changed-elsewhere';
 import { skillDisplayDescription } from '../skill-presentation';
 import { showDesktopToast } from '../notifications';
 import { record } from '../record-utils';
@@ -32,13 +33,12 @@ import {
 import { BuiltInFeaturesPanel } from './built-in-features-panel';
 import { PluginInfo } from './plugin-info';
 import { SkillEditorDialog } from './skill-editor';
-import { CompactSwitch, Group, ListEmpty } from './capability-controls';
+import { ListEmpty } from './capability-controls';
 import { label, rows, sectionLoaded, type PanelContext, type RecordValue } from './capability-data';
 import { connectorAccountOwners, isConnectorPlugin } from '../connectors-model';
 import {
   currentProjectPath,
-  ExtensionDetailDialog,
-  ExtensionField,
+  ExtensionBody,
   ExtensionItemList,
   ExtensionItemRow,
   ExtensionNote,
@@ -57,6 +57,12 @@ import {
 } from './mcp-editor-dialog';
 import { useMcpOAuthLogin } from './mcp-oauth-login';
 import { capabilityBlockedRemotely, manageOnHostNote } from './remote-capability-guard';
+import { Dialog } from '../ui/dialog';
+import { TextField } from '../ui/fields';
+import { Group, Row } from '../ui/group';
+import { Button } from '../ui/primitives';
+import { Segmented } from '../ui/segments';
+import { Switch } from '../ui/switch';
 
 function PluginInstallDialog({
   busy,
@@ -68,42 +74,31 @@ function PluginInstallDialog({
   onSubmit(source: string): void;
 }) {
   return (
-    <ExtensionDetailDialog
-      width="compact"
-      className="extensions-plugin-dialog"
-      titleId="extensions-plugin-dialog-title"
+    <Dialog
+      size="small"
       icon={<Blocks size={16} aria-hidden="true" />}
       title={t('Install plugin')}
       onClose={onClose}
-      onSubmit={(event: FormEvent<HTMLFormElement>) => {
-        event.preventDefault();
-        const source = String(new FormData(event.currentTarget).get('source') || '').trim();
+      onSubmit={(form) => {
+        const source = String(new FormData(form).get('source') || '').trim();
         if (!source) return;
         onSubmit(source);
         onClose();
       }}
-      footer={
-        <>
-          <button type="button" className="secondary" disabled={busy} onClick={onClose}>
-            {t('Cancel')}
-          </button>
-          <button type="submit" disabled={busy}>
-            {t('Install')}
-          </button>
-        </>
-      }
+      main={{ label: t('Install'), busy }}
     >
-      <ExtensionField label={t('Source')}>
-        <input
-          name="source"
-          placeholder="https://github.com/org/plugin or C:\path"
-          required
-          // biome-ignore lint/a11y/noAutofocus: the dialog's only field takes focus on open.
-          autoFocus
-          disabled={busy}
-        />
-      </ExtensionField>
-    </ExtensionDetailDialog>
+      <Group>
+        <Row title={t('Source')} layout="wide">
+          <TextField
+            name="source"
+            placeholder="https://github.com/org/plugin or C:\path"
+            required
+            spellCheck={false}
+            disabled={busy}
+          />
+        </Row>
+      </Group>
+    </Dialog>
   );
 }
 
@@ -279,10 +274,7 @@ export function McpPanel({ data, pending, run, confirm, refreshExtensions, creat
             if (saved === undefined) return;
             closeEditor();
           }}
-          onToggle={() => {
-            const enabled = openServer.enabled !== false;
-            void run('setMcpServerEnabled', [openName, !enabled]);
-          }}
+          onToggle={() => run('setMcpServerEnabled', [openName, openServer.enabled === false])}
           onRemove={() => confirmRemove(openName)}
         />
       )}
@@ -367,7 +359,7 @@ function SkillSourceRowView({
           {status.note ? <small className="skills-row-note">{status.note}</small> : null}
         </span>
       </button>
-      <CompactSwitch
+      <Switch
         label={`${row.name} · ${sourceLabel} · ${t('Enabled')}`}
         checked={on}
         optimistic={false}
@@ -376,6 +368,26 @@ function SkillSourceRowView({
       />
     </div>
   );
+}
+
+/** The row's own fields of the skill form, as one comparable value. */
+function skillFieldsOf(row: SkillSourceRow | undefined): string {
+  const { name, description, whenToUse, toolDependencies } = row?.record ?? {};
+  return JSON.stringify([name, description, whenToUse, toolDependencies]);
+}
+
+/** How the skill form saves: the open row, a new skill, or — its row gone from the list — that skill made again with
+ *  the tool links it had. A read-only one cannot be made again: its save reaches the core, which says it is not there. */
+function skillSave(payload: RecordValue, row: SkillSourceRow | undefined, gone: boolean) {
+  if (!row) return { capability: 'addSkill' as const, entry: payload };
+  if (!gone || !row.editable) return { capability: 'saveSkill' as const, entry: payload };
+  const { originalName: _gone, toolDependencies, ...entry } = payload;
+  const { declaredToolDependencies, toolDependencies: linked } = row.record;
+  const links = rows(toolDependencies ?? (toolDependencies === null ? declaredToolDependencies : linked));
+  return {
+    capability: 'addSkill' as const,
+    entry: { ...entry, ...(links.length ? { toolDependencies: links } : {}) },
+  };
 }
 
 /** The user's own skills, then each plugin's, one category per source. A
@@ -415,7 +427,9 @@ export function SkillsPanel({
       rows: filtering ? category.rows.filter((row) => isSharedSkill(shared, row)) : category.rows,
     }))
     .filter((category) => category.rows.length > 0 || (!filtering && category.sourceKey === OWN_SKILLS));
-  const [detail, setDetail] = useState<{ key: string; name: string; content: string | null } | null>(null);
+  // The row as it was opened: its editor stays up, with what was typed, when another client renames or deletes the skill.
+  const [detail, setDetail] = useState<{ row: SkillSourceRow; content: string | null } | null>(null);
+  const [contentChanged, setContentChanged] = useState(false);
   // A switched row shows the asked value only until the core replies; then it
   // shows the refreshed row, which may still be off for another reason.
   const [switching, setSwitching] = useState<Readonly<Record<string, boolean>>>({});
@@ -434,19 +448,40 @@ export function SkillsPanel({
     );
   };
   const shownUserOnly = (row: SkillSourceRow) => askedUserOnly[row.key] ?? row.record.userOnly === true;
-  const open = detail ? all.find((row) => row.key === detail.key) : undefined;
+  const openKey = detail?.row.key;
+  const listed = all.find((row) => row.key === openKey);
+  const gone = Boolean(detail) && !listed && sectionLoaded(data, 'skills');
+  const open = listed ?? detail?.row;
+  const rowChanged = Boolean(detail && listed) && skillFieldsOf(listed) !== skillFieldsOf(detail?.row);
+  const changedElsewhere = !busy && (gone || rowChanged || contentChanged);
   const openDetail = (row: SkillSourceRow) => {
-    const { key, name } = row;
+    const { key } = row;
     closeCreate?.();
-    setDetail({ key, name, content: null });
+    setContentChanged(false);
+    setDetail({ row, content: null });
     void refreshExtensions();
     void run<RecordValue>('skillContent', [key], `skill-content-${key}`, false).then((value) => {
       setDetail((current) => {
-        if (current?.key !== key) return current;
-        return value === undefined ? null : { key, name, content: String(record(value).content || '') };
+        if (current?.row.key !== key) return current;
+        return value === undefined ? null : { ...current, content: String(record(value).content || '') };
       });
     });
   };
+  const openContent = detail?.content;
+  const comparedSkills = useRef(data.skills);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each newly read skills section asks whether the open skill's text is still the stored one
+  useEffect(() => {
+    const newlyRead = comparedSkills.current !== data.skills;
+    comparedSkills.current = data.skills;
+    if (!newlyRead || !openKey || typeof openContent !== 'string') return undefined;
+    let live = true;
+    void run<RecordValue>('skillContent', [openKey], `skill-content-${openKey}`, false, true).then((value) => {
+      if (live && value !== undefined) setContentChanged(String(record(value).content || '') !== openContent);
+    });
+    return () => {
+      live = false;
+    };
+  }, [data.skills, openKey, openContent]);
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
   const openMenu = (row: SkillSourceRow, point: { x: number; y: number }) => {
     const off = !shownOn(row);
@@ -478,18 +513,18 @@ export function SkillsPanel({
       confirmLabel: t('Delete'),
       danger: true,
       onConfirm: () => {
-        setDetail((current) => (current?.key === key ? null : current));
+        setDetail((current) => (current?.row.key === key ? null : current));
         void run('removeSkill', [{ name }]);
       },
     });
   const save = async (payload: RecordValue) => {
-    const capability = detail ? 'saveSkill' : 'addSkill';
-    const value = await run<RecordValue>(capability, [payload]);
+    const { capability, entry } = skillSave(payload, detail?.row, gone);
+    const value = await run<RecordValue>(capability, [entry]);
     if (value === undefined) return;
     setDetail(null);
     closeCreate?.();
     // A required-tools save of a read-only skill sends no name: the open row has it.
-    const name = String(payload.name || detail?.name || '');
+    const name = String(payload.name || detail?.row.name || '');
     showDesktopToast(t('Saved "{{name}}".', { name }), 'success');
   };
   return (
@@ -510,14 +545,17 @@ export function SkillsPanel({
       ) : (
         <>
           {shared.size > 0 && (
-            // biome-ignore lint/a11y/useSemanticElements: a fieldset's default border and padding would change the segmented control; only the group role is wanted
-            <div className="skills-filter" role="group" aria-label={t('Skill filter')}>
-              <button type="button" aria-pressed={!filtering} onClick={() => setSameNamesOnly(false)}>
-                {t('All')}
-              </button>
-              <button type="button" aria-pressed={filtering} onClick={() => setSameNamesOnly(true)}>
-                {t('Same names only')}
-              </button>
+            <div className="skills-filter">
+              <Segmented
+                size="sm"
+                label={t('Skill filter')}
+                value={filtering ? 'same' : 'all'}
+                options={[
+                  { value: 'all', label: t('All') },
+                  { value: 'same', label: t('Same names only') },
+                ]}
+                onChange={(next) => setSameNamesOnly(next === 'same')}
+              />
             </div>
           )}
           {invalid.length > 0 && (
@@ -575,27 +613,28 @@ export function SkillsPanel({
       <ScmContextMenu state={menu} onClose={() => setMenu(null)} />
       {detail && open && detail.content === null && (
         <SidebarLoadingDialog
-          title={detail.name}
+          title={detail.row.name}
           onClose={() => setDetail(null)}
           dataAttributes={{ 'data-extension-loading': 'skill' }}
         />
       )}
       {detail && open && detail.content !== null && (
         <SkillEditorDialog
-          key={detail.key}
+          key={detail.row.key}
           skill={open.record}
           tools={rows(status, 'tools')}
           instructions={detail.content}
           disabled={!shownOn(open)}
           busy={busy}
           readOnly={!open.editable}
+          notice={changedElsewhere && <ChangedElsewhere onReload={listed && (() => openDetail(listed))} />}
           scopeField={
-            open.sourceKey === OWN_SKILLS ? (
+            listed?.sourceKey === OWN_SKILLS ? (
               <ExtensionScopeField
                 api={api}
                 run={run}
                 kind="skills"
-                name={detail.name}
+                name={detail.row.name}
                 {...scopeOf(open.record)}
                 currentPath={currentProjectPath(data)}
                 busy={busy}
@@ -605,8 +644,8 @@ export function SkillsPanel({
           userOnly={shownUserOnly(open)}
           onClose={() => setDetail(null)}
           onSave={(payload) => void save(payload)}
-          onToggle={open.switchable ? () => toggle(open, !shownOn(open)) : undefined}
-          onUserOnly={(on) => setUserOnly(open, on)}
+          onToggle={listed?.switchable ? () => toggle(listed, !shownOn(listed)) : undefined}
+          onUserOnly={listed && ((on) => setUserOnly(listed, on))}
         />
       )}
     </Group>
@@ -685,98 +724,105 @@ function PluginDetailDialog({
   const pluginOn = open.enabled !== false;
   const contents = servers.length;
   return (
-    <ExtensionDetailDialog
-      className="extensions-plugin-detail-dialog"
+    <Dialog
+      size="middle"
+      data-extension-dialog="plugin"
       title={label(open)}
       icon={<Blocks size={16} aria-hidden="true" />}
-      tagline={
+      text={
         String(open.description || '').trim() ||
         [String(open.version || '').trim(), String(open.sourceType || '').trim()].filter(Boolean).join(' · ')
       }
-      enabled={pluginOn}
-      busy={busy}
-      onToggle={(next) => void run('setPluginEnabled', [open, next])}
-      footer={
+      tools={
+        <Switch
+          label={`${label(open)} · ${t('Enabled')}`}
+          checked={pluginOn}
+          disabled={busy}
+          onChange={(next) => run('setPluginEnabled', [open, next])}
+        />
+      }
+      left={
         <>
-          <button
-            type="button"
-            className="danger"
+          <Button
+            variant="quiet-danger"
             disabled={busy}
             onClick={() => confirmPluginRemoval({ confirm, run }, open, onClose)}
           >
             {t('Remove')}
-          </button>
-          <button type="button" disabled={busy} onClick={() => void run('updatePlugin', [open])}>
+          </Button>
+          <Button disabled={busy} onClick={() => void run('updatePlugin', [open])}>
             {open.sourceType === 'local' ? t('Update metadata') : t('Update plugin')}
-          </button>
-          <button type="button" className="secondary" onClick={onClose}>
-            {t('Close')}
-          </button>
+          </Button>
         </>
       }
+      cancel={t('Close')}
       onClose={onClose}
     >
-      <ExtensionScopeField
-        api={api}
-        run={run}
-        kind="plugins"
-        name={id}
-        {...scopeOf(open)}
-        currentPath={currentProjectPath(data)}
-        busy={busy}
-      />
-      {Boolean(open.warning) && (
-        <ExtensionNote tone="danger">
-          {t('No skills or MCP server found. Searched: {{paths}}', {
-            paths: (Array.isArray(open.searchedSkillRoots) ? open.searchedSkillRoots : []).map(String).join(', '),
-          })}
-        </ExtensionNote>
-      )}
-      {mcpProblems.map((problem) => {
-        const summary = mcpErrorSummary(problem);
-        return (
-          <ExtensionNote key={problem} tone="danger" title={problem !== summary ? problem : undefined}>
-            {t('MCP problem: {{message}}', { message: summary })}
-          </ExtensionNote>
-        );
-      })}
-      <ExtensionSection title={t('Contents')} count={contents}>
-        {!pluginOn && servers.length > 0 && (
-          <ExtensionNote>{t('Turn the plugin on to connect its MCP servers.')}</ExtensionNote>
-        )}
-        {contents > 0 && (
-          <ExtensionItemList>
-            {servers.map((server) => {
-              const name = String(server.name);
-              // The switch is the server's own intent; the plugin toggle above
-              // still gates whether it runs.
-              const serverOn = server.serverEnabled !== false;
-              const status = mcpStatus(server);
-              return (
-                <ExtensionItemRow
-                  key={`mcp:${name}`}
-                  icon={<Plug size={16} aria-hidden="true" />}
-                  title={name}
-                  description={mcpRowDescription(server)}
-                  status={status.label}
-                  tone={status.tone}
-                  control={
-                    <CompactSwitch
-                      label={`${name} · ${t('Enabled')}`}
-                      checked={serverOn}
-                      disabled={busy}
-                      onChange={(next) => void run('setMcpServerEnabled', [name, next])}
-                    />
-                  }
-                />
-              );
+      <ExtensionBody>
+        <Group>
+          <ExtensionScopeField
+            api={api}
+            run={run}
+            kind="plugins"
+            name={id}
+            {...scopeOf(open)}
+            currentPath={currentProjectPath(data)}
+            busy={busy}
+          />
+        </Group>
+        {Boolean(open.warning) && (
+          <ExtensionNote tone="danger">
+            {t('No skills or MCP server found. Searched: {{paths}}', {
+              paths: (Array.isArray(open.searchedSkillRoots) ? open.searchedSkillRoots : []).map(String).join(', '),
             })}
-          </ExtensionItemList>
+          </ExtensionNote>
         )}
-        {!contents && <ExtensionNote>{t('Nothing installed by this plugin yet.')}</ExtensionNote>}
-      </ExtensionSection>
-      <PluginInfo plugin={open} />
-    </ExtensionDetailDialog>
+        {mcpProblems.map((problem) => {
+          const summary = mcpErrorSummary(problem);
+          return (
+            <ExtensionNote key={problem} tone="danger" title={problem !== summary ? problem : undefined}>
+              {t('MCP problem: {{message}}', { message: summary })}
+            </ExtensionNote>
+          );
+        })}
+        <ExtensionSection title={t('Contents')} count={contents}>
+          {!pluginOn && servers.length > 0 && (
+            <ExtensionNote>{t('Turn the plugin on to connect its MCP servers.')}</ExtensionNote>
+          )}
+          {contents > 0 && (
+            <ExtensionItemList>
+              {servers.map((server) => {
+                const name = String(server.name);
+                // The switch is the server's own intent; the plugin toggle above
+                // still gates whether it runs.
+                const serverOn = server.serverEnabled !== false;
+                const status = mcpStatus(server);
+                return (
+                  <ExtensionItemRow
+                    key={`mcp:${name}`}
+                    icon={<Plug size={16} aria-hidden="true" />}
+                    title={name}
+                    description={mcpRowDescription(server)}
+                    status={status.label}
+                    tone={status.tone}
+                    control={
+                      <Switch
+                        label={`${name} · ${t('Enabled')}`}
+                        checked={serverOn}
+                        disabled={busy}
+                        onChange={(next) => run('setMcpServerEnabled', [name, next])}
+                      />
+                    }
+                  />
+                );
+              })}
+            </ExtensionItemList>
+          )}
+          {!contents && <ExtensionNote>{t('Nothing installed by this plugin yet.')}</ExtensionNote>}
+        </ExtensionSection>
+        <PluginInfo plugin={open} />
+      </ExtensionBody>
+    </Dialog>
   );
 }
 
@@ -843,13 +889,15 @@ function PluginsPanel({ api, data, pending, run, confirm, refreshExtensions, cre
             .filter(Boolean)
             .join(' · ') ||
           t('Installed plugin');
+        const status = pluginRowStatus(enabled, Boolean(plugin.warning));
         return (
           <ExtensionRow
             key={id}
             icon={<Blocks size={16} aria-hidden="true" />}
             title={label(plugin)}
             description={description}
-            status={pluginRowStatus(enabled, Boolean(plugin.warning))}
+            status={status}
+            used={status ? undefined : true}
             enabled={enabled}
             busy={busy}
             onOpen={() => setOpenId(id)}

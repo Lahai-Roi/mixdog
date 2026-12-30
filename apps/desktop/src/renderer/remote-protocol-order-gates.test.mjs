@@ -3,6 +3,7 @@
 // router alone puts every group's calls into the connection's one queue.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { adapter as browserAdapter } from './remote-protocol-browser.ts';
 import { adapter as filesAdapter } from './remote-protocol-files.ts';
 import { adapter as terminalAdapter } from './remote-protocol-terminal.ts';
 import { bounded } from './remote-protocol-terminal-deadlines.mjs';
@@ -59,6 +60,104 @@ test("a call of one group waits in the connection's queue behind an unfinished c
   await Promise.all([first, second]);
   assert.deepEqual(log, ['rename started', 'rename done', 'projectFs/stat']);
 });
+test('a call that is never answered lets go of everything it registered once its deadline ends it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const page = globalThis.window;
+  globalThis.window = globalThis;
+  t.after(() => {
+    globalThis.window = page;
+  });
+  const following = new Set();
+  const listening = new Set();
+  const signal = {
+    aborted: false,
+    addEventListener: (_type, listener) => listening.add(listener),
+    removeEventListener: (_type, listener) => listening.delete(listener),
+  };
+  const router = createProtocolRouter(
+    [{ group: 'reads', calls: { statProjectFile: () => new Promise(() => undefined) } }],
+    {
+      host: { ctx: {}, client: () => ({}), declareLane() {} },
+      started: async () => undefined,
+      synced: async () => undefined,
+      probe() {},
+      silentSince: () => false,
+      leg: {
+        live: () => true,
+        onChange: (listener) => {
+          following.add(listener);
+          return () => void following.delete(listener);
+        },
+      },
+    }
+  );
+  const ended = assert.rejects(router.call('statProjectFile', ['C:/project', 'a.txt'], undefined, signal), /timed out/);
+  await settle();
+  assert.equal(following.size, 1);
+  assert.ok(listening.size > 0);
+  t.mock.timers.tick(20_000);
+  t.mock.timers.tick(5_000);
+  await ended;
+  assert.deepEqual([following.size, listening.size], [0, 0]);
+});
+
+/** The real router and browser adapter against a PC whose answers the test gives; its clock is the test's. */
+function browserRig(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const page = globalThis.window;
+  globalThis.window = globalThis;
+  t.after(() => {
+    globalThis.window = page;
+  });
+  const sent = [];
+  const client = {
+    status: { state: 'ready' },
+    call: (_method, params, options) => {
+      options?.sent?.(Promise.resolve());
+      const answer = Promise.withResolvers();
+      sent.push({ name: params.input?.type ?? `stream ${params.on}`, tab: params.input?.tabId, ...answer });
+      return answer.promise;
+    },
+    pendingServerRequests: () => [
+      { id: 7, params: { card: { takeover: { purpose: 'login', tab: 'p2', url: 'https://sign.in/' } } } },
+    ],
+  };
+  const router = createProtocolRouter([browserAdapter], {
+    host: { ctx: {}, client: () => client, declareLane() {} },
+    started: async () => undefined,
+    synced: async () => undefined,
+    probe() {},
+    silentSince: () => false,
+  });
+  let seq = 0;
+  return {
+    sent,
+    names: () => sent.map(({ name }) => name),
+    tab: (tabId) => router.call('browserRemoteControl', ['s1', { type: 'select-tab', tabId }]),
+    ordered: (type) => router.call('browserRemoteControl', ['s1', { type }, { v: 1, stream: 'q', run: 1, seq: ++seq }]),
+    stream: () => router.call('browserRemoteStream', ['s1', {}]),
+    async pass(ms) {
+      t.mock.timers.tick(ms);
+      await settle();
+    },
+  };
+}
+
+test('a control that failed while it waited behind unanswered tabs is not sent afterwards', async (t) => {
+  const w = browserRig(t);
+  const failed = [w.tab('p1'), w.tab('p3'), w.ordered('navigate')].map((call) => assert.rejects(call, /timed out/));
+  await settle();
+  await w.pass(20_000);
+  await w.pass(5_000);
+  await w.pass(20_000);
+  await w.pass(5_000);
+  await Promise.all(failed);
+  assert.deepEqual([...new Set(w.names())], ['select-tab']);
+  void w.ordered('reload');
+  await settle();
+  assert.equal(w.names().at(-1), 'reload');
+});
+
 test('keystrokes and resizes go out once the connection is up, without waiting for the view sync', async () => {
   // One log in the order things happen: nothing the calls send may come before the marker written just ahead of the connection coming up.
   const log = [];

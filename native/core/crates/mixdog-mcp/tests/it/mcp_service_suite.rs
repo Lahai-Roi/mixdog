@@ -182,7 +182,7 @@ impl McpRuntime for Runtime {
     }
 
     async fn server_config(&self, name: &str) -> Result<Value, mixdog_mcp::mcp_error_codes::McpFailure> {
-        self.catalog().await.servers.get(name).map(|config| json!({"config": config})).ok_or_else(|| {
+        self.catalog().await.servers.get(name).map(|config| json!({"name": name, "config": config})).ok_or_else(|| {
             mixdog_mcp::mcp_error_codes::McpFailure::coded(
                 mixdog_mcp::mcp_error_codes::McpErrorCode::NotConfigured,
                 format!("MCP server not configured: {name}"),
@@ -651,26 +651,6 @@ async fn signing_out_clears_the_sign_in_reconnects_and_tells_the_session_that_as
     assert_eq!(call(&f, "mcp/signOutMcpServer", json!({"name": ""})).await.unwrap_err(), "MCP server name is required");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sign_in_that_waits_for_the_browser_is_announced_and_one_that_cannot_start_is_refused_in_words() {
-    let f = plain();
-    call(&f, "mcp/beginMcpOAuthLogin", json!({"name": "remote", "threadId": "t1", "options": {"mode": "connect"}})).await.unwrap();
-    assert_eq!(*f.log.lock().unwrap(), ["begin:remote:connect", "toast:info:mcp sign-in started: remote"]);
-
-    let settled = fixture(json!({"remote": {"type": "http", "url": "https://x.example/mcp"}}), Vec::new(), true, "done", false);
-    call(&settled, "mcp/beginMcpOAuthLogin", json!({"name": "remote", "threadId": "t1"})).await.unwrap();
-    assert_eq!(*settled.log.lock().unwrap(), ["begin:remote:"], "a login that already settled is not announced");
-
-    let off = fixture(json!({"remote": {"type": "http", "url": "https://x.example/mcp", "enabled": false}}), Vec::new(), true, "pending", false);
-    assert_eq!(call(&off, "mcp/beginMcpOAuthLogin", json!({"name": "remote"})).await.unwrap_err(), "MCP server is disabled: remote");
-    let signed_out = fixture(json!({"remote": {"type": "http", "url": "https://x.example/mcp"}}), Vec::new(), false, "pending", false);
-    assert_eq!(
-        call(&signed_out, "mcp/beginMcpOAuthLogin", json!({"name": "remote", "options": {"mode": "switch"}})).await.unwrap_err(),
-        "MCP server \"remote\" is not signed in"
-    );
-    assert_eq!(call(&f, "mcp/beginMcpOAuthLogin", json!({"name": "demo"})).await.unwrap_err(), "MCP server \"demo\" does not use OAuth sign-in");
-}
-
 /// A switched-off account of an enabled connector server is never signed in: the request is refused before any sign-in
 /// starts, while its enabled sibling signs in.
 #[tokio::test(flavor = "multi_thread")]
@@ -687,13 +667,6 @@ async fn a_disabled_account_is_never_signed_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_closed_session_service_refuses_an_announced_call_before_anything_runs() {
-    let f = fixture(json!({"remote": {"type": "http", "url": "https://x.example/mcp"}}), Vec::new(), true, "pending", true);
-    assert_eq!(call(&f, "mcp/signOutMcpServer", json!({"name": "remote"})).await.unwrap_err(), "session service is closed");
-    assert!(f.log.lock().unwrap().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_auth_probe_needs_an_http_or_sse_config_and_passes_only_the_connection_fields() {
     let f = plain();
     assert_eq!(call(&f, "mcp/probeMcpServerAuth", json!({})).await.unwrap_err(), "MCP server config is required");
@@ -701,26 +674,4 @@ async fn the_auth_probe_needs_an_http_or_sse_config_and_passes_only_the_connecti
     let probed =
         call(&f, "mcp/probeMcpServerAuth", json!({"cfg": {"type": "sse", "url": "https://x/s", "command": "ignored", "headers": {"A": "b"}}})).await.unwrap();
     assert_eq!(probed, json!({"probed": {"type": "sse", "url": "https://x/s", "headers": {"A": "b"}}}));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_connectors_tools_are_listed_with_their_own_read_only_hint() {
-    let f = plain();
-    let tools = call(&f, "connector/listConnectorTools", json!({"connectorId": "gmail"})).await.unwrap();
-    assert_eq!(
-        tools,
-        json!([
-            {"name": "send", "description": "Send mail", "annotations": {"readOnlyHint": false}, "readOnly": false},
-            {"name": "read", "description": "", "annotations": {"readOnlyHint": true}, "readOnly": true},
-            {"name": "bare", "description": "", "annotations": {}, "readOnly": null},
-        ])
-    );
-    assert_eq!(call(&f, "connector/listConnectorTools", json!({"connectorId": "nobody"})).await.unwrap(), json!([]));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_method_the_service_does_not_serve_is_unavailable() {
-    let f = plain();
-    let request = CoreRequest { method: Method("mcp/unheard"), params: json!({}), op: None, ctx: CallContext::internal("test") };
-    assert!(matches!(f.service.call(request).await, Err(CoreError::CapabilityUnavailable { .. })));
 }

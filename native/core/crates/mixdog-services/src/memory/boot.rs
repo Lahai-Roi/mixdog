@@ -24,6 +24,7 @@ use crate::memory::cycles::embeddings::FlushEmbeddings;
 use crate::memory::cycles::requests::wait;
 use crate::memory::cycles::scheduler::SchedulerDeps;
 use crate::memory::cycles::{Cycle1Llm, CycleConfig, CycleScheduler};
+use crate::memory::deleted;
 use crate::memory::embed::config::{self, DEFAULT_MODEL_ID};
 use crate::memory::embed::provider::EmbeddingProvider;
 use crate::memory::error::{MemoryError, OpeningPhase, Result};
@@ -388,6 +389,12 @@ pub struct MemoryStack {
     reindex: Arc<Reindex>,
     transcripts: Arc<TranscriptIngest>,
     forgetting: Arc<Forgetting>,
+    sessions: SessionIngest,
+    maintenance: MaintenanceIo,
+    /// One pass over the deleted conversations at a time.
+    settling: tokio::sync::Semaphore,
+    /// The transcripts' project folders; `None` without a watcher.
+    projects_root: Option<PathBuf>,
     watch: std::sync::Mutex<Option<TranscriptWatch>>,
     /// The running watcher, published before any of its tasks starts ([`MemoryStack::run_background`]).
     watcher: std::sync::Mutex<Option<Arc<TranscriptWatcher>>>,
@@ -566,9 +573,10 @@ impl MemoryStack {
             let ingest = SessionIngest::new(memory_db.clone(), embed_flush.clone(), None, system_now(), lane);
             let memory = Arc::new(LocalMemory::new(memory_db.clone(), data_dir.clone(), recall, ingest.clone(), lane));
             let transcripts = TranscriptIngest::new(memory_db.clone(), TranscriptIo { maintenance, durability: lane }, system_now());
+            transcripts.attach_sessions(ingest.clone());
             // A process beside the one that carries the deletes out leaves the undecided ones to it.
             let stored = backfill.as_ref().filter(|_| !flags.secondary).map(|backfill| backfill.stored.clone());
-            let forgetting = Forgetting::new(memory_db.clone(), search.clone(), ingest, transcripts.clone(), stored, data_dir.clone(), lane);
+            let forgetting = Forgetting::new(memory_db.clone(), search.clone(), ingest.clone(), transcripts.clone(), stored, data_dir.clone(), lane);
             memory.attach_forgetting(forgetting.clone());
             // The 60 s cycle tick starts unless this is a secondary process or the host left the
             // cycles out (`MIXDOG_MEMORY_DISABLE_CYCLES`); the tick itself re-reads `cycles_enabled`
@@ -592,7 +600,7 @@ impl MemoryStack {
                 cycles.clone().zip(cycle_config),
                 embed_flush.clone(),
                 transcripts.clone(),
-                projects_root,
+                projects_root.clone(),
                 maintenance,
                 lane,
             ));
@@ -625,6 +633,10 @@ impl MemoryStack {
                 reindex: Reindex::new(),
                 transcripts,
                 forgetting,
+                sessions: ingest,
+                maintenance,
+                settling: tokio::sync::Semaphore::new(1),
+                projects_root,
                 watch: std::sync::Mutex::new(watch),
                 watcher: std::sync::Mutex::new(None),
                 cycles,
@@ -972,6 +984,9 @@ impl MemoryStack {
         });
         self.start_trace().await;
         self.transcripts.load_transcript_offsets().await;
+        if !self.flags.secondary {
+            self.forget_deleted_conversations().await;
+        }
         let watch = self.watch.lock().expect("watch").take();
         if let Some(watch) = watch.filter(|_| !self.flags.secondary) {
             // The handle is published before any task of it starts, and only while no stop has begun: the stop, which ends this work before it takes
@@ -1082,11 +1097,6 @@ impl MemoryStack {
         self.memory.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn local_memory(&self) -> Arc<LocalMemory> {
-        self.memory.clone()
-    }
-
     /// The `memory` and `recall` tools, in that order (`TOOL_DEFS` of the memory runtime).
     pub fn tools(&self, callers: Arc<dyn MemoryCallers>) -> Vec<Arc<dyn Tool>> {
         crate::memory::tool::tools(self.memory.clone(), callers)
@@ -1111,6 +1121,56 @@ impl MemoryStack {
             Ok(true) => self.search.invalidate_session(session).await.map(|()| true).map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// Every conversation recorded as deleted ([`deleted::record`]): the transcripts its delete could not remove, their read
+    /// positions and, for one the user deleted, its recall entries go, then the record. One that fails keeps its record for the next
+    /// call. A confirmed absent cluster holds no entries, and nothing is opened or installed for it.
+    pub async fn forget_deleted_conversations(&self) {
+        let _turn = self.settling.acquire().await.expect("semaphore is never closed");
+        let data_dir = self.data_dir.clone();
+        let records = match crate::lane::io_in_lane(self.maintenance, move |lane| deleted::outstanding(lane, &data_dir)).await {
+            Ok(records) => records,
+            Err(error) => return tracing::warn!(%error, "the records of deleted conversations could not be read"),
+        };
+        for record in records {
+            if let Err(error) = self.forget_conversation(&record).await {
+                tracing::warn!(session = %record.id, error = %error.message(), "a deleted conversation's entries stay for the next attempt");
+            }
+        }
+    }
+
+    async fn forget_conversation(&self, record: &deleted::Deleted) -> Result<()> {
+        // A bare record is the store's, of any delete: what retention removes by age stays remembered, and what the user deleted is in
+        // [`Forgetting`]'s account whether or not this record was completed.
+        let forgets = record.transcripts.is_some();
+        if forgets {
+            self.sessions.mark_deleted(&record.id);
+        }
+        let transcripts = match (&record.transcripts, &self.projects_root) {
+            (Some(listed), _) => listed.clone(),
+            (None, None) => Vec::new(),
+            (None, Some(projects)) => {
+                let (projects, id) = (projects.clone(), record.id.clone());
+                crate::lane::io_in_lane(self.maintenance, move |lane| deleted::transcripts_in(lane, &projects, &id)).await?
+            }
+        };
+        self.transcripts.forget_transcripts(&transcripts).await;
+        if forgets && fsio::exists_confirmed(self.lane, &self.data_dir.join("pgdata").join("PG_VERSION")).await? {
+            self.sessions.delete_session(&record.id).await?;
+        }
+        crate::lane::io_in_lane(self.maintenance, move |lane| {
+            for path in transcripts {
+                let mut rotated = path.clone().into_os_string();
+                rotated.push(".1");
+                deleted::removed(lane, &path)?;
+                deleted::removed(lane, Path::new(&rotated))?;
+            }
+            Ok(())
+        })
+        .await?;
+        let (data_dir, id) = (self.data_dir.clone(), record.id.clone());
+        Ok(crate::lane::io_in_lane(self.maintenance, move |lane| deleted::settled(lane, &data_dir, &id)).await?)
     }
 
     pub fn sensitive(&self) -> Arc<SensitiveStore> {

@@ -16,6 +16,7 @@ use mixdog_protocol::{JsonObject, JsonValue, ProviderId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::providers::media_part::MediaRoute;
 use crate::providers::openai::config::WireContext;
 use crate::providers::openai::continuation::ContinuationSpec;
 use crate::providers::openai::decoder::{Framing, ResponsesDecoder};
@@ -160,6 +161,7 @@ impl CompatResponsesCodec {
 
     fn responses_profile(&self, request: &ModelRequest, info: Option<&CompatModelInfo>) -> ResponsesProfile {
         let mut profile = ResponsesProfile::gateway(self.owner.clone());
+        profile.input.media = MediaRoute::of(self.media_wire(request), request);
         if self.profile.responses == ResponsesShape::Xai {
             profile.order = ORDER_ROUTED.to_vec();
             profile.prompt_cache_key = true;
@@ -215,6 +217,7 @@ impl CompatResponsesCodec {
                 default_effort: None,
                 effort_aliases: vec![(Self::requested_effort(request), effort)],
                 persistent: false,
+                all_turns: false,
             });
         }
         profile
@@ -357,6 +360,9 @@ impl WireCodec for CompatResponsesCodec {
     fn image_branch(&self, _: &ModelRequest) -> mixdog_image_egress::route::WireBranch {
         mixdog_image_egress::route::WireBranch::OpenAiResponses
     }
+    fn media_wire(&self, _: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        mixdog_core_api::domain::media_input::MediaWire::responses(self.base_url())
+    }
 
     fn encode(&self, request: &ModelRequest) -> Result<WireRequest, ProviderError> {
         let routed;
@@ -452,7 +458,9 @@ impl CompatResponsesCodec {
         let framing = if self.is_socket() { Framing::WebSocket } else { Framing::Sse };
         // `streamCompatResponses`: `<provider>:responses` over HTTP/SSE; the socket is the xAI WebSocket (`_wsErrLabel`).
         let label = if self.is_socket() { "xAI WS".to_owned() } else { format!("{}:responses", self.profile.id) };
-        let decoder = profile.decoder_for(request, framing, Arc::new(ClockOnly)).with_label(label).with_known_tools(known);
+        let decoder =
+            profile.decoder_for(request, framing, Arc::new(ClockOnly)).with_label(label).with_known_tools(known).traced(self.profile.id, request, None);
+        let decoder = if self.profile.responses == ResponsesShape::Xai { decoder.xai_usage() } else { decoder };
         // Over HTTP/SSE a compatible route is folded by Node's compatible events collector; its socket by the WebSocket one.
         if self.is_socket() { decoder } else { decoder.compat_events() }
     }

@@ -3,6 +3,7 @@ import { useSyncExternalStore } from 'react';
 import { isRemoteContentSurface } from './remote-conversation-privacy';
 import { holdsUnsentInput } from './unsent-input';
 import { registerVisualizeFeedbackBridge, VISUALIZE_FEEDBACK_STORAGE_KEY } from './visualize-feedback-bridge';
+import { onVisualizeNote, tellVisualizeWindows } from './visualize-windows';
 import type { VisualizePaneKind, VisualizePaneView } from '../shared/visualize';
 import {
   formatVisualizeTime,
@@ -328,6 +329,19 @@ function emit(): void {
 }
 
 function update(sessionId: string, next: VisualizeFeedback): void {
+  hold(sessionId, next);
+  tellVisualizeWindows({ type: 'feedback', sessionId, feedback: next });
+}
+
+/** The session's feedback as another window has it now. */
+export function takeVisualizeFeedback(sessionId: string, next: VisualizeFeedback): void {
+  // A send drops the tweak sets it carried by identity: an unchanged one stays the same object.
+  const had = new Map(visualizeFeedbackFor(sessionId).tweaks.map((set) => [JSON.stringify(set), set]));
+  hold(sessionId, { ...next, tweaks: next.tweaks.map((set) => had.get(JSON.stringify(set)) ?? set) });
+  sequence = Math.max(sequence, lastPinNumber(feedback));
+}
+
+function hold(sessionId: string, next: VisualizeFeedback): void {
   const map = new Map(feedback);
   if (visualizeFeedbackPending(next)) map.set(sessionId, next);
   else map.delete(sessionId);
@@ -338,6 +352,11 @@ function update(sessionId: string, next: VisualizeFeedback): void {
 
 export function visualizeFeedbackFor(sessionId: string | undefined): VisualizeFeedback {
   return (sessionId && feedback.get(sessionId)) || EMPTY;
+}
+
+/** The session's unsent feedback as it stood in the window it comes from; empty where it moved away. */
+export function adoptVisualizeFeedback(sessionId: string, held: VisualizeFeedback): void {
+  update(sessionId, held);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -362,7 +381,7 @@ export function visualizeFeedbackPending(value: VisualizeFeedback): boolean {
 /** Most pins one session holds for its next message. */
 export const MAX_VISUALIZE_PINS = 20;
 /** Most choice groups (tab, pane, group) one session holds. */
-export const MAX_VISUALIZE_CHOICE_GROUPS = 20;
+const MAX_VISUALIZE_CHOICE_GROUPS = 20;
 
 export function visualizePinsFull(sessionId: string): boolean {
   return visualizeFeedbackFor(sessionId).pins.length >= MAX_VISUALIZE_PINS;
@@ -461,6 +480,19 @@ export function consumeVisualizeFeedback(sessionId: string, sent: VisualizeFeedb
   });
 }
 
+/** After a refused send: what it carried is queued again, before anything queued since. A newer pick of the same group, or
+ *  newer values of the same pane, stand. */
+export function restoreVisualizeFeedback(sessionId: string, sent: VisualizeFeedback): void {
+  const current = visualizeFeedbackFor(sessionId);
+  const slots = new Set(current.choices.map(choiceSlot));
+  const tweaked = new Set(current.tweaks.map((set) => `${set.tabId}\0${set.pane}`));
+  update(sessionId, {
+    pins: [...sent.pins, ...current.pins],
+    choices: [...sent.choices.filter((choice) => !slots.has(choiceSlot(choice))), ...current.choices],
+    tweaks: [...sent.tweaks.filter((set) => !tweaked.has(`${set.tabId}\0${set.pane}`)), ...current.tweaks],
+  });
+}
+
 // A click on a pin's composer card asks the panel to open that pin's comment
 // card. One pending slot: only the composer fills it (a user click), and only
 // the Comment layer of the pin's pane takes it, once and while still fresh.
@@ -469,6 +501,11 @@ const VISUALIZE_PIN_OPEN_TTL_MS = 5_000;
 let pinOpen: { sessionId: string; pinId: string; at: number } | null = null;
 
 export function requestVisualizePinOpen(sessionId: string, pinId: string, now = performance.now()): void {
+  openPin(sessionId, pinId, now);
+  tellVisualizeWindows({ type: 'pin-open', sessionId, pinId });
+}
+
+function openPin(sessionId: string, pinId: string, now: number): void {
   pinOpen = { sessionId, pinId, at: now };
   emit();
 }
@@ -574,11 +611,11 @@ export function visualizePaneChoices(
     .map(({ group, choice }) => ({ group, choice }));
 }
 
-export function visualizePinChip(pin: VisualizePin, n: number): string {
+function visualizePinChip(pin: VisualizePin, n: number): string {
   return `${n} · ${pin.label}`;
 }
 
-export function visualizeChoicesChip(choices: readonly VisualizeChoice[]): string {
+function visualizeChoicesChip(choices: readonly VisualizeChoice[]): string {
   return `☑ ${choices.map((choice) => choice.label || choice.choice).join(', ')}`;
 }
 
@@ -593,7 +630,7 @@ function visualizeTweaksLabel(tweaks: readonly VisualizeTweakSet[]): string {
   return tweaks.map(visualizeTweakChangesText).join('; ');
 }
 
-export function visualizeTweaksChip(tweaks: readonly VisualizeTweakSet[]): string {
+function visualizeTweaksChip(tweaks: readonly VisualizeTweakSet[]): string {
   return `${VISUALIZE_TWEAKS_MARK} ${visualizeTweaksLabel(tweaks)}`;
 }
 
@@ -708,10 +745,12 @@ export function visualizeFeedbackPrompt(
   lines.push('</visualize_feedback>');
   return { text: lines.join('\n'), display: display.join('\n'), images };
 }
-
 registerVisualizeFeedbackBridge({
   getFor: visualizeFeedbackFor,
   subscribe,
   consume: consumeVisualizeFeedback,
   prompt: visualizeFeedbackPrompt,
 });
+
+onVisualizeNote('feedback', ({ sessionId, feedback: next }) => takeVisualizeFeedback(sessionId, next));
+onVisualizeNote('pin-open', ({ sessionId, pinId }) => openPin(sessionId, pinId, performance.now()));

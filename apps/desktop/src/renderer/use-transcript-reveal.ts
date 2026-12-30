@@ -7,7 +7,8 @@ import { END_TOLERANCE_PX } from './transcript-follow-rules';
 import { dockInsetMatches, onDockInsetLaidOut, transcriptDockInset } from './transcript-list-dock-inset';
 import { logTranscriptScroll } from './transcript-scroll-diagnostics';
 import { TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE, TRANSCRIPT_RELEARN_ATTRIBUTE } from './transcript-virtual-cache';
-import { transcriptScrollPosition } from './use-transcript-follow';
+import { scrollMetrics } from './use-transcript-follow';
+
 const readerPlaced = () => true;
 const notAsking = () => false;
 
@@ -236,12 +237,7 @@ export function useTranscriptReveal({
       }
       return found;
     };
-    const emitFallback = (
-      activeWaits: TranscriptEntryWait[],
-      elapsed: number,
-      positionGap: number,
-      domGap: number
-    ) => {
+    const emitFallback = (activeWaits: TranscriptEntryWait[], elapsed: number, positionGap: number, domGap: number) => {
       if (fallbackReported.current === lookKey) return;
       fallbackReported.current = lookKey;
       logTranscriptScroll('reveal-fallback', {
@@ -261,7 +257,7 @@ export function useTranscriptReveal({
     };
     /** What still holds the visit, by name; null once nothing does. */
     const holding = (root: HTMLElement, space: HTMLElement): TranscriptEntryWait | null => {
-      const position = transcriptScrollPosition(root);
+      const position = scrollMetrics(root);
       const elapsed = performance.now() - lookedSince.current.at;
       const positionGap = position.maxScrollTop - position.top;
       const domGap = root.scrollHeight - root.clientHeight - root.scrollTop;
@@ -345,6 +341,18 @@ export function useTranscriptReveal({
       cancelAnimationFrame(frame);
       stopInset?.();
     };
-  }, [active, content, draft, enabled, hasScrollGesture, provisional, reentry, revealedTimeline, viewport, visitKey, waits]);
+  }, [
+    active,
+    content,
+    draft,
+    enabled,
+    hasScrollGesture,
+    provisional,
+    reentry,
+    revealedTimeline,
+    viewport,
+    visitKey,
+    waits,
+  ]);
   return draft || !enabled || revealedTimeline === visitKey;
 }

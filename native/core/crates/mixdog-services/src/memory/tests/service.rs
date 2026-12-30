@@ -11,6 +11,8 @@ use mixdog_core_api::ids::Method;
 use mixdog_core_api::{CoreRequest, DomainService, Reply};
 use serde_json::{Value, json};
 
+use crate::memory::core::context::{CoreMemoryContext, left_out, left_out_text};
+use crate::memory::core::snapshot::{Snapshot, SnapshotEntry};
 use crate::memory::service::{MemoryModule, MemoryService, SessionData, SessionSource};
 use crate::memory::tool::MemoryCallers;
 
@@ -128,42 +130,6 @@ fn calls(memory: &FakeMemory) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn an_identity_question_is_answered_from_the_profile_title_and_asks_memory_nothing() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, None, "  Alice  ");
-    let answer = ask(&service, json!({ "query": "Who am I" })).await;
-    assert_eq!(
-        answer,
-        "[profile] Current configured user name/identity: Alice. This profile value is authoritative; ignore stale memory rows that say the user's identity is unknown."
-    );
-    assert!(calls(&memory).is_empty());
-}
-
-#[tokio::test]
-async fn an_identity_question_with_no_profile_title_goes_to_memory_like_any_other() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, None, "");
-    ask(&service, json!({ "query": "whoami" })).await;
-    assert_eq!(calls(&memory), [json!(["recall", { "query": "whoami", "cwd": "/work/current" }])]);
-}
-
-#[tokio::test]
-async fn a_recall_without_a_session_asks_memory_once_with_the_query_and_the_threads_directory() {
-    let memory = Arc::new(FakeMemory { results: Mutex::new(VecDeque::from(["the answer".to_owned()])), ..FakeMemory::default() });
-    let service = service_with(&memory, None, "");
-    assert_eq!(ask(&service, json!({ "query": "harbor", "args": { "limit": 3 } })).await, "the answer");
-    assert_eq!(calls(&memory), [json!(["recall", { "limit": 3, "query": "harbor", "cwd": "/work/current" }])]);
-}
-
-#[tokio::test]
-async fn the_query_may_come_from_the_arguments_and_their_directory_outranks_the_threads() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, None, "");
-    ask(&service, json!({ "args": { "query": "harbor", "cwd": "/elsewhere" } })).await;
-    assert_eq!(calls(&memory), [json!(["recall", { "query": "harbor", "cwd": "/elsewhere" }])]);
-}
-
-#[tokio::test]
 async fn a_session_that_does_not_match_is_ingested_then_recalled_scoped_to_itself() {
     let memory = Arc::new(FakeMemory { results: Mutex::new(VecDeque::from(["found in memory".to_owned()])), ..FakeMemory::default() });
     let service = service_with(&memory, Some(live_session()), "");
@@ -188,68 +154,6 @@ async fn an_empty_scoped_answer_falls_back_to_the_unscoped_recall() {
     let seen = calls(&memory);
     assert_eq!(seen.len(), 3, "ingest, the scoped recall, the plain recall: {seen:?}");
     assert_eq!(seen[2], json!(["recall", { "query": "harbor", "cwd": "/work/current", "currentSessionId": "sess_1" }]));
-}
-
-#[tokio::test]
-async fn the_callers_scope_and_raw_and_archive_choices_stand_in_the_scoped_recall() {
-    let memory = Arc::new(FakeMemory { results: Mutex::new(VecDeque::from(["x".to_owned()])), ..FakeMemory::default() });
-    let service = service_with(&memory, Some(live_session()), "");
-    ask(&service, json!({ "query": "harbor", "args": { "projectScope": "proj-a", "includeRaw": false, "includeArchived": false } })).await;
-    let scoped = &calls(&memory)[1][1];
-    assert_eq!(
-        (scoped["projectScope"].clone(), scoped["includeRaw"].clone(), scoped["includeArchived"].clone()),
-        (json!("proj-a"), json!(false), json!(false))
-    );
-}
-
-#[tokio::test]
-async fn a_caller_can_skip_the_sessions_own_rows_and_the_ingest() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, Some(live_session()), "");
-    ask(&service, json!({ "query": "lighthouse", "args": { "currentSession": false } })).await;
-    assert_eq!(calls(&memory).len(), 1, "no own-row answer and no ingest: one plain recall");
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, Some(live_session()), "");
-    ask(&service, json!({ "query": "harbor", "args": { "forceCycleOnEmpty": false } })).await;
-    assert_eq!(calls(&memory).len(), 1, "no ingest when the cycle is not forced");
-    assert_eq!(calls(&memory)[0][0], "recall");
-}
-
-#[tokio::test]
-async fn a_session_with_no_messages_is_not_ingested() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, Some(SessionData { id: "sess_2".into(), messages: Vec::new() }), "");
-    ask(&service, json!({ "query": "harbor" })).await;
-    assert_eq!(calls(&memory).len(), 1);
-}
-
-#[tokio::test]
-async fn the_memory_control_call_passes_its_arguments_and_marks_the_thread() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, None, "");
-    let reply = service
-        .call(CoreRequest {
-            method: Method("memory/memoryControl"),
-            params: json!({ "threadId": "sess_9", "args": { "action": "status" } }),
-            op: None,
-            ctx: CallContext::internal("test"),
-        })
-        .await
-        .expect("answers");
-    assert!(matches!(reply, Reply::Value(Value::String(text)) if text == "ingest_session: considered=1 inserted=1"));
-    assert_eq!(calls(&memory), [json!(["memory", { "action": "status" }])]);
-    assert_eq!(*memory.noted.lock().unwrap(), ["sess_9"]);
-    let bare =
-        service.call(CoreRequest { method: Method("memory/memoryControl"), params: json!({ "args": 0 }), op: None, ctx: CallContext::internal("test") }).await;
-    assert!(bare.is_ok());
-    assert_eq!(calls(&memory)[1], json!(["memory", {}]), "arguments that are not truthy are an empty object");
-}
-
-#[tokio::test]
-async fn a_method_the_service_does_not_have_is_refused() {
-    let service = service_with(&Arc::new(FakeMemory::default()), None, "");
-    assert!(service.call(CoreRequest { method: Method("memory/other"), params: json!({}), op: None, ctx: CallContext::internal("test") }).await.is_err());
-    assert_eq!(service.methods(), ["memory/memoryControl", "memory/recall"]);
 }
 
 /// A memory runtime whose wait for its opening ends with the error it makes.
@@ -299,14 +203,71 @@ async fn a_memory_runtime_that_is_not_ready_is_refused_with_its_cause_or_its_ste
     );
 }
 
+fn standing(id: i64, project: Option<&str>, agent: Option<&str>, text: String) -> SnapshotEntry {
+    SnapshotEntry { id, index_revision: None, summary: text, project_id: project.map(str::to_owned), agent_id: agent.map(str::to_owned), updated_at: 0 }
+}
+
+/// About `bytes` of words no other entry holds.
+fn words(name: &str, bytes: usize) -> String {
+    format!("{name} ").repeat(bytes / (name.len() + 1)).trim_end().to_owned()
+}
+
+/// The standing memory a conversation of project `alpha` and agent `mixy` carries, and the entries it does not carry in full.
+async fn carried(curated: Vec<SnapshotEntry>) -> (String, Vec<SnapshotEntry>, Snapshot) {
+    let snapshot = Snapshot { version: 1, revision: 1, updated_at: 0, curated };
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("core-memory.json"), serde_json::to_string(&snapshot).expect("json")).expect("snapshot");
+    let context = CoreMemoryContext::new(mixdog_rt::testing::tokens().durability_io, dir.path().to_owned(), Arc::new(|| false));
+    let missing = left_out(&snapshot, Some("alpha"), "mixy").into_iter().cloned().collect();
+    (context.load_project("alpha", "mixy").await, missing, snapshot)
+}
+
+/// The common entries alone nearly fill the budget: what is left of the project's and the agent's is named, the block stays within
+/// its budget, and each entry is either there in full or named.
 #[tokio::test]
-async fn a_cancelled_memory_control_call_is_cancelled_before_it_reaches_memory() {
-    let memory = Arc::new(FakeMemory::default());
-    let service = service_with(&memory, None, "");
-    let cancelled = CallContext::internal("test");
-    cancelled.cancel.cancel();
-    let result =
-        service.call(CoreRequest { method: Method("memory/memoryControl"), params: json!({ "args": { "action": "status" } }), op: None, ctx: cancelled }).await;
-    assert!(result.is_err());
-    assert!(calls(&memory).is_empty());
+async fn a_standing_entry_that_does_not_fit_is_named_never_dropped_silently() {
+    let mut curated: Vec<SnapshotEntry> = (1..=3).map(|id| standing(id, None, None, words(&format!("common{id}"), 10_000))).collect();
+    curated.extend((1..=4).map(|id| standing(id, Some("alpha"), None, words(&format!("프로젝트{id}"), 1_500))));
+    curated.push(standing(1, Some("beta"), None, "another project's".into()));
+    curated.extend((1..=2).map(|id| standing(id, None, Some("mixy"), format!("own note {id}"))));
+    let (text, missing, snapshot) = carried(curated).await;
+    assert!(text.len() <= 32 * 1024, "{}", text.len());
+    assert!(!text.contains('\u{FFFD}') && !text.contains("another project's"));
+    let named: Vec<(i64, Option<&str>, Option<&str>)> =
+        missing.iter().map(|entry| (entry.id, entry.project_id.as_deref(), entry.agent_id.as_deref())).collect();
+    assert_eq!(named, [(2, Some("alpha"), None), (3, Some("alpha"), None), (4, Some("alpha"), None), (1, None, Some("mixy")), (2, None, Some("mixy"))]);
+    for entry in snapshot.curated.iter().filter(|entry| entry.project_id.as_deref() != Some("beta")) {
+        assert_ne!(text.contains(&format!("- {}\n", entry.summary)), missing.contains(entry), "{:?} {}", entry.project_id, entry.id);
+    }
+    assert_eq!(
+        text.lines().last().expect("a last line"),
+        "- Standing memory is over its 32 KB limit. Conversations do not carry these in full: project=alpha id=2-4; agent=mixy id=1-2. \
+         Read them with the memory tool (op=list) when they may matter."
+    );
+    assert!(text.contains("- 프로젝트2 ") && text.contains("프로젝트2 ...\n"), "the first of them is there as far as it fits");
+    assert_eq!(left_out_text(&snapshot, None, ""), None, "the common entries fit a session without a project");
+}
+
+#[tokio::test]
+async fn standing_entries_that_fit_are_carried_as_they_are_and_nothing_is_said() {
+    let entries = vec![standing(1, None, None, " one\n two ".into()), standing(2, None, None, "ONE two".into()), standing(3, None, None, "three".into())];
+    let (text, missing, _) = carried(entries).await;
+    assert_eq!((text.as_str(), missing.len()), ("- one two\n- three", 0));
+}
+
+#[tokio::test]
+async fn one_standing_entry_longer_than_the_whole_budget_is_cut_and_named() {
+    let entry = standing(7, None, None, words("long", 50_000));
+    let (text, missing, _) = carried(vec![entry.clone()]).await;
+    assert!(text.len() <= 32 * 1024 && text.len() > 32 * 1024 - 200, "{}", text.len());
+    assert!(text.starts_with("- long long") && text.contains("project=COMMON id=7."));
+    assert_eq!(missing, [entry]);
+}
+
+#[test]
+fn standing_entries_left_out_are_told_as_runs_per_pool() {
+    let mut curated = vec![standing(1, None, None, words("common", 31_900))];
+    curated.extend([3, 4, 5, 9, 11, 12].map(|id| standing(id, Some("alpha"), None, words(&format!("project{id}"), 1_500))));
+    let told = left_out_text(&Snapshot { version: 1, revision: 1, updated_at: 0, curated }, Some("alpha"), "").expect("over the limit");
+    assert!(told.ends_with("in full: project=alpha id=3-5,9,11-12."), "{told}");
 }

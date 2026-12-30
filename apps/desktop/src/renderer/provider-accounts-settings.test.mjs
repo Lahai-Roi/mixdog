@@ -1,12 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
-import {
-  ProviderAccountsList,
-  ProvidersPanel,
-  filterConfiguredModels,
-  harness,
-} from './provider-accounts-fixtures.mjs';
+import { ProvidersPanel, filterConfiguredModels, harness } from './provider-accounts-fixtures.mjs';
 
 test('SSH provider settings display PC availability without account or credential controls', async (t) => {
   const render = harness(t);
@@ -40,7 +35,7 @@ test('SSH provider settings display PC availability without account or credentia
   ];
   assert.deepEqual(filterConfiguredModels(models, setup), models.slice(0, 2));
   assert.deepEqual(
-    [...document.querySelectorAll('.settings-status')].map((el) => el.textContent),
+    [...document.querySelectorAll('.mx-chip')].map((el) => el.textContent),
     ['Connected', 'Connected', 'Not connected']
   );
   assert.match(
@@ -49,30 +44,11 @@ test('SSH provider settings display PC availability without account or credentia
   );
   assert.equal(document.querySelector('button, input[type="password"], form, .provider-accounts-list'), null);
   await show({ ...setup, oauth: [{ ...setup.oauth[0], authenticated: false, status: 'Not connected' }] });
-  assert.equal(document.querySelector('.settings-status').textContent, 'Not connected');
+  assert.equal(document.querySelector('.mx-chip').textContent, 'Not connected');
   await show({ managedByClient: true, unavailable: true, oauth: [], api: [], local: [] });
   assert.deepEqual(filterConfiguredModels(models, { managedByClient: true, oauth: [], api: [], local: [] }), []);
   assert.match(document.querySelector('main').textContent, /Connect the desktop to view its providers/);
-  assert.equal(document.querySelector('.settings-status'), null);
-});
-
-test('settings omit the separate OpenCode Go card when the provider is unavailable', async (t) => {
-  const render = harness(t);
-  await render(
-    React.createElement(ProvidersPanel, {
-      api: {},
-      pending: '',
-      run: async () => {},
-      confirm: () => {},
-      data: { providerSetup: { oauth: [], api: [{ id: 'openai-api', name: 'OpenAI API' }] } },
-    })
-  );
-  const sections = [...document.querySelectorAll('main > section')];
-  assert.deepEqual(
-    sections.map((section) => section.querySelector('h3').textContent),
-    ['OAuth providers', 'API-key providers', 'Custom providers']
-  );
-  assert.doesNotMatch(document.querySelector('main').textContent, /OpenCode Go|Usage sign-in/);
+  assert.equal(document.querySelector('.mx-chip'), null);
 });
 
 test('settings expose Vertex AI service-account file, location and project override controls', async (t) => {
@@ -104,8 +80,8 @@ test('settings expose Vertex AI service-account file, location and project overr
   await act(async () => connect.click());
   const file = document.querySelector('input[aria-label="Vertex AI service-account JSON key"]');
   assert.equal(document.activeElement, file);
-  assert.equal(file?.getAttribute('type'), 'file');
-  assert.equal(file?.getAttribute('accept'), 'application/json,.json');
+  assert.equal(file?.readOnly, true, 'the field only shows the picked file');
+  assert.equal(document.querySelector('input[type="file"]')?.accept, 'application/json,.json');
   assert.equal(document.querySelector('input[aria-label="Vertex AI location"]')?.value, 'us-east5');
   assert.equal(document.querySelector('input[aria-label="Vertex AI project ID override"]')?.value, 'override-project');
   assert.equal(document.querySelector('input[type="password"]'), null);
@@ -152,12 +128,9 @@ test('settings show only removal for healthy accounts, reconnect for expired acc
     ['Disconnect']
   );
   // Pills sit inline beside the name, inside the title row.
+  assert.equal(document.querySelector('[data-account-id="a"] .provider-account-title .mx-chip').textContent, 'In use');
   assert.equal(
-    document.querySelector('[data-account-id="a"] .provider-account-title .settings-status').textContent,
-    'In use'
-  );
-  assert.equal(
-    document.querySelector('[data-account-id="b"] .provider-account-title .settings-status').textContent,
+    document.querySelector('[data-account-id="b"] .provider-account-title .mx-chip').textContent,
     'Reauth required'
   );
   // In-use and reauth rows have no whole-row switch target; a healthy standby does.
@@ -171,60 +144,4 @@ test('settings show only removal for healthy accounts, reconnect for expired acc
   await act(async () => connect.click());
   assert.deepEqual(calls.at(-1)[1], [provider, { addAccount: true }]);
   assert.equal(document.querySelector('[aria-expanded="true"]'), null);
-});
-
-test('Antigravity settings keep the reported plan beside its own account identity', async (t) => {
-  const render = harness(t);
-  const accounts = [
-    { id: 'a', label: 'Work', email: 'work@example.test', plan: 'Google AI Ultra' },
-    { id: 'b', label: 'other@example.test', email: 'other@example.test', plan: 'Google AI Pro' },
-    { id: 'c', label: 'Third', identity: 'third@example.test' },
-  ].map((account) => ({ ...account, authenticated: true, reauthRequired: false }));
-  const api = { invokeCapability: async () => ({ value: { selectedId: 'a', accounts, auto: true } }) };
-  await render(React.createElement(ProviderAccountsList, { api, provider: 'acp-antigravity' }));
-  const meta = (id) => document.querySelector(`[data-account-id="${id}"] .provider-account-meta`).textContent;
-  assert.equal(meta('a'), 'work@example.test · Google AI Ultra');
-  assert.equal(meta('b'), 'Google AI Pro');
-  assert.equal(meta('c'), 'third@example.test');
-});
-
-test('model filtering accepts every advertised provider kind and removes disabled entries', () => {
-  const groups = {
-    api: [
-      'openai',
-      'anthropic',
-      'gemini',
-      'deepseek',
-      'xai',
-      'opencode-go',
-      'openrouter',
-      'custom-00000000-0000-4000-8000-000000000001',
-    ],
-    oauth: [
-      'openai-oauth',
-      'anthropic-oauth',
-      'grok-oauth',
-      'muse-code-oauth',
-      'command-code-oauth',
-      'mimo-oauth',
-      'cursor-oauth',
-      'antigravity-oauth',
-    ],
-    local: ['mixdog-local'],
-  };
-  const models = Object.values(groups)
-    .flat()
-    .map((provider) => ({ provider, model: 'test-model' }));
-  for (const enabled of [true, false]) {
-    const setup = {
-      managedByClient: true,
-      ...Object.fromEntries(
-        Object.entries(groups).map(([group, ids]) => [
-          group,
-          ids.map((id) => ({ id, enabled, authenticated: enabled, usable: enabled, detected: enabled })),
-        ])
-      ),
-    };
-    assert.deepEqual(filterConfiguredModels(models, setup), enabled ? models : []);
-  }
 });

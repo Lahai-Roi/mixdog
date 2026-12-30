@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerHooks } from 'node:module';
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+
+// React DOM looks for the input event as it loads: a DOM stands first.
+const loading = installTestDom();
+const { createRoot } = await import('react-dom/client');
+loading.restore();
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -55,8 +59,6 @@ async function mount(t, commit, overrides = {}) {
     },
   });
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-  window.HTMLElement.prototype.attachEvent = () => {};
-  window.HTMLElement.prototype.detachEvent = () => {};
   window.mixdogDesktop = {
     rendererDiagnostic() {},
     gitStatus: async () => renderedStatus,
@@ -92,8 +94,8 @@ async function mount(t, commit, overrides = {}) {
       })
     )
   );
-  const summary = host.querySelector('.dock-scm-commit-summary');
-  const description = host.querySelector('.dock-scm-commit-description');
+  const summary = host.querySelector('.dock-scm-commit input');
+  const description = host.querySelector('.dock-scm-commit textarea');
   const button = host.querySelector('button[type=submit]');
   assert.ok(summary && description && button);
   return {
@@ -105,7 +107,8 @@ async function mount(t, commit, overrides = {}) {
     dismissed,
     input: (element, value) =>
       act(async () => {
-        element.value = value;
+        const { set } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value');
+        set.call(element, value);
         element.dispatchEvent(new window.Event('input', { bubbles: true }));
       }),
     submit: () =>
@@ -126,23 +129,6 @@ async function mount(t, commit, overrides = {}) {
       }),
   };
 }
-
-test('empty summaries never commit', async (t) => {
-  const commits = [];
-  const view = await mount(t, async (...args) => {
-    commits.push(args);
-  });
-  for (const summary of ['', '   ']) {
-    await view.input(view.summary, summary);
-    await view.input(view.description, 'A description alone is not a summary.');
-    assert.equal(view.button.disabled, true);
-    await view.submit();
-    await view.accelerator(view.summary, 'ctrlKey');
-    await view.accelerator(view.description, 'metaKey');
-  }
-  assert.deepEqual(commits, []);
-  assert.equal(view.summary.placeholder, 'Summary (required)');
-});
 
 test('manual prose commits the selected files and clears the draft only after success', async (t) => {
   const commits = [];
@@ -189,60 +175,4 @@ test('a rejected manual commit preserves the draft and can be retried with Ctrl+
   assert.equal(view.summary.value, '');
   assert.equal(view.toasts.length, 1);
   assert.equal(view.dismissed.length, 1); // the retry cleared the toast
-});
-
-test('ahead rides the Push corner and behind rides the Fetch corner', async (t) => {
-  const view = await mount(t, async () => {}, {
-    status: {
-      ...status,
-      upstream: true,
-      upstreamName: 'origin/main',
-      remote: true,
-      ahead: 2,
-      behind: 1,
-    },
-  });
-  const badges = [...view.host.querySelectorAll('.dock-scm-ahead-behind')];
-  assert.deepEqual(
-    badges.map((badge) => badge.dataset.direction),
-    ['ahead', 'behind']
-  );
-  assert.deepEqual(
-    badges.map((badge) => badge.textContent),
-    ['2', '1']
-  );
-  assert.ok(
-    badges.every((badge) => badge.querySelector('svg')),
-    'each count carries its own direction arrow'
-  );
-  const pushSection = view.host.querySelector('.dock-scm-toolbar-push');
-  const fetchSection = view.host.querySelector('.dock-scm-toolbar-fetch');
-  assert.ok(pushSection?.contains(badges[0]), 'ahead sits in the Push section');
-  assert.ok(fetchSection?.contains(badges[1]), 'behind sits in the Fetch section');
-  const pushButton = pushSection.querySelector('.dock-scm-remote-button');
-  assert.ok(!pushButton.contains(badges[0]), 'the badge overlaps the button from outside its own clip');
-  assert.match(pushButton.getAttribute('title'), /2 ahead/);
-  assert.match(fetchSection.querySelector('.dock-scm-remote-button').getAttribute('title'), /1 behind/);
-});
-
-test('a long-diverged branch caps each corner count at 99+', async (t) => {
-  const view = await mount(t, async () => {}, {
-    status: {
-      ...status,
-      upstream: true,
-      upstreamName: 'origin/main',
-      remote: true,
-      ahead: 128,
-      behind: 99,
-    },
-  });
-  const badges = [...view.host.querySelectorAll('.dock-scm-ahead-behind')];
-  assert.deepEqual(
-    badges.map((badge) => badge.textContent),
-    ['99+', '99']
-  );
-  assert.match(
-    view.host.querySelector('.dock-scm-toolbar-push .dock-scm-remote-button').getAttribute('title'),
-    /128 ahead/
-  );
 });

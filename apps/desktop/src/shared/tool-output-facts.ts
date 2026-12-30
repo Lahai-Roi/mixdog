@@ -7,13 +7,15 @@ import { toolCallDisplayIdentity } from '../../../../packages/protocol-client/sr
 import { extractErrorCause, formatToolSurface } from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { agentActionTitle, agentResponseTitle, bridgeDescribeResult, deriveToolCardModel, resultTerminalStatus } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import { bridgeDescribeResult, deriveToolCardModel, resultTerminalStatus } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { isEmptyLookupResult } from '../../../../packages/protocol-client/src/rows/tool-result-summary.mjs';
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { readRowsForDisplay } from '../../../../packages/protocol-client/src/rows/read-row-numbers.mjs';
+// biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error Shared runtime module is JavaScript.
-import { parseTaskNotification } from '../../../../packages/protocol-client/src/shared/task-notification-envelope.mjs';
+import { parseTaskNotification, shownTaskStart } from '../../../../packages/protocol-client/src/shared/task-notification-envelope.mjs';
+import { shortTaskIdOf, wholeTaskId } from '../../../../packages/protocol-client/src/shared/task-id.mjs';
 
 export interface ToolHeaderFailure {
   kind: 'failed' | 'timeout' | 'stale' | 'cancelled';
@@ -63,8 +65,6 @@ export interface ToolOutputFacts extends ToolOutputBasics {
   failure: string;
   failureInfo?: ToolHeaderFailure | null;
   agentResponse: boolean;
-  /** An agent call's title as the runtime writes it (localized by `localizeAgentTitle`). */
-  agentTitle: string;
   /** The displayed output of a call with no `result` (its background body). */
   bodyFallback?: string;
   /** Read from the displayed output: a routine "ok", an image marker, its
@@ -102,7 +102,9 @@ export const TOOL_ACTIVITY_ROUTINE_RESULT =
   /^(?:ok|done|success(?:ful)?|completed|finished|updated|written|applied|saved|loaded|cancelled)[.!]?$/i;
 const TASK_ENVELOPE_TOOLS = /^(?:task|agent)$/;
 const MACHINE_ID = /\b[a-z]+_\d{10,}_([0-9a-f]{4,})\b/gi;
-const TOOL_USE_ID = /\b(?:task-)?toolu_[A-Za-z0-9]{10,}([A-Za-z0-9]{6})\b/g;
+const TOOL_USE_ID = /(?<!task-)\btoolu_[A-Za-z0-9]{10,}([A-Za-z0-9]{6})\b/g;
+/** A task's id among other words, by what no other word starts with; one that goes on to an extension names a file. */
+const TASK_ID = /\btask(?:-(?:toolu|call)|_call)_[\w~]+(?![\w~]|\.\w)/g;
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
 const DESKTOP_TOOL_ACTIVITY_ALIASES = new Map([
@@ -126,12 +128,28 @@ function oneLine(value: unknown, max = 180): string {
   return text.length > max ? `${text.slice(0, Math.max(1, max - 1)).trimEnd()}…` : text;
 }
 
-/** `job_1790959235138_971b88` reads as `971b88`, and a tool-use task id
- *  (`task-toolu_01Ghcu…W1Sk2`) by its last six characters: the prefix is
- *  noise and the suffix is what tells two background tasks apart. Short ids
- *  (`a1`) are already readable and stay as they are. */
+/** `job_1790959235138_971b88` reads as `971b88` and a tool use's id
+ *  (`toolu_01Ghcu…W1Sk2`) by its last six characters: the prefix is noise and
+ *  the suffix is what tells two apart. A task's id is the one of
+ *  `shortTaskId`. Short ids (`a1`) are already readable and stay as they are. */
 export function shortMachineId(text: string): string {
-  return text.replace(MACHINE_ID, '$1').replace(TOOL_USE_ID, '$1');
+  return text.replace(TASK_ID, shortTaskId).replace(MACHINE_ID, '$1').replace(TOOL_USE_ID, '$1');
+}
+
+const SHORT_TASK_IDS_MAX = 500;
+const shortTaskIds = new Map<string, string>();
+
+/** The id a model reads for the task `id` (`short_id` of mixdog-protocol `short_note.rs`), so a card, the model's words
+ *  and its next call name a task alike. An id with no such form is shortened as in any text. */
+export function shortTaskId(id: string): string {
+  let short = shortTaskIds.get(id);
+  if (!short) {
+    short = shortTaskIdOf(wholeTaskId(id));
+    if (!short) return shortMachineId(id);
+    if (shortTaskIds.size >= SHORT_TASK_IDS_MAX) shortTaskIds.clear();
+    shortTaskIds.set(id, short);
+  }
+  return short;
 }
 
 export function boundedTextOf(value: unknown, maxLength = 100_000): string {
@@ -353,6 +371,8 @@ export const TOOL_ACTIVITY_MODEL_INSTRUCTION: Array<Array<string | RegExp>> = [
     'Wait ceiling reached; task still running. If periodic reports were requested, write the user-facing report now, then call task wait for the next interval; otherwise continue independent work or end the turn.',
   ],
   ['(no result body — use read for full output)'],
+  ['(already given to you; task read with output:"tail" prints it again)'],
+  ['(already given to you; agent read with output:"tail" prints it again)'],
 ];
 const GUIDANCE_TRUNCATED_MIN = 50;
 const GUIDANCE_TRUNCATED_MAX = 80;
@@ -534,34 +554,86 @@ export function toolActivityIsCompleted(status: string): boolean {
   return /^(?:completed|complete|done|success|succeeded|checked)$/i.test(status);
 }
 
-function statusKey(status: string): string {
+export function statusKey(status: string): string {
   return status
     .trim()
     .toLowerCase()
     .replace(/[\s-]+/g, '_');
 }
 
+const STATUS_WORDS = {
+  queued: 'Queued',
+  running: 'Running',
+  completed: 'Completed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+  timeout: 'Timed out',
+  pending: 'Pending',
+};
+
+/** The status the runtime wrote as `status`, by its one name; null for one there is no word for. */
+export function knownStatus(status: string): keyof typeof STATUS_WORDS | null {
+  const key = statusKey(status);
+  if (key === 'canceled') return 'cancelled';
+  if (key === 'timed_out') return 'timeout';
+  return Object.hasOwn(STATUS_WORDS, key) ? (key as keyof typeof STATUS_WORDS) : null;
+}
+
 function plainStatusLabel(status: string): string {
-  switch (statusKey(status)) {
-    case 'queued':
-      return 'Queued';
-    case 'running':
-      return 'Running';
-    case 'completed':
-      return 'Completed';
-    case 'failed':
-      return 'Failed';
-    case 'cancelled':
-    case 'canceled':
-      return 'Cancelled';
-    case 'timeout':
-    case 'timed_out':
-      return 'Timed out';
-    case 'pending':
-      return 'Pending';
-    default:
-      return status;
-  }
+  const known = knownStatus(status);
+  return known ? STATUS_WORDS[known] : status;
+}
+
+/** What the app writes where a run or a read has no output. */
+const NO_OUTPUT = /^\((?:no output|no new output|no result body — use read for full output)\)$/;
+
+/** `text`, or nothing where it is only the app's word that there is no output. */
+export function toolActivityDropNoOutput(text: string): string {
+  return NO_OUTPUT.test(text.trim()) ? '' : text;
+}
+
+/** A task's output. The app labels each stream a program wrote, so its own word stands with no label over it. */
+function taskOutputBody(text: string): string {
+  return toolActivityDropEmptySections(toolActivityDropNoOutput(toolActivityStripInstructions(text)));
+}
+
+/** The line the app opens the result of a command it waited for with, where no exit code tells how it ended. */
+const SHELL_RUN_END =
+  /^Error: \[shell-run-failed\] \[(?:missing exit status|(?:timeout: (\d+)ms)? ?(?:signal: (\w+))? ?(?:cause: (?:timeout|(cancellation)(; process exit not confirmed)?))?)\][^\n]*(?:\n+|$)/;
+
+export interface ShellRunEnd {
+  /** What the command printed. */
+  output: string;
+  timeoutMs: number;
+  cancelled: boolean;
+  /** It was told to end and has not been seen to. */
+  unconfirmed: boolean;
+  signal: string;
+}
+
+export function shellRunEnd(text: string): ShellRunEnd | null {
+  const head = SHELL_RUN_END.exec(text);
+  if (!head) return null;
+  return {
+    output: text.slice(head[0].length),
+    timeoutMs: Number(head[1] ?? 0),
+    cancelled: Boolean(head[3]),
+    unconfirmed: Boolean(head[4]),
+    signal: head[2] ?? '',
+  };
+}
+
+/** An error that only words the state its task has already. */
+const STATE_ERROR = /^(?:timed out after \d+ ms|cancelled by task control)$/;
+
+/** The line the app opens a finished command's result with (`exit code: 0, duration: 4.6s`), and the output after it. */
+const COMPLETION_LEAD =
+  /^(?:exit code: (-?\d+)(?:, duration: ([\d.]+s|\d+m \d+s))?|duration: ([\d.]+s|\d+m \d+s))(?:\n|$)/;
+
+function completionResult(result: string, exitCode: string): { duration: string; output: string } {
+  const lead = COMPLETION_LEAD.exec(result);
+  if (!lead || (lead[1] !== undefined && lead[1] !== exitCode)) return { duration: '', output: result };
+  return { duration: lead[2] ?? lead[3] ?? '', output: result.slice(lead[0].length) };
 }
 
 export interface ParsedBackgroundTask {
@@ -574,6 +646,8 @@ export interface ParsedBackgroundTask {
   summary: string;
   command: string;
   shellSummary: boolean;
+  /** How long a finished command took, as the app writes it (`4.6s`, `2m 5s`). */
+  duration: string;
   error: string;
   code: string;
   signal: string;
@@ -616,12 +690,19 @@ function failedExitCode(raw: unknown): string {
 }
 
 function notificationTask(notification: Record<string, unknown>): ParsedBackgroundTask {
-  const code = failedExitCode(notification.exitCode);
+  const exit = failedExitCode(notification.exitCode);
   const status = String(notification.status || '');
   const normalizedStatus = statusKey(status);
-  const timeout = /^(?:timeout|timed_out)$/.test(normalizedStatus);
   const summary = String(notification.summary || '');
   const shell = /^Shell task [^(]*\(exit [^)]*\)(?::\s*([\s\S]*))?$/.exec(summary);
+  const error = String(notification.error || '');
+  const timeout = /^(?:timeout|timed_out)$/.test(normalizedStatus) || /^timed out after \d+ ms$/.test(error);
+  // The code of a command the app itself ended is of its own kill.
+  const code = shell && (timeout || /^cancell?ed$/.test(normalizedStatus)) ? '' : exit;
+  const result = String(notification.result || '');
+  const { duration, output } = shell
+    ? completionResult(result, String(notification.exitCode ?? '').trim())
+    : { duration: '', output: result };
   return {
     source: 'notification',
     taskId: String(notification.taskId || ''),
@@ -632,13 +713,14 @@ function notificationTask(notification: Record<string, unknown>): ParsedBackgrou
     summary,
     command: (shell?.[1] || '').trim(),
     shellSummary: Boolean(shell),
-    error: String(notification.error || ''),
+    duration,
+    error: STATE_ERROR.test(error) ? '' : error,
     code,
     signal: '',
     timeout,
-    failed: Boolean(code) || timeout || normalizedStatus === 'failed',
+    failed: Boolean(exit) || timeout || normalizedStatus === 'failed',
     running: false,
-    bodyText: toolActivityDropEmptySections(toolActivityStripInstructions(String(notification.result || ''))),
+    bodyText: taskOutputBody(output),
   };
 }
 
@@ -661,6 +743,7 @@ function backgroundBlockTask(lines: string[]): ParsedBackgroundTask {
   const normalizedStatus = statusKey(status);
   const timeout = meta.get('timed_out') === 'true' || /^(?:timeout|timed_out)$/.test(normalizedStatus);
   const signal = meta.get('signal') || '';
+  const error = meta.get('error') || '';
   return {
     source: 'block',
     taskId: meta.get('task_id') || '',
@@ -671,13 +754,14 @@ function backgroundBlockTask(lines: string[]): ParsedBackgroundTask {
     summary: '',
     command: '',
     shellSummary: false,
-    error: meta.get('error') || '',
+    duration: '',
+    error: STATE_ERROR.test(error) ? '' : error,
     code,
     signal,
     timeout,
     failed: Boolean(code) || timeout || Boolean(signal) || normalizedStatus === 'failed',
     running: status === 'running',
-    bodyText: toolActivityDropEmptySections(toolActivityStripInstructions(lines.slice(index).join('\n'))),
+    bodyText: taskOutputBody(lines.slice(index).join('\n')),
   };
 }
 
@@ -685,7 +769,7 @@ function backgroundBlockTask(lines: string[]): ParsedBackgroundTask {
 export function parseBackgroundTaskEnvelope(text: string): ParsedBackgroundTask | null {
   const notification = parseTaskNotification(text);
   if (notification) return notificationTask(notification);
-  const lines = text.split('\n');
+  const lines = String(shownTaskStart(text)).split('\n');
   if ((lines[0] ?? '').trim() !== 'background task') return null;
   return backgroundBlockTask(lines);
 }
@@ -716,7 +800,7 @@ export function toolActivityShellFailureFacts(output: string): { exit: string; r
   const first = output
     .split('\n')
     .map((line) => line.trim())
-    .find((line) => line && !/^\[[a-z_ ]+(?::[^\]]*)?\]$/i.test(line));
+    .find((line) => line && !NO_OUTPUT.test(line) && !/^\[[a-z_ ]+(?::[^\]]*)?\]$/i.test(line));
   return { exit: exit?.[1] ?? '', reason: toolActivityShortError(first ?? '') };
 }
 
@@ -885,7 +969,7 @@ export interface GitPatchOutput {
  *  git tool's output, or a shell git run's once its exit marker is off; null
  *  for any other output. Only the final line end goes, since a hunk may end in
  *  a blank context line (a lone space). A shell line cut at its width
- *  (`… [N chars cut]`) keeps the hunk counts whole but not the line, so it is
+ *  (`… [N chars cut] …`) keeps the hunk counts whole but not the line, so it is
  *  no patch either. */
 export function gitPatchOutput(normalizedName: string, command: string, rawOutput: unknown): GitPatchOutput | null {
   if (typeof rawOutput !== 'string') return null;
@@ -894,7 +978,7 @@ export function gitPatchOutput(normalizedName: string, command: string, rawOutpu
   const step = shellGitStep(normalizedName, command);
   if (!step) return null;
   const body = text.slice(shellExitHead(text)?.text.length ?? 0);
-  if (/ … \[\d+ chars cut\]$/m.test(body)) return null;
+  if (/ … \[\d+ chars cut\](?: … |$)/m.test(body)) return null;
   if (isCompletePatch(body)) return { patch: body, header: '' };
   const subcommand = gitSubcommand(step);
   const split = subcommand === 'show' || subcommand === 'log' ? splitCommitHeaders(body) : null;
@@ -909,14 +993,28 @@ export function shellExitHead(text: string): { text: string; code: number; repor
   return head ? { text: head[0], code: Number(head[1]), reported: Boolean(head[2]) } : null;
 }
 
+/** Whether the opening exit marker stands in the raw result alone: a live result comes without it. */
+export function shellExitHeadTaken(item: Pick<ToolFactsItem, 'result' | 'rawResult'>): boolean {
+  const { result, rawResult } = item;
+  return (
+    typeof result === 'string' &&
+    typeof rawResult === 'string' &&
+    result !== rawResult &&
+    shellExitHead(rawResult) !== null
+  );
+}
+
 /** What a failed command's label reads: its output, or its raw result's when
- *  only that keeps the `[exit code: N]` marker (the live result drops it). */
+ *  only that keeps the `[exit code: N]` marker (`shellExitHeadTaken`). */
 export function shellFailureOutput(
   rawResult: string,
   outputText: string,
+  headTaken: boolean,
   formatNonString?: (nonString: unknown) => string
 ): string {
-  if (!/^\[exit(?: code)?:\s*-?\d+\]/m.test(rawResult) || /^\[exit(?: code)?:/m.test(outputText)) return outputText;
+  if (!headTaken && (!/^\[exit(?: code)?:\s*-?\d+\]/m.test(rawResult) || /^\[exit(?: code)?:/m.test(outputText))) {
+    return outputText;
+  }
   return toolActivityCleanOutput(toolActivityOutputText(rawResult, formatNonString))
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t]+$/gm, '');
@@ -972,17 +1070,6 @@ function rawOutputTextForFacts(
   );
 }
 
-function agentTitleForFacts(
-  normalizedName: string,
-  args: Record<string, unknown>,
-  item: ToolFactsItem,
-  isAgentResponse: boolean
-): string {
-  if (normalizedName !== 'agent') return '';
-  const resultText = String(item.result ?? item.rawResult ?? '');
-  return isAgentResponse ? agentResponseTitle(args, 1, resultText) : agentActionTitle(args, resultText);
-}
-
 /** The facts of the row's own output alone, read once by the same code
  *  whichever side runs it (the host compares a cut copy's against the whole one's). */
 export function outputFactsOf(
@@ -1002,7 +1089,9 @@ export function outputFactsOf(
     {
       name: modeledName,
       args: item.args,
-      result: item.result,
+      // A call says the same of its exit while its card is live as once it is stored: a line said by one of them alone
+      // would come or go under the reader as the call is stored.
+      result: shellExitHeadTaken(item) ? item.rawResult : item.result,
       rawResult: item.rawResult,
       isError: item.isError,
       errorCount: item.errorCount,
@@ -1066,7 +1155,6 @@ export function outputFactsOf(
     failure,
     failureInfo: (model.failureInfo ?? model.headerFailure ?? null) as ToolHeaderFailure | null,
     agentResponse: Boolean(model.isAgentResponse),
-    agentTitle: agentTitleForFacts(normalizedName, args, item, Boolean(model.isAgentResponse)),
     ...(item.result == null ? { bodyFallback } : {}),
     routine: TOOL_ACTIVITY_ROUTINE_RESULT.test(text),
     image: /^\[image:/i.test(text),
@@ -1074,7 +1162,12 @@ export function outputFactsOf(
     line: labelLine,
     staged: /^staged\b/i.test(text),
     shellFailure: toolActivityShellFailureFacts(
-      shellFailureOutput(typeof item.rawResult === 'string' ? item.rawResult : '', body, formatters?.formatNonString)
+      shellFailureOutput(
+        typeof item.rawResult === 'string' ? item.rawResult : '',
+        body,
+        shellExitHeadTaken(item),
+        formatters?.formatNonString
+      )
     ),
     patchCounts: patch ? patchLineCounts(patch.patch) : null,
   };

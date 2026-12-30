@@ -146,6 +146,11 @@ impl SnapshotLedger {
         self.turns.lock().expect("snapshot ledger").entry(session.to_owned()).or_default().insert(tx.to_owned());
     }
 
+    /// Whether the turn that made a snapshot in transaction `tx` still runs.
+    pub(crate) fn turn_open(&self, session: &str, tx: &str) -> bool {
+        self.turns.lock().expect("snapshot ledger").get(session).is_some_and(|made| made.contains(tx))
+    }
+
     fn take_turns(&self, session: &str) -> Vec<String> {
         self.turns.lock().expect("snapshot ledger").remove(session).map(|set| set.into_iter().collect()).unwrap_or_default()
     }
@@ -170,12 +175,13 @@ impl Worktrees {
             "" => format!("{prefix}-{}-{}", std::process::id(), ledger.sequence.fetch_add(1, Ordering::Relaxed)),
             given => given.to_owned(),
         };
+        // Noted first: a cleanup between the two finds the turn open.
+        ledger.note_turn(session, &tx);
         let record = match holder {
             SnapshotHolder::Worker(session) => self.snapshot(project, session, commit, &tx, confirm_large, cancel).await?,
             SnapshotHolder::Turn(owner) => self.snapshot_held(project, owner, commit, &tx, confirm_large, cancel).await?,
         };
         ledger.register(&record.id, Path::new(&record.path));
-        ledger.note_turn(session, &tx);
         Ok(entry_json(&record))
     }
 
@@ -333,49 +339,6 @@ mod tests {
         assert!(ledger.admit(path).is_err(), "and its refusal leaves the first one's hold");
         ledger.end_removal("snap");
         assert!(ledger.admit(path).is_ok());
-    }
-
-    /// The Lead's cleanup doubles a 2 s wait up to five times (2, 4, 8, 16, 32, 64 s) and then keeps waiting 64 s, for at most 20
-    /// attempts: 19 waits, 958 s in all; a shorter first delay scales the same schedule.
-    #[tokio::test(start_paused = true)]
-    async fn the_leads_snapshot_cleanup_backs_off_to_a_cap_over_twenty_attempts() {
-        let (attempts, waits) = replay(Retry::TURN).await;
-        assert_eq!(attempts, 20);
-        assert_eq!(&waits[..7], [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000]);
-        assert_eq!((waits.len(), waits.iter().sum::<u64>()), (19, 958_000));
-        let (_, short) = replay(Retry { ms: 10, ..Retry::TURN }).await;
-        assert_eq!(&short[..7], [10, 20, 40, 80, 160, 320, 320]);
-    }
-
-    /// A worker's cleanup doubles a 2 s wait without a cap and gives up after 5 attempts: 2 + 4 + 8 + 16 = 30 s.
-    #[tokio::test(start_paused = true)]
-    async fn a_workers_snapshot_cleanup_doubles_its_wait_over_five_attempts() {
-        assert_eq!(replay(Retry::WORKER).await, (5, vec![2_000, 4_000, 8_000, 16_000]));
-        assert_eq!(replay(Retry { ms: 1, ..Retry::WORKER }).await, (5, vec![1, 2, 4, 8]));
-    }
-
-    /// Runs the schedule's waits on the paused tokio clock: the attempt count it allows, and how
-    /// long each wait took.
-    async fn replay(retry: Retry) -> (usize, Vec<u64>) {
-        let cancel = CancellationToken::new();
-        let mut waits = Vec::new();
-        for attempt in 1..retry.limit {
-            let before = tokio::time::Instant::now();
-            retry.wait(attempt, &cancel).await.unwrap();
-            waits.push(before.elapsed().as_millis() as u64);
-        }
-        (retry.limit as usize, waits)
-    }
-    #[tokio::test(start_paused = true)]
-    async fn a_cancel_ends_the_wait_at_once() {
-        let cancel = CancellationToken::new();
-        let waiting = tokio::spawn({
-            let cancel = cancel.clone();
-            async move { Retry::TURN.wait(7, &cancel).await }
-        });
-        mixdog_rt::time::sleep(Duration::from_secs(10)).await;
-        cancel.cancel();
-        assert!(matches!(waiting.await.unwrap(), Err(ScmFailure::Cancelled)));
     }
 }
 

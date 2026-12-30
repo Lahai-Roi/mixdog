@@ -28,9 +28,10 @@ import {
   studioSlotAction,
   useStudioDrag,
 } from './studio-attach-drag';
-import { StudioInputIcon } from './studio-input-icon';
+import { StudioInputIcon, StudioPicture } from './studio-input-icon';
 import { studioRoomSize } from './studio-request-options';
 import { type StudioClip, type StudioInput, type StudioRoom, studioClock } from './studio-support';
+import { Tabs } from './ui/segments';
 
 type SlotDrop = {
   source: StudioSlotTarget;
@@ -87,7 +88,7 @@ export function useStudioSlotDrops(onMove: SlotMove) {
   const [slotDrop, setSlotDrop] = useState<SlotDrop | null>(null);
   const strip = useRef<HTMLDivElement>(null);
   const focusNext = useRef<StudioSlotTarget | null>(null);
-  const { menuProps, menuElement: fileMenu } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
+  const { menuProps, menuElement: fileMenu } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext), false);
   const workItems = useContext(StudioWorkMenuContext);
   const [workMenu, setWorkMenu] = useState<ScmContextMenuState | null>(null);
   const menuElement = (
@@ -260,7 +261,7 @@ function keptLabel(item: StudioKeptItem): string {
 }
 
 function KeptThumb({ item }: { item: StudioKeptItem }) {
-  return item.look ? <img src={item.look} alt="" draggable={false} /> : <StudioInputIcon input={item.input} />;
+  return <StudioPicture src={item.look} input={item.input} />;
 }
 
 /** Held-but-not-shown attachments beside the slots: a chip of their count opening what each is, where it is sent,
@@ -415,11 +416,15 @@ export interface StudioWayChoice {
 
 type StudioWayPlace = 'composer' | 'rail';
 
-/** The ways as tabs over the composer, or a grid in the session panel; a single way offers no choice. While a
+/** The ways as tabs over the composer (on a phone the app's own), or a grid in the session panel; a single way offers no
+ *  choice. While a
  *  file only another way takes is dragged, that way's tab is marked as the one letting go switches to. */
-export function StudioWayPicker({ choice, place }: { choice: StudioWayChoice; place: StudioWayPlace }) {
+export function StudioWayPicker({ choice, place }: { choice: StudioWayChoice; place: StudioWayPlace | 'phone' }) {
   const hub = useStudioDrag();
   if (choice.ways.length < 2) return null;
+  if (place === 'phone') {
+    return <Tabs size="sm" label={t('Video mode')} items={choice.ways} value={choice.way} onChange={choice.onPick} />;
+  }
   const next = hub?.source && hub.fit?.fit === 'switch' ? hub.fit.way : '';
   return (
     <div className="studio-ways" data-place={place} role="tablist" aria-label={t('Video mode')}>
@@ -519,7 +524,7 @@ export function StudioWaySlots({
             if (!drag.justEnded()) void onOpenReference(reference, openIndex);
           }}
         >
-          <img src={reference.url} alt="" draggable={false} />
+          <StudioPicture src={reference.url} input="image" />
           <SlotCue action={cue} />
         </button>
         <button

@@ -13,7 +13,7 @@ for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'navi
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
-const { AlwaysAllowedList, alwaysAllowedItems, prefetchAlwaysAllowed } = await import('./agent-always-allowed.tsx');
+const { AlwaysAllowedList, alwaysAllowedItems } = await import('./agent-always-allowed.tsx');
 const { alwaysAllowNote } = await import('./BrowserApprovalHost.tsx');
 
 const PERMISSIONS = [
@@ -161,9 +161,9 @@ test('an upload whose receiving frame is the page itself shows that origin with 
 test('an upload whose receiving site is unconfirmed is never shown as the page origin being the destination', async () => {
   const { dock, prompt, send, unmount } = await mountUploadCard();
   await send({ ...prompt, receiverOrigin: '' });
-  const row = dock.querySelector('.approval-preview-row');
+  const row = dock.querySelector('.approval-target');
   assert.ok(row);
-  assert.equal(row.textContent, 'Receiving site not confirmedPage: https://app.example');
+  assert.equal(row.textContent, 'Receiving site not confirmed Page: https://app.example');
   await unmount();
 });
 function mountInFreshHost() {
@@ -202,7 +202,8 @@ test('the profile lists allows and "Ask again" revokes one, leaving the rest', a
   const { container, root, unmount } = mountInFreshHost();
   try {
     await act(async () => root.render(React.createElement(AlwaysAllowedList, { api, agentId: 'marketer' })));
-    const names = () => [...container.querySelectorAll('.connector-switch-name')].map((node) => node.textContent);
+    const names = () =>
+      [...container.querySelectorAll('[data-always-allowed] .mx-row-title')].map((node) => node.textContent);
     assert.deepEqual(names(), [
       'Send an email',
       'Submit a form in the browser',
@@ -212,7 +213,7 @@ test('the profile lists allows and "Ask again" revokes one, leaving the rest', a
     const revoke = (index) =>
       act(async () =>
         container
-          .querySelectorAll('.connector-switches-link')
+          .querySelectorAll('[data-always-allowed] button')
           [index].dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
       );
     await revoke(1);
@@ -245,23 +246,7 @@ function slowPermissionsHost() {
 const allow = (...actions) => ({ value: actions.map((action) => ({ action, mode: 'allow', rememberable: true })) });
 const flush = () => act(async () => new Promise((resolve) => setImmediate(resolve)));
 const listed = (container = dom.window.document) =>
-  [...container.querySelectorAll('.connector-switch-name')].map((node) => node.textContent);
-
-test("a warm-up's read in flight is the mounted list's read: the host is asked once", async () => {
-  const { api, reads } = slowPermissionsHost();
-  const warm = prefetchAlwaysAllowed(api, 'shared-bot');
-  const { container, root, unmount } = mountInFreshHost();
-  try {
-    await act(async () => root.render(React.createElement(AlwaysAllowedList, { api, agentId: 'shared-bot' })));
-    assert.equal(reads.length, 1);
-    reads[0].resolve(allow('email'));
-    await warm;
-    await flush();
-    assert.deepEqual(listed(container), ['Send an email']);
-  } finally {
-    await unmount();
-  }
-});
+  [...container.querySelectorAll('[data-always-allowed] .mx-row-title')].map((node) => node.textContent);
 
 test('a change announced mid-read ends on the newer answer, whatever order the host answers in', async () => {
   const { api, reads } = slowPermissionsHost();

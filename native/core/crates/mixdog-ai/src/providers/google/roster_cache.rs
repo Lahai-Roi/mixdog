@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mixdog_core_api::domain::media_input::MediaInputs;
 use mixdog_core_api::domain::provider::ModelRecord;
 use mixdog_core_api::domain::provider::WireIds;
 use serde_json::Value;
@@ -91,6 +92,7 @@ fn row_of_record(record: &ModelRecord) -> Value {
         row.insert("maxOutputTokens".into(), json!(max_output));
     }
     row.insert("supportsVision".into(), json!(record.supports_images.unwrap_or(false)));
+    record.media_inputs().write_to(&mut row);
     row.insert("supportsReasoning".into(), json!(record.supports_reasoning.unwrap_or(false)));
     row.insert("supportsFunctionCalling".into(), json!(true));
     row.insert("reasoningLevels".into(), json!(record.reasoning_levels));
@@ -116,6 +118,7 @@ fn record_of_row(row: &Value) -> Option<ModelRecord> {
     record.max_output_tokens = count("maxOutputTokens");
     record.supports_reasoning = row.get("supportsReasoning").and_then(Value::as_bool);
     record.supports_images = row.get("supportsVision").and_then(Value::as_bool);
+    record.set_media_inputs(MediaInputs::of_row(|key| row.get(key)));
     record.reasoning_levels = row
         .get("reasoningLevels")
         .and_then(Value::as_array)
@@ -127,4 +130,22 @@ fn record_of_row(row: &Value) -> Option<ModelRecord> {
         _ => None,
     };
     Some(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_row_keeps_audio_and_video_and_one_without_them_reads_as_unknown() {
+        let mut record = ModelRecord::new("gemini-4-neon");
+        (record.supports_audio, record.supports_video) = (Some(true), Some(false));
+        let mut row = row_of_record(&record);
+        let media = |row: &Value| record_of_row(row).map(|read| (read.supports_audio, read.supports_video));
+        assert_eq!(media(&row), Some((Some(true), Some(false))));
+        let fields = row.as_object_mut().unwrap();
+        fields.shift_remove("supportsAudioInput");
+        fields.shift_remove("supportsVideoInput");
+        assert_eq!(media(&row), Some((None, None)));
+    }
 }

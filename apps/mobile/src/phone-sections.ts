@@ -15,11 +15,13 @@ import {
   type DesktopSectionsPush,
   type RendererProtocolMethod,
 } from '../../desktop/src/shared/contract-sections.ts';
+import { isLastingNotice } from '../../desktop/src/shared/desktop-notice.ts';
 
-/** The sections the page's store carries. Not `notice`: a phone is shown a desktop notice only as it is raised, never one standing
- *  when it connected, so the phone's notices come from the notifications adapter (remote-protocol-notifications.ts) as raises the
- *  connected client hears, through `subscribeDesktopNotices`, not from held entries. */
-const NAMES = SECTION_NAMES.filter((name) => name !== 'notice');
+/** What the page's store is handed whole: every section, but of `notice` only a lasting condition's entries. A phone is shown any
+ *  other desktop notice only as it is raised, never one standing when it connected: those come from the notifications adapter
+ *  (remote-protocol-notifications.ts) as raises the connected client hears, through `subscribeDesktopNotices`. */
+const heldOnPhone = ({ section, value }: DesktopSectionEntry): boolean =>
+  section !== 'notice' || isLastingNotice((value as { code?: unknown } | null | undefined)?.code);
 
 const statusOf = (client: Client): DesktopProtocolStatus => {
   const state = client.status.state;
@@ -38,7 +40,7 @@ export function createPhoneSections(
   sectionsSourceFromFoldStore: SectionsFromFoldStore
 ): DesktopSectionsApi {
   const link = createSectionLink(boot);
-  const { upWith, notifications, currentClient } = link;
+  const { upWith, notifications } = link;
   const logins = createLoginFlows(link);
   const pushListeners = new Set<(push: DesktopSectionsPush) => void>();
   const emit = (push: DesktopSectionsPush): void => {
@@ -55,18 +57,29 @@ export function createPhoneSections(
     }
     return fsCall(method, params);
   };
+  /** The client that is up, or the first to be: a pairing that ends before it had one leaves the answer to the next. */
+  const firstClient = (): Promise<Client> =>
+    new Promise((resolve) => {
+      const stop = boot.onClient((client) => {
+        resolve(client);
+        queueMicrotask(() => stop());
+      });
+      void boot.start().catch(() => undefined);
+    });
   // A tell is not state: a phone whose leg was down is not told what was pushed meanwhile (the relay does not replay it), so the
   // state it hands out holds none; its page reads again on its own reconnect. Scoped section feeds are folded here because
   // `ProtocolClient` delivers their frames as notifications rather than into `client.store`.
   const entriesOf = (client: Client): DesktopSectionEntry[] => [
-    ...NAMES.filter((name) => !EVENT_SECTIONS.includes(name)).flatMap((name) => [...client.store.sections(name)]),
+    ...SECTION_NAMES.filter((name) => !EVENT_SECTIONS.includes(name)).flatMap((name) =>
+      [...client.store.sections(name)].filter(heldOnPhone)
+    ),
     ...scopedFeeds.heldEntries(),
   ];
 
   return {
     core: async () => true,
     snapshot: async () => {
-      const client = await currentClient();
+      const client = await firstClient();
       return { status: statusOf(client), entries: entriesOf(client), epoch: client.store.appFeed()?.epoch };
     },
     subscribe: (listener) => {
@@ -80,7 +93,7 @@ export function createPhoneSections(
           push({ kind: 'replace', stage: 'chunk', entries: entriesOf(client) });
           push({ kind: 'replace', stage: 'commit', epoch: client.store.appFeed()?.epoch });
         };
-        const source = sectionsSourceFromFoldStore(client.store, NAMES, () => statusOf(client));
+        const source = sectionsSourceFromFoldStore(client.store, SECTION_NAMES, () => statusOf(client));
         const offs = [
           source.subscribe(push),
           client.on((event) => {
@@ -97,8 +110,14 @@ export function createPhoneSections(
           for (const off of offs) off();
         };
       });
+      // What the listener holds is the retired pairing's; the next PC's client hands it a whole store of its own.
+      const offReset = boot.onPairingReset(() => {
+        listener({ kind: 'replace', stage: 'begin' });
+        listener({ kind: 'replace', stage: 'commit' });
+      });
       return () => {
         pushListeners.delete(listener);
+        offReset();
         stop();
       };
     },

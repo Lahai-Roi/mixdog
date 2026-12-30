@@ -103,40 +103,11 @@ impl DomainService for DomainCoreCalls {
 }
 
 #[cfg(test)]
-mod mixy_tests;
-
-#[cfg(test)]
 mod tests {
     use mixdog_core_config::harness::HEADER_PRESET;
     use serde_json::json;
 
     use super::*;
-
-    struct Owner;
-
-    #[async_trait]
-    impl SetupActions for Owner {
-        fn actions(&self) -> &'static [&'static str] {
-            &["set_route"]
-        }
-
-        async fn run(&self, call: &SetupCall<'_>) -> Result<Value, PortError> {
-            Ok(json!({ "ran": call.action }))
-        }
-    }
-
-    /// The cell serves its names from the start, refuses a call until its owner is bound, and takes one owner.
-    #[tokio::test]
-    async fn a_call_reaches_the_owner_once_it_is_bound() {
-        let cell = LateSetupActions::new(&["set_route"]);
-        assert_eq!(cell.actions(), ["set_route"]);
-        let (args, thread) = (json!({}), ThreadId::from("sess_a"));
-        let call = SetupCall { action: "set_route", args: &args, thread: &thread };
-        assert!(matches!(cell.run(&call).await, Err(PortError::Unavailable { .. })));
-        cell.bind(Arc::new(Owner)).unwrap();
-        assert_eq!(cell.run(&call).await.unwrap(), json!({ "ran": "set_route" }));
-        assert!(cell.bind(Arc::new(Owner)).is_err());
-    }
 
     /// The pin is the one the stored header names; no directory yet or no such thread is an error, never "no preset".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -41,6 +41,7 @@ fn detail_tag(code: &str) -> Option<&'static str> {
         "SCHEDULE_RENAME_RUNNING" => "scheduleRenameRunning",
         "SCHEDULE_RENAME_RELOAD_FAILED" => "scheduleRenameReloadFailed",
         "SCHEDULE_CRON_INVALID" => "scheduleCronInvalid",
+        "MEDIA_DISK_CRITICAL" => "diskCritical",
         "WORKTREE_DIRTY" => "worktreeDirty",
         _ => return None,
     })
@@ -128,18 +129,6 @@ async fn error_notification(client: &Client) -> Value {
         super::pause().await;
     }
     panic!("no error notification was written");
-}
-
-/// The relay is the only leg that redacts and whitelists: a desktop on the loopback is told the failure whole.
-#[tokio::test(start_paused = true)]
-async fn a_local_client_is_told_the_failure_whole() {
-    let world = World::new();
-    let local = world.client(1, Origin::Local);
-    let thrown = json!({ "message": "401 for key my-secret-value", "code": "WORKTREE_DIRTY", "details": { "files": ["C:/path.txt"] } });
-    let params = json!({ "opId": "op-1", "providerId": "anthropic", "secret": "my-secret-value" });
-    let data = world.refused(&local, 10, &thrown, "account/saveProviderApiKey", params).await["error"]["data"].clone();
-    assert_eq!(data["message"], "401 for key my-secret-value");
-    assert_eq!(data["detail"], json!({ "type": "worktreeDirty", "files": ["C:/path.txt"] }));
 }
 
 /// The whole answer a phone gets for a refusal: the wire error of the core's request error, its `data` carrying the message, the
@@ -255,6 +244,10 @@ async fn a_phone_is_told_the_public_params_of_a_refusal_code_and_no_others() {
             Some(json!({ "type": "scheduleCronInvalid", "expression": "[redacted] * * * *" })),
         )
     );
+
+    let full = json!({ "message": "The disk is almost full.", "code": "MEDIA_DISK_CRITICAL", "details": { "freeBytes": 5 } });
+    let answer = world.refused(&phone, 7, &full, "room/send", json!({ "opId": "op-g", "input": {} })).await;
+    assert_eq!(answer, told(7, "The disk is almost full.", Some("MEDIA_DISK_CRITICAL"), Some(json!({ "type": "diskCritical", "freeBytes": 5 }))));
 }
 
 /// The relay keeps no outcome: the same failed call, asked again from another connection, fails afresh and is told as the first

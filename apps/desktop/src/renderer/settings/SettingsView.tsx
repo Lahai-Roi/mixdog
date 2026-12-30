@@ -10,12 +10,14 @@ import {
   FolderGit2,
   GitBranch,
   Hammer,
+  HardDrive,
   Heart,
   Keyboard,
   KeyRound,
   Layers,
   Layers2,
   ListChecks,
+  Network,
   Paintbrush,
   Palette,
   PenLine,
@@ -24,7 +26,7 @@ import {
   type Settings,
   SlidersHorizontal,
   Smartphone,
-  Sparkles,
+  TextCursorInput,
   Users,
   Wrench,
   X,
@@ -33,14 +35,12 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { createPortal } from 'react-dom';
 
 import type { DesktopApi } from '../../shared/contract';
-import { isRemoteHostRenderer } from '../remote-ui-projection';
-import { isSshConnectionWindow } from '../desktop-connection';
 import { useConversationCover } from '../conversation-cover';
-import { useRemoteHostOpenAccess } from '../remote-host-access';
+import { isSshConnectionWindow } from '../desktop-connection';
 import { t } from '../i18n';
 import { isImeKey } from '../question-card-keys';
 import { scrimDismiss } from '../scrim-dismiss';
-import { useMobileRemoteSurface, usePhoneSurfaceMarked } from '../mobile-surface';
+import { usePhoneSurfaceMarked } from '../mobile-surface';
 import { useMobileBack } from '../mobile-back';
 import { acquireTitleBarDim, refreshTitleBarDim } from '../titlebar-dim';
 import { CapabilitySettings, getCachedCapabilitySettings, preloadCapabilitySettings } from './CapabilitySettings';
@@ -49,23 +49,20 @@ import { preloadConnectionInfo } from './connection-info';
 import { preloadDesktopStatus } from './desktop-status-cache';
 import { preloadNetworkProxy } from './network-proxy-settings';
 import { preloadProviderPanel } from './provider-panel';
-import { FOCUSABLE_SELECTOR, openModal, portaledMenuOpen, trapTab } from './dialog-modality';
+import { FOCUSABLE_SELECTOR, openModal, portaledMenuOpen, topNestedDialog, trapTab } from './dialog-modality';
 import { preloadGitPanelInfo } from './git-panel-info';
 import { ServerSettingsScope } from './server-settings-scope';
 import { onOpenNetworkProxyRequest } from './network-proxy-settings';
 import { RemotePcLabel } from '../RemotePcSwitcher';
 import {
-  DEVICE_SETTINGS_CATEGORIES,
-  type SETTINGS_ITEMS,
   categoryForSettingsItem,
-  settingsCategoriesForSurface,
   settingsCategoryForSurface,
   type SettingsCategory,
   type SettingsCategoryGroup,
+  type SettingsSection,
 } from './settings-items';
+import { useSettingsPages } from './use-settings-pages';
 import './settings.css';
-
-export type SettingsSection = (typeof SETTINGS_ITEMS)[number]['value'];
 
 type SettingsApi = Partial<DesktopApi>;
 
@@ -78,6 +75,11 @@ interface SettingsViewProps {
   initialSection?: SettingsSection | null;
   onCompose?: (text: string) => void;
   onClose(): void;
+  /** In a window of its own: the page alone, without the dialog's layer, modality and X. */
+  windowed?: boolean;
+  /** Which opening `initialSection` belongs to: another one goes to its page, also to the one it asked for before. */
+  opening?: unknown;
+  onCategory?(category: SettingsCategory): void;
 }
 
 const CATEGORY_ICONS = {
@@ -90,7 +92,7 @@ const CATEGORY_ICONS = {
   'harness-model': Layers,
   'harness-tools': Wrench,
   'output-style': PenLine,
-  delegation: ScrollText,
+  delegation: Network,
   'harness-roles': Users,
   harness: Layers2,
   providers: Cable,
@@ -100,12 +102,15 @@ const CATEGORY_ICONS = {
   auth: KeyRound,
   mcp: Plug,
   plugins: Blocks,
-  skills: Sparkles,
+  skills: ScrollText,
   system: Wrench,
+  storage: HardDrive,
   developer: Code,
   shortcuts: Keyboard,
+  credits: Users,
   about: Heart,
   display: Palette,
+  composer: TextCursorInput,
   work: Hammer,
   worktrees: FolderGit2,
 } satisfies Record<SettingsCategory, typeof Settings>;
@@ -240,28 +245,25 @@ export const SettingsView = memo(function SettingsView({
   initialSection = null,
   onCompose,
   onClose,
+  windowed = false,
+  opening,
+  onCategory,
 }: SettingsViewProps) {
-  const remoteSettings = isRemoteHostRenderer();
-  // A host that announces open access serves the Providers and Developer pages;
-  // an older one refuses their calls, so they stay hidden.
-  const hostOpenAccess = useRemoteHostOpenAccess();
-  // Pairing, notification settings and browser credentials belong to this PC's window.
-  const serverWindow = isSshConnectionWindow();
-  // The Shortcuts reference is keyboard-only, so the phone drops the tab.
-  const phone = useMobileRemoteSurface();
-  const hidden = (value: SettingsCategory) =>
-    (serverWindow && (value === 'connection' || value === 'auth' || value === 'notifications')) ||
-    (phone && value === 'shortcuts') ||
-    // 인증 관리 manages this PC's own browser vault; a remote surface has no
-    // access to it, so the page shows only on the PC's own window.
-    (remoteSettings && value === 'auth');
-  const visibleCategories = settingsCategoriesForSurface(remoteSettings, hostOpenAccess).filter(
-    (item) => !hidden(item.value)
+  const {
+    pages: visibleCategories,
+    devicePages: deviceCategories,
+    has: hasPage,
+    remote: remoteSettings,
+    hostOpenAccess,
+    serverWindow,
+  } = useSettingsPages();
+  const surfaceCategory = useCallback(
+    (next: SettingsCategory): SettingsCategory => {
+      const resolved = settingsCategoryForSurface(next, remoteSettings, hostOpenAccess);
+      return hasPage(resolved) ? resolved : 'general';
+    },
+    [remoteSettings, hostOpenAccess, hasPage]
   );
-  const surfaceCategory = (next: SettingsCategory): SettingsCategory => {
-    const resolved = settingsCategoryForSurface(next, remoteSettings, hostOpenAccess);
-    return hidden(resolved) ? 'general' : resolved;
-  };
   const startCategory = (): SettingsCategory => (initialSection ? categoryForSettingsItem(initialSection) : 'general');
   const [category, setCategory] = useState<SettingsCategory>(surfaceCategory(startCategory()));
   // A phone shows one screen at a time: the named category list, then the page a row opens. A page opened from the
@@ -281,21 +283,15 @@ export const SettingsView = memo(function SettingsView({
   const pendingPhoneFocusRef = useRef<'page' | 'list' | null>(null);
   const openCategory = useCallback(
     (next: SettingsCategory) => {
-      const resolved = settingsCategoryForSurface(next, remoteSettings, hostOpenAccess);
       if (phoneLayout) pendingPhoneFocusRef.current = 'page';
-      setCategory(
-        (serverWindow && (resolved === 'connection' || resolved === 'auth' || resolved === 'notifications')) ||
-          (remoteSettings && resolved === 'auth')
-          ? 'general'
-          : resolved
-      );
+      setCategory(surfaceCategory(next));
       setListShown(false);
     },
-    [phoneLayout, remoteSettings, hostOpenAccess, serverWindow]
+    [phoneLayout, surfaceCategory]
   );
   // A failed provider check links to the System page's Network proxy group.
   useEffect(() => onOpenNetworkProxyRequest(() => openCategory('system')), [openCategory]);
-  const deviceCategory = category === 'display' || category === 'skin';
+  const deviceCategory = deviceCategories.some((item) => item.value === category);
   useEffect(() => {
     if (!open) return;
     prefetchHarnessTools(api);
@@ -305,7 +301,7 @@ export const SettingsView = memo(function SettingsView({
 
   // Every (re)open starts fresh: explicit section when given, else General;
   // the kept-mounted dialog must not resume the last-visited page.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: remoteSettings is the trigger (surfaceCategory depends on it); surfaceCategory is recreated every render.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the opening, its section and the host's access are the triggers; startCategory is recreated every render.
   useEffect(() => {
     if (!open) {
       lastListCategoryRef.current = null;
@@ -318,19 +314,20 @@ export const SettingsView = memo(function SettingsView({
     lastListCategoryRef.current = null;
     pendingPhoneFocusRef.current = null;
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
-  }, [open, initialSection, remoteSettings, hostOpenAccess]);
+  }, [open, initialSection, opening, remoteSettings, hostOpenAccess]);
+  useLayoutEffect(() => onCategory?.(category), [category, onCategory]);
   // Windows caption controls are native chrome, outside the DOM backdrop.
   // Hold their matching composited colors for the full settings lifetime.
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open || windowed) return undefined;
     return acquireTitleBarDim();
-  }, [open]);
+  }, [open, windowed]);
   // Re-sample once the mounted dialog's scrim is live (and let jsdom tests see
   // the composited color without relying on the rAF follow window).
   useEffect(() => {
-    if (!open) return;
+    if (!open || windowed) return;
     refreshTitleBarDim();
-  }, [open]);
+  }, [open, windowed]);
   useSettingsWarmup(api, open, category);
   // biome-ignore lint/correctness/useExhaustiveDependencies: category is the trigger: scroll to the top on every page change.
   useLayoutEffect(() => {
@@ -353,7 +350,7 @@ export const SettingsView = memo(function SettingsView({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: restoreFocus only reads refs, so one registration per open is enough.
   useLayoutEffect(() => {
-    if (!open) return undefined;
+    if (!open || windowed) return undefined;
     priorFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     const restoreBackground = dialog ? openModal(dialog) : () => {};
@@ -362,8 +359,13 @@ export const SettingsView = memo(function SettingsView({
       restoreBackground();
       restoreFocus();
     };
-  }, [open]);
-  useConversationCover(open, dialogRef, layerRef);
+  }, [open, windowed]);
+  // The keys of a window start at the page it opened on.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: an opening is the trigger.
+  useEffect(() => {
+    if (windowed) railRef.current?.querySelector<HTMLButtonElement>('button[aria-current="page"]')?.focus();
+  }, [windowed, opening]);
+  useConversationCover(open && !windowed, dialogRef, layerRef);
 
   useLayoutEffect(() => {
     if (!open || !phoneLayout) {
@@ -398,20 +400,14 @@ export const SettingsView = memo(function SettingsView({
       const dialog = dialogRef.current;
       // A nested dialog sits inside Settings or is portaled to document.body
       // (a saved-login editor, a confirmation); the last live one is on top.
-      const nestedDialog =
-        Array.from(document.querySelectorAll<HTMLElement>('[data-settings-nested-dialog]'))
-          .filter((node) => !node.closest('[inert]'))
-          .at(-1) ?? null;
+      const nestedDialog = topNestedDialog();
+      if (nestedDialog?.dataset.settingsNestedDialog === 'own-keys') return;
       if (event.key === 'Escape') {
-        if (portaledMenuOpen(dialog) || isImeKey(event)) return;
+        if (portaledMenuOpen(dialog) || portaledMenuOpen(nestedDialog) || isImeKey(event)) return;
         event.preventDefault();
         event.stopPropagation();
         if (nestedDialog) {
-          // A dialog with its own Escape listener (the Connection dialogs) answers it itself.
-          if (nestedDialog.dataset.settingsNestedDialog === 'own-escape') return;
-          // Close buttons carry data-settings-nested-close because their
-          // aria-labels are localized ("Close…" only holds in English).
-          nestedDialog.querySelector<HTMLButtonElement>('[data-settings-nested-close], [aria-label^="Close"]')?.click();
+          nestedDialog.querySelector<HTMLButtonElement>('[data-settings-nested-close]')?.click();
           return;
         }
         if (backToList) {
@@ -422,7 +418,7 @@ export const SettingsView = memo(function SettingsView({
         return;
       }
       if (event.key !== 'Tab') return;
-      if (!dialog) return;
+      if (!dialog || (windowed && !nestedDialog)) return;
       const focusRoot = nestedDialog || dialog;
       const queried = Array.from(focusRoot.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
       const controls =
@@ -433,7 +429,7 @@ export const SettingsView = memo(function SettingsView({
     };
     document.addEventListener('keydown', handleKey, true);
     return () => document.removeEventListener('keydown', handleKey, true);
-  }, [open, onClose, backToList, returnToList]);
+  }, [open, windowed, onClose, backToList, returnToList]);
 
   const railButton = (item: { value: SettingsCategory; label: string }) => {
     const Icon = CATEGORY_ICONS[item.value];
@@ -461,14 +457,15 @@ export const SettingsView = memo(function SettingsView({
     );
   };
 
-  return createPortal(
+  const layer = (
     <div
       ref={layerRef}
       className="mixdog-settings-layer stable-surface-preserved"
       data-surface-active={open ? 'true' : 'false'}
       inert={open ? undefined : true}
       aria-hidden={open ? undefined : true}
-      {...scrimDismiss(requestClose)}
+      data-windowed={windowed ? '' : undefined}
+      {...(windowed ? {} : scrimDismiss(requestClose))}
     >
       {/* A CLOSED settings dialog stays mounted for a warm reopen, so it must
         stop claiming to be modal — the workbench keymap treats any live
@@ -477,8 +474,7 @@ export const SettingsView = memo(function SettingsView({
         ref={dialogRef}
         className="mixdog-settings mixdog-settings-v2"
         data-settings-view={phoneLayout ? (listShown ? 'list' : 'page') : undefined}
-        role="dialog"
-        aria-modal={open ? 'true' : 'false'}
+        {...(windowed ? {} : { role: 'dialog', 'aria-modal': open })}
         aria-labelledby="mixdog-settings-title"
         tabIndex={-1}
       >
@@ -496,7 +492,7 @@ export const SettingsView = memo(function SettingsView({
                   <Smartphone aria-hidden="true" size={14} />
                   <span>{t('This device')}</span>
                 </div>
-                {DEVICE_SETTINGS_CATEGORIES.map(railButton)}
+                {deviceCategories.map(railButton)}
               </div>
             )}
             <div className="mixdog-settings__rail-group" data-settings-group="pc">
@@ -523,8 +519,8 @@ export const SettingsView = memo(function SettingsView({
                 {listView
                   ? t('Settings')
                   : t(
-                      [...visibleCategories, ...DEVICE_SETTINGS_CATEGORIES].find((item) => item.value === category)
-                        ?.label || 'Settings'
+                      [...visibleCategories, ...deviceCategories].find((item) => item.value === category)?.label ||
+                        'Settings'
                     )}
               </h1>
               {remoteSettings && !listView && (
@@ -540,16 +536,18 @@ export const SettingsView = memo(function SettingsView({
                 </span>
               )}
             </div>
-            <button
-              ref={closeRef}
-              type="button"
-              className="mixdog-settings__close"
-              onClick={backToList ? returnToList : requestClose}
-              aria-label={backToList ? t('Back') : t('Close settings')}
-            >
-              <X aria-hidden="true" size={16} className="mixdog-settings__close-x" />
-              <ArrowLeft aria-hidden="true" size={16} className="mixdog-settings__close-back" />
-            </button>
+            {!windowed && (
+              <button
+                ref={closeRef}
+                type="button"
+                className="mixdog-settings__close"
+                onClick={backToList ? returnToList : requestClose}
+                aria-label={backToList ? t('Back') : t('Close settings')}
+              >
+                <X aria-hidden="true" size={16} className="mixdog-settings__close-x" />
+                <ArrowLeft aria-hidden="true" size={16} className="mixdog-settings__close-back" />
+              </button>
+            )}
           </header>
           <div
             ref={bodyRef}
@@ -570,7 +568,7 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
-    </div>,
-    document.body
+    </div>
   );
+  return windowed ? layer : createPortal(layer, document.body);
 });

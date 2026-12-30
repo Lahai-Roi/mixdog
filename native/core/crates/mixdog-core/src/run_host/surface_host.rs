@@ -34,6 +34,7 @@ use mixdog_core_session::session::session_options::write_lead_record;
 use mixdog_core_session::session::thread_settings::has_conversation_messages;
 use mixdog_core_session::session::thread_settings::normalize_tool_mode;
 use mixdog_core_session::session::thread_settings::tool_spec_for_mode;
+use mixdog_core_session::session::thread_switches::TOOL_LIST_OWED;
 use mixdog_core_session::session::thread_switches::WorkflowSurface;
 use mixdog_core_session::session::thread_switches::WorkflowTarget;
 use mixdog_core_session::session::thread_switches::coding_lead;
@@ -81,6 +82,8 @@ use super::route_surface::load_tool_def;
 use super::rules::HarnessPreviewSession;
 use super::rules::HarnessPreviewTools;
 use super::rules::is_valid_preview_role;
+use super::sent_list;
+use super::sent_list::SentPrefix;
 use super::session_tools::BRIDGE;
 use super::session_tools::Resolve;
 use super::session_tools::SessionMcp;
@@ -113,7 +116,12 @@ use super::tool_surface::SurfaceHost as ToolSurfaceHost;
 use super::tool_surface::ToolSurface;
 use super::tool_surface::clean;
 use super::tool_surface::filter_disallowed_tools;
+use super::tool_surface::filter_model_edit_tools;
+use super::tool_surface::harness_described;
+use super::tool_surface::lists_edit_tool;
 use super::tool_surface::parse_tool_selection;
+use super::tool_surface::permitted_by_session_policy;
+use super::tool_surface::readonly_selectable;
 use super::tool_surface::tool_name;
 use super::tool_surface::truthy;
 use super::turn_reminders::AgentEntry;
@@ -125,7 +133,6 @@ use super::workflow_surface::denials::git_feature_on;
 use super::workflow_surface::denials::live_denied_tools as denials_live_denied;
 use super::workflow_surface::denials::reaction_disabled;
 use super::workflow_surface::session_class;
-use mixdog_ai::service::routes::tail_cache_lifetime_ms;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_prompt::prompt::notice::note_presented;
 use mixdog_core_prompt::prompt::notice::stage_prompt_settings_notice;
@@ -318,6 +325,8 @@ pub struct SurfaceSources {
     pub skills: Arc<dyn SkillsListed>,
     pub tool_host: Arc<dyn ToolSurfaceHost>,
     pub clock: Arc<dyn Clock>,
+    /// What the header does not tell of the cache the session's last request left.
+    pub sent_prefix: Arc<dyn SentPrefix>,
     pub threads: Arc<dyn ThreadState>,
     pub messages: Arc<dyn ThreadMessages>,
     pub live: Arc<dyn LiveSessions>,
@@ -364,7 +373,10 @@ pub struct LeadSurfaceHost {
     creating: std::sync::Mutex<HashMap<String, u64>>,
     /// Thread id to the inputs its last MCP reconcile left (`RECONCILE_STATE`); in this process only, as Node's is.
     mcp_state: std::sync::Mutex<HashMap<String, McpFoldState>>,
-    /// Thread id to the reconciles under way for it ([`Work`]), while any is. Locked before `applied` and `mcp_state`.
+    /// The threads whose running turn found their front lost as it started, until its first request boundary: what that turn
+    /// may still write anew. In every other boundary the front stands ([`sent_list::stands_in_turn`]).
+    renewing: std::sync::Mutex<HashSet<String>>,
+    /// Thread id to the reconciles under way for it ([`Work`]), while any is. Locked before `applied`, `mcp_state` and `renewing`.
     working: std::sync::Mutex<HashMap<String, Working>>,
     /// Empty threads moved onto another route whose harness eligibility still needs settling before their first turn.
     pending_landed: std::sync::Mutex<HashSet<String>>,
@@ -449,8 +461,23 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     value.and_then(Value::as_array).map(|items| items.iter().map(|v| clean(Some(v))).collect()).unwrap_or_default()
 }
 
-const POLICY_OVERLAY_KEYS: [&str; 6] =
-    ["workflowOverlay", "orchestrationModeOverlay", "workflowOpenedTools", "promptFoldPending", "compactionFoldPending", "harnessFoldPending"];
+const POLICY_OVERLAY_KEYS: [&str; 7] =
+    ["workflowOverlay", "orchestrationModeOverlay", "workflowOpenedTools", "promptFoldPending", "compactionFoldPending", "harnessFoldPending", TOOL_LIST_OWED];
+
+/// The tool spec a session is given now: a Lead conversation's follows its tool mode, which `thread/setToolMode` moves
+/// without the list.
+fn served_spec(header: &Header, agent_owned: bool) -> Option<Value> {
+    let moved =
+        !agent_owned && header.contains_key("toolMode") && ["readonly", "full"].map(tool_spec_for_mode).iter().any(|spec| header.get("toolSpec") == Some(spec));
+    if moved { Some(tool_spec_for_mode(thread_mode(header))) } else { header.get("toolSpec").cloned() }
+}
+
+/// Whether one of the session's lists names the tool.
+fn known_name(header: &Header, name: &str) -> bool {
+    ["tools", "deferredToolCatalog", "deferredLateToolCatalog"]
+        .into_iter()
+        .any(|key| header.get(key).and_then(Value::as_array).is_some_and(|tools| tools.iter().any(|tool| tool_name(tool) == name)))
+}
 
 fn push_unique(into: &mut Vec<String>, names: impl IntoIterator<Item = String>) {
     for name in names {
@@ -611,6 +638,7 @@ impl LeadSurfaceHost {
             file_write,
             applied: std::sync::Mutex::default(),
             mcp_state: std::sync::Mutex::default(),
+            renewing: std::sync::Mutex::default(),
             creating: std::sync::Mutex::default(),
             working: std::sync::Mutex::default(),
             pending_landed: std::sync::Mutex::default(),
@@ -652,6 +680,22 @@ impl LeadSurfaceHost {
         self.remember(work, || {
             self.applied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(work.thread.as_str().to_owned(), key);
         });
+    }
+
+    /// Notes whether the turn that starts found the front of its thread lost.
+    fn note_renewing(&self, work: &Work<'_>, lost: bool) {
+        self.remember(work, || {
+            let mut renewing = self.renewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if lost {
+                renewing.insert(work.thread.as_str().to_owned());
+            } else {
+                renewing.remove(work.thread.as_str());
+            }
+        });
+    }
+
+    fn take_renewing(&self, thread: &ThreadId) -> bool {
+        self.renewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str())
     }
 
     /// `note_applied` of the key a reconcile brought the surface to, if it brought it to one.
@@ -830,8 +874,7 @@ impl LeadSurfaceHost {
         // since. A pin its preset does not serve there is withdrawn before anything is composed, and a delegated agent its
         // creation route left unpinned takes the pin its role is given there.
         let lost = identity.is_some() && self.preset_lost(header).await;
-        let pin =
-            if lost { FirstTurnPin::Kept } else { self.first_turn_pin(header, owner_is_agent, identity.is_some(), landed, &provider, &model).await };
+        let pin = if lost { FirstTurnPin::Kept } else { self.first_turn_pin(header, owner_is_agent, identity.is_some(), landed, &provider, &model).await };
         let mut composed_header = header.clone();
         pin.apply(&mut composed_header);
         if let Some(map) = session.as_object_mut() {
@@ -971,6 +1014,7 @@ impl LeadSurfaceHost {
             self.definition_candidates(thread, header).await?
         };
         stage_tool_availability_with_harness(map, &snap.feature_only, &self.file_write, &snap.harness, &candidates, s.clock.now_ms());
+        sent_list::stamp_front(map);
         Ok((header_diff(header, map), Some(key)))
     }
 
@@ -1010,8 +1054,7 @@ impl LeadSurfaceHost {
         let s = &self.sources;
         let work = self.work(thread);
         loop {
-            let check_landed = landed
-                || self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(thread.as_str());
+            let check_landed = landed || self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(thread.as_str());
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
             let (change, applied) = self.empty_surface_change(thread, &header, check_landed, None).await.map_err(|message| failed("tools", message))?;
             if change.set.is_empty() && change.unset.is_empty() {
@@ -1082,10 +1125,7 @@ impl LeadSurfaceHost {
             let Some(preset) = pinned.as_str() else { return FirstTurnPin::Kept };
             let first = owner_is_agent && !header.contains_key(harness::HEADER_APPLIED_REVISION);
             let route_moved = !model.is_empty()
-                && header
-                    .get(harness::HEADER_APPLIED_ROUTE)
-                    .and_then(Value::as_str)
-                    .is_some_and(|was| !was.is_empty() && was != route_tag(provider, model));
+                && header.get(harness::HEADER_APPLIED_ROUTE).and_then(Value::as_str).is_some_and(|was| !was.is_empty() && was != route_tag(provider, model));
             if preset == harness::MIXDOG || !(first || landed || route_moved) {
                 return FirstTurnPin::Kept;
             }
@@ -1179,23 +1219,18 @@ impl LeadSurfaceHost {
         let s = &self.sources;
         loop {
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
-            if let FoldPoint::TurnStart { core_memory_empty, harness_changed } = point {
-                let harness_pending = harness_changed || truthy(header.get("harnessFoldPending"));
-                let had_core_memory = header
-                    .get("promptSettings")
-                    .and_then(|settings| settings.pointer("/texts/coreMemory"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.is_empty());
-                if !harness_pending
-                    && !(core_memory_empty && had_core_memory)
-                    && !compaction_unsent(&header)
-                    && !tail_expired(&header, s.clock.now_ms())
-                    && !self.reminder_dropped(thread, &header).await?
-                {
-                    return Ok(None);
-                }
-            }
+            let reason = match point {
+                FoldPoint::TurnStart { owed } => match self.front_lost(thread, &header, owed).await? {
+                    Some(reason) => reason,
+                    None => return Ok(None),
+                },
+                FoldPoint::Compacted => "compaction",
+            };
             if self.preset_lost(&header).await {
+                // The prompt stays as it was sent; only the tool list owed beside it is brought up to date.
+                if matches!(point, FoldPoint::TurnStart { owed: true }) || sent_list::owed(&header) {
+                    return self.fold_list(thread, point).await.map(Some);
+                }
                 return Ok(match point {
                     FoldPoint::TurnStart { .. } => None,
                     FoldPoint::Compacted => Some(header),
@@ -1205,7 +1240,10 @@ impl LeadSurfaceHost {
                 Some((for_header, composed, denied)) if for_header == header => (composed, denied),
                 _ => self.composed(thread, &header).await.map_err(|message| failed("tools", message))?,
             };
-            let (next, _) = self.folded_prompt(thread, &header, &composed, &denied, point).map_err(|message| failed("tools", message))?;
+            let owed = matches!(point, FoldPoint::TurnStart { owed: true }) || sent_list::owed(&header);
+            let current = if owed { Some(self.served_definitions(thread, &header).await.map_err(|message| failed("tools", message))?) } else { None };
+            let (next, moved) =
+                self.folded_prompt(thread, &header, &composed, &denied, current.as_deref(), point).map_err(|message| failed("tools", message))?;
             let change = header_diff(&header, &next);
             // The stored header may already be the folded one (another writer's fold, or this one's after a lost race): the
             // caller holds its own copy of the prompt and compares with that.
@@ -1214,9 +1252,25 @@ impl LeadSurfaceHost {
             }
             let expect = expected(&header, &change);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
+                if moved {
+                    sent_list::log_renewed(thread, &header, reason, s.clock.now_ms());
+                }
                 return Ok(Some(next));
             }
         }
+    }
+
+    /// Why a turn that starts on `header` writes its front anew, tools and prompt alike; `None` while the sent one stays. A
+    /// thread that sent nothing yet is folded only where its tools are owed.
+    async fn front_lost(&self, thread: &ThreadId, header: &Header, owed: bool) -> Result<Option<&'static str>, CoreError> {
+        let s = &self.sources;
+        if let Some(reason) = sent_list::lost(header, s.sent_prefix.as_ref()).filter(|reason| owed || *reason != sent_list::UNSENT) {
+            return Ok(Some(reason));
+        }
+        if sent_list::difference(header).is_some() && s.sent_prefix.account_moved(thread, header).await {
+            return Ok(Some("account"));
+        }
+        Ok(self.reminder_dropped(thread, header).await?.then_some("reminder"))
     }
 
     /// `reminderDropped` of `cacheCold`: a workflow or mode switch whose reminder is neither pending nor still in the
@@ -1239,13 +1293,15 @@ impl LeadSurfaceHost {
         Ok(dropped.iter().any(|content| !holds(content)))
     }
 
-    /// The header with the prompt folded in, and whether the request's prefix (system text or tools) moved.
+    /// The header with the prompt folded in, and whether the request's prefix (system text or tools) moved. `current`: the
+    /// definitions served now, where the sent list is replaced too.
     fn folded_prompt(
         &self,
         thread: &ThreadId,
         header: &Header,
         composed: &SessionPrompt,
         denied: &[String],
+        current: Option<&[Value]>,
         point: FoldPoint,
     ) -> Result<(Header, bool), String> {
         let s = &self.sources;
@@ -1253,10 +1309,8 @@ impl LeadSurfaceHost {
         let surface = self.surface();
         let mut session = Value::Object(header.clone());
         deny_tools(&mut session, denied);
-        if matches!(point, FoldPoint::TurnStart { harness_changed: true, .. }) || truthy(header.get("harnessFoldPending")) {
-            let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: denied.to_vec() };
-            let mode = reapplied_mode(header, is_agent_owner(&session));
-            surface.apply(&mut session, mode, &[], &options);
+        if let Some(current) = current {
+            self.apply_list(&mut session, header, current, denied, (provider, model.clone()));
         } else {
             surface.repair(&mut session);
         }
@@ -1272,35 +1326,19 @@ impl LeadSurfaceHost {
         }
         note_presented(&mut next, &composed.sections);
         note_harness_applied(&mut next, composed);
-        let prefix = |header: &Header| (SystemBlocks::from_header(header).node_messages(), header.get("tools").cloned());
-        let moved = prefix(header) != prefix(&next);
+        sent_list::drop_told_by_list(&mut next);
+        sent_list::stamp_front(&mut next);
+        let moved = request_prefix(header) != request_prefix(&next);
         if !moved {
             match header.get("updatedAt") {
                 Some(at) => next.insert("updatedAt".into(), at.clone()),
                 None => next.shift_remove("updatedAt"),
             };
         } else {
-            let pending = header.get("pendingCacheBreakIntent").and_then(Value::as_str).unwrap_or("prompt_fold").to_owned();
-            let mut marked = mark_tool_surface_migrated(s.clock.as_ref(), Some(&pending), None).change;
-            // The kept prefix guard describes the prefix that moved: Node deletes it in `markToolSurfaceMigrated`, and the
-            // core's deletion is a new lineage (`transcriptEpoch`, as a route change names one). Without it a fold that is no
-            // compaction (`prompt_fold` is no compaction intent) is refused as a rewritten prefix at the next send.
-            next.insert("transcriptEpoch".into(), json!(uuid::Uuid::now_v7().to_string()));
-            match point {
-                // Owed to the stored rows, in this same write: the turn that starts on the moved prefix rebinds them.
-                FoldPoint::TurnStart { .. } => {
-                    next.insert("thinkingRebindPending".into(), Value::Bool(true));
-                }
-                // The running turn takes the moved prefix with the transcript its compaction just rebound and tags its
-                // own send: nothing is left for a later turn to pay.
-                FoldPoint::Compacted => {
-                    marked.set.shift_remove("pendingCacheBreakIntent");
-                }
-            }
-            apply_change(&mut next, marked);
+            self.mark_moved(header, &mut next, point);
         }
         // The compaction this fold answers is no longer unsent: its parked intent would fold the next turn start again.
-        if matches!(point, FoldPoint::Compacted) && compaction_unsent(&next) {
+        if matches!(point, FoldPoint::Compacted) && sent_list::compaction_unsent(&next) {
             next.shift_remove("pendingCacheBreakIntent");
         }
         Ok((next, moved))
@@ -1344,32 +1382,194 @@ impl LeadSurfaceHost {
             }
         }
     }
-    /// Updates a conversation's stored tool definitions without rebuilding a prompt when
-    /// `harnessDisabledTools` changes on a thread that carries no `promptIdentity`.
-    async fn apply_harness_surface(&self, thread: &ThreadId, snap: &GateSnapshot) -> Result<(), CoreError> {
+
+    /// Whether the provider can still hold the prefix `header`'s session was last sent with.
+    fn alive(&self, header: &Header) -> bool {
+        sent_list::alive(header, self.sources.sent_prefix.as_ref())
+    }
+
+    /// Whether the session's next request finds nothing of its prefix cached: not [`Self::alive`], or it goes to another account.
+    async fn prefix_gone(&self, thread: &ThreadId, header: &Header) -> bool {
+        !self.alive(header) || self.sources.sent_prefix.account_moved(thread, header).await
+    }
+
+    /// The definitions a session of `header`'s kind is given now, connected servers' aside: what its tool spec resolves to and
+    /// its standalone tools, as they are stored for its owner and model.
+    async fn served_definitions(&self, thread: &ThreadId, header: &Header) -> Result<Vec<Value>, String> {
         let s = &self.sources;
-        let feature_denied = snap.combined();
+        let (_, model) = self.seated_route(thread, header);
+        let agent_owned = is_agent_owner(&Value::Object(header.clone()));
+        let spec = served_spec(header, agent_owned);
+        let skills_listed = s.skills.any_for(&self.cwd_of(header)).await?;
+        let resolved = resolve(
+            &s.pool,
+            Vec::new(),
+            &Resolve { tool_spec: spec.as_ref(), model: &model, skills_listed, agent_owned, schema_allowed: None, disallowed: &[] },
+        );
+        let standalone = if header.get("promptIdentity").is_some_and(Value::is_object) {
+            s.workflow.internal_tools(header).await.map_err(String::from)?
+        } else {
+            Vec::new()
+        };
+        // A headless or heartbeat thread's profile fences what it was seeded with; nothing joins past it.
+        let profile = mixdog_core_session::session::session_options::header_profile_allowlist(header);
+        let mut seen = HashSet::new();
+        let docs: Vec<Value> = resolved
+            .iter()
+            .map(|tool| session_doc(&s.pool, tool))
+            .chain(standalone)
+            .chain(s.tool_host.bridge_tools())
+            .filter(|doc| {
+                let name = tool_name(doc);
+                let within = profile.is_none_or(|allowed| allowed.contains(&name.as_str()) || known_name(header, &name));
+                within && seen.insert(name)
+            })
+            .collect();
+        let docs = finalize_docs(docs, self.honored_allowlist(header).as_deref(), &[], agent_owned.then_some(&self.agent_defs));
+        let docs = filter_model_edit_tools(&docs, &model, lists_edit_tool(header, &model));
+        // A pinned conversation's list was sent under its preset's wording, which is no difference to a list served now.
+        Ok(match HarnessKnobs::from_header(header).filter(HarnessKnobs::neutral_wording) {
+            Some(knobs) => docs.into_iter().map(|doc| harness_described(doc, &knobs)).collect(),
+            None => docs,
+        })
+    }
+
+    /// `header` with how its sent list differs from `current` recorded and, where the model reads that list on, told.
+    fn compared_list(&self, header: &Header, current: Vec<Value>, resumed: bool, tell: bool, reported: Option<&Moved>, denied_before: &[String]) -> Header {
+        let s = &self.sources;
+        let session = Value::Object(header.clone());
+        let mode = thread_mode(header);
+        let readonly = mode == "readonly";
+        let widened = !readonly && header.contains_key("toolMode") && header.get("toolSpec") == Some(&tool_spec_for_mode("readonly"));
+        let skills_off = mixdog_mcp::skill_catalog::skills_disabled_by_env();
+        let off = |doc: &Value| {
+            let name = tool_name(doc);
+            let defined = name.starts_with("mcp__") || s.tool_host.defined(&name);
+            if BRIDGE.contains(&name.as_str()) {
+                return !defined;
+            }
+            !defined || !permitted_by_session_policy(&session, &name) || (skills_off && name == "Skill") || (readonly && !readonly_selectable(doc))
+        };
+        // A list built in read-only mode names what that mode refuses, and the mode told the model so.
+        let built_readonly = header.get("deferredSurfaceMode").and_then(Value::as_str) == Some("readonly");
+        let closed_before = |doc: &Value| built_readonly && !readonly_selectable(doc);
+        let current: Vec<Value> = current
+            .into_iter()
+            .filter(|doc| {
+                let name = tool_name(doc);
+                s.tool_host.runs(&name) || known_name(header, &name)
+            })
+            .collect();
+        let mut next = header.clone();
+        if widened {
+            next.insert("toolSpec".to_owned(), tool_spec_for_mode(mode));
+            next.insert("deferredSurfaceMode".to_owned(), json!(deferred_mode(mode)));
+        }
+        let served =
+            sent_list::Served { current: &current, off: &off, closed_before: &closed_before, offer_new: resumed || widened, tell, reported, denied_before };
+        sent_list::stage(&mut next, &served, s.clock.now_ms());
+        next
+    }
+
+    /// Records how the list the session was sent differs from what is served now and tells the model once; whether it differs.
+    /// `resumed`: this process has not reconciled the thread yet; `before`: its header before the gates were staged.
+    async fn stage_list(&self, thread: &ThreadId, resumed: bool, before: &Header, staged: &Staged) -> Result<bool, CoreError> {
+        let s = &self.sources;
+        let denied_before = strings(before.get("disallowedTools"));
         loop {
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
-            let (provider, model) = self.seated_route(thread, &header);
-            let mut denied = strings(header.get("disallowedTools"));
-            push_unique(&mut denied, feature_denied.iter().cloned());
-            let mut session = Value::Object(header.clone());
-            deny_tools(&mut session, &denied);
-            let options = ApplyOptions { provider: Some(provider), model: Some(model), disallowed: denied };
-            let mode = reapplied_mode(&header, is_agent_owner(&session));
-            self.surface().apply(&mut session, mode, &[], &options);
-            let next = session.as_object_mut().expect("session object");
-            next.shift_remove("harnessFoldPending");
-            let change = header_diff(&header, next);
+            if !header.get("tools").is_some_and(Value::is_array) || !sent_list::was_sent(&header) {
+                return Ok(sent_list::owed(&header));
+            }
+            let current = self.served_definitions(thread, &header).await.map_err(|message| failed("tools", message))?;
+            let tell = !self.prefix_gone(thread, &header).await;
+            let next = self.compared_list(&header, current, resumed, tell, staged.moved.as_ref(), &denied_before);
+            let owed = sent_list::owed(&next);
+            let change = header_diff(&header, &next);
             if change.set.is_empty() && change.unset.is_empty() {
-                return Ok(());
+                return Ok(owed);
             }
             let expect = expected(&header, &change);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
-                return Ok(());
+                sent_list::log_held(thread, &header, &next);
+                return Ok(owed);
             }
         }
+    }
+
+    /// `session` with the list served now in place of the sent one.
+    fn apply_list(&self, session: &mut Value, header: &Header, current: &[Value], denied: &[String], route: (String, String)) {
+        let mcp: Vec<Value> = self.sources.mcp.tools(header_scope(header), &self.cwd_of(header)).iter().map(tool_doc).collect();
+        sent_list::refresh(session, current, &mcp);
+        let agent_owned = is_agent_owner(session);
+        if let Some(spec) = served_spec(header, agent_owned) {
+            session["toolSpec"] = spec;
+        }
+        let options = ApplyOptions { provider: Some(route.0), model: Some(route.1), disallowed: denied.to_vec() };
+        self.surface().apply(session, reapplied_mode(header, agent_owned), current, &options);
+    }
+
+    /// The tool list folded alone, for a thread that carries no `promptIdentity`: its prompt is never rebuilt.
+    async fn fold_list(&self, thread: &ThreadId, point: FoldPoint) -> Result<Header, CoreError> {
+        let s = &self.sources;
+        loop {
+            let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
+            let snap = s.feature_denied.snapshot(Some(&header)).await.map_err(|message| failed("tools", message))?;
+            let current = self.served_definitions(thread, &header).await.map_err(|message| failed("tools", message))?;
+            let mut denied = strings(header.get("disallowedTools"));
+            push_unique(&mut denied, snap.combined());
+            let mut session = Value::Object(header.clone());
+            deny_tools(&mut session, &denied);
+            self.apply_list(&mut session, &header, &current, &denied, self.seated_route(thread, &header));
+            let mut next = session.as_object().cloned().ok_or_else(|| failed("tools", "the folded session is not an object"))?;
+            for key in ["harnessFoldPending", TOOL_LIST_OWED] {
+                next.shift_remove(key);
+            }
+            sent_list::drop_told_by_list(&mut next);
+            sent_list::stamp_front(&mut next);
+            let moved = request_prefix(&header) != request_prefix(&next);
+            if moved {
+                self.mark_moved(&header, &mut next, point);
+            }
+            let change = header_diff(&header, &next);
+            if change.set.is_empty() && change.unset.is_empty() {
+                return Ok(header);
+            }
+            let expect = expected(&header, &change);
+            if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
+                if moved {
+                    let reason = if matches!(point, FoldPoint::Compacted) {
+                        "compaction"
+                    } else {
+                        sent_list::lost(&header, s.sent_prefix.as_ref()).unwrap_or("account")
+                    };
+                    sent_list::log_renewed(thread, &header, reason, s.clock.now_ms());
+                }
+                return Ok(next);
+            }
+        }
+    }
+
+    /// Marks `next` as leading with another prefix than `header` was sent with.
+    fn mark_moved(&self, header: &Header, next: &mut Header, point: FoldPoint) {
+        let pending = header.get("pendingCacheBreakIntent").and_then(Value::as_str).unwrap_or("prompt_fold").to_owned();
+        let mut marked = mark_tool_surface_migrated(self.sources.clock.as_ref(), Some(&pending), None).change;
+        // The kept prefix guard describes the prefix that moved: Node deletes it in `markToolSurfaceMigrated`, and the
+        // core's deletion is a new lineage (`transcriptEpoch`, as a route change names one). Without it a fold that is no
+        // compaction (`prompt_fold` is no compaction intent) is refused as a rewritten prefix at the next send.
+        next.insert("transcriptEpoch".into(), json!(uuid::Uuid::now_v7().to_string()));
+        match point {
+            // Owed to the stored rows, in this same write: the turn that starts on the moved prefix rebinds them.
+            FoldPoint::TurnStart { .. } => {
+                next.insert("thinkingRebindPending".into(), Value::Bool(true));
+            }
+            // The running turn takes the moved prefix with the transcript its compaction just rebound and tags its
+            // own send: nothing is left for a later turn to pay.
+            FoldPoint::Compacted => {
+                marked.set.shift_remove("pendingCacheBreakIntent");
+            }
+        }
+        apply_change(next, marked);
     }
 }
 #[async_trait]
@@ -1420,6 +1620,7 @@ impl TurnSettings for LeadSurfaceHost {
         if let Some(scope) = header_scope(&header) {
             s.scopes.turn_begins(scope);
         }
+        self.note_renewing(&work, !self.alive(&header));
         // The connector switches the turn's surface and its calls are judged by, as saved.
         s.connectors.refresh(&connector_policy_agent(&header), None).await;
         let snap = s.feature_denied.snapshot(Some(&header)).await?;
@@ -1449,17 +1650,16 @@ impl TurnSettings for LeadSurfaceHost {
         let key = Applied { gates: gates.clone(), settings };
         let unchanged =
             self.applied_to(thread).as_ref() == Some(&key) && !truthy(header.get("promptSettingsRecheck")) && !truthy(header.get("harnessFoldPending"));
+        // A thread this process did not reconcile yet may come from another build.
+        let resumed = self.applied_to(thread).is_none();
         let staged = self.stage(thread, !unchanged, sections.as_ref().filter(|_| !unchanged)).await.map_err(described)?;
-        let harness_changed = truthy(staged.header.get("harnessFoldPending"));
-        // A prompt kept as it is ([`Self::preset_lost`]) still takes the tools the gates left.
-        let kept = harness_changed && self.preset_lost(&staged.header).await;
+        let owed = sent_list::owed(&header) | self.stage_list(thread, resumed, &header, &staged).await.map_err(described)?;
         // After the gates: a tool opened since the compaction is in the catalog the fold builds from.
-        if identity && !kept {
-            let point = FoldPoint::TurnStart { core_memory_empty: sections.as_ref().is_some_and(|value| value.core_memory.is_empty()), harness_changed };
-            let pre = if harness_changed { None } else { precomposed };
-            self.fold_prompt_with(thread, point, pre).await.map_err(described)?;
-        } else if harness_changed {
-            self.apply_harness_surface(thread, &snap).await.map_err(described)?;
+        if identity {
+            let pre = if owed { None } else { precomposed };
+            self.fold_prompt_with(thread, FoldPoint::TurnStart { owed }, pre).await.map_err(described)?;
+        } else if owed && self.prefix_gone(thread, &staged.header).await {
+            self.fold_list(thread, FoldPoint::TurnStart { owed }).await.map_err(described)?;
         }
         self.note_applied(&work, key);
         self.fold_mcp_surface(thread).await.map_err(described)
@@ -1537,12 +1737,15 @@ impl TurnSettings for LeadSurfaceHost {
     }
 
     /// The fold a compaction of the running turn owes, for the request that follows it. A thread whose prompt is never
-    /// rebuilt (no recorded identity) folds nothing, as at a turn start.
+    /// rebuilt (no recorded identity) takes the current tool list alone, and only where the sent one differs.
     async fn fold_compacted(&self, thread: &ThreadId) -> Result<Option<Header>, String> {
         let described = |error: CoreError| format!("{error:?}");
         let header = self.sources.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(described)?;
         if !header.get("promptIdentity").is_some_and(Value::is_object) {
-            return Ok(None);
+            if !sent_list::owed(&header) {
+                return Ok(None);
+            }
+            return self.fold_list(thread, FoldPoint::Compacted).await.map(Some).map_err(described);
         }
         self.fold_prompt(thread, FoldPoint::Compacted).await.map_err(described)
     }
@@ -1554,13 +1757,14 @@ impl TurnSettings for LeadSurfaceHost {
     }
 
     async fn migrate_exposure_with_pending(&self, thread: &ThreadId, unanswered: bool) -> Result<Option<Header>, String> {
+        let renewing = self.take_renewing(thread);
         if unanswered {
             return Ok(None);
         }
         let s = &self.sources;
         loop {
             let header = s.threads.shared_header(thread).await.map_err(|error| port(thread, error)).map_err(|error| format!("{error:?}"))?;
-            let Some(next) = self.migrate_exposure_of(&header, false)? else {
+            let Some(next) = self.migrate_exposure_of(&header, renewing)? else {
                 return Ok(None);
             };
             let change = header_diff(&header, &next);
@@ -1736,7 +1940,7 @@ impl LeadSurfaceHost {
 
     /// `reconcileDeferredMcpToolCatalog` behind its `RECONCILE_STATE` cache: a reconcile whose inputs equal those the
     /// last one left behind is skipped outright. The state to remember once the result is written, `None` for a skip.
-    fn reconcile_cached(&self, thread: &ThreadId, surface: &ToolSurface, session: &mut Value, live: &[Value]) -> Option<Value> {
+    fn reconcile_cached(&self, thread: &ThreadId, surface: &ToolSurface, session: &mut Value, live: &[Value], turn_start: bool) -> Option<Value> {
         if !session.get("tools").is_some_and(Value::is_array) {
             return None;
         }
@@ -1744,7 +1948,8 @@ impl LeadSurfaceHost {
         if self.mcp_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(thread.as_str()).is_some_and(|cached| cached.value == current) {
             return Some(current);
         }
-        surface.reconcile_mcp_catalog(session, live);
+        let hold = session.as_object().is_some_and(|header| if turn_start { self.alive(header) } else { sent_list::stands_in_turn(header) });
+        surface.reconcile_mcp_catalog(session, live, hold);
         Some(Self::mcp_state_of(session, live))
     }
 
@@ -1757,9 +1962,13 @@ impl LeadSurfaceHost {
         }
     }
 
-    fn migrate_exposure_of(&self, header: &Header, unanswered: bool) -> Result<Option<Header>, String> {
+    fn migrate_exposure_of(&self, header: &Header, renewing: bool) -> Result<Option<Header>, String> {
         let s = &self.sources;
-        if unanswered || !header_exposure_migration_needed_with(header, None, || load_tool_def(s.tool_host.as_ref())) {
+        if !header_exposure_migration_needed_with(header, None, || load_tool_def(s.tool_host.as_ref())) {
+            return Ok(None);
+        }
+        // A bridge only worded otherwise by an earlier build still works: it waits as the rest of the list does.
+        if !renewing && sent_list::stands_in_turn(header) && !sent_list::unservable(header, s.tool_host.as_ref()) {
             return Ok(None);
         }
         let mode = header.get("deferredSurfaceMode").and_then(Value::as_str).filter(|mode| !mode.is_empty()).unwrap_or("lead").to_owned();
@@ -1810,7 +2019,7 @@ impl LeadSurfaceHost {
                 // Node returns here (`turn-prepare.mjs:53-57`): the reconcile of a first turn is the request boundary's.
                 None
             } else {
-                self.reconcile_cached(thread, surface, session, live)
+                self.reconcile_cached(thread, surface, session, live, first_turn)
             }
         })
     }
@@ -1869,6 +2078,23 @@ impl EmptyToolSurface for LeadSurfaceHost {
         self.settle_empty(thread, false).await.map_err(described)?;
         self.refresh_empty_mcp_surface(thread).await.map_err(described)?;
         Ok(true)
+    }
+
+    async fn compose_unstored(&self, thread: &ThreadId, header: Header) -> Result<Header, String> {
+        if !header.get("promptIdentity").is_some_and(Value::is_object) {
+            return Ok(header);
+        }
+        // The rows a fork continues are read from its source's cache, which holds them behind the prefix they were sent with.
+        if self.alive(&header) && !sent_list::unservable(&header, self.sources.tool_host.as_ref()) {
+            return Ok(header);
+        }
+        let (change, _) = self.empty_surface_change(thread, &header, false, None).await?;
+        let mut next = header.clone();
+        apply_change(&mut next, change);
+        if request_prefix(&header) != request_prefix(&next) {
+            next.insert("thinkingRebindPending".into(), Value::Bool(true));
+        }
+        Ok(next)
     }
 }
 
@@ -1955,6 +2181,7 @@ impl NewThreadTools for LeadSurfaceHost {
             "promptIdentity".to_owned(),
             json!({ "systemPrompt": "", "skipAgentRules": false, "profileSkip": {}, "agent": if agent.is_empty() { Value::Null } else { json!(agent) } }),
         );
+        sent_list::stamp_front(&mut seeded);
         Ok(seeded)
     }
 
@@ -1979,6 +2206,7 @@ impl NewThreadTools for LeadSurfaceHost {
         self.applied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
         self.mcp_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
         self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+        self.take_renewing(thread);
     }
 }
 
@@ -2002,7 +2230,8 @@ impl LeadSurfaceHost {
         s.surface_generation.bump();
         let route = s.routes.route(thread);
         let (provider, model) = (clean(route.get("provider")), clean(route.get("model")));
-        let SeededSurface { mut session, composed, snap, roster } = self.seeded_surface(thread, header, scope, (provider.clone(), model.clone()), pin, None).await?;
+        let SeededSurface { mut session, composed, snap, roster } =
+            self.seeded_surface(thread, header, scope, (provider.clone(), model.clone()), pin, None).await?;
         let profile_revision = composed.profile_revision.clone();
         let harness_revision = composed.harness_revision.clone();
         // `noteToolAvailability`: built from the settings as they stand, its first turn need not rebuild it.
@@ -2027,6 +2256,7 @@ impl LeadSurfaceHost {
                 seeded.insert(harness::HEADER_APPLIED_ROUTE.to_owned(), json!(route_tag(&provider, &model)));
             }
         }
+        sent_list::stamp_front(&mut seeded);
         Ok(seeded)
     }
 
@@ -2080,8 +2310,7 @@ impl LeadSurfaceHost {
         );
         let omit = rule_omissions(&identified, &omitted_names(&denied, allowed.is_some(), &routing, &resolved));
         let readonly = header.get("toolSpec") == Some(&tool_spec_for_mode("readonly"));
-        let pinnable =
-            pin && mode != "agent" && !readonly && mixdog_core_session::session::session_options::header_profile_allowlist(header).is_none();
+        let pinnable = pin && mode != "agent" && !readonly && mixdog_core_session::session::session_options::header_profile_allowlist(header).is_none();
         if pinnable
             && let Some((preset, knobs, _)) =
                 s.prompt.harness_pin(&provider, &model, harness::LEAD_ROLE).await.filter(|(preset, _, _)| preset != harness::MIXDOG)
@@ -2232,6 +2461,11 @@ fn expected(header: &Header, change: &HeaderChange) -> Map<String, Value> {
     change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect()
 }
 
+/// The system text and tools a session's requests lead with.
+fn request_prefix(header: &Header) -> (Vec<Value>, Option<Value>) {
+    (SystemBlocks::from_header(header).node_messages(), header.get("tools").cloned())
+}
+
 fn apply_change(header: &mut Header, change: HeaderChange) {
     for key in change.unset {
         header.shift_remove(&key);
@@ -2316,28 +2550,12 @@ fn message_text(message: &Value) -> String {
 /// Where a prompt fold lands.
 #[derive(Clone, Copy)]
 enum FoldPoint {
-    /// A turn's start: only when its first request writes the conversation anew anyway, or when
-    /// `harnessDisabledTools` changed so disabled eager schemas and gated rule text are refreshed.
-    TurnStart { core_memory_empty: bool, harness_changed: bool },
+    /// A turn's start: only when its first request writes the conversation anew anyway. `owed`: the sent list is one to replace
+    /// then (`sent_list::owed`).
+    TurnStart { owed: bool },
     /// The request that follows a compaction of the running turn.
     Compacted,
 }
-
-/// A compaction whose fold is still owed: its write marked the header (`compactionFoldPending`), and one made outside a turn
-/// parked its intent for the next send (`COLD_INTENTS` of `agent-profile-fold.mjs`). A running turn's compaction is folded
-/// by that turn ([`FoldPoint::Compacted`]), which clears the mark; a turn that ended before its fold leaves it here.
-fn compaction_unsent(header: &Header) -> bool {
-    header.get("compactionFoldPending") == Some(&Value::Bool(true))
-        || matches!(header.get("pendingCacheBreakIntent").and_then(Value::as_str), Some("post_turn_compaction" | "manual_compaction"))
-}
-
-/// `sessionTailCacheExpired`: the provider's cache already let the message tail expire since the session's last send.
-fn tail_expired(header: &Header, now_ms: i64) -> bool {
-    let last_send = mixdog_js::to_number_of(header.get("lastProviderSendAt"));
-    tail_cache_lifetime_ms(&clean(header.get("provider")), header.get("providerCacheOpts").and_then(|opts| opts.get("cacheStrategy")))
-        .is_some_and(|lifetime| last_send > 0.0 && now_ms as f64 - last_send > lifetime as f64)
-}
-
 /// `leadRosterRevision(parts)` (`role-instructions.mjs:413`): the bot roster a Lead's prompt lists (its
 /// agent catalog and Mixy's contact catalog), as one hash.
 fn roster_revision(target: &WorkflowTarget) -> String {

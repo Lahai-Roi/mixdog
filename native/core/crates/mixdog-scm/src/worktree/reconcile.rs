@@ -3,7 +3,8 @@
 //!
 //! Always: resumes interrupted deletions, rolls back interrupted creations of no retained
 //! session, releases leases of owners that are neither live nor running, prunes stale
-//! registrations. `remove_orphans` also removes clean, merged worktrees no stored session
+//! registrations of Mixdog's own checkouts.
+//! `remove_orphans` also removes clean, merged worktrees no stored session
 //! retains (or that a deleted session left disposable) and whose owner is not live, never one a
 //! session in the store still references. The count/age limits (`maintenance`) add
 //! `remove_entry_ids`; favorites and `min_age_ms` exempt those and archived-session marks.
@@ -24,13 +25,15 @@ use crate::locks::path_key;
 use crate::repo::on_lane;
 use crate::worktree::carry::Settled;
 use crate::worktree::errors;
-use crate::worktree::housekeeping::admin_registrations;
-use crate::worktree::housekeeping::is_gone;
+use crate::worktree::housekeeping::own_gone_registrations;
+use crate::worktree::housekeeping::prune_own_registrations;
 use crate::worktree::manager::Worktrees;
+use crate::worktree::manager::is_pinned;
 use crate::worktree::manager::is_snapshot;
 use crate::worktree::registry::WorktreeRecord;
 use crate::worktree::removal::Auto;
 use crate::worktree::removal::AutoOptions;
+use crate::worktree::removal::Idle;
 use crate::worktree::removal::InUse;
 use crate::worktree::removal::NeverInUse;
 use crate::worktree::removal::snapshot_in_use;
@@ -52,6 +55,8 @@ pub struct ReconcileOptions {
     pub retained: HashSet<String>,
     pub remove_orphans: bool,
     pub repo_common_dir: Option<String>,
+    /// How a worktree whose conversation is kept goes: idle for that long, and to be made again when the conversation goes on.
+    pub idle: Option<Idle>,
     pub rules: CleanupRules,
     pub preserve_branch: bool,
     pub max_removals: usize,
@@ -66,6 +71,7 @@ impl Default for ReconcileOptions {
             retained: HashSet::new(),
             remove_orphans: false,
             repo_common_dir: None,
+            idle: None,
             rules: CleanupRules { cleanup_archived: true, ..CleanupRules::default() },
             preserve_branch: false,
             max_removals: usize::MAX,
@@ -113,9 +119,9 @@ pub(crate) fn describe(failure: &ScmFailure) -> String {
 /// archive and policy rules); the verification (dirty, unmerged, in use) still decides at
 /// removal time.
 pub fn cleanup_wants(record: &WorktreeRecord, is_retained: bool, rules: &CleanupRules) -> bool {
-    let allows = || {
+    let allows = |since: i64| {
         !record.owner_session_id.iter().chain(record.shared_session_ids.iter()).any(|id| rules.favorites.contains(id))
-            && rules.now - record.created_at.max(0) >= rules.min_age_ms
+            && rules.now - since.max(0) >= rules.min_age_ms
     };
     if !is_retained {
         return true;
@@ -124,11 +130,13 @@ pub fn cleanup_wants(record: &WorktreeRecord, is_retained: bool, rules: &Cleanup
         if record.extra.get("disposableReason").and_then(Value::as_str) != Some("archived") {
             return true;
         }
-        if rules.cleanup_archived && allows() {
+        // An earlier version did not write down when it was archived.
+        let archived = record.extra.get("archivedAt").and_then(Value::as_i64).unwrap_or(record.created_at);
+        if rules.cleanup_archived && allows(archived) {
             return true;
         }
     }
-    rules.selected.contains(&record.id) && allows()
+    rules.selected.contains(&record.id) && allows(record.created_at)
 }
 
 impl Worktrees {
@@ -164,30 +172,10 @@ impl Worktrees {
         Ok((owner_live, is_retained, removable))
     }
 
-    /// Repository-wide `git worktree prune`: every registration whose folder is gone is
-    /// dropped (git keeps locked ones). Only bookkeeping: no folder is touched.
-    async fn prune_stale_registrations(&self, common_dir: &str, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
-        let common = PathBuf::from(common_dir);
-        let stale = {
-            let common = common.clone();
-            on_lane(self.scm().lane, cancel, move || admin_registrations(&common).into_iter().filter(|r| is_gone(&r.worktree_path)).collect::<Vec<_>>()).await?
-        };
-        if stale.is_empty() {
-            return Ok(Vec::new());
-        }
-        let common_text = common.to_string_lossy().into_owned();
-        self.scm().git.outcome(cancel, &common, &["--git-dir", &common_text, "worktree", "prune"], &crate::git::RunOptions::default()).await?;
-        let gone = on_lane(self.scm().lane, cancel, move || {
-            stale.into_iter().filter(|r| !r.admin.exists()).map(|r| r.worktree_path.to_string_lossy().into_owned()).collect::<Vec<_>>()
-        })
-        .await?;
-        Ok(gone)
-    }
-
     /// Read-only counterpart of [`Worktrees::reconcile`]: what a prune with the same options
     /// could act on, from the registry, the retention and the git admin folders alone. A
     /// candidate may still be kept at removal time. Returns the entry ids and the checkout paths
-    /// of registrations whose folder is gone.
+    /// of the registrations it would drop.
     pub async fn preview_cleanup(&self, options: &ReconcileOptions, cancel: &CancellationToken) -> Result<(Vec<String>, Vec<String>), ScmFailure> {
         let only = options.repo_common_dir.as_deref().map(|dir| path_key(Path::new(dir)));
         let mut ids = Vec::new();
@@ -212,37 +200,27 @@ impl Worktrees {
             } else if record.state == "creating" || record.state == "recovery" {
                 !is_retained
             } else {
-                !owner_live
-                    && (record.extra.contains_key("removalIncomplete") && !record.extra["removalIncomplete"].is_null()
-                        || cleanup_wants(&record, is_retained, &options.rules))
+                // An open owner does not keep what the idle limits chose; every other rule waits for it.
+                options.rules.selected.contains(&record.id)
+                    || !owner_live
+                        && !is_pinned(&record)
+                        && (record.extra.contains_key("removalIncomplete") && !record.extra["removalIncomplete"].is_null()
+                            || cleanup_wants(&record, is_retained, &options.rules))
             };
             if removable {
                 ids.push(record.id.clone());
             }
         }
-        Ok((ids, self.unlocked_gone_registrations(repos, cancel).await?))
+        Ok((ids, self.stale_registrations(repos, cancel).await?))
     }
 
-    /// Checkout paths of the registrations in `repos` whose folder is gone and that git's prune would drop.
-    async fn unlocked_gone_registrations(&self, repos: Vec<String>, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
-        let mut stale = Vec::new();
-        for repo in repos {
-            let common = PathBuf::from(&repo);
-            let found = on_lane(self.scm().lane, cancel, move || {
-                if !common.exists() {
-                    return Vec::new();
-                }
-                admin_registrations(&common)
-                    .into_iter()
-                    // git keeps a locked registration through prune.
-                    .filter(|r| !r.admin.join("locked").exists() && is_gone(&r.worktree_path))
-                    .map(|r| r.worktree_path.to_string_lossy().into_owned())
-                    .collect()
-            })
-            .await?;
-            stale.extend(found);
-        }
-        Ok(stale)
+    /// Checkout paths of the registrations in `repos` a prune would drop.
+    async fn stale_registrations(&self, repos: Vec<String>, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
+        let data = self.data_dir().to_path_buf();
+        on_lane(self.scm().lane, cancel, move || {
+            repos.iter().flat_map(|repo| own_gone_registrations(Path::new(repo), &data)).map(|r| r.worktree_path.to_string_lossy().into_owned()).collect()
+        })
+        .await
     }
 
     /// The conservative reconcile; see the module docs. One repository at a time; a failure of one record or
@@ -308,31 +286,32 @@ impl Worktrees {
                 match self.reconcile_record(&mut record, options, report, cancel).await {
                     Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
                     Err(error) => report.errors.push(json!({ "id": record.id, "error": describe(&error) })),
-                    Ok(Some(budgeted)) => candidates.push((record, budgeted, slot)),
+                    Ok(Some(comes_back)) => candidates.push((record, comes_back, slot)),
                     Ok(None) => {}
                 }
                 kept_by_record.push(report.kept.split_off(kept_start));
             }
         }
-        for (mut record, budgeted, slot) in candidates {
-            // Count, age and archive removals share one budget per pass.
-            if budgeted && *budget_used >= options.max_removals {
+        for (mut record, comes_back, slot) in candidates {
+            if *budget_used >= options.max_removals {
                 kept_by_record[slot].push(json!({ "id": record.id, "reason": "budget" }));
                 continue;
             }
-            let auto =
-                AutoOptions { in_use: options.in_use.clone(), preserve_branch: options.preserve_branch, final_check_timeout: options.final_check_timeout };
+            let auto = AutoOptions {
+                in_use: options.in_use.clone(),
+                preserve_branch: options.preserve_branch,
+                final_check_timeout: options.final_check_timeout,
+                idle: options.idle.clone().filter(|_| comes_back),
+                ..AutoOptions::default()
+            };
             let kept_start = report.kept.len();
             match self.remove_automatically(&mut record, &auto, cancel).await {
                 Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
                 Err(error) => report.errors.push(json!({ "id": record.id, "error": describe(&error) })),
-                Ok(Auto::Kept(mut verdict)) => {
-                    verdict["id"] = json!(record.id);
-                    report.kept.push(verdict);
-                }
+                Ok(Auto::Kept(kept)) => report.kept.push(kept.of(&record.id)),
                 Ok(Auto::Removed(deletion)) => {
                     Self::report_deletion(report, &record, &deletion);
-                    if budgeted && deletion.removed {
+                    if deletion.removed {
                         *budget_used += 1;
                     }
                 }
@@ -340,15 +319,14 @@ impl Worktrees {
             kept_by_record[slot].extend(report.kept.drain(kept_start..));
         }
         report.kept.extend(kept_by_record.into_iter().flatten());
-        let pruned = {
-            let _lock = opened.lock_repository().await?;
-            self.prune_stale_registrations(common, cancel).await?
-        };
-        report.pruned.extend(pruned);
+        let _lock = opened.lock_repository().await?;
+        let (common, data) = (PathBuf::from(common), self.data_dir().to_path_buf());
+        let pruned = on_lane(self.scm().lane, cancel, move || prune_own_registrations(&common, &data)).await?;
+        report.pruned.extend(pruned.into_iter().map(|path| path.to_string_lossy().into_owned()));
         Ok(())
     }
 
-    fn report_deletion(report: &mut ReconcileReport, record: &WorktreeRecord, deletion: &crate::worktree::removal::Deletion) {
+    pub(crate) fn report_deletion(report: &mut ReconcileReport, record: &WorktreeRecord, deletion: &crate::worktree::removal::Deletion) {
         if deletion.removed {
             report.removed.push(record.id.clone());
         } else {
@@ -360,8 +338,8 @@ impl Worktrees {
         }
     }
 
-    /// One record's bookkeeping under the repository lock. `Some(budgeted)` names it a candidate of the automatic
-    /// removal the caller runs once the lock is released (`budgeted`: it counts against the pass's budget).
+    /// One record's bookkeeping under the repository lock. `Some(comes_back)` names it a candidate of the automatic
+    /// removal the caller runs once the lock is released (`comes_back`: its conversation is kept).
     async fn reconcile_record(
         &self,
         record: &mut WorktreeRecord,
@@ -408,22 +386,37 @@ impl Worktrees {
             self.remove_owner_lease(record, cancel).await?;
             report.leases_released.push(record.id.clone());
         }
-        if !Path::new(&record.path).exists() {
+        if self.is_gone(Path::new(&record.path)) {
             report.missing.push(record.id.clone());
         }
-        if options.remove_orphans && !owner_live && cleanup_wants(record, is_retained, &options.rules) {
+        if options.remove_orphans && !owner_live && !is_pinned(record) && cleanup_wants(record, is_retained, &options.rules) {
             let archived = record.extra.get("disposableReason").and_then(Value::as_str) == Some("archived");
-            let budgeted = is_retained && (options.rules.selected.contains(&record.id) || archived);
-            return Ok(Some(budgeted));
+            return Ok(Some(is_retained && (options.rules.selected.contains(&record.id) || archived)));
         }
         Ok(None)
     }
 
     /// A record in `deleting`: a snapshot's unfinished deletion (whatever entered the surviving
     /// folder since still keeps it), an interrupted automatic removal (put back, never resumed
-    /// blindly), or a decided deletion, finished.
+    /// blindly), or a decided deletion, finished unless work came into the folder since.
     async fn resume_deletion(&self, record: &mut WorktreeRecord, report: &mut ReconcileReport, cancel: &CancellationToken) -> Result<(), ScmFailure> {
-        if is_snapshot(record) {
+        if Self::is_automatic(record) {
+            match self.settle_automatic(record, cancel).await? {
+                Some(deletion) => Self::report_deletion(report, record, &deletion),
+                None => keep(report, record, "in-use"),
+            }
+            return Ok(());
+        }
+        let snapshot = is_snapshot(record);
+        let _users = match self.hold_users(record, false).await {
+            Ok(users) => users,
+            Err(error) if error.code() == Some(errors::WORKTREE_BUSY_JOBS) => {
+                keep(report, record, if snapshot { "snapshot-in-use" } else { "in-use" });
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if snapshot {
             let Some(grant) = self.take_snapshot(record).await? else {
                 keep(report, record, "snapshot-in-use");
                 return Ok(());
@@ -433,14 +426,9 @@ impl Worktrees {
             Self::report_deletion(report, record, &deletion?);
             return Ok(());
         }
-        if record.extra.get("deleting").and_then(|d| d.get("automatic")).and_then(Value::as_bool) == Some(true) {
-            let deleting = record.extra.get("deleting").cloned().unwrap_or(Value::Null);
-            let mut not_restored = self.undo_automatic_attempt(record, deleting.get("undo").unwrap_or(&Value::Null), cancel).await;
-            let mut remaining: Vec<mixdog_protocol::RemovalRemnant> =
-                deleting.get("remaining").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            remaining.append(&mut not_restored);
-            let deletion = self.keep_incomplete_removal(record, remaining, "interrupted", cancel).await?;
-            Self::report_deletion(report, record, &deletion);
+        if self.worked_in_since(record, cancel).await? {
+            self.take_back_deletion(record, cancel).await?;
+            keep(report, record, "changed");
             return Ok(());
         }
         let deletion = self.finish_deletion(record, cancel).await?;
@@ -448,7 +436,7 @@ impl Worktrees {
         Ok(())
     }
 
-    /// A snapshot is read-only and turn-scoped: once its holder is gone it goes, whatever
+    /// A snapshot is read-only and turn-scoped: once its turn ended it goes, whatever
     /// autoCleanup says and whatever was changed in it. A worker or shell still running in it keeps it too.
     async fn reap_snapshot(
         &self,
@@ -457,7 +445,16 @@ impl Worktrees {
         report: &mut ReconcileReport,
         cancel: &CancellationToken,
     ) -> Result<(), ScmFailure> {
-        let taken = if self.snapshot_holder_live(record, &options.live, cancel).await? { None } else { self.take_snapshot(record).await? };
+        let users = if self.snapshot_holder_live(record, &options.live, cancel).await? {
+            None
+        } else {
+            match self.hold_users(record, false).await {
+                Ok(users) => Some(users),
+                Err(error) if error.code() == Some(errors::WORKTREE_BUSY_JOBS) => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let taken = if users.is_some() { self.take_snapshot(record).await? } else { None };
         let Some(grant) = taken else {
             keep(report, record, "snapshot-in-use");
             return Ok(());

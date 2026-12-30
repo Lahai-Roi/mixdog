@@ -44,18 +44,20 @@ impl TaskNotifier for CheckInNotices {
     }
 }
 
-/// The owner's queue as the hub asks it: the notification it holds, and whether its thread is loaded (else it cannot tell).
+/// The owner's queue as the hub asks it: the notification it holds, whether its thread is loaded (else it cannot tell), and
+/// whether it is an agent's that has ended its turn.
 struct CheckInQueue {
     held: std::sync::Mutex<Option<String>>,
     loaded: std::sync::atomic::AtomicBool,
+    left: std::sync::atomic::AtomicBool,
 }
 
 impl super::super::wake::QueuedWake for CheckInQueue {
-    fn take_queued(&self, _: &ThreadId, _: Option<&str>) -> Option<super::super::WakeReason> {
-        None
-    }
     fn queued(&self, _: &ThreadId, execution_id: &str) -> Option<bool> {
         self.loaded.load(std::sync::atomic::Ordering::SeqCst).then(|| self.held.lock().unwrap().as_deref() == Some(execution_id))
+    }
+    fn agent_left(&self, _: &ThreadId) -> bool {
+        self.left.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -64,15 +66,78 @@ const MIN: u64 = 60_000;
 /// A runtime over `rig` whose clock reads `now`, telling `notices` and asking a loaded queue that holds nothing, with no watcher
 /// of its own: the test looks at the shells itself.
 fn check_in_runtime(rig: &Rig, now: &Arc<std::sync::atomic::AtomicU64>, notices: &Arc<CheckInNotices>) -> (Arc<ExecRuntime>, Arc<CheckInQueue>) {
-    let queue = Arc::new(CheckInQueue { held: std::sync::Mutex::default(), loaded: std::sync::atomic::AtomicBool::new(true) });
+    watched_runtime(rig, now, notices, None)
+}
+
+/// [`check_in_runtime`] whose processes' use `watch` reads.
+fn watched_runtime(
+    rig: &Rig,
+    now: &Arc<std::sync::atomic::AtomicU64>,
+    notices: &Arc<CheckInNotices>,
+    watch: Option<Arc<dyn SurvivorWatch>>,
+) -> (Arc<ExecRuntime>, Arc<CheckInQueue>) {
+    let queue = Arc::new(CheckInQueue { held: std::sync::Mutex::default(), loaded: true.into(), left: false.into() });
     let mut config = rig.runtime.config.clone_for_test();
     let clock = now.clone();
     config.now_ms = Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst));
     config.notifier = Some(notices.clone());
+    config.survivors = watch;
     config.wake.register_queued(queue.clone());
     let runtime = ExecRuntime::new(config);
     runtime.check_in_watchers.store(false, std::sync::atomic::Ordering::SeqCst);
     (runtime, queue)
+}
+
+/// The one reading of every command's processes, set by the test, and how often the processes were read.
+#[derive(Default)]
+struct ScriptedUse {
+    used: std::sync::Mutex<Option<TreeUse>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedUse {
+    fn cpu_seconds(&self, seconds: u64) {
+        *self.used.lock().unwrap() = Some(TreeUse { cpu_us: seconds * 1_000_000, io_bytes: 0 });
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+struct UseWatch(Arc<ScriptedUse>);
+
+#[async_trait]
+impl SurvivorWatch for UseWatch {
+    fn survivors(&self, _: &ProcessHandle) -> Option<Survivors> {
+        None
+    }
+    async fn wait_gone(&self, _: &ProcessHandle, _: &CancellationToken) -> bool {
+        true
+    }
+    async fn kill(&self, _: &ProcessHandle) -> bool {
+        true
+    }
+    fn used(&self, handles: &[ProcessHandle]) -> Vec<Option<TreeUse>> {
+        self.0.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec![*self.0.used.lock().unwrap(); handles.len()]
+    }
+}
+
+/// Waits until the reading taken as `job` moved to the background is kept.
+async fn noted(job: &Job) {
+    while !job.activity_noted() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+async fn print(rig: &Rig, job: &Job, bytes: &[u8]) {
+    let mut taken = job.output_updates();
+    {
+        let mut senders = rig.processes.senders.lock().unwrap();
+        let (tx, seq) = senders.get_mut(&job.handle).unwrap();
+        send(tx, seq, |seq| ProcessEvent::Output { seq, stream: OutputStream::Stdout, bytes: bytes.to_vec() });
+    }
+    taken.changed().await.expect("the collector takes the output");
 }
 
 fn exit_process(rig: &Rig, task_id: &str) {
@@ -118,8 +183,10 @@ async fn a_silent_background_shell_gets_check_ins_that_back_off_and_reset() {
     );
     assert!(text.contains("cancel it (task cancel)") && text.contains("after another 20 minutes") && !text.contains("Other background shells"), "{text}");
     assert!(
-        text.contains("If it is progressing, leave it and end the turn; the final answer goes out once the task ends.")
-            && text.contains("if another session is waiting for this one's result, first send that result (session tool, action \"report\"), because nothing reaches it while this command runs; then end the turn."),
+        text.contains(
+            "If it is making progress or is meant to keep running (a server, a watcher), leave it and end the turn with no text at all, an empty reply."
+        ) && !text.contains("processes are active")
+            && text.contains("first send that result (session tool, action \"report\"), because nothing reaches it while this command runs."),
         "{text}"
     );
 
@@ -149,13 +216,7 @@ async fn a_silent_background_shell_gets_check_ins_that_back_off_and_reset() {
     assert!(!notices.statuses().iter().any(|(_, status)| status == "withdrawn"), "k2 had no check-in of its own");
     at(40);
     let k1 = runtime.get(&owner, "task-k1").unwrap();
-    let mut taken = k1.output_updates();
-    {
-        let mut senders = rig.processes.senders.lock().unwrap();
-        let (tx, seq) = senders.get_mut(&ProcessHandle("task-k1".into())).unwrap();
-        send(tx, seq, |seq| ProcessEvent::Output { seq, stream: OutputStream::Stdout, bytes: b"tick\n".to_vec() });
-    }
-    taken.changed().await.expect("the collector takes the output");
+    print(&rig, &k1, b"tick\n").await;
     at(75);
     assert_eq!(runtime.check_in(&owner).await, Some(5 * MIN), "output restarted the silence");
     assert_eq!(notices.check_ins().len(), 2);
@@ -179,101 +240,152 @@ async fn a_silent_background_shell_gets_check_ins_that_back_off_and_reset() {
     assert_eq!(notices.check_ins().len(), 3);
 }
 
-/// A check-in being delivered when its shell ends lands before the shell's completion, and the end takes it back out after it
-/// landed; an undo that discards a shell takes its check-in back out too, once.
+/// A silent shell that works, left by an agent that has ended its turn, gets its check-ins as an idle one does: after 10 minutes,
+/// then after 20 more. It says that the processes are active and that the agent may no longer need it. While the agent runs a
+/// turn, the shell is told of as any other.
 #[tokio::test]
-async fn a_check_in_is_taken_back_after_it_lands_when_its_shell_ends_or_is_undone() {
+async fn a_working_shell_an_agent_left_is_checked_in_as_an_idle_one() {
     let rig = rig();
     let now = Arc::new(std::sync::atomic::AtomicU64::new(golden_ms()));
-    let at = |minutes: u64| now.store(golden_ms() + minutes * MIN, std::sync::atomic::Ordering::SeqCst);
     let notices = Arc::new(CheckInNotices::default());
-    notices.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (runtime, _queue) = check_in_runtime(&rig, &now, &notices);
-    let shell = ShellTool::new(runtime.clone());
+    let used = Arc::new(ScriptedUse::default());
+    used.cpu_seconds(1);
+    let (runtime, queue) = watched_runtime(&rig, &now, &notices, Some(Arc::new(UseWatch(used.clone()))));
+    queue.left.store(true, std::sync::atomic::Ordering::SeqCst);
     let owner = ThreadId::from("t");
-    shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
-
-    at(10);
-    let delivering = tokio::spawn({
-        let (runtime, owner) = (runtime.clone(), owner.clone());
-        async move { runtime.check_in(&owner).await }
-    });
-    notices.entered.notified().await;
-    let c1 = runtime.get(&owner, "task-c1").unwrap();
-    exit_process(&rig, "task-c1");
-    notices.release.notify_one();
-    assert_eq!(delivering.await.unwrap(), Some(20 * MIN));
-    c1.settled().await;
-    let told = notices.statuses();
-    let check_in = told[0].0.clone();
-    assert!(check_in.starts_with("task-c1:check-in:") && told[0].1 == super::super::CHECK_IN_STATUS, "{told:?}");
-    assert_eq!(told[1..], [(check_in, "withdrawn".to_owned()), ("task-c1".to_owned(), "completed".to_owned())], "{told:?}");
-
-    notices.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    at(20);
-    shell.call(&ctx(&rig, "c2"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
-    at(41);
-    assert_eq!(runtime.check_in(&owner).await, Some(40 * MIN));
-    let check_in = notices.check_ins().last().expect("c2's check-in").0.clone();
-    assert!(check_in.starts_with("task-c2:check-in:"), "{check_in}");
-    runtime.withdraw_check_in("task-c2").await;
-    runtime.withdraw_check_in("task-c2").await;
-    let withdrawn: Vec<_> = notices.statuses().into_iter().filter(|(_, status)| status == "withdrawn").collect();
-    assert_eq!(withdrawn.last(), Some(&(check_in, "withdrawn".to_owned())));
-    assert_eq!(withdrawn.len(), 2, "taken back once");
-}
-
-/// A shell queued for an execution slot is no silent shell while it waits: its silence counts from its process's start.
-#[tokio::test]
-async fn a_queued_shell_is_silent_only_from_its_start() {
-    let rig = rig();
-    let now = Arc::new(std::sync::atomic::AtomicU64::new(golden_ms()));
-    let at = |minutes: u64| now.store(golden_ms() + minutes * MIN, std::sync::atomic::Ordering::SeqCst);
-    let notices = Arc::new(CheckInNotices::default());
-    let (runtime, _queue) = check_in_runtime(&rig, &now, &notices);
-    let owner = ThreadId::from("t");
-    let (job, cancel, logs) =
-        runtime.start_queued("task-q1".into(), "sleep 300".into(), rig.dir.path().to_string_lossy().into_owned(), owner.clone(), 0, None, None, None);
-    at(10);
-    assert_eq!(runtime.check_in(&owner).await, None, "a shell waiting for a slot is not silent");
-    let request = SpawnRequest {
-        handle: job.handle.clone(),
-        command: CommandSpec::Shell { script: "sleep 300".into(), shell: None },
-        cwd: AbsPath::new(rig.dir.path()).unwrap(),
-        env: EnvSpec::default(),
-        pty: None,
-        stdin_piped: false,
-        output: OutputMode::Separate,
-        owner: ProcessOwner::Tool { thread_id: owner.clone(), tool_call_id: ToolCallId::from("q1") },
-        time_limit: None,
-        no_child_processes: false,
+    ShellTool::new(runtime.clone()).call(&ctx(&rig, "l1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
+    noted(&runtime.get(&owner, "task-l1").unwrap()).await;
+    let look = async |minutes: u64| {
+        now.store(golden_ms() + minutes * MIN, std::sync::atomic::Ordering::SeqCst);
+        used.cpu_seconds(1 + minutes * 6);
+        (runtime.check_in(&owner).await.map(|ms| ms / MIN), notices.check_ins().len())
     };
-    runtime.attach_queued(&job, &rig.manager, request, logs, &cancel, None).await.expect("the queued shell starts");
-    at(19);
-    assert_eq!(runtime.check_in(&owner).await, Some(MIN), "silent for 9 minutes since its start, not 19");
-    assert!(notices.check_ins().is_empty());
-    at(20);
-    assert_eq!(runtime.check_in(&owner).await, Some(20 * MIN));
-    let told = notices.check_ins();
-    assert!(told.len() == 1 && told[0].1.contains("wrote no output for 10m"), "{told:?}");
+    assert_eq!(look(10).await, (Some(20), 1));
+    let text = notices.check_ins()[0].1.clone();
+    assert!(
+        text.contains("This is a check-in; the task is still running. Its processes are active: ")
+            && text.contains(" You ended your turn while it runs: if it only waits for something that has happened or is no longer needed, cancel it."),
+        "{text}"
+    );
+    let short = mixdog_protocol::short_note::short_note(&text).expect("a check-in");
+    assert!(short.contains("endless loop. You ended your turn while it runs: "), "{short}");
+    assert_eq!(look(30).await, (Some(40), 2));
+    queue.left.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(look(70).await, (Some(40), 2), "the agent works again and looks after its own");
 }
 
-/// The watcher looks again as soon as the owner's user sends a turn: the next check-in comes 10 minutes after that turn.
-#[tokio::test(start_paused = true)]
-async fn a_users_turn_restarts_the_check_in_wait_at_once() {
+/// A shell whose last line is a prompt is told of once, when nothing followed for half a minute and its processes were idle over
+/// a look; a new prompt is told again.
+#[tokio::test]
+async fn a_shell_waiting_at_a_prompt_is_told_of_once() {
     let rig = rig();
-    let begun = tokio::time::Instant::now();
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(golden_ms()));
+    let at = |seconds: u64| now.store(golden_ms() + seconds * 1_000, std::sync::atomic::Ordering::SeqCst);
     let notices = Arc::new(CheckInNotices::default());
-    let mut config = rig.runtime.config.clone_for_test();
-    config.now_ms = Arc::new(move || golden_ms() + begun.elapsed().as_millis() as u64);
-    config.notifier = Some(notices.clone());
-    let runtime = ExecRuntime::new(config);
+    let used = Arc::new(ScriptedUse::default());
+    used.cpu_seconds(1);
+    let (runtime, queue) = watched_runtime(&rig, &now, &notices, Some(Arc::new(UseWatch(used.clone()))));
     let shell = ShellTool::new(runtime.clone());
     let owner = ThreadId::from("t");
-    shell.call(&ctx(&rig, "w1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(3 * MIN)).await;
-    runtime.config.wake.user_prompt(&owner);
-    notices.entered.notified().await;
-    let at = begun.elapsed().as_millis() as u64;
-    assert!((13 * MIN..13 * MIN + 2_000).contains(&at), "the check-in came {at} ms in, not 10 minutes after the turn at 3 minutes");
+    shell.call(&ctx(&rig, "p1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
+    let job = runtime.get(&owner, "task-p1").unwrap();
+    noted(&job).await;
+    print(&rig, &job, b"3 files\nOverwrite <a>? [y/N] ").await;
+    let look = async |seconds: u64| {
+        at(seconds);
+        assert!(runtime.look_for_prompt(&owner).await, "the shell runs");
+        notices.check_ins().len()
+    };
+    assert_eq!((look(20).await, used.reads()), (0, 1), "written a moment ago");
+    assert_eq!(look(30).await, 0, "not yet known to be idle");
+    used.cpu_seconds(11);
+    assert_eq!(look(45).await, 0, "it works");
+    assert_eq!(look(60).await, 1);
+    let (id, text) = notices.check_ins()[0].clone();
+    assert_eq!(super::super::checked_in_job(&id), Some("task-p1"));
+    assert!(
+        text.contains("task task-p1 wrote no output for 1m: sleep 100")
+            && text.contains("It appears to wait for an answer")
+            && text.contains("run it again with the answer")
+            && text.contains("\n\nPrompt: Overwrite &lt;a&gt;? [y/N]\n</result>"),
+        "{text}"
+    );
+    let short = mixdog_protocol::short_note::short_note(&text).expect("a check-in");
+    assert!(short.contains("cancel it, then run it again") && short.ends_with("\nPrompt: Overwrite &lt;a&gt;? [y/N]\n</task>"), "{short}");
+    let reads = used.reads();
+    assert_eq!((look(75).await, look(90).await, used.reads()), (1, 1, reads), "told once, and not read again");
+
+    *queue.held.lock().unwrap() = Some(id);
+    print(&rig, &job, b"y\nPassword: ").await;
+    assert_eq!((look(120).await, look(135).await), (1, 1), "the first still waits in the queue");
+    *queue.held.lock().unwrap() = None;
+    assert_eq!(look(150).await, 2);
+    print(&rig, &job, b"\ndownloading: ").await;
+    assert_eq!((look(180).await, look(195).await), (2, 2), "no prompt");
+    exit_process(&rig, "task-p1");
+    job.settled().await;
+    assert!(!runtime.look_for_prompt(&owner).await, "no shell runs");
+}
+
+/// The runtime of [`watched_runtime`] over real processes and the system's own reading of what they use.
+fn real_runtime(now: &Arc<std::sync::atomic::AtomicU64>, notices: &Arc<CheckInNotices>) -> (Rig, Arc<ExecRuntime>) {
+    let mut rig = rig();
+    let manager = mixdog_spawn::LocalProcessManager::new(rig.tokens.spawn_io, mixdog_spawn::ProcessConfig::default());
+    rig.manager = Arc::new(manager.clone());
+    let (runtime, _queue) = watched_runtime(&rig, now, notices, Some(Arc::new(mixdog_spawn::survivors::ProcessSurvivors::new(manager))));
+    (rig, runtime)
+}
+
+/// The system's reading tells a command whose child computes from one that sleeps.
+#[tokio::test]
+async fn a_real_busy_child_reads_as_work_and_a_sleep_does_not() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(golden_ms()));
+    let (rig, runtime) = real_runtime(&now, &Arc::default());
+    let shell = ShellTool::new(runtime.clone());
+    let busy = if cfg!(windows) { "cmd /c 'for /L %i in (0,0,1) do @rem'" } else { "sh -c 'while :; do :; done'; :" };
+    for (call, command, works) in [("b1", busy, true), ("i1", LONG_SLEEP, false)] {
+        shell.call(&ctx(&rig, call), serde_json::json!({"command": command, "background": true})).await.unwrap();
+        let job = runtime.get(&ThreadId::from("t"), &format!("task-{call}")).unwrap();
+        let judged = async {
+            // The shell's own start computes too, so a look or two may pass before the command shows.
+            loop {
+                let read = async || runtime.read_activity(std::slice::from_ref(&job)).await[0].expect("a reading");
+                let (begun, before) = (std::time::Instant::now(), read().await);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let after = read().await;
+                if after.worked_since(before, begun.elapsed().as_millis() as u64) == works {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), judged).await.unwrap_or_else(|_| panic!("{command} reads as work: {}", !works));
+        rig.manager.kill(&job.handle).unwrap();
+        job.settled().await;
+    }
+}
+
+/// A program that reads its answer from the hidden console waits although the shell's input is empty, and its owner is told.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_real_console_prompt_is_told_of() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(golden_ms()));
+    let notices = Arc::new(CheckInNotices::default());
+    let (rig, runtime) = real_runtime(&now, &notices);
+    let shell = ShellTool::new(runtime.clone());
+    let owner = ThreadId::from("t");
+    let command = "[Console]::Out.Write('Press any key '); $null = $Host.UI.RawUI.ReadKey()";
+    shell.call(&ctx(&rig, "r1"), serde_json::json!({"command": command, "background": true})).await.unwrap();
+    let job = runtime.get(&owner, "task-r1").unwrap();
+    let told = async {
+        while notices.check_ins().is_empty() {
+            now.fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
+            assert!(runtime.look_for_prompt(&owner).await, "it waits");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), told).await.expect("the prompt is told of");
+    let text = notices.check_ins()[0].1.clone();
+    assert!(text.contains("\n\nPrompt: Press any key\n"), "{text}");
+    rig.manager.kill(&job.handle).unwrap();
+    job.settled().await;
 }

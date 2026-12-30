@@ -1,6 +1,7 @@
-import { useCallback, useRef, useState, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 
 import type { DesktopSessionSummary } from '../shared/contract';
+import { engagedElsewhere, followEngagedWindows } from './separate/engaged-sessions';
 
 const SEEN_COUNTS_KEY = 'mixdog.desktop.session-seen-counts';
 const SEEN_EPOCHS_KEY = 'mixdog.desktop.session-seen-epochs';
@@ -124,7 +125,7 @@ export function resolveUnreadViewedSessionId({
 
 /** The per-session seen message counts (and the compaction epoch each was
  *  recorded under, see settleSeen), persisted to localStorage. */
-function createSeenStore() {
+function createSeenStore(stored: boolean) {
   let counts: Map<string, number> | null = null;
   const epochs = new Map<string, number>();
   return {
@@ -154,6 +155,7 @@ function createSeenStore() {
     // The epoch map is written only when an epoch changed: a count-only change
     // must not reserialize every session's epoch.
     persist(map: Map<string, number>, epochsChanged: boolean) {
+      if (!stored) return;
       try {
         window.localStorage.setItem(SEEN_COUNTS_KEY, JSON.stringify(Object.fromEntries(map)));
         if (epochsChanged) {
@@ -175,23 +177,45 @@ interface SentReadMark {
   state: 'sent' | 'answered' | 'failed';
 }
 
+/** A session as it was when its present or last work began. */
+interface BeforeWork {
+  readonly quietEndedAt: number;
+  readonly newsEndedAt: number;
+  readonly unread: boolean;
+}
+
+/** Whether the work since `before` ended in turns with nothing to read alone. */
+function endedQuietly(row: DesktopSessionSummary | undefined, before: BeforeWork | undefined): boolean {
+  return (
+    row !== undefined &&
+    before !== undefined &&
+    (row.quietEndedAt ?? 0) > before.quietEndedAt &&
+    (row.newsEndedAt ?? 0) <= before.newsEndedAt
+  );
+}
+
 export function useUnreadSessions({
   viewedSessionRef,
   screenSessionIdsRef,
+  separate = false,
 }: {
   /** The session on screen, including an in-flight switch target. */
   viewedSessionRef: MutableRefObject<string>;
   /** Sessions the window's other visible panes show: read the same way. */
   screenSessionIdsRef?: MutableRefObject<readonly string[]>;
+  /** The window of one conversation: the stored counts are the main window's, which reads this one's marks from the core. */
+  separate?: boolean;
 }) {
+  useEffect(() => (separate ? undefined : followEngagedWindows()), [separate]);
   const [unreadSessionIds, setUnreadSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const unreadSessionIdsRef = useRef<ReadonlySet<string>>(new Set());
   // Completion is an activity signal even when a final catalog push races the
   // message-count update: track working -> settled transitions too.
   const previousWorkingSessionIds = useRef<ReadonlySet<string>>(new Set());
   const sharedReadRevisions = useRef<Map<string, number>>(new Map());
+  const beforeWork = useRef<Map<string, BeforeWork>>(new Map());
   const readMarks = useRef<Map<string, SentReadMark>>(new Map());
-  const [seenStore] = useState(createSeenStore);
+  const [seenStore] = useState(() => createSeenStore(!separate));
 
   const commitUnread = useCallback((next: ReadonlySet<string>) => {
     const current = unreadSessionIdsRef.current;
@@ -246,11 +270,22 @@ export function useUnreadSessions({
       const completedIds = new Set(
         [...previousWorkingSessionIds.current].filter((id) => liveIds.has(id) && !workingIds.has(id))
       );
+      for (const row of rows) {
+        const began = workingIds.has(row.id) && !previousWorkingSessionIds.current.has(row.id);
+        if (!began && beforeWork.current.has(row.id)) continue;
+        beforeWork.current.set(row.id, {
+          quietEndedAt: row.quietEndedAt ?? 0,
+          newsEndedAt: row.newsEndedAt ?? 0,
+          unread: unreadSessionIdsRef.current.has(row.id),
+        });
+      }
       previousWorkingSessionIds.current = workingIds;
       const engaged = sessionSurfaceEngaged();
       const upperOf = readWithMap(rows);
       const onScreen = (id: string) => id === activeId || screenIds.has(id);
-      const viewing = (id: string) => engaged && readAlong(id, upperOf, onScreen);
+      const viewedHere = (id: string) => engaged && readAlong(id, upperOf, onScreen);
+      // Its own window marks what is read there.
+      const viewing = (id: string) => viewedHere(id) || readAlong(id, upperOf, engagedElsewhere);
       let dirty = false;
       let epochsDirty = false;
       const unread = new Set<string>();
@@ -290,7 +325,7 @@ export function useUnreadSessions({
             seen.set(row.id, count);
             dirty = true;
           }
-          if (viewing(row.id)) {
+          if (viewedHere(row.id)) {
             publishRead(
               row,
               count,
@@ -304,12 +339,16 @@ export function useUnreadSessions({
       if (dirty) seenStore.persist(seen, epochsDirty);
       // Preserve completion-only dots across later catalog pushes until the row
       // is viewed on either surface. A shared revision advance consumes them, a catalog leaving the row out does not.
+      const rowById = new Map(rows.map((row) => [row.id, row]));
       for (const id of unreadSessionIdsRef.current) {
+        // A row can say the work is over before it says how it ended: the dot that took is not kept.
+        const before = beforeWork.current.get(id);
+        if (!before?.unread && endedQuietly(rowById.get(id), before)) continue;
         if (!remotelyReadIds.has(id) && !viewing(id)) unread.add(id);
       }
-      const rowById = completedIds.size ? new Map(rows.map((row) => [row.id, row])) : null;
       for (const id of completedIds) {
-        const row = rowById?.get(id);
+        const row = rowById.get(id);
+        if (endedQuietly(row, beforeWork.current.get(id))) continue;
         if (!remotelyReadIds.has(id) && !viewing(id) && !noNewIncoming(row, seen.get(id))) unread.add(id);
       }
       commitUnread(unread);
@@ -321,6 +360,7 @@ export function useUnreadSessions({
   const forgetUnreadSession = useCallback(
     (sessionId: string) => {
       sharedReadRevisions.current.delete(sessionId);
+      beforeWork.current.delete(sessionId);
       readMarks.current.delete(sessionId);
       const seen = seenStore.load();
       const epochsChanged = seenStore.epochs.delete(sessionId);

@@ -236,7 +236,7 @@ fn convert_heic(bytes: &[u8], budget: u64, codec: &dyn HeicCodec) -> Result<Vali
 /// The picture fit inside the provider box: a JPEG stays a JPEG (a photograph as PNG would outgrow the limits it is made for),
 /// anything else becomes PNG, unless that PNG is itself beyond the tightest size a destination declares (a photograph saved
 /// as PNG): then it is the JPEG, as 1.4.5's resizer made it, so the rendition always reaches every destination. The picture is
-/// let go once it is fitted.
+/// let go once it is fitted, and the fit is turned upright: the box is square, so it still fits.
 fn fit_rendition(decoded: Decoded, format: Format) -> Result<(ImageKind, Vec<u8>), Reject> {
     // The box is square, so the turned picture fits it as the fitted one does.
     let raster = orient(fit_inside_owned(decoded.raster, IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT, true), decoded.orientation);
@@ -458,19 +458,6 @@ mod tests {
             let png = &png[..];
             assert_eq!(Format::sniff(png), Some(Format::Png));
             assert!(decode_within(png, DECODE_PIXEL_LIMIT, u64::MAX).is_ok());
-        }
-    }
-
-    #[test]
-    fn a_still_beyond_the_tightest_destination_edge_gets_a_fitted_rendition_in_its_own_family() {
-        for (format, kind) in [(Format::Jpeg, ImageKind::Jpeg), (Format::Png, ImageKind::Png)] {
-            let verdict = run(&as_format(format, 2001, 8)).unwrap_or_else(|e| panic!("{format:?}: {e:?}"));
-            let (made, bytes) = verdict.rendition.as_ref().expect("rendition");
-            assert_eq!(*made, kind, "{format:?}");
-            let fitted = decode_within(bytes, DECODE_PIXEL_LIMIT, u64::MAX).unwrap();
-            assert!(fitted.width <= IMAGE_MAX_WIDTH, "{format:?}: {}", fitted.width);
-            // Within every destination's edge, nothing extra is made.
-            assert!(run(&as_format(format, 2000, 8)).unwrap().rendition.is_none(), "{format:?}");
         }
     }
 

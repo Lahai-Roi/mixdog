@@ -19,7 +19,6 @@ const URGENT_SNAPSHOT_FIELDS: ReadonlyArray<keyof Snapshot> = [
   'toolApproval',
   'queued',
   'toasts',
-  'uiOpenRequest',
   'setupUiRequest',
   'setupChanged',
 ];
@@ -55,7 +54,6 @@ const CHROME_SNAPSHOT_FIELDS: ReadonlyArray<keyof Snapshot> = [
   'busy',
   'commandBusy',
   'toasts',
-  'uiOpenRequest',
   'setupUiRequest',
   'setupChanged',
 ];
@@ -136,6 +134,57 @@ export function paneShellOutput(sessionId: string): LiveShellOutput {
   };
 }
 
+/** What each running call of a tool group shows of `output`, which names no call: what is new in it is the last running
+ *  call's. The core takes the output away as a call ends, before it tells the call's result: a call keeps what it showed until
+ *  it runs no more (the result, a stop) or prints again. */
+export function callShellOutputs(output: LiveShellOutput) {
+  /** The calls running, in order. */
+  let running: readonly string[] = [];
+  let heard = { text: '', call: '' };
+  /** `heard` is new since the last publication began, and with the publication shown now. */
+  let changed = false;
+  let latest = false;
+  /** By call: what it shows, and the calls that ran beside it when that was last in the output. */
+  const shown = new Map<string, { text: string; beside: readonly string[] }>();
+  const hear = (): void => {
+    const text = output.get();
+    const call = running.at(-1);
+    if (text !== heard.text) {
+      heard = { text, call: call ?? '' };
+      changed = true;
+    }
+    if (text && call && heard.call === call) shown.set(call, { text, beside: running.slice(0, -1) });
+  };
+  return {
+    /** Heard for a closed call too: what it printed is not taken for the next one's. */
+    follow: () =>
+      output.subscribe(() => {
+        hear();
+        latest = changed;
+        changed = false;
+      }),
+    /** The calls that run now; what each of them shows. */
+    run(calls: readonly string[]): ReadonlyMap<string, LiveShellOutput> {
+      // The publication that starts a call can hold its first output, heard before the call is drawn.
+      const last = calls.at(-1);
+      const starts = last !== undefined && !running.includes(last);
+      if (starts && (latest || changed) && !calls.includes(heard.call)) heard = { ...heard, call: last };
+      running = calls;
+      hear();
+      for (const [call, { beside }] of shown) {
+        // An output that went as another call ended was that call's.
+        const others = !heard.text && beside.some((other) => !calls.includes(other));
+        if (others || !calls.includes(call)) shown.delete(call);
+      }
+      const get = (call: string) => (): string => {
+        hear();
+        return shown.get(call)?.text ?? '';
+      };
+      return new Map(calls.map((call) => [call, { get: get(call), subscribe: output.subscribe }]));
+    },
+  };
+}
+
 const COMPOSER_ROUTE_FIELDS = [
   'sessionId',
   'busy',
@@ -183,6 +232,7 @@ const CONVERSATION_FIELDS = [
   'transcriptHistoryBefore',
   'transcriptHistoryAfter',
   'transcriptPreview',
+  'transcriptStored',
   'transcriptTurnKeys',
   'failedTurnKeys',
   'queued',
@@ -200,13 +250,12 @@ const CONVERSATION_FIELDS = [
   'sessionModel',
   'turnEffort',
   'commandStatus',
-  'thinking',
 ] as const;
 // The open turn loop (turn-loop.ts liveLoopOf), compared by value: a publication may carry a fresh copy of the same loop.
 const TURN_LOOP_FIELDS = ['startedAt'] as const;
 
 type ComparedFields = {
-  [Field in (typeof CONVERSATION_FIELDS)[number] | 'spinner' | 'streamingTail']?: Snapshot[Field];
+  [Field in (typeof CONVERSATION_FIELDS)[number] | 'spinner' | 'streamingTail' | 'streamingThought']?: Snapshot[Field];
 };
 /** What a conversation is drawn from: the fields desktopConversationShellSnapshotsEqual compares. What else moves is heard from
  *  the lane by what shows it (session-work.ts, paneShellOutput): an interface has no index signature, so a view neither gives
@@ -216,7 +265,7 @@ export interface ConversationView extends ComparedFields {
 }
 
 export const paneConversationView: (lane: Snapshot) => ConversationView = snapshotView(
-  [...CONVERSATION_FIELDS, 'spinner', 'streamingTail', 'turnLoop'],
+  [...CONVERSATION_FIELDS, 'spinner', 'streamingTail', 'streamingThought', 'turnLoop'],
   (lane, key) =>
     key === 'turnLoop' && lane.turnLoop
       ? Object.fromEntries(TURN_LOOP_FIELDS.map((field) => [field, lane.turnLoop?.[field]]))
@@ -243,10 +292,9 @@ const CONTEXT_STATS_FIELDS = [
   'currentEstimatedContextTokens',
   'currentContextSource',
   'currentContextUpdatedAt',
-  'costUsd',
 ] as const;
 // The session's cumulative cache/speed totals, replaced (never mutated) on every model call.
-const USAGE_STATS_FIELDS = ['usageReadout', 'costUsd'] as const;
+const USAGE_STATS_FIELDS = ['usageReadout'] as const;
 
 function statsEqual(left: Snapshot, right: Snapshot, fields: readonly string[]): boolean {
   if (left.stats === right.stats) return true;
@@ -311,7 +359,8 @@ function turnLoopShellEqual(left: Snapshot, right: Snapshot): boolean {
 }
 
 // The historical conversation shell needs tail presence/identity for layout,
-// but token text is rendered by its own selector-driven live row.
+// but token text is rendered by its own selector-driven live row, and a thought's words by the line and the group
+// that show it.
 export function desktopConversationShellSnapshotsEqual(left: Snapshot, right: Snapshot): boolean {
   if (left === right) return true;
   if (!preservesInitialBoundary(left, right)) return false;
@@ -319,15 +368,20 @@ export function desktopConversationShellSnapshotsEqual(left: Snapshot, right: Sn
     snapshotFieldsEqual(left, right, CONVERSATION_FIELDS) &&
     spinnerShellEqual(left, right) &&
     turnLoopShellEqual(left, right) &&
-    streamingTailIdentityEqual(left, right)
+    streamingTailIdentityEqual(left, right) &&
+    left.streamingThought?.id === right.streamingThought?.id
   );
 }
 
-/** Whether two lanes show the same rows: the shell's equality, and the tail's text its live row draws. */
+/** Whether two lanes show the same rows: the shell's equality, and the text of the tail and of the thought under way. */
 export function conversationRowsEqual(left: Snapshot | null, right: Snapshot | null): boolean {
   if (left === right) return true;
   if (!left || !right) return false;
-  return desktopConversationShellSnapshotsEqual(left, right) && left.streamingTail === right.streamingTail;
+  return (
+    desktopConversationShellSnapshotsEqual(left, right) &&
+    left.streamingTail === right.streamingTail &&
+    left.streamingThought?.text === right.streamingThought?.text
+  );
 }
 
 export function desktopStreamingTailSnapshotsEqual(left: Snapshot, right: Snapshot): boolean {
@@ -410,7 +464,7 @@ export const contextSlice = paneSlice(
   ['stats'],
   (left, right) => statsEqual(left, right, CONTEXT_STATS_FIELDS)
 );
-export const usageSlice = paneSlice(['sessionId'], ['stats'], (left, right) =>
+export const usageSlice = paneSlice(['sessionId', 'busy', 'commandBusy'], ['stats'], (left, right) =>
   statsEqual(left, right, USAGE_STATS_FIELDS)
 );
 export const jobsSlice = paneSlice(['sessionId', 'busy'], ['shellJobs'], shellJobsEqual);

@@ -179,7 +179,8 @@ impl SessionActor {
     /// checked, a compaction, undo or clear runs, or any input is queued (`queued.length > 0`: one waiting for the previous turn to land, for the
     /// scheduled compaction to end or for a quota resume, which keeps Node's daemon up until the resume). The one input not counted
     /// is what the core's own hold keeps queued once nothing but the hold keeps it from starting: under Node's hold a client's submit
-    /// is refused and nothing queues, and counting it would hold the core the drain waits to see idle.
+    /// is refused and nothing queues, and counting it would hold the core the drain waits to see idle. Nor is any once the core
+    /// stops: it waits for the next start.
     pub(super) fn core_busy(&self) -> bool {
         self.turn_held()
             || self.undo_in_flight
@@ -187,7 +188,7 @@ impl SessionActor {
             || self.goal_checking
             || self.goal_scheduled
             || self.compactions > 0
-            || (!self.restored_queue && (self.starts_gated() || self.core_hold() == StartHold::Open) && self.queue_holds_work())
+            || (!self.restored_queue && !self.core_stops() && (self.starts_gated() || self.core_hold() == StartHold::Open) && self.queue_holds_work())
     }
 
     /// The session's hold on the core follows [`Self::core_busy`], after every step.
@@ -205,17 +206,38 @@ impl SessionActor {
         &**self.core_busy_hold.get_or_insert_with(|| self.deps.core_work.busy(&self.id, title))
     }
 
+    /// Registers the running work `cancel` ends with the core's lifecycle: a confirmed stop aborts it with the reason the shutdown
+    /// that follows gives, so it reads the same whichever of the two comes first.
+    pub(super) fn abort_with_core(&mut self, cancel: &mixdog_agent::cancel::Cancel) -> Box<dyn Send + Sync> {
+        let (cancel, abort) = (cancel.clone(), mixdog_agent::cancel::Abort::core_stop(self.id.as_str()));
+        self.hold_core().run(Box::new(move || {
+            cancel.abort_with(&abort);
+        }))
+    }
+
     /// `evictable` (`retention.mjs`): unwatched with nothing live ([`Self::quiet`]) and not busy ([`Self::session_busy`]), with no
     /// in-core start waiting out the core's hold on it (`ControlCell::deferring`) or `turn_start` waiting on pre-admission gates,
-    /// and no side question waiting for its answer (an unload cancels it). The background work `sessionBusy` also counts is read
-    /// apart, off the actor ([`Self::on_idle_evict`]).
+    /// no side question waiting for its answer (an unload cancels it), and no request of another session waiting here
+    /// ([`Self::shows_waiting_request`]). The background work `sessionBusy` also counts is read apart, off the actor
+    /// ([`Self::on_idle_evict`]).
     fn evictable(&self) -> bool {
         self.quiet()
             && !self.session_busy()
             && !self.side_asks.in_flight()
+            && !self.shows_waiting_request()
             && self.cell.deferring.load(SeqCst) == 0
             && self.cell.starting_turns.load(SeqCst) == 0
             && !self.cell.retention.held()
+    }
+
+    /// The chat shows a request another session waits on: a question of one it handed work to (its answered copy carries `record`),
+    /// or on a room's log what the room's members wait on.
+    fn shows_waiting_request(&self) -> bool {
+        let sections = &self.projected.sections;
+        let handed = sections.approvals.as_ref().and_then(|approvals| approvals.handoff_questions.as_ref());
+        let room = sections.room_view.as_ref();
+        let members = room.and_then(|view| view.handoff_questions.as_ref());
+        room.is_some_and(|view| view.tool_approval.is_some()) || handed.into_iter().chain(members).flatten().any(|question| question.get("record").is_none())
     }
 
     /// Work that ends by itself is still under way: a delete, a turn's settle, a start, a Goal check, the run, a Project move
@@ -289,7 +311,7 @@ impl SessionActor {
         let unwatched = self.only_read && self.cell.admission() & super::super::control::ATTACHED == 0;
         let (delay, primary) = if unwatched || super::super::close::is_worker(&self.acked.header) {
             (WORKER_IDLE_EVICT, false)
-        } else if mixdog_core_base::rooms::ids::agent_id_of_home_session(self.id.as_str()).is_some() {
+        } else if self.is_bot_home() {
             (BOT_HOME_IDLE_EVICT, false)
         } else {
             (IDLE_EVICT, true)
@@ -427,7 +449,19 @@ impl SessionActor {
             self.idle_evict_at = Some(tokio::time::Instant::now() + (super::IDLE_PREP_RETAIN - IDLE_EVICT));
             return;
         }
+        if self.idle_acks.is_empty() && self.cold_acks.is_empty() && self.bot_summary_pending() {
+            tracing::debug!(thread = %self.id, "a bot's resting chat stays loaded until its idle summary is written");
+            // Decided again each usual delay: the switch may go off meanwhile.
+            self.arm_idle_evict();
+            return;
+        }
         self.read_background_work(|working| JobDone::IdleChecked { working });
+    }
+
+    /// Whether the idle summary of a bot's home thread is still to start: an hour's cache outlasts [`BOT_HOME_IDLE_EVICT`], and
+    /// an unload would end its timer or the host's build of it. One already being written outlives the unload.
+    fn bot_summary_pending(&self) -> bool {
+        self.idle_prep_pending() && self.is_bot_home() && self.deps.compaction.idle_prep_at(&self.id, &self.acked.header).is_some()
     }
 
     /// The idle deadline's background-work read answered. A clock armed again meanwhile
@@ -464,6 +498,7 @@ impl SessionActor {
             (!self.restored_queue && self.queue_holds_work(), "queued"),
             (!self.projected.approvals.is_empty(), "approvals"),
             (self.side_asks.in_flight(), "side-question"),
+            (self.shows_waiting_request(), "request-shown"),
             (self.turn_busy(), "turn-busy"),
             (self.undo_in_flight, "pending-undo"),
             (self.clear_holds > 0, "clear-hold"),
@@ -542,8 +577,8 @@ impl SessionActor {
         if let Some(at) = kept_until {
             directory.keep_agent_until(&self.id, at);
         }
-        // Left, or a subscriber / `for_use` open came back and it stays: either way a close has its answer.
-        let stopped = directory.unload(&self.id, &self.cell, self.close_work("other"), only_unused);
+        // Left, or a subscriber / `for_use` open came back or a report is on its way and it stays: either way a close has its answer.
+        let stopped = directory.unload(&self.id, &self.cell, self.close_work("other"), only_unused, self.tombstoned);
         tracing::debug!(thread = %self.id, unloaded = stopped.is_some(), "an idle thread's unload");
         if let Some(stopped) = stopped {
             mixdog_rt::turn_trace!(
@@ -580,7 +615,7 @@ impl SessionActor {
             if let Some(at) = kept_until {
                 directory.agent_idle_ends(&self.id, at);
             }
-            if only_unused {
+            if !self.tombstoned {
                 self.arm_idle_evict();
             }
         }

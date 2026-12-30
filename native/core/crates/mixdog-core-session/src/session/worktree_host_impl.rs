@@ -22,6 +22,7 @@ use super::worktree_host::LeadActivity;
 use super::worktree_host::LiveSession;
 use super::worktree_host::Move;
 use super::worktree_host::SessionView;
+use super::worktree_host::TerminalFolder;
 use super::worktree_host::Undo;
 use super::worktree_host::WorkspaceChange;
 use super::worktree_host::WorkspaceHost;
@@ -64,6 +65,7 @@ pub trait HostRuntime: Send + Sync + 'static {
     /// [`StoredConsumers::list`](super::worktree_consumers::StoredConsumers::list).
     async fn stored_consumers(&self) -> Result<Vec<LiveSession>, ScmFailure>;
     async fn running_jobs(&self) -> Vec<JobCwd>;
+    async fn terminal_folders(&self) -> Vec<TerminalFolder>;
     async fn shell_job_count(&self, session_ids: &[String]) -> u64;
     /// `copyProjectIdentity`: writes `<worktree>/.mixdog/project.id` unless it holds data.
     async fn copy_project_identity(&self, project_path: &str, worktree_path: &str) -> Result<bool, ScmFailure>;
@@ -100,7 +102,9 @@ pub fn staged_reroot(prior: Option<&Value>, presented: &Value, cwd: &str, contex
 }
 
 /// The header keys a workspace change writes.
-const KEYS: [&str; 5] = ["cwd", "workspace", "desktopSession", "workspaceReroot", "pendingSetupNotice"];
+const KEYS: [&str; 6] = ["cwd", "workspace", "desktopSession", "workspaceReroot", "pendingSetupNotice", MOVED_AT];
+/// When a sub-agent was last moved with its Lead (epoch ms): its folder is as new to it as that.
+const MOVED_AT: &str = "cwdMovedAt";
 
 pub struct SessionWorkspaceHost {
     directory: Arc<SessionDirectory>,
@@ -175,7 +179,11 @@ impl WorkspaceHost for SessionWorkspaceHost {
             Some(marker) => marker.clone(),
             None => header.get("workspace").cloned(),
         };
-        Some(SessionView { cwd: text("cwd"), runtime_cwd: self.runtime.runtime_cwd(session_id), workspace, desktop_project })
+        let agent_since = text("owner").filter(|owner| mixdog_store::agent_mode::is_agent_owner_text(owner)).map(|_| {
+            let moved = header.get(MOVED_AT).and_then(Value::as_i64).unwrap_or(0);
+            moved.max(crate::session::sub_agent_retention::activity_at(&header) as i64)
+        });
+        Some(SessionView { cwd: text("cwd"), runtime_cwd: self.runtime.runtime_cwd(session_id), workspace, desktop_project, agent_since })
     }
 
     async fn has_conversation(&self, session_id: &str) -> Result<bool, ScmFailure> {
@@ -217,6 +225,20 @@ impl WorkspaceHost for SessionWorkspaceHost {
         self.runtime.running_jobs().await
     }
 
+    async fn terminal_folders(&self) -> Vec<TerminalFolder> {
+        self.runtime.terminal_folders().await
+    }
+
+    async fn unfinished(&self, session_ids: Vec<String>) -> Vec<String> {
+        let mut unfinished = Vec::new();
+        for id in session_ids {
+            if self.directory.goes_on(&ThreadId::from(id.as_str())).await {
+                unfinished.push(id);
+            }
+        }
+        unfinished
+    }
+
     async fn shell_job_count(&self, session_ids: &[String]) -> u64 {
         self.runtime.shell_job_count(session_ids).await
     }
@@ -236,7 +258,26 @@ impl WorkspaceHost for SessionWorkspaceHost {
 
     async fn run_pending_setup(&self, session_id: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let workspace = self.session(session_id).and_then(|view| view.workspace);
-        let run = self.setup.run_pending(session_id, workspace.as_ref(), cancel).await?;
+        let thread = ThreadId::from(session_id);
+        let (told, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let own = session_id.to_owned();
+        let following = self.setup.on_worktree_setup(Arc::new(move |event| {
+            if event["sessionId"] == own.as_str() {
+                let _ = told.send(event);
+            }
+        }));
+        let show = async {
+            while let Some(event) = events.recv().await {
+                self.directory.show_worktree_setup(&thread, event).await;
+            }
+        };
+        let run = async {
+            let run = self.setup.run_pending(session_id, workspace.as_ref(), cancel).await;
+            drop(following);
+            run
+        };
+        let (run, ()) = tokio::join!(run, show);
+        let run = run?;
         if let Some(notice) = run.notice {
             let mut set = Map::new();
             set.insert("pendingSetupNotice".into(), json!({ "revision": notice.revision, "content": notice.content }));
@@ -246,6 +287,10 @@ impl WorkspaceHost for SessionWorkspaceHost {
             return Err(ScmFailure::Cancelled);
         }
         Ok(())
+    }
+
+    async fn checkout_restored(&self, session_id: &str) {
+        self.warm_code_graph(session_id, false);
     }
 }
 
@@ -267,6 +312,9 @@ impl SessionWorkspaceHost {
         }
         if let Some(desktop) = change.desktop_session.clone() {
             set.insert("desktopSession".into(), desktop);
+        }
+        if !lead {
+            set.insert(MOVED_AT.into(), json!(mixdog_rt::time::now_ms()));
         }
         let mut undos: Vec<Undo> = Vec::new();
         if moves {
@@ -318,13 +366,18 @@ impl SessionWorkspaceHost {
         }
         self.lock().remove(session_id);
         // The code graph is warmed on every apply, the same folder included.
-        if lead
-            && let Some(handle) = self.directory.handle(&ThreadId::from(session_id))
-            && let Err(error) = handle.cwd_applied(moves)
+        if lead {
+            self.warm_code_graph(session_id, moves);
+        }
+        Ok(self.restore_record(session_id, undos, prior_keys))
+    }
+
+    fn warm_code_graph(&self, session_id: &str, moved: bool) {
+        if let Some(handle) = self.directory.handle(&ThreadId::from(session_id))
+            && let Err(error) = handle.cwd_applied(moved)
         {
             tracing::warn!("code-graph warm for the applied cwd not scheduled: {error}");
         }
-        Ok(self.restore_record(session_id, undos, prior_keys))
     }
 
     /// The undo of a change: the effects first, then the record's keys back to what they were.

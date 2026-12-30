@@ -43,6 +43,7 @@ export const LAZY_IPC_CHANNELS = {
     DESKTOP_IPC.browserPageControl,
     DESKTOP_IPC.browserPageMetadata,
     DESKTOP_IPC.browserPresentNative,
+    DESKTOP_IPC.browserLeaveFullscreen,
     DESKTOP_IPC.browserSetActiveGuest,
     DESKTOP_IPC.browserPanelShown,
     DESKTOP_IPC.browserReleasePage,
@@ -76,6 +77,7 @@ export const LAZY_IPC_CHANNELS = {
     DESKTOP_IPC.visualizePanelSize,
     DESKTOP_IPC.visualizeFeedbackAttach,
     DESKTOP_IPC.visualizeCaptureRect,
+    DESKTOP_IPC.visualizeSounding,
     DESKTOP_IPC.visualizeConsumeGesture,
   ],
   sourceControl: [

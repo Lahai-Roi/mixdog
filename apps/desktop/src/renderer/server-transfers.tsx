@@ -175,7 +175,7 @@ export async function downloadAndOpenServerFile(
   relPath: string,
   accessToken?: string,
   /** Launching asks first whatever the file's type. */
-  alwaysConfirm = false
+  alwaysConfirm: boolean | 'link' = false
 ): Promise<void> {
   const api = window.mixdogDesktop;
   const name = relPath.replace(/\\/g, '/').split('/').at(-1) || relPath;
@@ -198,7 +198,7 @@ export async function downloadAndOpenServerFile(
     if (!open) return;
     const { openConfirmedFile } = await import('./file-launch-confirmation');
     await openConfirmedFile((confirmedPath) =>
-      alwaysConfirm ? open(path, confirmedPath, true) : confirmedPath ? open(path, confirmedPath) : open(path)
+      alwaysConfirm ? open(path, confirmedPath, alwaysConfirm) : confirmedPath ? open(path, confirmedPath) : open(path)
     );
   } catch (error) {
     if (error instanceof ServerTransferCancelledError) return;

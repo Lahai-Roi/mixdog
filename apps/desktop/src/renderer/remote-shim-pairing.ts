@@ -5,6 +5,7 @@ import { isInstalledMobileWebAppSurface, markDirectBrowserSurface } from './mobi
 import {
   REMOTE_PAIRING_STORAGE_KEYS,
   clearStoredRemotePairing,
+  durableRevokedKey,
   isRemoteClientCredential,
 } from './remote-pairing-recovery';
 import { browserProfile, newBrowserId } from './remote-browser-identity';
@@ -170,6 +171,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
     renewClientId: () => (ctx.deviceKeys ? claimClientId(true).then(() => undefined) : renewBrowserId()),
     acceptApproval: (credential, material) => adoptApproval(credential, material),
     verifyConnection: () => verifyApprovedConnection(),
+    pcList: () => ctx.pcList,
   });
 
   /** localStorage's sign that a device key was made for the pairing of
@@ -206,10 +208,9 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
     if (ctx.deviceId) localStorage.setItem(DEVICE_STORAGE_KEY, ctx.deviceId);
   };
 
-  const durableRevokedKey = (): string => `${ctx.pairingKeys.token}.revoked`;
   const markDurableRevoked = (): void => {
     try {
-      localStorage.setItem(durableRevokedKey(), '1');
+      localStorage.setItem(durableRevokedKey(ctx.pairingKeys), '1');
     } catch {
       /* no storage: the durable copy is the only one left to delete */
     }
@@ -218,7 +219,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
   const dropDurablePairing = async (): Promise<void> => {
     await clearDurablePairing(ctx.pairingKeys.token);
     try {
-      localStorage.removeItem(durableRevokedKey());
+      localStorage.removeItem(durableRevokedKey(ctx.pairingKeys));
     } catch {
       /* the flag stays; restore retries the delete */
     }
@@ -226,7 +227,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
   /** Whether this container dropped the pairing its durable record may still hold (its delete not committed yet). */
   const pairingDropped = (): boolean => {
     try {
-      return localStorage.getItem(durableRevokedKey()) === '1';
+      return localStorage.getItem(durableRevokedKey(ctx.pairingKeys)) === '1';
     } catch {
       return false;
     }
@@ -281,7 +282,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
     }
     try {
       // The committed copy is this approval now, not a revoked one.
-      localStorage.removeItem(durableRevokedKey());
+      localStorage.removeItem(durableRevokedKey(ctx.pairingKeys));
       writeLocalPairing(pairing);
       return true;
     } catch {
@@ -295,13 +296,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
   /** localStorage came back without this container's credential: take the
    *  durable copy, if one was committed, and put it back. */
   const restoreDurablePairing = async (): Promise<void> => {
-    let revoked = false;
-    try {
-      revoked = localStorage.getItem(durableRevokedKey()) === '1';
-    } catch {
-      /* no storage: nothing says the copy was dropped */
-    }
-    if (revoked) {
+    if (pairingDropped()) {
       // This container dropped that credential; its delete failed last time.
       await dropDurablePairing().catch(() => undefined);
       return;
@@ -365,6 +360,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
     material: RelayE2EEPairingMaterial & { approval?: string }
   ): Promise<boolean> => {
     if (!(await persistApproval(credential, material))) return false;
+    ctx.storedView?.forget();
     ctx.rosterCache.clear();
     ctx.visualizePages.clear();
     ctx.token = credential;
@@ -452,6 +448,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
   // entry screen, which asks the desktop for a new approval; the device route
   // survives because it is a routing label, not a credential.
   const resetApprovalAndAsk = (message: string): void => {
+    ctx.storedView?.forget();
     ctx.viewBaselines.clear();
     ctx.rosterCache.clear();
     ctx.visualizePages.clear();

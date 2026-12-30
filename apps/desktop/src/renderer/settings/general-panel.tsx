@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react';
 import {
   getUiLanguagePreference,
   resolveUiLanguage,
@@ -16,7 +16,14 @@ import {
   TERMINAL_SCROLLBACK_CHOICES,
 } from '../terminal-scrollback-preference';
 import type { DesktopApi, DesktopEditorSettings } from '../../shared/contract';
+import type { ReplyStyle } from '../../shared/reply-style';
 import { DEFAULT_DESKTOP_EDITOR_SETTINGS } from '../../shared/editor-settings';
+import {
+  getLinkOpenPlace,
+  type LinkOpenPlace,
+  setLinkOpenPlace,
+  subscribeLinkOpenPlace,
+} from '../link-open-place-preference';
 import { getLinkPreview, setLinkPreview, subscribeLinkPreview } from '../link-preview-preference';
 import { getQuestionConfirm, setQuestionConfirm, subscribeQuestionConfirm } from '../question-confirm-preference';
 import {
@@ -25,8 +32,8 @@ import {
   subscribeNextMessageSuggestion,
 } from '../next-message-suggestion-preference';
 import { getPromptRail, setPromptRail, subscribePromptRail } from '../prompt-rail-preference';
-import { ComposerStyleGroup } from './composer-style-preview';
 import { record } from '../record-utils';
+import { replyStyleWritable, saveReplyStyle, useReplyStyle } from '../reply-style-store';
 import { getStartupView, setStartupView, subscribeStartupView, type StartupView } from '../startup-view-preference';
 import { getTimeFormat, setTimeFormat, subscribeTimeFormat, type TimeFormat } from '../time-format-preference';
 import {
@@ -48,13 +55,17 @@ import {
 import { setSessionTabMode, useSessionTabMode } from '../session-tab-mode';
 import { useMobileRemoteSurface } from '../mobile-surface';
 import { followHostDisplay } from '../host-display-sync';
-import { ActionButton, AutoSaveRow, Group, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
+import { AutoSaveRow, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
 import { label, rows, type PanelContext, sectionError } from './capability-data';
 import { ImportConversationsDialog } from './import-conversations-dialog';
 import { SessionRetentionSettings } from './session-retention-settings';
 import { AutoCleanupSetting } from './auto-cleanup-setting';
+import { StatsSharingSetting } from './stats-sharing-setting';
 import { TOUCH_POINTER_QUERY, useMediaBand, useOverlaySidePanels } from '../use-responsive-shell-bands';
+import { reloadPage } from '../separate/reload-page';
 import { desktopBridge } from './desktop-bridge';
+import { Group } from '../ui/group';
+import { Button } from '../ui/primitives';
 
 function UiLanguageChoices({ pending }: Pick<PanelContext, 'pending'>) {
   const [preference, setPreference] = useState<UiLanguagePreference>(() => getUiLanguagePreference());
@@ -75,7 +86,7 @@ function UiLanguageChoices({ pending }: Pick<PanelContext, 'pending'>) {
           }
           setError('');
           setPreference(selected);
-          if (resolveUiLanguage(selected) !== previous) window.location.reload();
+          if (resolveUiLanguage(selected) !== previous) reloadPage();
         }}
       />
       {error && <p role="alert">{error}</p>}
@@ -106,7 +117,40 @@ function TimeFormatChoice({ pending }: Pick<PanelContext, 'pending'>) {
             return;
           }
           setError('');
-          window.location.reload();
+          reloadPage();
+        }}
+      />
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+
+/** Per-device: the answer the first pressed link asks for; it reads "asks" until then. */
+function LinkOpenPlaceChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const place = useSyncExternalStore(subscribeLinkOpenPlace, getLinkOpenPlace, () => '' as const);
+  const [error, setError] = useState('');
+  const description = isRemoteHostRenderer()
+    ? t('The default app downloads the file first. Folders, localhost, code and scripts always use Mixdog.')
+    : t('Web links and mail always use the default app; code and scripts always Mixdog. {{click}} does the opposite.', {
+        click: IS_MAC ? t('Cmd+click') : t('Ctrl+click'),
+      });
+  return (
+    <>
+      <SelectRow
+        title={t('Open links and files with')}
+        description={description}
+        showDescription
+        value={place}
+        disabled={Boolean(pending)}
+        options={[
+          ...(place ? [] : [{ value: '', label: t('Ask only the first time') }]),
+          { value: 'inside', label: t('Mixdog') },
+          { value: 'default-app', label: t('Default app') },
+        ]}
+        onChange={(next) => {
+          if (next) setError(setLinkOpenPlace(next as LinkOpenPlace) ? '' : t('The setting could not be saved.'));
         }}
       />
       {error && <p role="alert">{error}</p>}
@@ -272,7 +316,7 @@ function SidePanelChoices({ pending }: Pick<PanelContext, 'pending'>) {
         onChange={(next) => setSidePanelMode(next as SidePanelMode)}
       />
       <SelectRow
-        title={t('Side panel position')}
+        title={t('Utility panel position')}
         value={position}
         disabled={Boolean(pending)}
         options={[
@@ -310,24 +354,47 @@ function toolActivityExpansionOptions(): ReadonlyArray<{ value: ToolActivityExpa
   ];
 }
 
-function ToolActivityExpansionGroup({ pending }: Pick<PanelContext, 'pending'>) {
-  const value = useStoredToolActivityExpansion();
+function ReplyStyleChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const value = useReplyStyle();
+  const [error, setError] = useState('');
   return (
-    <Group title={t('Tool activity')}>
+    <>
       <SelectRow
-        title={t('Expand tool activity')}
+        title={t('Reply style')}
         value={value}
-        disabled={Boolean(pending)}
-        options={toolActivityExpansionOptions()}
-        onChange={(next) => setToolActivityExpansion(next as ToolActivityExpansion)}
+        disabled={Boolean(pending) || !replyStyleWritable()}
+        options={[
+          { value: 'full', label: t('Full') },
+          { value: 'concise', label: t('Concise') },
+        ]}
+        onChange={(next) => {
+          setError('');
+          void saveReplyStyle(next as ReplyStyle).catch(() => setError(t('The setting could not be saved.')));
+        }}
       />
-    </Group>
+      {error && <p role="alert">{error}</p>}
+    </>
   );
 }
 
-function ConversationGroup({ pending }: Pick<PanelContext, 'pending'>) {
+function ToolActivityExpansionChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const value = useStoredToolActivityExpansion();
+  return (
+    <SelectRow
+      title={t('Expand tool activity')}
+      value={value}
+      disabled={Boolean(pending)}
+      options={toolActivityExpansionOptions()}
+      onChange={(next) => setToolActivityExpansion(next as ToolActivityExpansion)}
+    />
+  );
+}
+
+function ConversationGroup({ pending, children }: Pick<PanelContext, 'pending'> & { children?: ReactNode }) {
   return (
     <Group title={t('Conversation')}>
+      {children}
+      <ToolActivityExpansionChoice pending={pending} />
       <QuestionConfirmToggle pending={pending} />
       <NextMessageSuggestionToggle pending={pending} />
       <MessageListToggle pending={pending} />
@@ -347,9 +414,9 @@ export function DisplayPanel({ pending }: PanelContext) {
             title={t('Use host computer settings')}
             meta={t('Use the connected PC’s theme and language.')}
             actions={
-              <ActionButton disabled={Boolean(pending)} onClick={() => void followHostDisplay(hostApi ?? {})}>
+              <Button disabled={Boolean(pending)} onClick={() => void followHostDisplay(hostApi ?? {})}>
                 {t('Use host settings')}
-              </ActionButton>
+              </Button>
             }
           />
         </Group>
@@ -361,13 +428,12 @@ export function DisplayPanel({ pending }: PanelContext) {
       <Group title={t('Windows and panels')}>
         {isNativeDesktopWindow() && <StartupViewChoice pending={pending} />}
         <SidePanelChoices pending={pending} />
+        <LinkOpenPlaceChoice pending={pending} />
         <LinkPreviewToggle pending={pending} />
         {!remoteSurface && <MarkdownDefaultViewChoice pending={pending} />}
       </Group>
-      <ComposerStyleGroup pending={pending} />
       {/* Over remote access General is the PC's page; these stay with this device's settings. */}
       {remoteSurface && <ConversationGroup pending={pending} />}
-      <ToolActivityExpansionGroup pending={pending} />
     </>
   );
 }
@@ -414,9 +480,9 @@ function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
           <span className="mixdog-settings__row-desc">{t('Continue Codex, Claude Code, or Cowork chats here.')}</span>
         </div>
         <div className="settings-row-control">
-          <ActionButton disabled={Boolean(pending)} onClick={() => setOpen(true)}>
+          <Button disabled={Boolean(pending)} onClick={() => setOpen(true)}>
             {t('Import…')}
-          </ActionButton>
+          </Button>
         </div>
       </div>
       {open && <ImportConversationsDialog onClose={() => setOpen(false)} />}
@@ -451,7 +517,15 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
           onChange={(experienceLevel) => void run('setProfile', [{ experienceLevel }])}
         />
       </Group>
-      {!remoteSurface && <ConversationGroup pending={pending} />}
+      {remoteSurface ? (
+        <Group title={t('Conversation')}>
+          <ReplyStyleChoice pending={pending} />
+        </Group>
+      ) : (
+        <ConversationGroup pending={pending}>
+          <ReplyStyleChoice pending={pending} />
+        </ConversationGroup>
+      )}
       {!remoteSurface && (
         <Group>
           <ImportConversationsRow pending={pending} />
@@ -466,13 +540,14 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
       <TerminalScrollbackGroup pending={pending} />
       <SessionRetentionSettings pending={pending} />
       <AutoCleanupSetting pending={pending} />
+      <StatsSharingSetting pending={pending} />
     </>
   );
 }
 
 /** Settings → Work style: how sessions work (tools, instruction files);
  *  worktrees have their own page (worktrees-panel.tsx). */
-export function WorkPanel({ data, pending, run }: PanelContext) {
+export function WorkPanel({ data, pending, run, save }: PanelContext) {
   const webSearchModule = record(record(data.toolModules).webSearch);
   const rawInstructionFiles = sectionError(data, 'toolModules') ? '' : record(data.toolModules).instructionFiles;
   const instructionFilesMode = ['all', 'agents', 'claude', 'off'].includes(String(rawInstructionFiles))
@@ -487,7 +562,7 @@ export function WorkPanel({ data, pending, run }: PanelContext) {
         showDescription
         checked={webSearchModule.enabled !== false}
         disabled={busy}
-        onChange={(enabled) => void run('setWebSearchEnabled', [enabled])}
+        onChange={(enabled) => save('setWebSearchEnabled', [enabled])}
       />
       <SelectRow
         title={t('Load instruction files')}

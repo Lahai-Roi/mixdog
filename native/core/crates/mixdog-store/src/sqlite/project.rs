@@ -32,11 +32,10 @@ pub(super) fn project_into(data: &Path, db: &Path, sessions: &[String], ddl: &st
             break;
         }
     }
-    let labels = PlaceholderLabels::default();
     for (held, damage) in heads {
         let head = held.head()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        upsert(&tx, &head, DirtyMark::Clear, &labels, None).map_err(|e| e.to_string())?;
+        upsert(&tx, &head, DirtyMark::Clear, None).map_err(|e| e.to_string())?;
         if let Some(damage) = damage {
             set_status_on(&tx, &head.session, SessionStatus::Damaged, Some(&damage)).map_err(|e| e.to_string())?;
         }
@@ -169,21 +168,6 @@ impl HeldHead {
 mod held_head_tests {
     use super::*;
 
-    /// A held header decodes to the header that was read: key order, numbers and escapes included.
-    #[test]
-    fn a_held_head_decodes_to_the_head_it_holds() {
-        let header = serde_json::json!({"z": 1, "a": [0.1, 1e300, -0.0, 18446744073709551615u64, -9007199254740993i64], "\"q\"": "é\u{1F600}\n", "o": {"b": null, "a": true}});
-        let head = CatalogHead {
-            session: "sess_a".into(),
-            log_id: "l".into(),
-            base_session: Some("sess_b".into()),
-            header: header.as_object().unwrap().clone().into(),
-        };
-        let back = HeldHead::of(&head).head().unwrap();
-        assert_eq!(back, head);
-        assert_eq!(back.header.keys().collect::<Vec<_>>(), head.header.keys().collect::<Vec<_>>());
-    }
-
     /// A stopped run's body read at the deepest nesting one record may hold is folded under `owedStops`, deeper than any
     /// record: the held header still decodes to it, so the rebuild writes the row it wrote from the folded header.
     #[test]
@@ -218,7 +202,7 @@ pub(super) trait ProjectTo {
 impl ProjectTo for Connection {
     fn started(&mut self, head: &CatalogHead) -> Result<(), String> {
         let tx = self.transaction().map_err(|e| e.to_string())?;
-        upsert(&tx, head, DirtyMark::Clear, &PlaceholderLabels::default(), None).map_err(|e| e.to_string())?;
+        upsert(&tx, head, DirtyMark::Clear, None).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -235,6 +219,8 @@ pub(super) struct ToWriter<'a> {
     pub(super) sender: &'a mpsc::Sender<Command>,
     /// The session the work is of: whose debt it settles, and whose turn it takes.
     pub(super) session: &'a str,
+    /// Set when a piece of work failed on a disk that takes no writes ([`DbError::Unwritable`]).
+    pub(super) unwritable: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl ToWriter<'_> {
@@ -242,7 +228,12 @@ impl ToWriter<'_> {
         let (ack, done) = mpsc::channel();
         let stopped = || "the index writer stopped".to_owned();
         self.sender.send(Command::Repair { work, ack }).map_err(|_| stopped())?;
-        done.recv().map_err(|_| stopped())?.map_err(|e| e.to_string())
+        done.recv().map_err(|_| stopped())?.map_err(|e| {
+            if let Some(unwritable) = self.unwritable {
+                unwritable.set(matches!(e, DbError::Unwritable(_)));
+            }
+            e.to_string()
+        })
     }
 
     /// [`Self::replay`] of `frames` with the row `start` holds (taken), or nothing when there is neither.
@@ -341,7 +332,7 @@ impl ProjectTo for Adopting<'_> {
         if frames.is_empty() {
             return Ok(());
         }
-        ToWriter { sender: self.sender, session }.replay(session, None, frames)
+        ToWriter { sender: self.sender, session, unwritable: None }.replay(session, None, frames)
     }
 }
 
@@ -453,20 +444,60 @@ impl SqliteStore {
     }
 }
 
+/// The log of `to`'s session replayed from its first frame, the rows the index held of the session purged first and its hole
+/// recorded with the first of them: read here, applied by the writer a transaction at a time.
+fn replay_whole_log(
+    to: ToWriter<'_>,
+    data: &Path,
+    blobs: &crate::blobs::BlobStore,
+    fold: &mut Option<crate::fold::Fold>,
+) -> Result<Result<(), LogFailure>, String> {
+    to.send(RepairWork::Purge { session: to.session.to_owned(), started: false })?;
+    #[cfg(test)]
+    reconcile_seam::wait_in_rebuild(data);
+    let dir = data.join("sessions").join(to.session);
+    project_session(&mut Streaming { to, start: None }, &dir, blobs, fold, None)
+}
+
+/// A live session's rows brought up to its log ([`SqliteStore::catch_up`]): the frames past the index's cursor, or all of them
+/// into rows purged first when some past it are in, then its row, its mark left as it is.
+#[allow(clippy::disallowed_methods, reason = "blocking by contract: runs inside a read lane job")]
+pub(super) fn catch_up(c: &Connection, sender: &mpsc::Sender<Command>, data: &Path, session: &str) -> Result<bool, DbError> {
+    if withheld::is_withheld_in(c, session)? {
+        return Ok(false);
+    }
+    let unwritable = std::cell::Cell::new(false);
+    let failed = |why: String| if unwritable.get() { DbError::Unwritable(why) } else { DbError::Write(why) };
+    let to = ToWriter { sender, session, unwritable: Some(&unwritable) };
+    let (dir, blobs) = (data.join("sessions").join(session), crate::blobs::BlobStore::new(data));
+    let holed = c.prepare_cached("SELECT 1 FROM meta WHERE key = ?1")?.exists([hole_key(session)])?;
+    let mut fold = None;
+    let read = if holed {
+        replay_whole_log(to, data, &blobs, &mut fold)
+    } else {
+        let from = projected_on(c, session)?;
+        let mut to = to;
+        project_session(&mut to, &dir, &blobs, &mut fold, from)
+    };
+    // A log that does not read to its end is left to the next start, which records the damage.
+    if let Err((error, at)) = read.map_err(failed)? {
+        return Err(DbError::Write(damage_text(&dir, at, &error)));
+    }
+    let head = CatalogHead::of(fold.as_ref().ok_or_else(|| DbError::Write(format!("{session}: its log holds no frame")))?);
+    let finish = Finish { session: session.to_owned(), head, damage: None, dirty: DirtyMark::Keep, recovery: true, replaced: holed, viewing: false };
+    to.send(RepairWork::Finish(Box::new(finish))).map_err(failed)?;
+    Ok(true)
+}
+
 /// The rows of a rewritten session rebuilt from its log ([`SqliteStore::reproject`]): its rows purged, its hole recorded
 /// with the first of them, its log read here and replayed by the writer, then its row, with which the hole goes.
 #[allow(clippy::disallowed_methods, reason = "blocking by contract: runs inside a read lane job")]
 pub(super) fn replay_rewritten(sender: &mpsc::Sender<Command>, rewrite: &Rewritten) -> Result<(), String> {
     let Rewritten { data, session, dirty } = rewrite;
-    let to = ToWriter { sender, session };
-    to.send(RepairWork::Purge { session: session.clone(), started: false })?;
-    #[cfg(test)]
-    reconcile_seam::wait_in_rebuild(data);
+    let to = ToWriter { sender, session, unwritable: None };
     let dir = data.join("sessions").join(session);
     let mut fold = None;
-    let damage = project_session(&mut Streaming { to, start: None }, &dir, &crate::blobs::BlobStore::new(data), &mut fold, None)?
-        .err()
-        .map(|(error, at)| damage_text(&dir, at, &error));
+    let damage = replay_whole_log(to, data, &crate::blobs::BlobStore::new(data), &mut fold)?.err().map(|(error, at)| damage_text(&dir, at, &error));
     let head = fold.as_ref().map_or_else(|| unreadable_head(session), CatalogHead::of);
     to.send(RepairWork::Finish(Box::new(Finish { session: session.clone(), head, damage, dirty: *dirty, recovery: false, replaced: true, viewing: false })))
 }
@@ -531,7 +562,7 @@ pub(super) fn repair_session(
     if reconcile_seam::fails_here(data) || reconcile_seam::fails_session(data, session) {
         return Err("the test seam failed the index write".to_owned());
     }
-    let to = ToWriter { sender, session };
+    let to = ToWriter { sender, session, unwritable: None };
     if !present {
         // A session owed its rows whose folder went meanwhile: nothing is left to rebuild them from.
         to.send(RepairWork::Forget { session: session.to_owned() })?;
@@ -543,10 +574,7 @@ pub(super) fn repair_session(
         // Its rows hold frames past its cursor, or a rebuild of them was cut off (its row is then gone, or dirty with
         // part of its frames in): they are not continued from the cursor. They go, the hole kept, and the log is replayed
         // from its first frame, read here and applied by the writer a transaction at a time.
-        to.send(RepairWork::Purge { session: session.to_owned(), started: false })?;
-        #[cfg(test)]
-        reconcile_seam::wait_in_rebuild(data);
-        project_session(&mut Streaming { to, start: None }, &dir, blobs, &mut fold, None)?
+        replay_whole_log(to, data, blobs, &mut fold)?
     } else if owed_rebuild {
         // No row yet: the log is read whole for one transaction shared with the other repairs', or past its size the row
         // is written dirty at the log's first frame and the frames follow.

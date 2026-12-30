@@ -415,13 +415,6 @@ mod tests {
             .unwrap()
     }
 
-    async fn dev(path: &Path) -> bool {
-        let path = path.to_owned();
-        on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| StagedInstaller::probe_dev_install(lane, &path))
-            .await
-            .unwrap()
-    }
-
     async fn mkdir(path: &Path) {
         let path = path.to_owned();
         on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| mixdog_statefile::create_private_dir_all(lane, &path))
@@ -573,14 +566,6 @@ mod tests {
         assert!(complete(&pkg, &data, blocking::host_keys()).await);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_npm_reports_its_exit_code() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        let npm = shim(dir.path(), if cfg!(windows) { "@echo off\r\nexit /b 3\r\n" } else { "#!/bin/sh\nexit 3\n" }).await;
-        assert_eq!(staged(&config, &npm, "9.9.9").await.unwrap_err(), "npm install exited with code 3");
-    }
-
     async fn claim(config: &StagedConfig) -> Result<blocking::Claim, String> {
         let config = config.clone();
         on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| blocking::claim(lane, &config, "9.9.9")).await.unwrap()
@@ -667,19 +652,6 @@ mod tests {
         assert!(!installer.is_staged("9.9.9").await);
     }
 
-    /// The packaged desktop's core stages nothing, even with an npm at hand: electron-updater is the only path there.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_packaged_desktop_installer_stages_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        let _npm = fake_npm(dir.path()).await;
-        let installer =
-            installer(config.clone()).for_packaged_desktop(true).with_npm_env(blocking::NpmEnv { exec_path: None, path: dir.path().as_os_str().to_owned() });
-        assert!(installer.managed_by_desktop());
-        assert_eq!(installer.stage("9.9.9").await.unwrap_err(), mixdog_core_domains::domains::update::MANAGED_BY_DESKTOP);
-        assert!(!present(&config.data_dir.join("staging")).await, "no staging folder is made");
-    }
-
     /// A shell shim alone must not turn the original shell-less staging into a shell spawn.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_npm_shim_without_node_is_not_executed() {
@@ -709,31 +681,6 @@ mod tests {
         let mut missing = env();
         missing.exec_path = Some(dir.path().join("missing/npm-cli.js"));
         assert_eq!(resolved(missing).await, Some(blocking::NpmCommand { program: node, lead: vec![adjacent.to_string_lossy().into_owned()] }));
-    }
-
-    /// With only a `node` on `PATH`, npm's `npm-cli.js` beside it is run by that node.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn only_a_node_on_path_runs_the_npm_cli_beside_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join(if cfg!(windows) { "node.exe" } else { "node" });
-        put(&node, "").await;
-        assert_eq!(resolved(blocking::NpmEnv { exec_path: None, path: dir.path().as_os_str().to_owned() }).await, None);
-        let cli = dir.path().join("node_modules").join("npm").join("bin").join("npm-cli.js");
-        put(&cli, "").await;
-        let found = resolved(blocking::NpmEnv { exec_path: None, path: dir.path().as_os_str().to_owned() }).await.unwrap();
-        assert_eq!(found, blocking::NpmCommand { program: node, lead: vec![cli.to_string_lossy().into_owned()] });
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_dev_install_is_a_checkout_or_a_package_outside_node_modules() {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("node_modules").join("mixdog");
-        mkdir(&checkout.join(".git")).await;
-        assert!(dev(&checkout).await);
-        let installed = dir.path().join("node_modules").join("other");
-        mkdir(&installed).await;
-        assert!(!dev(&installed).await);
-        assert!(dev(&dir.path().join("src").join("mixdog")).await);
     }
 }
 

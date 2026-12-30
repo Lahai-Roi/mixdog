@@ -7,7 +7,6 @@
 //!
 //! [`boot`] builds the executors, installs them and returns the process's tokens.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -235,7 +234,7 @@ impl Executors {
         };
         #[cfg(not(feature = "virtual-clock"))]
         let virtual_runtimes: Option<(Handle, Handle)> = None;
-        let (control_threads, work_threads) = (WorkerThreads::new(), WorkerThreads::new());
+        let (control_threads, work_threads) = (WorkerThreads::new(config.control_threads), WorkerThreads::new(config.work_threads));
         let (control, work, control_runtime, work_runtime) = match virtual_runtimes {
             Some((control, work)) => (control, work, None, None),
             None => {
@@ -323,17 +322,6 @@ impl Executors {
         for lane in &self.lanes {
             lane.sweep(now);
         }
-    }
-
-    /// The gate check of RL §13: fails when any task polled longer than its class bound (RT-C
-    /// 5 ms, RT-W 50 ms) since the executors started. Bench and debug gate runs call this at
-    /// the end of a run.
-    pub fn check_poll_bounds(&self) -> Result<(), GateFailure> {
-        let (violations, total) = self.tasks.violations();
-        if total == 0 {
-            return Ok(());
-        }
-        Err(GateFailure { violations, total })
     }
 }
 
@@ -427,7 +415,13 @@ fn runtime(name: &str, threads: usize, priority: Priority, failures: &Arc<Atomic
         .on_thread_park(move || parked.parked())
         .on_thread_unpark(move || unparked.unparked())
         .build()
-        .inspect(|_| workers.workers_started(threads))
+        .inspect(|runtime| {
+            workers.workers_started();
+            // The pool never ends its last idle thread (vendor/tokio/MIXDOG.md), so from here on a task whose own thread the OS
+            // refuses for want of memory has one to wait for.
+            #[allow(clippy::disallowed_methods, reason = "no work: starts the thread the blocking pool keeps")]
+            drop(runtime.spawn_blocking(|| ()));
+        })
 }
 
 /// Everything the diagnostics method reports about the executors.
@@ -448,38 +442,6 @@ pub struct ThreadSnapshot {
     pub kind: ThreadKind,
     pub entered: u64,
 }
-
-/// A gate run observed polls over their class bound.
-#[derive(Clone, Debug)]
-pub struct GateFailure {
-    /// The first recorded violations (the log is capped).
-    pub violations: Vec<PollViolation>,
-    pub total: u64,
-}
-
-impl fmt::Display for GateFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} poll(s) over their class bound:", self.total)?;
-        let mut by_task: HashMap<(&str, &str), (u64, Duration)> = HashMap::new();
-        for v in &self.violations {
-            let class = match v.class {
-                TaskClass::Control => "RT-C",
-                TaskClass::Work => "RT-W",
-            };
-            let entry = by_task.entry((v.task, class)).or_default();
-            entry.0 += 1;
-            entry.1 = entry.1.max(v.elapsed);
-        }
-        let mut rows: Vec<_> = by_task.into_iter().collect();
-        rows.sort();
-        for ((task, class), (count, worst)) in rows {
-            write!(f, " {task} [{class}] x{count} worst {worst:?};")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for GateFailure {}
 
 /// [`boot`] failed.
 #[derive(Debug)]

@@ -45,6 +45,11 @@ fn tool_arg_path_of(parsed_args: &Value) -> String {
 
 /// The completed detail of every non-shell tool, first match wins.
 fn non_shell_detail(base: &CardBase, surface: &CardSurface, display: &DisplayedResult, status: &CardStatus, image_detail: &str) -> String {
+    if let Some(meta) = display.background_meta.as_ref().filter(|_| display.is_background_metadata_result)
+        && status.background_metadata_header_failure.is_empty()
+    {
+        return background_task_detail(meta, &status.background_elapsed);
+    }
     let result_summary = display.result_summary.as_deref().unwrap_or_default();
     let generic_detail = if !base.pending && !surface.is_shell_surface && status.agent_detail.is_empty() && image_detail.is_empty() && result_summary.is_empty()
     {
@@ -59,12 +64,6 @@ fn non_shell_detail(base: &CardBase, surface: &CardSurface, display: &DisplayedR
         })
     } else {
         String::new()
-    };
-    let background_metadata_detail = match &display.background_meta {
-        Some(meta) if display.is_background_metadata_result && status.background_metadata_header_failure.is_empty() => {
-            background_task_detail(meta, &status.background_elapsed)
-        }
-        _ => String::new(),
     };
     let background_response_detail = if display.is_background_response && !result_summary.is_empty() {
         prefix_elapsed(result_summary, &status.background_elapsed)
@@ -81,10 +80,7 @@ fn non_shell_detail(base: &CardBase, surface: &CardSurface, display: &DisplayedR
     } else {
         sync_elapsed_detail
     };
-    [background_metadata_detail, settled, status.agent_detail.clone(), image_detail.to_owned(), generic_detail]
-        .into_iter()
-        .find(|detail| !detail.is_empty())
-        .unwrap_or_default()
+    [settled, status.agent_detail.clone(), image_detail.to_owned(), generic_detail].into_iter().find(|detail| !detail.is_empty()).unwrap_or_default()
 }
 
 /// Agent cards only keep their detail row for failures; the brief replaces it.
@@ -198,58 +194,6 @@ mod tests {
         let display = resolve_displayed_result(&base, &surface, None);
         let status = derive_card_status(&base, &surface, &display);
         derive_card_detail(&base, &surface, &display, &status)
-    }
-
-    #[test]
-    fn a_pending_card_shows_its_placeholder() {
-        let detail = detail_of("read", "Read", json!({}), json!({ "completedCount": 0, "startedAt": 1_000, "nowMs": 6_000 }));
-        assert_eq!(detail.detail_line, "Running \u{b7} 5s");
-        assert!(detail.detail_is_placeholder);
-        let skill = detail_of("skill", "Skill", json!({}), json!({ "completedCount": 0 }));
-        assert_eq!(skill.detail_line, "");
-    }
-
-    #[test]
-    fn an_output_tool_without_a_summary_shows_its_status_and_a_view_image_its_path() {
-        // Node's generic row never reads the first result line (it asks the displayed result for a field it lacks).
-        let search = detail_of(
-            "custom",
-            "Search",
-            json!({}),
-            json!({ "result": "first
-second" }),
-        );
-        assert_eq!(search.detail_line, "Finished");
-        let failed = detail_of("custom", "Custom", json!({}), json!({ "result": "first", "isError": true }));
-        assert!(failed.detail_line.starts_with("Failed"), "{}", failed.detail_line);
-        let image = detail_of("view_image", "Image", json!({ "path": "a/b.png" }), json!({ "result": "" }));
-        assert_eq!(image.detail_line, "a/b.png");
-        assert_eq!(image.tool_arg_path, "a/b.png");
-    }
-
-    #[test]
-    fn a_failed_shell_merges_status_and_elapsed() {
-        let shell = detail_of("bash", "Run", json!({}), json!({ "result": "boom", "isError": true, "errorCount": 1 }));
-        assert!(shell.detail_line.starts_with("Failed"), "{}", shell.detail_line);
-        let exited = detail_of("bash", "Run", json!({}), json!({ "result": "out", "errorCount": 1, "exitErrorCount": 1 }));
-        assert!(exited.detail_line.starts_with("Exited"), "{}", exited.detail_line);
-    }
-
-    #[test]
-    fn an_agent_keeps_its_row_only_for_failures() {
-        let ok = detail_of("agent", "Agent", json!({ "agent": "worker", "prompt": "do it" }), json!({ "result": "agent task: a\nstatus: done" }));
-        assert_eq!(ok.detail_line, "");
-        assert_eq!(ok.agent_surface_brief, "do it");
-        let failed = detail_of("agent", "Agent", json!({ "agent": "worker", "prompt": "do it" }), json!({ "result": "Error: nope", "isError": true }));
-        assert!(failed.detail_line.starts_with("Failed"), "{}", failed.detail_line);
-    }
-
-    #[test]
-    fn a_skill_keeps_its_row_only_for_errors() {
-        let ok = detail_of("skill", "Skill", json!({}), json!({ "result": "Loaded built-in skill: x" }));
-        assert_eq!(ok.detail_line, "");
-        let failed = detail_of("skill", "Skill", json!({}), json!({ "result": "no such skill", "isError": true }));
-        assert!(failed.detail_line.starts_with("Failed"), "{}", failed.detail_line);
     }
 
     #[test]

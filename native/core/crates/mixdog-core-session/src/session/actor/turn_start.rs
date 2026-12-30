@@ -48,20 +48,34 @@ fn prompt_state(input: &TurnInput, submitter: Option<&Submitter>, wake: bool) ->
 /// `inherited`: the newest admitted turn's.
 fn requester_of(body: &Value, wake: bool, inherited: &'static str) -> &'static str {
     use super::super::reads::{REQUESTED_BY_SESSION, REQUESTED_BY_USER};
-    let transcript = body.pointer("/meta/transcript");
-    if let Some(by) = transcript.and_then(|transcript| transcript.get(super::super::quota_lane::RETRIED_BY)).and_then(Value::as_str) {
-        return if by == super::super::quota_lane::RETRIED_BY_USER { REQUESTED_BY_USER } else { inherited };
+    if continues(body, wake) {
+        inherited
+    } else if retried_by(body).is_some() || is_users(body) {
+        REQUESTED_BY_USER
+    } else {
+        REQUESTED_BY_SESSION
     }
-    if wake {
-        return inherited;
+}
+
+fn retried_by(body: &Value) -> Option<&str> {
+    body.pointer("/meta/transcript")?.get(super::super::quota_lane::RETRIED_BY)?.as_str()
+}
+
+fn is_users(body: &Value) -> bool {
+    mixdog_protocol::message_class::is_typed(body) || body.pointer("/meta/transcript/routineTrigger").is_some_and(Value::is_object)
+}
+
+fn continues(body: &Value, wake: bool) -> bool {
+    if let Some(by) = retried_by(body) {
+        return by != super::super::quota_lane::RETRIED_BY_USER;
     }
-    if mixdog_protocol::message_class::is_typed(body) || transcript.and_then(|transcript| transcript.get("routineTrigger")).is_some_and(Value::is_object) {
-        return REQUESTED_BY_USER;
-    }
-    if mixdog_protocol::message_class::meta_source(body).is_some_and(|source| !source.is_empty()) {
-        return inherited;
-    }
-    REQUESTED_BY_SESSION
+    wake || (!is_users(body) && mixdog_protocol::message_class::meta_source(body).is_some_and(|source| !source.is_empty()))
+}
+
+/// Whether the runtime started the turn whose stored input row is `body`, to go on with the work of the turn before it
+/// ([`requester_of`]): nobody asked for anything new.
+pub fn continues_work(body: &Value) -> bool {
+    continues(body, false)
 }
 
 struct TurnLaunch {
@@ -180,6 +194,9 @@ impl SessionActor {
         if let Some(sid) = self.stop_or_latched(&work) {
             return self.finish_stopped_start(work, reply, &sid);
         }
+        if self.core_stops() {
+            return self.refuse_at_core_stop(reply);
+        }
         // Queued work whose entries left the queue while deferred (e.g. deleted or handed back to the composer) never starts.
         if self.left_queue(&work) {
             self.submitter = None;
@@ -241,8 +258,11 @@ impl SessionActor {
             self.check_idle_clear(gate);
             return;
         }
-        // Past the auto-clear, which swapped in any summary written for it: one still held is of no use to this turn.
-        self.deps.compaction.drop_idle_prep(&self.id);
+        // Past the auto-clear, which swapped in any summary written for it: one still held is of no use to this turn. A bot's
+        // chat keeps it: its schedules run turns that clear nothing, and the summary still serves the clear after them.
+        if !self.is_bot_home() {
+            self.deps.compaction.drop_idle_prep(&self.id);
+        }
         if self.retry_provenance.is_none()
             && let Some(options) = input.options.as_ref()
             && (options.retry_failed_turn == Some(true) || options.retry_turn_id.is_some())
@@ -356,7 +376,10 @@ impl SessionActor {
         }
         let submission = input.options.as_ref().and_then(|options| options.client_submission_id.clone()).unwrap_or_default();
         let routine = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(&submission)?;
-        body["content"] = routine.content.clone();
+        // Parts the start took in are the same content with its files stored and placed; the fire's own still holds their bytes.
+        if !(routine.content.is_array() && body["content"].is_array()) {
+            body["content"] = routine.content.clone();
+        }
         body["meta"]["transcript"]["submissionIds"] = json!([submission]);
         if let Some(trigger) = &routine.trigger {
             body["meta"]["transcript"]["routineTrigger"] = trigger.clone();
@@ -389,6 +412,15 @@ impl SessionActor {
             self.fail_reply(op, tx, error);
         }
         self.try_unload();
+    }
+
+    /// The core stops: the turn never starts. What it would have taken from the queue is still there for the next start.
+    fn refuse_at_core_stop(&mut self, reply: Option<Effect>) {
+        self.pending_work = None;
+        self.submitter = None;
+        self.forget_retry();
+        self.wake_undo_idle_waiters();
+        self.refuse_start(reply, &CoreError::ThreadClosing { thread_id: self.id.clone() });
     }
 
     fn stamp_input_meta(&self, body: &mut Value, input: &TurnInput, submitter: Option<&Submitter>) {
@@ -446,11 +478,38 @@ impl SessionActor {
         goal_reminder
     }
 
-    /// Stores who asked for the work of `turn` ([`TURN_REQUESTER`](super::super::reads::TURN_REQUESTER)).
-    fn store_requester(&mut self, turn: &str, requester: &'static str) {
+    /// Stores who asked for the work of `turn`, and the turn whose work it goes on with, if any
+    /// ([`TURN_REQUESTER`](super::super::reads::TURN_REQUESTER)).
+    fn store_requester(&mut self, turn: &str, requester: &'static str, of: Option<&str>) {
+        let mut asked = json!({ "turnId": turn, "requester": requester });
+        if let Some(of) = of {
+            asked[super::super::reads::CONTINUES] = json!(of);
+        }
         let mut set = serde_json::Map::new();
-        set.insert(super::super::reads::TURN_REQUESTER.into(), json!({ "turnId": turn, "requester": requester }));
+        set.insert(super::super::reads::TURN_REQUESTER.into(), asked);
         self.accept_header(Some(HeaderChange { set, ..Default::default() }));
+    }
+
+    /// The input row of a turn only notices started is nobody's words: whoever had read the session up to it has read it too.
+    fn read_notice(&mut self, input: &Value) {
+        use mixdog_agent::notice_turn::{NoticeTurn, owes_report};
+        if NoticeTurn::started_by([input], owes_report(&self.projected.header)).is_some()
+            && let Some(cursor) = self.read_past(1)
+        {
+            let set = serde_json::Map::from_iter([(super::super::thread_settings::READ_STATE.to_owned(), cursor)]);
+            self.accept_header(Some(HeaderChange { set, ..Default::default() }));
+        }
+    }
+
+    /// The session's read cursor moved over `rows` counted messages that hold nothing to read: what was read stays read, and
+    /// what was unread stays so by as many. Nobody read anything, so its revision stays. `None` for a session nobody has read, and
+    /// for one whose row lists the messages that arrived, which such rows are not.
+    pub(super) fn read_past(&self, rows: u64) -> Option<Value> {
+        use super::super::thread_settings;
+        if mixdog_store::agent_mode::wants_incoming_tail(self.id.as_str()) {
+            return None;
+        }
+        thread_settings::read_past(self.projected.header.get(thread_settings::READ_STATE)?.as_object()?, rows).map(Value::Object)
     }
 
     /// A person took part in the work of the newest admitted turn, `turn` (a typed steer it took): from now on that work, and
@@ -459,7 +518,8 @@ impl SessionActor {
     pub(super) fn requested_by_user(&mut self, turn: &str) {
         let (stored, requester) = super::super::reads::turn_requester(&self.projected.header);
         if stored == Some(turn) && requester != super::super::reads::REQUESTED_BY_USER {
-            self.store_requester(turn, super::super::reads::REQUESTED_BY_USER);
+            let of = super::super::reads::continued_turn(&self.projected.header).map(str::to_owned);
+            self.store_requester(turn, super::super::reads::REQUESTED_BY_USER, of.as_deref());
         }
     }
 
@@ -516,6 +576,67 @@ impl SessionActor {
         }
     }
 
+    /// The rows owed to the thread land before the turn takes its prompt ([`TurnStarts::before_turn`](super::super::TurnStarts)).
+    pub(super) fn post_owed(&mut self, start: Box<InputStart>) {
+        // A person's send that waits for this start is not held back: what is owed then follows its turn.
+        let sending = start.reply.is_some() && mixdog_protocol::message_class::is_typed(&start.body);
+        let owed = if sending { None } else { self.deps.turn_starts.before_turn(&self.id) };
+        let Some(owed) = owed else { return self.read_reminder_goal(start) };
+        let token = CancellationToken::new();
+        self.owed_post = Some(token.clone());
+        let jobs = self.jobs_tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = owed => {}
+            }
+            let _ = jobs.send(JobDone::OwedPosted(start));
+        });
+    }
+
+    /// Ends the wait of [`Self::post_owed`]: the start goes on to where it is refused.
+    pub(super) fn end_owed_post(&mut self) {
+        if let Some(token) = self.owed_post.take() {
+            token.cancel();
+        }
+    }
+
+    /// The start under way never runs, as [`Self::start_run_read`] and the start gate decide it, or a close waits for its end.
+    pub(super) fn start_ended(&self) -> bool {
+        self.deleting
+            || self.cell.closed.load(SeqCst)
+            || !self.closed_acks.is_empty()
+            || self.core_stops()
+            || self.pending_undo_blocking()
+            || self.undo_abort_starting
+            || self.pending_work.as_ref().is_some_and(|work| self.start_stopped(work) || self.left_queue(work))
+    }
+
+    fn start_stopped(&self, work: &WorkRef) -> bool {
+        work.identities().iter().any(|identity| self.stopped_identity(identity))
+    }
+
+    pub(super) fn owed_posted(&mut self, start: Box<InputStart>) {
+        if self.owed_post.take().is_some() {
+            return self.read_reminder_goal(start);
+        }
+        if !self.deleting && !self.start_stopped(&start.work) && (self.tombstoned || self.cell.closed.load(SeqCst)) {
+            self.starting = false;
+            return self.refuse_at_core_stop(start.reply);
+        }
+        self.pending_work = None;
+        self.start_run_read(*start, None);
+    }
+
+    /// `snapshotPendingGoalReminder` reads the Goal at request preparation, after the earlier Goal calls of this thread.
+    fn read_reminder_goal(&mut self, start: Box<InputStart>) {
+        let (goals, thread) = (self.deps.goals.clone(), self.id.clone());
+        self.goal_call(Box::pin(async move {
+            let goal = goals.stored_goal(&thread).await.ok().flatten();
+            JobDone::ReminderGoal(start, goal)
+        }));
+    }
+
     /// [`Self::start_run_with`] once the input row's facts are read.
     pub(super) fn start_run_read(&mut self, start: InputStart, shown: Option<Goal>) {
         self.starting = false;
@@ -566,8 +687,10 @@ impl SessionActor {
         let token = CancellationToken::new();
         let cancel = mixdog_agent::cancel::Cancel::from_token_with_parent_tools(&token, self.cell.parent_tools_snapshot());
         if !self.cell.stop_latches.begin(&self.id, &turn, &start.work.identities(), &cancel) {
-            let sid = self.stop_or_latched(&start.work).expect("a latched start is frozen");
-            return self.finish_stopped_start(start.work, start.reply, &sid);
+            return match self.stop_or_latched(&start.work) {
+                Some(sid) => self.finish_stopped_start(start.work, start.reply, &sid),
+                None => self.refuse_at_core_stop(start.reply),
+            };
         }
         #[cfg(any(test, feature = "test-support"))]
         self.cell.start_fence("gate");
@@ -592,17 +715,17 @@ impl SessionActor {
         // submission id uses it; any other turn (including a wake) uses its input item id.
         // Wake turns do not pre-stamp `meta.transcript.checkpointId` before `review.start`, so a
         // wake blocked before its review begins leaves no orphan `checkpointId` on its end row.
-        let checkpoint = super::super::window::derive_turn_checkpoint_id(submission_id(&input), input_iid.as_str()).unwrap_or("");
+        let checkpoint = super::super::window::derive_turn_checkpoint_id(submission_id(&input), input_iid.as_str()).unwrap_or("").to_owned();
         if !wake
             && !checkpoint.is_empty()
             && let Some(meta) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
         {
-            meta.insert("checkpointId".into(), Value::String(checkpoint.to_owned()));
+            meta.insert("checkpointId".into(), Value::String(checkpoint.clone()));
         }
         self.stamp_input_meta(&mut body, &input, submitter.as_ref());
         self.sync_turn_chain();
         self.mint_transcript_epoch();
-        let review = super::super::turn_snapshot::TurnSnapshot::new(self.deps.turn_review.clone(), self.id.as_str(), checkpoint);
+        let review = super::super::turn_snapshot::TurnSnapshot::new(self.deps.turn_review.clone(), self.id.as_str(), &checkpoint);
         self.stamp_retry(&mut body);
         let input_body = body.clone();
         // A generated retry has no prompt row, but publishes busy immediately like any new attempt.
@@ -642,8 +765,13 @@ impl SessionActor {
         self.accept_header(super::super::usage_books::turn_started(&self.projected.header));
         // Who asked for the turn's work goes out with its start, so a reopen reads it for the turn's answer and a continuation
         // admitted after it inherits it.
-        let requester = requester_of(&input_body, wake, super::super::reads::turn_requester(&self.projected.header).1);
-        self.store_requester(turn.as_str(), requester);
+        let (before, inherited) = super::super::reads::turn_requester(&self.projected.header);
+        let requester = requester_of(&input_body, wake, inherited);
+        // The first turn of the work; the turn itself where none before it is known.
+        let first =
+            continues(&input_body, wake).then(|| super::super::reads::continued_turn(&self.projected.header).or(before).unwrap_or(turn.as_str()).to_owned());
+        self.store_requester(turn.as_str(), requester, first.as_deref());
+        self.read_notice(&input_body);
         self.goal_retried_by_user = false;
         let started = Record::Run(RunRecord {
             rid: id(turn.as_str()),
@@ -686,11 +814,12 @@ impl SessionActor {
         let unattended = (agent.is_some() && !caller_watchdog) || super::super::goal_lane::automatic(&input_body);
         let prompt_state = prompt_state(&input, submitter.as_ref(), wake);
         // The run is the busy session's running work, which a confirmed stop's abort cancels.
-        let core_abort = self.hold_core().run(&token);
+        let core_abort = self.abort_with_core(&cancel);
         let shown = Arc::new(watch::channel(false).0);
         #[cfg(any(test, feature = "test-support"))]
         self.ledger(format!("run:admitted:{}", work.id));
         self.reset_wake_state();
+        self.deps.builtin_skills.refresh();
         self.agent_idle_at = None;
         let started_at = self.deps.clock.now_ms();
         let opening = self.turn_loop.is_none();
@@ -740,6 +869,7 @@ impl SessionActor {
             shown: shown.clone(),
             _core_abort: core_abort,
         });
+        mixdog_rt::uses::task_started(turn.as_str(), first, &checkpoint);
         self.sync_wake_pending();
         // `onGoalTurnStarted`: the turn takes the Goal's open clock segment.
         let (goals, thread) = (self.deps.goals.clone(), self.id.clone());
@@ -873,6 +1003,7 @@ impl SessionActor {
             ctl: self.cell.ctl_tx.clone(),
             provider: self.acked.header.get(PROVIDER_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()),
             call_epoch: self.call_epoch.clone(),
+            disk_full: self.disk_full.clone(),
             meters: self.deps.compaction.clone(),
             meters_provider: {
                 let cell = self.cell.clone();
@@ -881,6 +1012,7 @@ impl SessionActor {
             shown,
             titles: self.deps.titles.clone(),
             signals: self.cell.run.load_full().map(|active| active.signals.clone()).unwrap_or_default(),
+            prompt: self.run.as_ref().expect("the admitted turn's run").prompt.clone(),
             #[cfg(feature = "replay-settled")]
             replay_run: replay_run.clone(),
         };

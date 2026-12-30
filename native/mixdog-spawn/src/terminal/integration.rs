@@ -58,6 +58,112 @@ if (Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction Silentl
 }
 "##;
 
+/// What [`Tab::sync_size`](super::tab::Tab::sync_size) types at a Windows PowerShell prompt that a new width puts elsewhere: Ctrl+Alt+Shift+F12.
+pub(super) const POWERSHELL_RESIZED_KEY: &str = "\x1b[24;8~";
+
+/// Tells [`PromptLine`](super::prompt_line::PromptLine) of every line PSReadLine starts to read, and handles the key it asks for.
+///
+/// A changed edit mode drops every key binding, so the key is bound again before the line is told of; where it cannot be, or the user has
+/// it for something else, nothing is told. The prompt's cells are those of its text when it ends where the cursor is; a prompt that
+/// prints by other means is wrapped where the row above ends in a character.
+///
+/// The console wrapped the prompt anew itself and its cursor is right, so the prompt's end is found back from the cursor. PSReadLine learns
+/// it from a prompt that prints nothing but moves there; the user's own prompt does not run again. PSReadLine ends a selection, a step
+/// through the history or a completion with a key that did not go on with it, which it sees by a count of its own: the counts that run are
+/// raised. The resize and the key reach the console by different pipes: the key waits for the width to change.
+const POWERSHELL_RESIZED_SCRIPT: &str = r##"
+if ($global:__mixdogReadLine) {
+  $global:__mixdogUserPrompt = $global:__mixdogPrompt
+  $global:__mixdogPrompt = { ($global:__mixdogPrompted = & $global:__mixdogUserPrompt) }
+  $global:__mixdogUserReadLine = $global:__mixdogReadLine
+  $global:__mixdogReadLine = {
+    $ok = $?
+    & $global:__mixdogTellLine
+    if (-not $ok) { Write-Error -Message 'failed' -ErrorAction Ignore }
+    & $global:__mixdogUserReadLine
+  }
+  $global:__mixdogTellLine = {
+    if ($Host.IsRunspacePushed) { return }
+    try {
+      $bound = 0
+      $opening = 0
+      foreach ($key in [Microsoft.PowerShell.PSConsoleReadLine]::GetKeyHandlers($true, $false)) {
+        if ($key.Function -eq 'MixdogResized') { $bound++; continue }
+        if ($key.Key -match '^<?(Shift\+Ctrl\+Alt|Ctrl\+Alt\+Shift|Ctrl\+Shift\+Alt)\+F12>?$') { return }
+        if ($key.Key -notmatch '.,' -and $key.Function -notin 'MenuComplete', 'ReverseSearchHistory', 'ForwardSearchHistory') { continue }
+        if ($key.Key -match '^<?Ctrl\+([a-z])\b') { $opening = $opening -bor (1 -shl ([int][char]$Matches[1].ToLower() - 96)) }
+        elseif ($key.Key -match '^<?Tab\b') { $opening = $opening -bor (1 -shl 9) }
+        elseif ($key.Key -match '^<?Ctrl\+(Spacebar|@)') { $opening = $opening -bor 1 }
+      }
+      $vi = [int]((Get-PSReadLineOption).EditMode -eq 'Vi')
+      if ($bound -lt 1 + $vi) {
+        $key = @{ Chord = 'Ctrl+Alt+Shift+F12'; BriefDescription = 'MixdogResized'; ScriptBlock = $global:__mixdogResized }
+        Set-PSReadLineKeyHandler @key
+        if ($vi) { Set-PSReadLineKeyHandler @key -ViMode Command }
+      }
+      $screen = $Host.UI.RawUI
+      $width = $global:__mixdogWidth = $screen.BufferSize.Width
+      $x = $screen.CursorPosition.X
+      $text = (-join $global:__mixdogPrompted) -replace '\x1b(\][^\x07\x1b]*(\x07|\x1b\\)|[\[(][0-?]*[ -/]*[@-~])'
+      $length = $screen.LengthInBufferCells(($text -split "`n")[-1])
+      if ($length -ne $x -and $length -lt $width) {
+        $length = $x
+        for ($y = $screen.CursorPosition.Y - 1; $y -ge 0; $y--) {
+          $edge = New-Object System.Management.Automation.Host.Rectangle ($width - 1), $y, ($width - 1), $y
+          if ($screen.GetBufferContents($edge)[0, 0].Character -eq ' ') { break }
+          $length += $width
+        }
+      }
+      & $global:__mixdogMark ('W;{0};{1};{2:x}' -f $width, $length, $opening)
+    } catch { }
+  }
+  $global:__mixdogResized = {
+    try {
+      $reader = [Microsoft.PowerShell.PSConsoleReadLine].GetField('_singleton', 'NonPublic, Static').GetValue($null)
+      foreach ($name in 'visualSelection', 'anyHistory', 'recallHistory', 'searchHistory', 'tab', 'kill', 'yank', 'yankLastArg', 'moveToLine', 'moveToEndOfLine') {
+        $count = $reader.GetType().GetField("_${name}CommandCount", 'NonPublic, Instance')
+        if ($count -and $count.GetValue($reader) -gt 0) { $count.SetValue($reader, $count.GetValue($reader) + 1) }
+      }
+    } catch { }
+    if ($Host.IsRunspacePushed) { return }
+    $prompt = $function:prompt
+    try {
+      $screen = $Host.UI.RawUI
+      for ($wait = 0; $wait -lt 20 -and $screen.BufferSize.Width -eq $global:__mixdogWidth; $wait++) { Start-Sleep -Milliseconds 5 }
+      $width = $global:__mixdogWidth = $screen.BufferSize.Width
+      $line = $null
+      $cursor = 0
+      [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+      if ($line.Substring(0, $cursor).Contains("`n")) { return }
+      $x = $screen.CursorPosition.X
+      $y = $screen.CursorPosition.Y
+      $next = 1
+      for ($i = $cursor - 1; $i -ge 0; $i--) {
+        $cells = $screen.LengthInBufferCells($line[$i])
+        if ($x -lt $cells) {
+          $x = $width
+          $y--
+          # A wide character that did not fit left the last column empty.
+          if ($next -eq 2 -and $y -ge 0 -and $line[$i] -ne ' ') {
+            $edge = New-Object System.Management.Automation.Host.Rectangle ($width - 1), $y, ($width - 1), $y
+            if ($screen.GetBufferContents($edge)[0, 0].Character -eq ' ') { $x-- }
+          }
+        }
+        $x -= $cells
+        $next = $cells
+      }
+      if ($y -lt 0) { return }
+      $global:__mixdogColumn = $x + 1
+      $function:global:prompt = { "$([char]27)[$($global:__mixdogColumn)G" }
+      [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, $y)
+    } catch {
+    } finally {
+      $function:global:prompt = $prompt
+    }
+  }
+}
+"##;
+
 /// bash adds PROMPT_COMMAND and PS0 hooks; PS0 needs bash 4.4, so older bash gets no markers.
 const BASH_SCRIPT: &str = r##"# Mixdog terminal integration (bash)
 if [ -z "$__mixdog_bash" ]; then
@@ -179,13 +285,14 @@ fn unchanged(spawn: &SpawnProfile) -> SpawnPlan {
     SpawnPlan { path: spawn.path.clone(), args: spawn.args.clone(), env: spawn.env.clone(), integration: None }
 }
 
-fn plan_powershell(spawn: &SpawnProfile) -> SpawnPlan {
+fn plan_powershell(spawn: &SpawnProfile, windows: bool) -> SpawnPlan {
     if !spawn.args.is_empty() {
         return unchanged(spawn);
     }
     use base64::Engine;
     // An encoded command is not subject to the script execution policy, and the user's profile still loads before it.
-    let utf16: Vec<u8> = POWERSHELL_SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let resized = if windows { POWERSHELL_RESIZED_SCRIPT } else { "" };
+    let utf16: Vec<u8> = POWERSHELL_SCRIPT.encode_utf16().chain(resized.encode_utf16()).flat_map(u16::to_le_bytes).collect();
     SpawnPlan {
         path: spawn.path.clone(),
         args: vec!["-NoExit".into(), "-EncodedCommand".into(), base64::engine::general_purpose::STANDARD.encode(utf16)],
@@ -258,7 +365,7 @@ pub fn plan_shell_integration(spawn: &SpawnProfile, root: Option<&Path>, base_en
     let normalized = spawn.path.replace('\\', "/");
     let name = normalized.rsplit('/').next().unwrap_or("").to_lowercase().trim_end_matches(".exe").to_owned();
     match (name.as_str(), root) {
-        ("pwsh" | "powershell", _) => plan_powershell(spawn),
+        ("pwsh" | "powershell", _) => plan_powershell(spawn, windows),
         ("cmd", _) if windows => plan_cmd(spawn, base_env),
         (_, None) => unchanged(spawn),
         ("bash", Some(root)) => plan_bash(spawn, root, base_env, windows),

@@ -1,6 +1,11 @@
 {
   "terms": {
     "--argument": "CLI flag",
+    "> npm run dev": "command in a drawn picture (release-scenes.tsx)",
+    "localhost:5173": "address in a drawn picture (release-scenes.tsx)",
+    "docs": "folder name in a drawn picture (release-scenes.tsx)",
+    "src": "folder name in a drawn picture (release-scenes.tsx)",
+    "Claude Opus 5.6": "model name in a drawn picture (release-scenes.tsx)",
     "Aa": "match-case toggle glyph, the same in every editor's find (terminal find bar)",
     "LibreOffice": "product name (the built-in features row)",
     "Antigravity ACP": "product name (its Developer option and its Providers section)",
@@ -12,6 +17,9 @@
     "Labrador": "dog breed name, spelled the same in Latin-script locales (avatar picker)",
     "Shiba": "dog breed name, spelled the same in Latin-script locales (avatar picker)",
     "Terrier": "dog breed name, spelled the same in Latin-script locales (avatar picker)",
+    "Cache": "loanword German, French, Italian and Portuguese spell as English does (Settings, Composer)",
+    "Logo": "loanword German, French and Italian spell as English does (Settings, Composer)",
+    "Limits": "plural German spells as English does (Settings, Composer)",
     "Proxy": "network term most Latin-script locales keep as is (the Network proxy row)",
     "Webhook": "web standard term most locales keep in Latin script (the routine-result label)",
     "Bot": "loanword most Latin-script locales keep as is (agent-mode contacts)",
@@ -54,6 +62,7 @@
     "Devin": "product name",
     "Excel": "product name",
     "Freedog": "product name",
+    "Hangul": "product name (Hancom's word processor; 한글 in Korean)",
     "GPU": "acronym",
     "ID": "identifier acronym",
     "Gemini (Antigravity)": "product name",
@@ -125,6 +134,7 @@
     "Trackpad": "input device mode for remote screen",
     "Ctrl+Alt+Del": "keyboard shortcut for remote screen",
     "Ctrl+Enter": "keyboard shortcut beside a send way",
+    "Ctrl/⌘ +, −, 0": "keyboard shortcuts of the UI size",
     "PrintScreen": "keyboard key for remote screen",
     "Esc": "keyboard key for remote screen",
     "Tab": "keyboard key for remote screen",
@@ -134,6 +144,7 @@
   "localeExceptions": {
     "de": {
       "Tab {{value0}}": "established software term for a tab in German UI",
+      "Update {{version}}": "established software term for an update in German UI",
       "Position": "same spelling for a position in German UI",
       "Definition": "same spelling for a symbol's definition in German UI",
       "Ports": "same spelling for network ports in German UI",
@@ -234,6 +245,7 @@
       "Releases": "established GitHub feature name in German UI"
     },
     "es": {
+      "{{points}} pts": "same abbreviation of points in Spanish",
       "Simple": "same spelling in Spanish",
       "Collar": "same spelling in Spanish (avatar accessory)",
       "1 error": "same spelling in Spanish",
@@ -249,6 +261,7 @@
       "Shell": "established developer term in Spanish UI",
       "Plugin": "established software term in Spanish UI",
       "Diff": "established Git term in Spanish UI",
+      "Pull request": "established Git term in Spanish UI",
       "Pull requests": "established Git term in Spanish UI",
       "Rebase": "established Git term in Spanish UI",
       "Base": "same spelling in Spanish",
@@ -281,6 +294,7 @@
       "Error": "same spelling in Spanish",
       "Global": "same spelling in Spanish",
       "Tokens (est.)": "established AI term in Spanish UI",
+      "audio": "same spelling in Spanish",
       "Audio": "same spelling in Spanish",
       "Audio {{count}}": "same spelling in Spanish",
       "Web": "same spelling in Spanish",
@@ -288,6 +302,7 @@
       "{{count}} worktrees": "established Git term in Spanish UI"
     },
     "fr": {
+      "{{points}} pts": "same abbreviation of points in French",
       "option": "same spelling for a list option in French",
       "Menu": "same spelling in French",
       "Suggestions": "same spelling in French",
@@ -314,12 +329,14 @@
       "Hooks": "established developer term in French UI",
       "Messages": "same spelling in French",
       "Original": "same spelling in French",
+      "images": "same spelling in French",
       "Image": "same spelling in French",
       "Image {{count}}": "same spelling in French",
       "Shell": "established developer term in French UI",
       "Agent": "same spelling in French",
       "Message": "same spelling in French",
       "Minute": "same spelling in French",
+      "Minutes": "same spelling in French",
       "Attention": "same spelling in French",
       "Notifications": "same spelling in French",
       "Session": "same spelling in French",
@@ -328,6 +345,7 @@
       "Diff": "established Git term in French UI",
       "Description": "same spelling in French",
       "Tag": "established Git term in French UI",
+      "Pull request": "established Git term in French UI",
       "Pull requests": "established Git term in French UI",
       "Page {{page}}": "same spelling in French",
       "Instructions": "same spelling in French",
@@ -384,6 +402,7 @@
       "Types": "same spelling in French",
       "Version": "same spelling in French",
       "Version {{version}}": "same spelling in French",
+      "audio": "same spelling in French",
       "Audio": "same spelling in French",
       "Audio {{count}}": "same spelling in French",
       "Web": "same spelling in French",
@@ -396,9 +415,11 @@
       "Contacts": "same spelling in French",
       "Dimensions": "same spelling in French",
       "Page": "same spelling in French",
-      "Section": "same spelling in French"
+      "Section": "same spelling in French",
+      "Sponsors": "same spelling in French"
     },
     "it": {
+      "Pull request": "established Git term in Italian UI",
       "link": "established web loanword in Italian UI",
       "Workflow": "established software term in Italian UI",
       "Browser": "established web loanword in Italian UI",
@@ -406,6 +427,7 @@
       "Editor": "established software term in Italian UI",
       "Desktop · 100%": "established device loanword in Italian UI",
       "Desktop · 1920×1080": "established device loanword in Italian UI",
+      "video": "same spelling in Italian",
       "Video": "same spelling in Italian",
       "Video {{count}}": "same spelling in Italian",
       "Shell": "established developer term in Italian UI",
@@ -457,6 +479,7 @@
       "Server": "established tech loanword in Italian UI",
       "SSE (legacy)": "established protocol abbreviation in Italian UI",
       "WebSocket (legacy)": "established protocol name in Italian UI",
+      "audio": "same spelling in Italian",
       "Audio": "same spelling in Italian",
       "Audio {{count}}": "same spelling in Italian",
       "Web": "same spelling in Italian",
@@ -478,6 +501,7 @@
       "Web": "established loanword in Japanese UI"
     },
     "pt-BR": {
+      "{{points}} pts": "same abbreviation of points in Portuguese",
       "link": "established web loanword in Brazilian Portuguese UI",
       "Downloads": "established loanword for the downloads folder in Brazilian Portuguese UI",
       "Menu": "same spelling in Portuguese",
@@ -498,6 +522,7 @@
       "Shell": "established developer term in Portuguese UI",
       "Plugin": "established software term in Portuguese UI",
       "Diff": "established Git term in Portuguese UI",
+      "Pull request": "established Git term in Portuguese UI",
       "Pull requests": "established Git term in Portuguese UI",
       "Rebase": "established Git term in Portuguese UI",
       "Base": "same spelling in Portuguese",
@@ -554,7 +579,9 @@
       "{{count}} cookies": "established web term in Portuguese UI"
     },
     "vi": {
+      "Pull request": "established GitHub term in Vietnamese UI",
       "Tab {{value0}}": "established software term for a tab in Vietnamese UI",
+      "video": "established loanword in Vietnamese UI",
       "Video": "established loanword in Vietnamese UI",
       "Video {{count}}": "established loanword in Vietnamese UI",
       "Shell": "established developer term in Vietnamese UI",

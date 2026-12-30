@@ -1,7 +1,7 @@
 ---
 name: test-suite
-description: Write, run, diagnose, prune and audit a project's tests without overloading the machine.
-when_to_use: 'Write, fix, run, diagnose, prune or audit tests, flaky failures, suite health; not live UI checks.'
+description: Write only the tests a change needs, run them, and find out why tests fail.
+when_to_use: 'Add, change, review tests, even in a fix; run; failing, flaky; too many, useless if no code-tidy.'
 dependencies:
   tools:
     - type: tool
@@ -12,21 +12,25 @@ dependencies:
 
 # Test suite
 
-Owns how tests in any project are written, run during a change, diagnosed when
-they fail intermittently, pruned and audited. The project's own
-commands, lanes and conventions win over every default here; this skill
-supplies the judgement and procedure around them. Driving a running app or
-device by hand is outside it.
+Owns which tests a change gets, how they are written, checked before handover,
+run during a change, and diagnosed when they fail. The project's own rules for
+tests win over every default here, the bar included. Driving a running app or
+device by hand is outside.
+
+Clearing or reviewing the tests of a project or a large area belongs to the
+skill `code-tidy`. Only when it is not offered, follow
+`${MIXDOG_SKILL_DIR}/../code-tidy/references/clear-tests.md`; its inventory
+command is
+`${MIXDOG_SKILL_NODE} "${MIXDOG_SKILL_DIR}/../code-tidy/scripts/inventory.mjs" <project-root>`.
 
 ## Pick the mode
 
 Read the mode's procedure before acting.
 
-- **Write** — Add a test, fix a bug test-first: `references/write.md`; adding a new test area also `references/case-management.md`
+- **Write** — Add or change a test, also inside a fix or feature: `references/write.md`
+- **Check** — Before handing over or reviewing a change with tests: "Before handing over" in `references/write.md`; a review only reports
 - **Run** — Check a change while editing: below
-- **Diagnose** — A test fails sometimes, only in a full run, only in CI, only on this machine: `references/diagnose.md`
-- **Prune** — Duplicate, dead, obsolete or worthless tests; any change that edits an existing test file: `references/prune.md`
-- **Audit** — Review the suite's health or a whole area: `references/case-management.md`
+- **Diagnose** — A test fails, sometimes or always, only in a full run, only in CI, only on this machine: `references/diagnose.md`
 
 ## Prerequisites: find the project's own way
 
@@ -59,19 +63,17 @@ Tests run on the user's working machine. These hold in every mode.
 
 ## Run
 
-1. Run the covering file(s) only. Result: the selected count matches the files
-   you meant.
-2. Run a broader lane once after the last edit only if the change touches a
-   shared contract or an integration point; otherwise stop at the covering
-   file. Reuse an earlier pass only when no later edit touched the code it
-   checks.
+1. Reuse valid passes and run only the covering files without one. A pass, an
+   agent's too, is valid until a later edit touches the code it checks. Result:
+   the selected count matches the files you meant.
+2. For a shared contract or an integration point, Lead, or whoever works alone,
+   runs the broader lane once after every piece is in; otherwise stop at the
+   covering file.
 
 ## Resources
 
 - `references/reliability.md` — read when a test touches time, processes,
   ports, files, environment, locale or the platform, or when diagnosing.
 - `references/flaky-policy.md` — read when a failure is intermittent.
-- `references/suite-design.md` — read when writing a test, choosing its lane
-  or file, or reviewing how a suite is organized.
-- `scripts/inventory.mjs` — run for Audit; read-only, bounded, Markdown or
-  `--json`.
+- `references/suite-design.md` — read when writing a test, or choosing its
+  lane or file.

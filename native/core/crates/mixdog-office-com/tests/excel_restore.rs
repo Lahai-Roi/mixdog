@@ -1,11 +1,15 @@
 //! The restore of a workbook in the user's Excel, step by step against a workbook that keeps Excel's own rules: a copy after a hidden
 //! sheet lands after the last visible one, a very hidden sheet is neither copied nor deleted, a name is held by one sheet or table, and
-//! what refers to a sheet follows its name and is lost with it.
+//! what refers to a sheet follows its name and is lost with it. What the calls themselves are is held in `actions.rs`.
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::io::Cursor;
+use std::io::Write;
+use std::path::Path;
 use std::rc::Rc;
 
+use mixdog_fsio::Unlaned;
 use mixdog_office_com::actions::document::restore_excel_checkpoint;
 use mixdog_office_com::com::Call;
 use mixdog_office_com::com::ComError;
@@ -25,11 +29,13 @@ use mixdog_office_com::ps::payload;
 use mixdog_office_com::state::ChartExcel;
 
 const BOOK: &str = "C:\\work\\book.xlsx";
-const CHECKPOINT: &str = "C:\\temp\\cp.xlsx";
 
 const VISIBLE: i32 = -1;
 const HIDDEN: i32 = 0;
 const VERY_HIDDEN: i32 = 2;
+
+const WORKSHEET: i32 = -4167;
+const CHART: i32 = -4109;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The workbooks.
@@ -81,6 +87,10 @@ impl Book {
     }
 }
 
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
 fn unused(name: &str, taken: &[String], numbered: impl Fn(u32) -> String) -> String {
     let free = |name: &String| !taken.iter().any(|other| other.eq_ignore_ascii_case(name));
     std::iter::once(name.to_owned()).chain((2..).map(numbered)).find(free).expect("a free name")
@@ -100,19 +110,25 @@ enum Fault {
 struct Excel {
     /// The user's workbook and the checkpoint.
     books: [Book; 2],
+    /// The checkpoint's file.
+    checkpoint: String,
     alerts: bool,
+    /// Excel does not take its alerts back.
+    silenced: bool,
     last_id: u32,
     calls: usize,
     fault: Fault,
 }
+
+const SILENCED: &str = "Excel is busy.";
 
 fn failure(message: &str) -> ComError {
     ComError { hresult: -2_146_827_284, inner_hresult: -2_146_827_284, message: message.to_owned(), inner_message: message.to_owned(), unknown_member: false }
 }
 
 impl Excel {
-    fn new(books: [Book; 2], fault: Fault) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self { books, alerts: true, last_id: 100, calls: 0, fault }))
+    fn new(books: [Book; 2], checkpoint: &str, fault: Fault) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self { books, checkpoint: checkpoint.to_owned(), alerts: true, silenced: false, last_id: 100, calls: 0, fault }))
     }
 
     fn call(&mut self) -> Result<(), ComError> {
@@ -141,8 +157,9 @@ impl Excel {
         Ok(Com::Empty)
     }
 
-    fn copy(&mut self, id: u32, after: u32) -> Result<Com, ComError> {
-        let ((from, at), (into, place)) = (self.find(id)?, self.find(after)?);
+    /// A copy of sheet `id` put at `place` of the workbook `into`. Sheets copied `together` read each other's copies.
+    fn insert_copy(&mut self, id: u32, into: usize, place: usize, together: &[u32]) -> Result<(), ComError> {
+        let (from, at) = self.find(id)?;
         let mut copy = self.books[from].sheets[at].clone();
         if copy.visible == VERY_HIDDEN {
             return Err(failure("Copy method of Worksheet class failed"));
@@ -150,17 +167,44 @@ impl Excel {
         self.last_id += 1;
         copy.id = self.last_id;
         if from != into {
-            refer(&mut copy.reads, &|sheet| (!sheet.starts_with('[')).then(|| format!("[cp.xlsx]{sheet}")));
+            let group: Vec<&str> = self.books[from].sheets.iter().filter(|sheet| together.contains(&sheet.id)).map(|sheet| sheet.name.as_str()).collect();
+            let file = file_name(&self.checkpoint);
+            refer(&mut copy.reads, &|sheet| (!sheet.starts_with('[') && !group.contains(&sheet)).then(|| format!("[{file}]{sheet}")));
         }
         let sheets = &mut self.books[into].sheets;
         let names: Vec<String> = sheets.iter().map(|sheet| sheet.name.clone()).collect();
         copy.name = unused(&copy.name, &names, |number| format!("{} ({number})", copy.name));
         let tables: Vec<String> = sheets.iter().filter_map(|sheet| sheet.table.clone()).collect();
         copy.table = copy.table.as_ref().map(|table| unused(table, &tables, |number| format!("{table}{number}")));
+        sheets.insert(place, copy);
+        Ok(())
+    }
+
+    fn copy_after(&mut self, id: u32, after: u32) -> Result<Com, ComError> {
+        let (into, place) = self.find(after)?;
+        let sheets = &self.books[into].sheets;
         let place =
             if sheets[place].visible == VISIBLE { place + 1 } else { sheets.iter().rposition(|sheet| sheet.visible == VISIBLE).map_or(0, |last| last + 1) };
-        sheets.insert(place, copy);
+        self.insert_copy(id, into, place, &[])?;
         Ok(Com::Empty)
+    }
+
+    fn copy_before(&mut self, ids: &[u32], before: u32) -> Result<Com, ComError> {
+        for id in ids {
+            let (into, place) = self.find(before)?;
+            self.insert_copy(*id, into, place, ids)?;
+        }
+        Ok(Com::Empty)
+    }
+
+    /// An empty sheet behind the others.
+    fn add_sheet(&mut self, book: usize) -> u32 {
+        self.last_id += 1;
+        let sheets = &mut self.books[book].sheets;
+        let names: Vec<String> = sheets.iter().map(|sheet| sheet.name.clone()).collect();
+        let name = unused("Sheet1", &names, |number| format!("Sheet{number}"));
+        sheets.push(Sheet { id: self.last_id, name, content: "", visible: VISIBLE, table: None, reads: String::new(), chart: false });
+        self.last_id
     }
 
     fn delete(&mut self, id: u32) -> Result<Com, ComError> {
@@ -202,14 +246,13 @@ impl Excel {
 
     fn links(&self, book: usize) -> Com {
         let read = |file: &str| self.books[book].sheets.iter().any(|sheet| sheet.reads.starts_with(&format!("=[{file}]")));
-        let links: Vec<Com> =
-            ["C:\\work\\other.xlsx", CHECKPOINT].into_iter().filter(|path| read(path.rsplit('\\').next().unwrap_or(path))).map(Com::from).collect();
+        let links: Vec<Com> = ["C:\\work\\other.xlsx", self.checkpoint.as_str()].into_iter().filter(|path| read(file_name(path))).map(Com::from).collect();
         if links.is_empty() { Com::Empty } else { Com::Array(SafeArray::one_d(1, links)) }
     }
 
     fn change_link(&mut self, book: usize, from: &str, to: &str) -> Result<Com, ComError> {
         assert_eq!(to, BOOK, "the links to the checkpoint become the workbook's own");
-        let file = format!("[{}]", from.rsplit('\\').next().unwrap_or(from));
+        let file = format!("[{}]", file_name(from));
         let book = &mut self.books[book];
         let names: Vec<String> = book.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         book.refer(&|sheet| {
@@ -225,10 +268,15 @@ impl Excel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Which {
     App,
+    /// The workbook the user looks at.
+    InFront,
     Workbooks,
     Book(usize),
     Sheets(usize),
+    /// Sheets taken by an array of names.
+    Group(Vec<u32>),
     Sheet(u32),
+    Pivots,
     Tables(u32),
     Table(u32),
     Names(usize),
@@ -276,8 +324,16 @@ impl Node {
                 sheet.visible = visible.as_i64().and_then(|visible| i32::try_from(visible).ok()).expect("how visible");
                 Ok(Com::Empty)
             }
+            ("Type", _) => Ok(Com::I4(if sheet.chart { CHART } else { WORKSHEET })),
+            ("ProtectContents", _) => Ok(Com::Bool(false)),
             ("ListObjects", _) if !sheet.chart => Ok(object(&self.excel, Which::Tables(id))),
-            ("Copy", _) => excel.copy(id, sheet_id(&call.args[1])),
+            ("PivotTables", _) if !sheet.chart => Ok(object(&self.excel, Which::Pivots)),
+            ("Select", _) => Ok(Com::Empty),
+            ("Copy", _) => match call.args {
+                [before] => excel.copy_before(&[id], sheet_id(before)),
+                [_, after] => excel.copy_after(id, sheet_id(after)),
+                other => panic!("copied to {other:?}"),
+            },
             ("Delete", _) => excel.delete(id),
             _ => Err(ComError { hresult: DISP_E_MEMBERNOTFOUND, inner_hresult: DISP_E_MEMBERNOTFOUND, unknown_member: true, ..failure("no such member") }),
         }
@@ -289,7 +345,7 @@ impl Node {
         Ok(match member {
             "Name" => Com::from(name),
             "Visible" => Com::Bool(names[at].visible),
-            "RefersToR1C1" => Com::from(names[at].refers_to.as_str()),
+            "RefersTo" => Com::from(names[at].refers_to.as_str()),
             "Delete" => {
                 names.remove(at);
                 Com::Empty
@@ -304,46 +360,67 @@ impl ComObject for Node {
         let mut excel = self.excel.borrow_mut();
         let excel = &mut *excel;
         let of = |which: Which| Ok(object(&self.excel, which));
-        if !matches!(self.which, Which::App | Which::Workbooks) && call.member != "Close" {
+        if !matches!(self.which, Which::App | Which::InFront | Which::Workbooks) && call.member != "Close" {
             excel.call()?;
         }
         match (&self.which, call.member) {
             (Which::App, "DisplayAlerts") => match call.value {
                 Some(value) => {
-                    excel.alerts = value.as_bool().expect("a truth value");
+                    let alerts = value.as_bool().expect("a truth value");
+                    if alerts && excel.silenced {
+                        return Err(failure(SILENCED));
+                    }
+                    excel.alerts = alerts;
                     Ok(Com::Empty)
                 }
                 None => Ok(Com::Bool(excel.alerts)),
             },
+            (Which::App, "ActiveWorkbook") => of(Which::InFront),
+            (Which::InFront, "Activate") => Ok(Com::Empty),
             (Which::App, "Workbooks") => of(Which::Workbooks),
             (Which::Workbooks, "Open") => {
-                assert_eq!((text(&call.args[0]), &call.args[2]), (CHECKPOINT, &Com::Bool(true)), "read-only");
+                assert_eq!((text(&call.args[0]), &call.args[2]), (excel.checkpoint.as_str(), &Com::Bool(true)), "read-only");
                 of(Which::Book(1))
             }
             (Which::Book(_), "Application") => of(Which::App),
             (Which::Book(book), "Sheets" | "Worksheets") => of(Which::Sheets(*book)),
             (Which::Book(book), "Names") => of(Which::Names(*book)),
-            (Which::Book(_), "FullName") => Ok(Com::from(BOOK)),
-            (Which::Book(_), "Close" | "Saved") => Ok(Com::Empty),
+            (Which::Book(book), "ActiveSheet") => {
+                let shown = excel.books[*book].sheets.iter().find(|sheet| sheet.visible == VISIBLE).expect("a visible sheet");
+                of(Which::Sheet(shown.id))
+            }
+            (Which::Book(book), "FullName") => Ok(Com::from(if *book == 0 { BOOK } else { excel.checkpoint.as_str() })),
+            (Which::Book(_), "Activate" | "Close" | "Saved") => Ok(Com::Empty),
+            (Which::Book(0), "SaveCopyAs") => {
+                mixdog_fsio::copy(&Unlaned, &excel.checkpoint, text(&call.args[0])).expect("a copy with the checkpoint's checks");
+                Ok(Com::Empty)
+            }
             (Which::Book(book), "LinkSources") => Ok(excel.links(*book)),
             (Which::Book(book), "ChangeLink") => excel.change_link(*book, text(&call.args[0]), text(&call.args[1])),
             (Which::Sheets(book), "Count") => Ok(Com::I4(i32::try_from(excel.books[*book].sheets.len()).expect("a count"))),
             (Which::Sheets(book), "Item") => {
                 let sheets = &excel.books[*book].sheets;
                 let found = match &call.args[0] {
+                    Com::Array(names) => {
+                        let id = |name: &Com| sheets.iter().find(|sheet| sheet.name == text(name)).map(|sheet| sheet.id);
+                        return of(Which::Group(names.data().iter().map(|name| id(name).expect("a sheet of that name")).collect()));
+                    }
                     Com::Str(name) => sheets.iter().find(|sheet| sheet.name == *name),
                     index => index.as_i64().and_then(|index| usize::try_from(index - 1).ok()).and_then(|index| sheets.get(index)),
                 };
                 found.map(|sheet| object(&self.excel, Which::Sheet(sheet.id))).ok_or_else(|| failure("Subscript out of range"))
             }
+            (Which::Sheets(book), "Add") => of(Which::Sheet(excel.add_sheet(*book))),
+            (Which::Group(ids), "Copy") => excel.copy_before(ids, sheet_id(&call.args[0])),
             (Which::Sheet(id), _) => self.sheet(excel, *id, call),
+            (Which::Tables(id), "Count") => excel.find(*id).map(|(book, at)| Com::I4(i32::from(excel.books[book].sheets[at].table.is_some()))),
             (Which::Table(id), "Name") => match call.value {
                 Some(name) => excel.name_table(*id, text(name)),
                 None => excel.find(*id).map(|(book, at)| Com::from(excel.books[book].sheets[at].table.as_deref().expect("a table"))),
             },
             (Which::Names(book), "Add") => {
                 let visible = call.args[2].as_bool().expect("a truth value");
-                excel.add_name(*book, Name { name: text(&call.args[0]).to_owned(), visible, refers_to: text(&call.args[9]).to_owned() })
+                excel.add_name(*book, Name { name: text(&call.args[0]).to_owned(), visible, refers_to: text(&call.args[1]).to_owned() })
             }
             (Which::Name(book, name), member) => Self::defined_name(excel, *book, name, member),
             (which, member) => panic!("{which:?} has no {member}"),
@@ -360,6 +437,7 @@ impl ComObject for Node {
                 let (book, at) = excel.find(*id)?;
                 excel.books[book].sheets[at].table.iter().map(|_| Which::Table(*id)).collect()
             }
+            Which::Pivots => Vec::new(),
             other => panic!("{other:?} is no collection"),
         };
         Ok(Box::new(Items(items.into_iter().map(|which| object(&self.excel, which)).collect::<Vec<_>>().into_iter())))
@@ -428,13 +506,37 @@ struct Outcome {
     calls: usize,
 }
 
-fn restore(books: &[Book; 2], fault: Fault) -> Outcome {
-    let excel = Excel::new(books.clone(), fault);
-    let book = object(&excel, Which::Book(0)).into_obj().expect("an object");
-    let told = restore_excel_checkpoint(&book, CHECKPOINT).err().map(|error| error.message().to_owned());
-    let excel = excel.borrow();
-    assert!(excel.alerts, "Excel asks again");
-    Outcome { told, book: excel.books[0].clone(), calls: excel.calls }
+/// The checkpoint's file, whose sheets have no checks to compare, in a folder of its own.
+struct Checkpoint(String);
+
+impl Checkpoint {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mixdog-office-restore-{}-{name}", std::process::id()));
+        mixdog_fsio::create_dir_all(&Unlaned, &dir).expect("a folder");
+        let mut package = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (part, content) in [("xl/workbook.xml", "<workbook><sheets/></workbook>"), ("xl/_rels/workbook.xml.rels", "<Relationships/>")] {
+            package.start_file(part, zip::write::SimpleFileOptions::default()).expect("a part");
+            package.write_all(content.as_bytes()).expect("its content");
+        }
+        let file = dir.join("cp.xlsx");
+        mixdog_fsio::write(&Unlaned, &file, package.finish().expect("a package").into_inner()).expect("the checkpoint");
+        Self(file.to_string_lossy().into_owned())
+    }
+
+    fn restore(&self, books: &[Book; 2], fault: Fault) -> Outcome {
+        let excel = Excel::new(books.clone(), &self.0, fault);
+        let book = object(&excel, Which::Book(0)).into_obj().expect("an object");
+        let told = restore_excel_checkpoint(&book, &self.0).err().map(|error| error.message().to_owned());
+        let excel = excel.borrow();
+        assert!(excel.alerts, "Excel asks again");
+        Outcome { told, book: excel.books[0].clone(), calls: excel.calls }
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        let _ = mixdog_fsio::remove_dir_all(&Unlaned, Path::new(&self.0).parent().expect("its folder"));
+    }
 }
 
 /// The sheets without what tells one object from another.
@@ -444,8 +546,9 @@ fn plain(sheets: impl IntoIterator<Item = Sheet>) -> Vec<Sheet> {
 
 #[test]
 fn a_workbook_goes_back_to_its_checkpoint_whatever_sheets_are_hidden() {
+    let checkpoint = Checkpoint::new("whole");
     for books in workbooks() {
-        let outcome = restore(&books, Fault::None);
+        let outcome = checkpoint.restore(&books, Fault::None);
         assert_eq!(outcome.told, None, "{books:?}");
         assert_eq!(plain(outcome.book.sheets.clone()), plain(books[1].sheets.clone()), "the sheets, their order, their tables and their links");
         assert_eq!(outcome.book.sorted_names(), books[1].sorted_names());
@@ -453,42 +556,51 @@ fn a_workbook_goes_back_to_its_checkpoint_whatever_sheets_are_hidden() {
 }
 
 #[test]
-fn a_defined_name_written_in_other_letters_is_the_same_name() {
-    let [mut book, checkpoint] = workbooks().remove(0);
+fn a_defined_name_written_in_other_letters_gives_way_to_the_checkpoints() {
+    let [mut book, before] = workbooks().remove(0);
     book.names.push(name("TOTAL", true, "=Data!R7C7"));
-    let outcome = restore(&[book, checkpoint], Fault::None);
+    let expected = before.sorted_names();
+    let outcome = Checkpoint::new("letters").restore(&[book, before], Fault::None);
     assert_eq!(outcome.told, None);
-    assert_eq!(outcome.book.sorted_names(), [name("Choice", false, "=Lists!R2C1"), name("TOTAL", true, "=Data!R1C1")]);
+    assert_eq!(outcome.book.sorted_names(), expected);
 }
 
 #[test]
-fn whichever_call_excel_refuses_no_sheet_of_the_user_is_lost_and_what_differs_is_said() {
+fn whichever_call_excel_refuses_is_told_and_no_sheet_of_the_user_goes_before_the_checkpoints_are_in() {
+    let checkpoint = Checkpoint::new("refused");
+    let hidden_or_not = |sheet: Sheet| Sheet { id: 0, visible: VISIBLE, ..sheet };
     for books in workbooks() {
-        let [before, checkpoint] = &books;
-        let calls = restore(&books, Fault::None).calls;
+        let [before, saved] = &books;
+        let calls = checkpoint.restore(&books, Fault::None).calls;
         for call in 1..=calls {
             for fault in [Fault::At(call), Fault::From(call)] {
-                let Outcome { told, book, .. } = restore(&books, fault);
+                let Outcome { told, book, .. } = checkpoint.restore(&books, fault);
                 let told = told.unwrap_or_else(|| panic!("{fault:?} went unsaid: {book:?}"));
-                let (own, copies): (Vec<Sheet>, Vec<Sheet>) = book.sheets.iter().cloned().partition(|sheet| before.sheets.iter().any(|own| own.id == sheet.id));
-                let left_alone = own == before.sheets && book.sorted_names() == before.sorted_names();
-                let restored = plain(copies.clone()) == plain(checkpoint.sheets.clone()) && book.sorted_names() == checkpoint.sorted_names();
-                if matches!(fault, Fault::At(_)) {
-                    assert!(left_alone || restored, "{fault:?}: {told}\n{book:?}");
+                if told.contains("has every sheet") || told.contains("was put back, but") {
+                    let held: Vec<Sheet> = book.sheets.iter().cloned().map(hidden_or_not).collect();
+                    assert!(saved.sheets.iter().cloned().map(hidden_or_not).all(|sheet| held.contains(&sheet)), "{fault:?}: {told}\n{book:?}");
+                } else if matches!(fault, Fault::At(_)) {
+                    assert_eq!((&book.sheets, book.sorted_names()), (&before.sheets, before.sorted_names()), "{fault:?}: {told}");
+                } else {
+                    let left = before.sheets.iter().filter(|own| book.sheets.iter().any(|sheet| sheet.id == own.id && sheet.content == own.content));
+                    assert_eq!(left.count(), before.sheets.len(), "{fault:?}: a sheet is lost: {told}\n{book:?}");
                 }
-                assert!(own.len() == before.sheets.len() || restored, "{fault:?}: a sheet is lost: {told}\n{book:?}");
-                for sheet in &book.sheets {
-                    // A formula follows the names of the sheets.
-                    let known =
-                        before.sheets.iter().any(|own| Sheet { reads: own.reads.clone(), ..sheet.clone() } == *own) || (restored && copies.contains(sheet));
-                    let belongs = before.sheets.iter().chain(&checkpoint.sheets).find(|other| other.content == sheet.content).expect("a known sheet");
-                    let named = [&sheet.name, &belongs.name].iter().any(|name| told.contains(&format!("\"{name}\"")));
-                    assert!(known || named, "{fault:?}: {sheet:?} is not told: {told}");
-                }
-                let names_told = told.contains("a defined name of the workbook") || told.contains("may be left with a name");
-                assert!(left_alone || restored || names_told || book.sorted_names() == before.sorted_names(), "{fault:?}: {told}\n{book:?}");
             }
         }
+    }
+}
+
+/// Excel that does not take its alerts back is told where nothing else went wrong, and never instead of what did.
+#[test]
+fn alerts_that_stay_off_do_not_hide_why_a_workbook_was_not_put_back() {
+    let checkpoint = Checkpoint::new("silenced");
+    // The second call reads the checkpoint's sheets.
+    for (fault, said, unsaid) in [(Fault::None, SILENCED, "was not put back"), (Fault::At(2), "was not put back", SILENCED)] {
+        let excel = Excel::new(workbooks().remove(0), &checkpoint.0, fault);
+        excel.borrow_mut().silenced = true;
+        let book = object(&excel, Which::Book(0)).into_obj().expect("an object");
+        let error = restore_excel_checkpoint(&book, &checkpoint.0).expect_err("a refusal");
+        assert!(error.message().contains(said) && !error.message().contains(unsaid), "{}", error.message());
     }
 }
 
@@ -496,7 +608,7 @@ fn whichever_call_excel_refuses_no_sheet_of_the_user_is_lost_and_what_differs_is
 fn a_copied_sheet_is_named_and_not_the_hidden_one_at_the_end() {
     let [mut book, checkpoint] = workbooks().remove(4);
     book.sheets.pop();
-    let excel = Excel::new([book, checkpoint], Fault::None);
+    let excel = Excel::new([book, checkpoint], "", Fault::None);
     let object = object(&excel, Which::Book(0)).into_obj().expect("an object");
     let (platform, applications, mut chart_excel) = (FakePlatform::new(), ScriptedApplications::new(), ChartExcel::default());
     let mut context = EditContext { env: Env { platform: &platform, applications: &applications }, chart_excel: &mut chart_excel };

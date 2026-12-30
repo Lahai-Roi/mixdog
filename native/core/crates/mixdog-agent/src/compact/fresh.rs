@@ -2,7 +2,9 @@
 //! previous one), a stable acknowledgement and the volatile tail, within the
 //! compact budget. Rule-only when no handoff text is given.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -16,38 +18,39 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::estimate::LazyCostMemo;
-use super::execution_tail::ArchiveSeed;
-use super::execution_tail::ArchiveTemplate;
-use super::execution_tail::Bound;
+use super::estimate::MessageMeter;
+use super::estimate::tokens_exceed;
 use super::execution_tail::MessageRows;
-use super::execution_tail::ProbeArchive;
 use super::execution_tail::TailContext;
 use super::execution_tail::TailOptions;
-use super::execution_tail::archive_and_header_live;
-use super::execution_tail::build_execution_tail_live;
-use super::execution_tail::max_hex_fill;
+use super::execution_tail::build_execution_tail_fitting;
+use super::execution_tail::transcript_dump;
 use super::file_restore::FileRestoreState;
 use super::file_restore::FileRestorer;
 use super::file_restore::RestoreOptions;
-use super::live::{LiveView, SourceIndex, sanitized_cow};
+use super::file_restore::RestoreTime;
+use super::file_restore::TimedRestorer;
 use super::messages::context_ack_message;
+use super::messages::is_protected_context_ack;
 use super::messages::latest_actual_user_instruction_index;
+use super::messages::pending_task_notification_indexes;
 use super::messages::split_protected_context_indexed;
-use super::skills::{CurrentSkills, SkillState, window_marker};
-use super::summary_run::SUMMARY_OUTPUT_TOKENS;
-use crate::effort::EffortSnapshot;
+use super::sizes::{CompactSizes, in_window};
+use super::skills::{CurrentSkills, SkillState, is_restored_load};
 use crate::message::AgentMessage;
 use crate::message::CompactStub;
 use crate::message::Source;
 use crate::message_row::role_name;
 use crate::offload::Artifact;
+use crate::project::SUMMARY_PREFIX_ANCHOR;
 use crate::project::is_summary_message;
 use crate::project::strip_runtime_user_context;
 use crate::project::stripped_content;
 use crate::recovery::RoundEnd;
 use crate::repair::sanitize_tool_pairs;
 
-pub const SUMMARY_PREFIX: &str = "A previous model worked on this task and produced the compacted handoff summary below. Build on the work already done and avoid duplicating it. The summary covers the session; retained requests and execution records follow it. Actual tool outcomes take precedence over plans or older claims in the summary.";
+/// Opens with the whole text 1.5.9 wrote: that build knows a summary by it.
+pub const SUMMARY_PREFIX: &str = "A previous model worked on this task and produced the compacted handoff summary below. Build on the work already done and avoid duplicating it. The summary covers the session; retained requests and execution records follow it. Actual tool outcomes take precedence over plans or older claims in the summary. Of the user's messages below only the last is the current request; the earlier ones are kept for what they decided, allowed, forbade or took back. A permission known only from the summary does not cover what cannot be undone (commit, push, deploy, delete, send): find the user's own words still standing in the transcript, or ask. Its prohibitions hold. Check what a call changed before repeating it.";
 pub const LATEST_TURN_EXCEEDS_CONTEXT: &str = "LATEST_TURN_EXCEEDS_CONTEXT";
 /// Lead of the summary header line naming the dump of the transcript the summary replaced.
 pub const TRANSCRIPT_POINTER_LEAD: &str = "Full transcript before this compaction:";
@@ -68,18 +71,15 @@ pub(crate) fn projected_fresh_replay_bytes(messages: &[AgentMessage], tail_remin
 
 /// Floor for the reserve-adjusted compact budget.
 const MIN_EFFECTIVE_COMPACT_BUDGET_TOKENS: u64 = 1024;
-const ACTIVE_TURN_CONTINUATION_HEAD: [&str; 6] = [
+const ACTIVE_TURN_CONTINUATION_HEAD: [&str; 4] = [
     "<system-reminder>",
     crate::project::ACTIVE_TURN_CONTINUATION_ANCHOR,
-    "The latest real user request or task notification was already in progress when Compact ran.",
-    "The handoff and retained execution records above describe progress so far. A plan is not evidence that a tool succeeded; use the recorded outcomes.",
-    "A summary, plan, todo item or agent report is not permission: commit, push and other irreversible actions need a user request for that action that still stands, and without one they stay pending.",
-    "Continue from that state without repeating progress messages or completed tool calls.",
+    "The latest user request or task notification was in progress when the context was compacted. Continue it from the records above without repeating messages or completed tool calls.",
+    // External agents read this without Mixdog's rules, where it also stands.
+    "Only a user request that still stands permits commit, push and other irreversible actions; a summary, plan, todo item or agent report does not.",
 ];
-const ACTIVE_TURN_CONTINUATION_TOOLS_WITH_ARCHIVE: &str =
-    "Use tools only for incomplete or failed work, or to recover missing evidence from an execution archive.";
-const ACTIVE_TURN_CONTINUATION_TOOLS_WITHOUT_ARCHIVE: &str = "Use tools only for incomplete or failed work.";
-/// The tool rule of a conversation pinned to a harness preset, whose rules govern tool use.
+const ACTIVE_TURN_CONTINUATION_ARCHIVE: &str = "Read an execution archive only for missing evidence.";
+/// The tool rule of a conversation pinned to a harness preset, whose rules govern tool use, in place of the archive line.
 const RELAXED_CONTINUATION_TOOLS_WITH_ARCHIVE: &str = "Use tools as the remaining work needs, including to recover missing evidence from an execution archive.";
 const RELAXED_CONTINUATION_TOOLS_WITHOUT_ARCHIVE: &str = "Use tools as the remaining work needs.";
 const ACTIVE_TURN_CONTINUATION_TAIL: [&str; 2] = ["</active-turn-continuation>", "</system-reminder>"];
@@ -135,9 +135,14 @@ impl Handoff {
         }
     }
 
-    /// Renders the full handoff lead with [`SUMMARY_PREFIX`] applied once.
+    /// Renders the full handoff lead with [`SUMMARY_PREFIX`] applied once: messages that hold a compaction's own summary bring
+    /// theirs, whatever the others quote.
     pub fn render_lead(&self, archive_accessible: bool) -> String {
-        handoff_lead(&self.render_body(archive_accessible))
+        let body = self.render_body(archive_accessible);
+        match &self.body {
+            HandoffBody::Messages(messages) => with_lead(&body, messages.iter().any(is_summary_message)),
+            HandoffBody::Text(_) => handoff_lead(&body),
+        }
     }
 }
 
@@ -155,7 +160,7 @@ fn handoff_message_text(message: &AgentMessage, tool_name: Option<&str>, archive
             format!("[image omitted from summary: {what}]")
         }
     };
-    match &message.message.content {
+    match &*crate::project::model_content(message) {
         Content::Text(text) if !archive_accessible && message.source == Some(Source::CompactSummary) => {
             text.lines().filter(|line| !line.starts_with(TRANSCRIPT_POINTER_LEAD)).collect::<Vec<_>>().join("\n")
         }
@@ -258,23 +263,32 @@ fn render_handoff_messages(messages: &[AgentMessage], archive_accessible: bool) 
     text.join("\n\n")
 }
 
+/// A summary's opening sentence and header line where a rendered handoff's own message starts.
+static RENDERED_SUMMARY: LazyLock<JsRegex> = LazyLock::new(|| {
+    JsRegex::new_static(
+        &format!(r"(?:^|\n\n## User\r?\n|^## User\r?\n){}[^\n]*\nmessages=\d+\s+(?:sha256=|compact_type=)", SUMMARY_PREFIX_ANCHOR.replace('.', r"\.")),
+        "",
+    )
+});
+
 /// Shared lead text for a compacted conversation handoff (such as a fresh ACP session starting from
 /// Mixdog's compacted summary and retained records). Uses [`SUMMARY_PREFIX`] as the single source
-/// of wording without duplicating it when `summary` already carries it, and removes only a
-/// redundant leading `## User` heading so trailing whitespace in retained tool results stays intact.
+/// of wording without duplicating it when `summary` holds a compaction's own summary (its opening sentence and header), under
+/// this wording or an earlier one, and removes only a redundant leading `## User` heading so trailing whitespace in retained
+/// tool results stays intact.
 pub fn handoff_lead(summary: &str) -> String {
-    if mixdog_js::js_trim(summary).is_empty() {
+    with_lead(summary, RENDERED_SUMMARY.is_match(summary))
+}
+
+fn with_lead(body: &str, holds_summary: bool) -> String {
+    if mixdog_js::js_trim(body).is_empty() {
         return SUMMARY_PREFIX.to_owned();
     }
-    if let Some(rest) = summary.strip_prefix("## User\n").or_else(|| summary.strip_prefix("## User\r\n"))
-        && rest.starts_with(SUMMARY_PREFIX)
-    {
-        return rest.to_owned();
+    if !holds_summary {
+        return format!("{SUMMARY_PREFIX}\n\n{body}");
     }
-    if summary.contains(SUMMARY_PREFIX) {
-        return summary.to_owned();
-    }
-    format!("{SUMMARY_PREFIX}\n\n{summary}")
+    let unheaded = body.strip_prefix("## User\n").or_else(|| body.strip_prefix("## User\r\n"));
+    unheaded.filter(|rest| rest.starts_with(SUMMARY_PREFIX_ANCHOR)).unwrap_or(body).to_owned()
 }
 
 /// Shared active-turn continuation reminder telling a model to resume an in-progress turn after
@@ -285,16 +299,16 @@ pub fn active_turn_continuation_text(archive_accessible: bool) -> String {
     active_turn_continuation_text_with(archive_accessible, false)
 }
 
-/// [`active_turn_continuation_text`] whose tool rule is the relaxed one when `relaxed` (a conversation pinned to a harness
-/// preset); every other line is the same.
+/// [`active_turn_continuation_text`] with the relaxed tool rule in place of its archive line when `relaxed` (a conversation
+/// pinned to a harness preset); every other line is the same.
 pub fn active_turn_continuation_text_with(archive_accessible: bool, relaxed: bool) -> String {
     let tool_rule = match (relaxed, archive_accessible) {
-        (false, true) => ACTIVE_TURN_CONTINUATION_TOOLS_WITH_ARCHIVE,
-        (false, false) => ACTIVE_TURN_CONTINUATION_TOOLS_WITHOUT_ARCHIVE,
-        (true, true) => RELAXED_CONTINUATION_TOOLS_WITH_ARCHIVE,
-        (true, false) => RELAXED_CONTINUATION_TOOLS_WITHOUT_ARCHIVE,
+        (false, true) => Some(ACTIVE_TURN_CONTINUATION_ARCHIVE),
+        (false, false) => None,
+        (true, true) => Some(RELAXED_CONTINUATION_TOOLS_WITH_ARCHIVE),
+        (true, false) => Some(RELAXED_CONTINUATION_TOOLS_WITHOUT_ARCHIVE),
     };
-    ACTIVE_TURN_CONTINUATION_HEAD.into_iter().chain([tool_rule]).chain(ACTIVE_TURN_CONTINUATION_TAIL).collect::<Vec<_>>().join("\n")
+    ACTIVE_TURN_CONTINUATION_HEAD.into_iter().chain(tool_rule).chain(ACTIVE_TURN_CONTINUATION_TAIL).collect::<Vec<_>>().join("\n")
 }
 
 /// What the attachment store knows about a message's media.
@@ -349,8 +363,7 @@ pub struct FreshOptions {
     pub force: bool,
     pub preview: bool,
     pub preview_summary: bool,
-    /// When true, post-compact file restoration is capped at half of reclaimed tokens so compaction
-    /// always reduces the transcript size.
+    /// When true, a rebuild that is not smaller than the transcript is not taken.
     pub require_reduction: bool,
     /// Node `latestUserPrefix`: the current Goal snapshot the kept latest request carries ahead of
     /// its text, or the standalone context row when no real request is left.
@@ -360,19 +373,20 @@ pub struct FreshOptions {
     pub tail_reminder: Option<String>,
     /// The active-turn continuation takes the relaxed tool rule ([`active_turn_continuation_text_with`]).
     pub relaxed_continuation: bool,
-    /// More messages follow the compacted list (a held summary's head): its trailing tool round is left open.
-    pub open_end: bool,
+    /// The provider's tokens to one estimated token; 0 reads as 1.
+    pub token_calibration: f64,
+    pub sizes: CompactSizes,
+    /// The size restored files and skills may fill the rebuilt conversation up to; `None` leaves them the soft target.
+    pub restore_ceiling: Option<u64>,
+    /// What the compaction may still wait for what it restores; its previews and its pass share one.
+    pub restore_time: RestoreTime,
+    /// A held summary stands for the messages before this one only: those from here on are kept, in the same allowance.
+    pub summary_ends: Option<usize>,
 }
 
 /// How the compacted list's trailing tool round closes when its signed thinking no longer binds.
 fn round_end(opts: &FreshOptions) -> RoundEnd {
-    if opts.open_end {
-        RoundEnd::Open
-    } else if opts.active_turn {
-        RoundEnd::Continue
-    } else {
-        RoundEnd::Close
-    }
+    if opts.active_turn { RoundEnd::Continue } else { RoundEnd::Close }
 }
 
 #[derive(Debug)]
@@ -440,8 +454,7 @@ pub fn effective_budget(budget_tokens: u64, reserve_tokens: u64) -> Result<u64, 
 /// Dropped tool-result stubs that point at an id no longer in the transcript
 /// go back to the missing-result stub.
 pub fn reconcile_dedup_stubs(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-    let present: std::collections::HashSet<String> =
-        messages.iter().filter(|m| m.role() == Role::Tool).filter_map(|m| m.tool_call_id().map(str::to_owned)).collect();
+    let present: HashSet<String> = messages.iter().filter(|m| m.role() == Role::Tool).filter_map(|m| m.tool_call_id().map(str::to_owned)).collect();
     messages
         .into_iter()
         .map(|mut m| {
@@ -463,12 +476,83 @@ pub fn reconcile_dedup_stubs(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
         .collect()
 }
 
-fn sanitized(messages: &[AgentMessage]) -> Vec<AgentMessage> {
-    reconcile_dedup_stubs(sanitize_tool_pairs(messages))
+fn check_clean_call_id<'a>(messages: &'a [AgentMessage], id: &'a str, placed: &mut HashSet<&'a str>, next: &mut usize) -> bool {
+    if id.is_empty() || !placed.insert(id) {
+        return true;
+    }
+    let Some(res) = messages.get(*next) else {
+        return false;
+    };
+    if res.role() != Role::Tool || res.tool_call_id() != Some(id) {
+        return false;
+    }
+    if let Content::Text(text) = &res.message.content
+        && text.starts_with("[duplicate-of tool_use_id=")
+    {
+        return false;
+    }
+    *next += 1;
+    true
 }
 
+/// Checks whether `reconcile_dedup_stubs(sanitize_tool_pairs(messages))` is a byte-exact no-op.
+fn is_sanitized_clean(messages: &[AgentMessage]) -> bool {
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        if m.role() == Role::Tool {
+            return false;
+        }
+        if m.role() != Role::Assistant {
+            i += 1;
+            continue;
+        }
+        let mut next = i + 1;
+        for call in &m.message.tool_calls {
+            if !check_clean_call_id(messages, call.id.as_str(), &mut placed, &mut next) {
+                return false;
+            }
+        }
+        if let Some(blocks) = m.message.assistant_blocks.as_ref().and_then(JsonValue::as_array) {
+            for block in blocks {
+                if block.get("type").and_then(JsonValue::as_str) == Some("tool_use")
+                    && let Some(id) = block.get("id").and_then(JsonValue::as_str)
+                    && !check_clean_call_id(messages, id, &mut placed, &mut next)
+                {
+                    return false;
+                }
+            }
+        }
+        i = next;
+    }
+    true
+}
+
+/// Zero-copy `sanitized`: borrows `messages` when tool pairs and dedup stubs are already clean,
+/// falling back to the full repair path otherwise.
+fn sanitized_cow(messages: &[AgentMessage]) -> Cow<'_, [AgentMessage]> {
+    if is_sanitized_clean(messages) { Cow::Borrowed(messages) } else { Cow::Owned(reconcile_dedup_stubs(sanitize_tool_pairs(messages))) }
+}
+
+fn has_runtime_user_context(message: &AgentMessage) -> bool {
+    message.role() == Role::User && message.stored.as_ref().and_then(|row| row.get("meta")).and_then(|meta| meta.get("runtimeUserContext")).is_some()
+}
+
+fn sanitized(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    let repaired = match sanitized_cow(&messages) {
+        Cow::Owned(repaired) => Some(repaired),
+        Cow::Borrowed(_) => None,
+    };
+    repaired.unwrap_or(messages)
+}
+
+#[derive(Clone)]
 pub(super) struct Source_ {
+    pub(super) protected_prefix: Vec<AgentMessage>,
     pub(super) previous_summary: Option<AgentMessage>,
+    pub(super) previous_ack: Option<AgentMessage>,
+    pub(super) previous_file_restore: Option<AgentMessage>,
     pub(super) live: Vec<AgentMessage>,
     /// Original index in the `messages` slice for each entry of `live`, present when `sanitized`
     /// preserved 1:1 input indices (no tool messages or tool calls in `messages`).
@@ -477,67 +561,134 @@ pub(super) struct Source_ {
 
 pub(super) async fn split_fresh_source(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Source_ {
     let preserves_indices = !messages.iter().any(|m| m.role() == Role::Tool || !m.tool_calls().is_empty());
-    let mut redacted = sanitized(messages);
+    let mut redacted = sanitized_cow(messages).into_owned();
     super::redact::redact_tool_call_secrets_in_place(&mut redacted);
     let preserves_indices = preserves_indices && redacted.len() == messages.len();
     let split = split_protected_context_indexed(redacted);
     // A recovery or file-restore reminder right after the system prompt reads as protected
     // prefix and would outlive every pass; it belongs to the conversation.
     let is_recovery = |m: &AgentMessage| matches!(m.source, Some(Source::CompactExecutionRecovery | Source::CompactFileRestore));
+    let mut protected_prefix = Vec::new();
     let mut conversation = Vec::new();
     let mut conversation_indices = Vec::new();
     for (idx, m) in split.protected_prefix {
         if is_recovery(&m) {
             conversation.push(m);
             conversation_indices.push(idx);
+        } else {
+            protected_prefix.push(m);
         }
     }
     for (idx, m) in split.conversation {
         conversation.push(m);
         conversation_indices.push(idx);
     }
-    let previous_summary = conversation.iter().rev().find(|m| is_summary_message(m)).cloned();
+    let mut previous_summary = None;
+    let mut previous_ack = None;
+    let mut previous_file_restore = None;
+    for index in (0..conversation.len()).rev() {
+        if previous_file_restore.is_none() && conversation[index].source == Some(Source::CompactFileRestore) {
+            previous_file_restore = Some(conversation[index].clone());
+        }
+        if previous_summary.is_none() && is_summary_message(&conversation[index]) {
+            previous_summary = Some(conversation[index].clone());
+            if conversation.get(index + 1).is_some_and(is_protected_context_ack) {
+                previous_ack = Some(conversation[index + 1].clone());
+            }
+        }
+        if previous_summary.is_some() && previous_file_restore.is_some() {
+            break;
+        }
+    }
     let latest_user = latest_actual_user_instruction_index(&conversation);
     // Project older requests before budgeting; the shared user-message rules still decide tail retention.
     let mut live = Vec::with_capacity(conversation.len());
     let mut live_input_indices = preserves_indices.then(|| Vec::with_capacity(conversation.len()));
     for (index, (m, orig_idx)) in conversation.into_iter().zip(conversation_indices).enumerate() {
-        let kept = if Some(index) == latest_user { m } else { ctx.attachments.reference_media(&strip_runtime_user_context(&m)).await };
-        if !is_summary_message(&kept) && !matches!(kept.source, Some(Source::CompactSkillWindow | Source::CompactFileRestore)) {
+        let kept = if Some(index) == latest_user {
+            m
+        } else {
+            let own = if has_runtime_user_context(&m) { strip_runtime_user_context(&m) } else { m };
+            let carries_media = ctx.attachments.has_referencable_media(&own) || ctx.attachments.attachment_tokens(&own) > 0;
+            if carries_media { ctx.attachments.reference_media(&own).await } else { own }
+        };
+        if stays_live(&kept) {
             live.push(kept);
             if let Some(indices) = &mut live_input_indices {
                 indices.push(orig_idx);
             }
         }
     }
-    Source_ { previous_summary, live, live_input_indices }
+    Source_ { protected_prefix, previous_summary, previous_ack, previous_file_restore, live, live_input_indices }
+}
+
+fn stays_live(m: &AgentMessage) -> bool {
+    !is_summary_message(m) && !matches!(m.source, Some(Source::CompactSkillWindow | Source::CompactFileRestore)) && !is_restored_load(m)
+}
+
+/// Where in `source.live` the messages a held summary does not stand for start.
+fn uncovered_from(source: &Source_, messages: &[AgentMessage], opts: &FreshOptions) -> Option<usize> {
+    let after = sanitized_cow(messages.get(opts.summary_ends?..)?);
+    let kept = after.iter().filter(|m| m.role() != Role::System && stays_live(m)).count();
+    Some(source.live.len().saturating_sub(kept))
 }
 
 /// `messages=N sha256=… roles=…`: the header names the history the summary
 /// replaced.
-pub(super) fn compact_header(rows: &dyn MessageRows, old_history: &[AgentMessage]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"[");
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    let mut buf = String::new();
-    for (index, m) in old_history.iter().enumerate() {
-        if index > 0 {
-            digest.update(b",");
+struct HistoryHeader {
+    /// Of the model rows as one JSON array.
+    digest: Sha256,
+    messages: usize,
+    roles: Vec<(&'static str, usize)>,
+}
+
+impl HistoryHeader {
+    fn new() -> Self {
+        Self { digest: Sha256::new_with_prefix(b"["), messages: 0, roles: Vec::new() }
+    }
+
+    fn push(&mut self, message: &AgentMessage, row_json: &str) {
+        if self.messages > 0 {
+            self.digest.update(b",");
         }
-        buf.clear();
-        rows.write_row_json(m, &mut buf);
-        digest.update(buf.as_bytes());
-        let role = role_name(m.role());
-        match counts.iter_mut().find(|(r, _)| *r == role) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((role, 1)),
+        self.digest.update(row_json.as_bytes());
+        self.messages += 1;
+        let role = role_name(message.role());
+        match self.roles.iter_mut().find(|(known, _)| *known == role) {
+            Some((_, count)) => *count += 1,
+            None => self.roles.push((role, 1)),
         }
     }
-    digest.update(b"]");
-    let hash = format!("{:x}", digest.finalize());
-    let roles = counts.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(", ");
-    let roles = if roles.is_empty() { "none".to_owned() } else { roles };
-    format!("{SUMMARY_PREFIX}\nmessages={} sha256={} roles={roles}", old_history.len(), &hash[..16])
+
+    fn finish(mut self) -> String {
+        self.digest.update(b"]");
+        let hash: String = self.digest.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        let roles = self.roles.iter().map(|(role, count)| format!("{role}:{count}")).collect::<Vec<_>>().join(", ");
+        let roles = if roles.is_empty() { "none".to_owned() } else { roles };
+        format!("{SUMMARY_PREFIX}\nmessages={} sha256={hash} roles={roles}", self.messages)
+    }
+}
+
+pub(super) fn compact_header(rows: &dyn MessageRows, old_history: &[AgentMessage]) -> String {
+    let mut header = HistoryHeader::new();
+    for message in old_history {
+        header.push(message, &mixdog_js::json_stringify(&rows.model_row(message)));
+    }
+    header.finish()
+}
+
+/// The archive of `live` and the header naming its first `covered` messages, their rows made once for both.
+async fn archive_and_header(ctx: &FreshContext<'_>, live: &[AgentMessage], covered: usize) -> (Option<Artifact>, String) {
+    let mut header = HistoryHeader::new();
+    let mut on_row = |index: usize, message: &AgentMessage, json: &str| {
+        if index < covered {
+            header.push(message, json);
+        }
+    };
+    let transcript = transcript_dump(&ctx.tail, live, Some(&mut on_row)).await;
+    // A failed archive stops at the row it could not store.
+    let header = if header.messages == covered { header.finish() } else { compact_header(ctx.tail.rows, &live[..covered]) };
+    (transcript, header)
 }
 
 pub fn make_summary_message(content: String) -> AgentMessage {
@@ -578,12 +729,10 @@ fn transcript_pointer(dump: &Artifact) -> String {
     )
 }
 
-fn fresh_context_summary_message_from_header(
-    ctx: &FreshContext<'_>,
-    header: String,
-    handoff: &str,
-    transcript: Option<&Artifact>,
-) -> (AgentMessage, usize, u64) {
+/// The summary message for a handoff, plus the UTF-8 bytes and tokens added beyond the compact
+/// header (`0` when empty); the compact budget is applied around it, so every block and line of
+/// the handoff is kept.
+fn fresh_context_summary_message_measured(ctx: &FreshContext<'_>, header: String, handoff: &str, transcript: Option<&Artifact>) -> (AgentMessage, usize, u64) {
     let handoff = mixdog_js::js_trim(handoff);
     let header = match transcript {
         Some(dump) => format!("{header}\n{}", transcript_pointer(dump)),
@@ -603,6 +752,23 @@ fn fresh_context_summary_message_from_header(
     (make_summary_message(content), body_bytes, body_tokens)
 }
 
+fn active_turn_continuation(messages: &[AgentMessage], relaxed: bool) -> Option<AgentMessage> {
+    let latest = latest_actual_user_instruction_index(messages);
+    let pending = pending_task_notification_indexes(messages).last().copied();
+    let input = latest.max(pending)?;
+    let after = &messages[input + 1..];
+    let existing = |m: &AgentMessage| {
+        m.role() == Role::User
+            && (m.source == Some(Source::ActiveTurnContinuation)
+                || matches!(&m.message.content, Content::Text(t) if t.contains(crate::project::ACTIVE_TURN_CONTINUATION_ANCHOR)))
+    };
+    let activity = |m: &AgentMessage| m.role() == Role::Tool || (m.role() == Role::Assistant && !is_protected_context_ack(m));
+    if !after.iter().any(existing) && !after.iter().any(activity) {
+        return None;
+    }
+    Some(active_turn_continuation_message(relaxed))
+}
+
 /// The user turn that tells the model to resume a request Compact (or a thinking repair) interrupted; `relaxed` for a
 /// conversation pinned to a Freedog-based preset ([`active_turn_continuation_text_with`]).
 pub(crate) fn active_turn_continuation_message(relaxed: bool) -> AgentMessage {
@@ -617,22 +783,26 @@ struct Tail {
 }
 
 struct Layout {
+    /// The archive the summary's header names.
+    transcript: Option<Artifact>,
     summary: Option<AgentMessage>,
-    summary_cost: Bound<u64>,
+    summary_cost: u64,
     summary_body_bytes: usize,
-    summary_body_tokens: Bound<u64>,
-    summary_with_reserve: Bound<u64>,
+    summary_body_tokens: u64,
     extra_room_bytes: usize,
     tail: Tail,
     stable_head: Vec<AgentMessage>,
     finalized: Vec<AgentMessage>,
-    finalized_min: Option<Vec<AgentMessage>>,
-    mandatory_cost: Bound<u64>,
+    /// What `finalized` takes, and without the summary.
+    tokens: u64,
+    mandatory_cost: u64,
+    /// The bytes of `finalized` as a fresh replay, where its length is limited.
+    replay_bytes: Option<usize>,
 }
 
 fn post_process_tail(
     mut volatile: Vec<AgentMessage>,
-    skills: &SkillState<'_>,
+    skills: &SkillState,
     latest_user: &Option<AgentMessage>,
     continuation: &Option<AgentMessage>,
     opts: &FreshOptions,
@@ -658,6 +828,7 @@ fn make_stable_head(
     summary: &Option<AgentMessage>,
     turn_input: bool,
     previous_ack: &Option<AgentMessage>,
+    skills: &SkillState,
     volatile: &[AgentMessage],
 ) -> Vec<AgentMessage> {
     // Every pass rebuilds the ack; it keeps the previous ack's id so the
@@ -676,102 +847,45 @@ fn make_stable_head(
     let mut stable_head = protected_prefix.to_vec();
     stable_head.extend(summary.clone());
     stable_head.extend(stable_ack);
+    stable_head.extend(skills.restored_rows());
+    stable_head.extend(skills.reload_lines(volatile));
     stable_head
 }
 
-struct SummaryEnvelope {
-    summary: Option<AgentMessage>,
-    summary_min: Option<AgentMessage>,
-    summary_cost: Option<Bound<u64>>,
-    summary_body_bytes: usize,
-    summary_body_tokens: Bound<u64>,
-    summary_with_reserve: Option<Bound<u64>>,
-    extra_room_bytes: usize,
-}
-
-struct ProbedSummary {
-    msg_max: AgentMessage,
-    msg_min: AgentMessage,
-    cost: Bound<u64>,
-    body_bytes: usize,
-    body_tokens: Bound<u64>,
-    with_reserve: Bound<u64>,
-}
-
-fn probed_summary_bounds(ctx: &FreshContext<'_>, live_len: usize, roles: &str, handoff: &str, template: Option<&ArchiveTemplate>) -> ProbedSummary {
-    let h_min = "0000000000000000";
-    let h_max = max_hex_fill(16);
-    let build = |h: &str, art: Option<&Artifact>| {
-        let header = format!("{SUMMARY_PREFIX}\nmessages={live_len} sha256={h} roles={roles}");
-        fresh_context_summary_message_from_header(ctx, header, handoff, art)
-    };
-    let (msg_min, _, bt_min_corner) = build(h_min, template.map(|t| &t.min));
-    let (msg_max, body_bytes, bt_max_corner) = build(&h_max, template.map(|t| &t.max));
-    let cost_min = ctx.tail.meter.compact_message(&msg_min);
-    let cost_max = ctx.tail.meter.compact_message(&msg_max);
-    let cost = Bound { min: cost_min, max: cost_max };
-    if handoff.is_empty() {
-        return ProbedSummary {
-            msg_max,
-            msg_min,
-            cost,
-            body_bytes: 0,
-            body_tokens: Bound::exact(0),
-            with_reserve: cost.add(Bound::exact(SUMMARY_OUTPUT_TOKENS)),
-        };
-    }
-    let wr_min_corner = cost_min.saturating_add(SUMMARY_OUTPUT_TOKENS.saturating_sub(bt_min_corner));
-    let wr_max_corner = cost_max.saturating_add(SUMMARY_OUTPUT_TOKENS.saturating_sub(bt_max_corner));
-    let mut bt_min = bt_min_corner.min(bt_max_corner);
-    let mut bt_max = bt_min_corner.max(bt_max_corner);
-    let mut wr_min = wr_min_corner.min(wr_max_corner);
-    let mut wr_max = wr_min_corner.max(wr_max_corner);
-    if let Some(t) = template {
-        for (h, art) in [(h_min, &t.max), (h_max.as_str(), &t.min)] {
-            let (msg, _, bt) = build(h, Some(art));
-            let c = ctx.tail.meter.compact_message(&msg);
-            let wr = c.saturating_add(SUMMARY_OUTPUT_TOKENS.saturating_sub(bt));
-            bt_min = bt_min.min(bt);
-            bt_max = bt_max.max(bt);
-            wr_min = wr_min.min(wr);
-            wr_max = wr_max.max(wr);
-        }
-    }
-    ProbedSummary { msg_max, msg_min, cost, body_bytes, body_tokens: Bound { min: bt_min, max: bt_max }, with_reserve: Bound { min: wr_min, max: wr_max } }
-}
-
-fn build_layout_live(
+#[allow(clippy::too_many_arguments, reason = "internal fresh layout builder")]
+fn build_layout(
     ctx: &FreshContext<'_>,
     messages: &[AgentMessage],
-    history: &LazyCostMemo<'_>,
-    index: &SourceIndex,
-    envelope: SummaryEnvelope,
+    base: &[AgentMessage],
+    source: &Source_,
+    summary: Option<AgentMessage>,
+    transcript: Option<Artifact>,
+    summary_body_bytes: usize,
+    summary_body_tokens: u64,
+    extra_room_bytes: usize,
+    skills: &SkillState,
     tail: Tail,
     end: RoundEnd,
 ) -> Layout {
-    let previous_ack = index.previous_ack_base_idx.map(|i| history.messages[i].clone());
-    let stable_head = make_stable_head(&index.protected_prefix, &envelope.summary, tail.turn_input, &previous_ack, &tail.volatile);
+    let stable_head = make_stable_head(&source.protected_prefix, &summary, tail.turn_input, &source.previous_ack, skills, &tail.volatile);
     let mut assembled = stable_head.clone();
     assembled.extend(tail.volatile.iter().cloned());
-    let finalized = finalize_assembled_with_effort(messages, index.last_effort.as_ref(), &assembled, end);
-    let summary_cost = envelope.summary_cost.unwrap_or_else(|| Bound::exact(envelope.summary.as_ref().map_or(0, |s| ctx.tail.meter.compact_message(s))));
-    let summary_with_reserve = envelope.summary_with_reserve.unwrap_or_else(|| Bound {
-        min: summary_cost.min.saturating_add(SUMMARY_OUTPUT_TOKENS.saturating_sub(envelope.summary_body_tokens.max)),
-        max: summary_cost.max.saturating_add(SUMMARY_OUTPUT_TOKENS.saturating_sub(envelope.summary_body_tokens.min)),
-    });
-    let mandatory_from_max = history.cost(&finalized).saturating_sub(summary_cost.max);
+    let finalized = finalize_assembled(messages, base, assembled, end);
+    let summary_cost = summary.as_ref().map_or(0, |s| ctx.tail.meter.compact_message(s));
+    let tokens = ctx.tail.meter.compact_messages(&finalized);
     Layout {
-        summary: envelope.summary,
+        transcript,
+        summary,
         summary_cost,
-        summary_body_bytes: envelope.summary_body_bytes,
-        summary_body_tokens: envelope.summary_body_tokens,
-        summary_with_reserve,
-        extra_room_bytes: envelope.extra_room_bytes,
+        summary_body_bytes,
+        summary_body_tokens,
+        extra_room_bytes,
         tail,
         stable_head,
         finalized,
-        finalized_min: None,
-        mandatory_cost: Bound::exact(mandatory_from_max),
+        tokens,
+        mandatory_cost: tokens.saturating_sub(summary_cost),
+        replay_bytes: None,
     }
 }
 
@@ -892,188 +1006,158 @@ fn prepend_latest_user_context(message: &AgentMessage, prefix: &str) -> AgentMes
     out
 }
 
-fn finalize_assembled_with_effort(
-    messages: &[AgentMessage],
-    last_effort: Option<&EffortSnapshot>,
-    assembled: &[AgentMessage],
-    end: RoundEnd,
-) -> Vec<AgentMessage> {
-    let mut result = sanitized_cow(assembled).into_owned();
-    if let Some(at) = result.iter().rposition(|m| m.source == Some(Source::CompactSkillWindow)) {
-        result[at] = window_marker(result.len() - at - 1);
-    }
+fn finalize_assembled(messages: &[AgentMessage], base: &[AgentMessage], assembled: Vec<AgentMessage>, end: RoundEnd) -> Vec<AgentMessage> {
+    let mut result = sanitized(assembled);
     // Signatures cover what the model saw before them: compared against the request this result
     // becomes, after every edit (a Goal prefix, a referenced attachment, a shortened result).
     crate::recovery::rebind_thinking(messages, &mut result, end);
-    rebase_effort_with(last_effort, result)
+    rebase_effort(base, result)
 }
 
-fn finalize_assembled(messages: &[AgentMessage], base: &[AgentMessage], assembled: &[AgentMessage], end: RoundEnd) -> Vec<AgentMessage> {
-    let last_effort = base.iter().rev().find_map(|m| m.effort.clone());
-    finalize_assembled_with_effort(messages, last_effort.as_ref(), assembled, end)
+/// The most the index of what is left out takes in a window of `window`: its file lines can pass its own share.
+fn index_room(opts: &FreshOptions, window: u64) -> u64 {
+    in_window(opts.sizes.index, window, opts.token_calibration) * 2
 }
 
-struct LiveLayoutResult {
-    layout: Layout,
-    tracked_redacted: HashMap<(usize, usize), JsonValue>,
-    archive_scanned_all: bool,
-    recovery_bytes_slack: (usize, usize),
+/// What of `share` restored content may take beside the `kept` tokens of a rebuild of `before`: below `ceiling`, and no more
+/// than half of what the compaction freed.
+fn restore_room(share: u64, before: &mut Before<'_>, kept: u64, ceiling: u64) -> u64 {
+    let most = share.min(ceiling.saturating_sub(kept));
+    // No more of the conversation is measured than can matter.
+    let before = before.capped(kept.saturating_add(most.saturating_mul(2)));
+    most.min(before.saturating_sub(kept) / 2)
 }
 
-struct LayoutRequest<'a> {
-    messages: &'a [AgentMessage],
-    budget_tokens: u64,
-    opts: &'a FreshOptions,
-    max_replay_bytes: Option<usize>,
-    min_handoff_room_bytes: Option<usize>,
+/// The size of the conversation a pass rebuilds, the smaller of its repaired and its given form: the caller compares the
+/// result with the transcript as it came.
+struct Before<'a> {
+    base: LazyCostMemo<'a>,
+    /// Where the repair changed anything.
+    given: Option<LazyCostMemo<'a>>,
 }
 
-async fn fresh_layout_live(
+impl<'a> Before<'a> {
+    fn new(meter: &'a MessageMeter<'a>, input: &'a FreshInput<'_>) -> Self {
+        let given = matches!(input.base, Cow::Owned(_)).then(|| LazyCostMemo::new(meter, input.messages));
+        Self { base: LazyCostMemo::new(meter, &input.base), given }
+    }
+
+    fn capped(&mut self, cap: u64) -> u64 {
+        let base = self.base.base_tokens_capped(cap);
+        self.given.as_mut().map_or(base, |given| base.min(given.base_tokens_capped(cap)))
+    }
+
+    fn exceeds(&mut self, tokens: u64) -> bool {
+        self.base.base_tokens_exceed(tokens) && self.given.as_mut().is_none_or(|given| given.base_tokens_exceed(tokens))
+    }
+}
+
+/// A conversation read for the passes over it: a preview and the next share one.
+pub(super) struct FreshInput<'a> {
+    pub(super) messages: &'a [AgentMessage],
+    /// `messages` with their tool calls and results paired.
+    base: Cow<'a, [AgentMessage]>,
+    pub(super) source: Source_,
+}
+
+impl<'a> FreshInput<'a> {
+    pub(super) async fn read(ctx: &FreshContext<'_>, messages: &'a [AgentMessage]) -> Self {
+        Self::of(ctx, messages, sanitized_cow(messages)).await
+    }
+
+    async fn of(ctx: &FreshContext<'_>, messages: &'a [AgentMessage], base: Cow<'a, [AgentMessage]>) -> Self {
+        let source = split_fresh_source(ctx, &base).await;
+        Self { messages, base, source }
+    }
+}
+
+/// What a pass over a [`FreshInput`] is sized and restored by.
+pub(super) struct FreshParams<'a> {
+    pub(super) budget_tokens: u64,
+    pub(super) opts: &'a FreshOptions,
+    pub(super) resolver: Option<&'a dyn CurrentSkills>,
+    pub(super) file_restorer: Option<&'a dyn FileRestorer>,
+    pub(super) min_handoff_room_bytes: Option<usize>,
+}
+
+async fn fresh_layout(
     ctx: &FreshContext<'_>,
-    history: &LazyCostMemo<'_>,
-    live: &LiveView<'_>,
-    skills: &SkillState<'_>,
-    req: &LayoutRequest<'_>,
-    mut probe_slot: Option<&mut Option<ProbeArchive>>,
-) -> Result<Option<LiveLayoutResult>, FreshError> {
-    let opts = req.opts;
+    input: &FreshInput<'_>,
+    source: &Source_,
+    skills: &mut SkillState,
+    params: &FreshParams<'_>,
+    before: &mut Before<'_>,
+    ceiling: u64,
+) -> Result<Layout, FreshError> {
+    let (messages, base) = (input.messages, &*input.base);
+    let opts = params.opts;
+    let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
     let handoff = mixdog_js::js_trim(&opts.handoff_text);
     let replace_conversation = replaces_conversation(opts);
-    let mut tracked_redacted = HashMap::new();
-    let mut archive_scanned_all = false;
-    let is_probe = probe_slot.is_some();
-    let (mut envelope, mut seed) = if replace_conversation {
-        if let Some(slot) = probe_slot.take() {
-            if slot.is_none() {
-                *slot = Some(ProbeArchive::probe(ctx.tail.archive).await);
-            }
-            let template = match slot.as_ref().expect("probed") {
-                ProbeArchive::Bounded(t) => Some(t.clone()),
-                ProbeArchive::Unbounded => return Ok(None),
-            };
-            let roles = live.index.role_counts_string();
-            let probed = probed_summary_bounds(ctx, live.len(), &roles, handoff, template.as_ref());
-            let env = SummaryEnvelope {
-                summary: Some(probed.msg_max),
-                summary_min: Some(probed.msg_min),
-                summary_cost: Some(probed.cost),
-                summary_body_bytes: probed.body_bytes,
-                summary_body_tokens: probed.body_tokens,
-                summary_with_reserve: Some(probed.with_reserve),
-                extra_room_bytes: 0,
-            };
-            (env, ArchiveSeed::Probe(slot))
-        } else {
-            let (header, dump) = archive_and_header_live(ctx, live, &mut tracked_redacted).await;
-            archive_scanned_all = true;
-            let (msg, body_bytes, body_tokens) = fresh_context_summary_message_from_header(ctx, header, handoff, dump.as_ref());
-            let seed = match dump {
-                Some(art) => ArchiveSeed::Ready(art),
-                None => ArchiveSeed::Lazy,
-            };
-            let env = SummaryEnvelope {
-                summary: Some(msg),
-                summary_min: None,
-                summary_cost: None,
-                summary_body_bytes: body_bytes,
-                summary_body_tokens: Bound::exact(body_tokens),
-                summary_with_reserve: None,
-                extra_room_bytes: 0,
-            };
-            (env, seed)
-        }
+    let uncovered = uncovered_from(source, messages, opts);
+    let (summary, transcript, summary_body_bytes, summary_body_tokens) = if replace_conversation {
+        // A preview names the path the dump would take, so it measures the same header the real pass writes.
+        let (transcript, header) = archive_and_header(ctx, &source.live, uncovered.unwrap_or(source.live.len())).await;
+        let (message, body_bytes, body_tokens) = fresh_context_summary_message_measured(ctx, header, handoff, transcript.as_ref());
+        (Some(message), transcript, body_bytes, body_tokens)
     } else {
-        let seed = match probe_slot.take() {
-            Some(slot) => ArchiveSeed::Probe(slot),
-            None => ArchiveSeed::Lazy,
-        };
-        let env = SummaryEnvelope {
-            summary: live.previous_summary().cloned(),
-            summary_min: None,
-            summary_cost: None,
-            summary_body_bytes: 0,
-            summary_body_tokens: Bound::exact(0),
-            summary_with_reserve: None,
-            extra_room_bytes: 0,
-        };
-        (env, seed)
+        (source.previous_summary.clone(), None, 0, 0)
     };
-    envelope.extra_room_bytes =
-        if opts.preview && replace_conversation { req.min_handoff_room_bytes.unwrap_or(0).saturating_sub(envelope.summary_body_bytes) } else { 0 };
-    let latest_user = match live.index.latest_user_live_idx {
-        Some(idx) => Some(live.materialize_one(ctx, idx).await.into_owned()),
-        None => None,
-    };
-    let pending = live.pending_task_notification_indices();
-    let turn_input = latest_user.is_some() || !pending.is_empty();
-    let continuation = if turn_input && opts.active_turn { live.active_turn_continuation(&pending, opts.relaxed_continuation) } else { None };
+    let extra_room_bytes = if opts.preview && replace_conversation { params.min_handoff_room_bytes.unwrap_or(0).saturating_sub(summary_body_bytes) } else { 0 };
+    let latest_user = latest_actual_user_instruction_index(&source.live).map(|i| source.live[i].clone());
+    let turn_input = latest_user.is_some() || !pending_task_notification_indexes(&source.live).is_empty();
+    // The turn goes on in the messages after a held summary: only the round they end on is closed.
+    let continuation =
+        if turn_input && opts.active_turn && uncovered.is_none() { active_turn_continuation(&source.live, opts.relaxed_continuation) } else { None };
     let tail_options = TailOptions {
-        context_window: if opts.context_window > 0 { opts.context_window } else { req.budget_tokens },
+        context_window: if opts.context_window > 0 { opts.context_window } else { params.budget_tokens },
         preserve_conversation: !replace_conversation,
+        token_calibration: opts.token_calibration,
+        uncovered,
+        sizes: opts.sizes,
     };
     let tail_reminder = opts.tail_reminder.as_deref();
-    let previous_ack = live.previous_ack().cloned();
-    let extra_room_bytes = envelope.extra_room_bytes;
-    let execution = {
-        let summary_ref = &envelope.summary;
-        let measure_closure = req.max_replay_bytes.map(|_| {
-            let latest_user = &latest_user;
-            let continuation = &continuation;
-            let previous_ack = &previous_ack;
-            move |execution_messages: Vec<AgentMessage>| -> usize {
-                let volatile = post_process_tail(execution_messages, skills, latest_user, continuation, opts);
-                let mut assembled = make_stable_head(&live.index.protected_prefix, summary_ref, turn_input, previous_ack, &volatile);
-                assembled.extend(volatile);
-                let finalized = finalize_assembled_with_effort(req.messages, live.index.last_effort.as_ref(), &assembled, round_end(opts));
-                projected_fresh_replay_bytes(&finalized, tail_reminder).saturating_add(extra_room_bytes)
-            }
-        });
-        let replay_fit = req.max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(Vec<AgentMessage>) -> usize + Sync), limit));
-        let tracked_arg = if is_probe || archive_scanned_all { None } else { Some(&mut tracked_redacted) };
-        build_execution_tail_live(ctx, live, &tail_options, replay_fit, &mut seed, tracked_arg).await?
+    let held_skills = &*skills;
+    let measure_closure = max_replay_bytes.map(|_| {
+        let summary = &summary;
+        let latest_user = &latest_user;
+        let continuation = &continuation;
+        move |execution_messages: Vec<AgentMessage>| -> usize {
+            let volatile = post_process_tail(execution_messages, held_skills, latest_user, continuation, opts);
+            let mut assembled = make_stable_head(&source.protected_prefix, summary, turn_input, &source.previous_ack, held_skills, &volatile);
+            assembled.extend(volatile);
+            let finalized = finalize_assembled(messages, base, assembled, round_end(opts));
+            projected_fresh_replay_bytes(&finalized, tail_reminder).saturating_add(extra_room_bytes)
+        }
+    });
+    let replay_fit = max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(Vec<AgentMessage>) -> usize + Sync), limit));
+    let execution = build_execution_tail_fitting(&ctx.tail, &source.live, &tail_options, transcript.as_ref(), replay_fit).await?;
+    let lay_out = |skills: &SkillState| {
+        let volatile = post_process_tail(execution.messages.clone(), skills, &latest_user, &continuation, opts);
+        let tail = Tail { latest_user: latest_user.clone(), turn_input, volatile, omitted_groups: execution.omitted_groups };
+        let (summary, transcript) = (summary.clone(), transcript.clone());
+        build_layout(ctx, messages, base, source, summary, transcript, summary_body_bytes, summary_body_tokens, extra_room_bytes, skills, tail, round_end(opts))
     };
-    if execution.margin_tight {
-        return Ok(None);
+    let mut named = lay_out(skills);
+    named.replay_bytes = max_replay_bytes.map(|_| projected_fresh_replay_bytes(&named.finalized, tail_reminder));
+    // A preview decides whether the pass is worth it without what the pass may add, and a replay of limited length has no
+    // room to spare.
+    if opts.preview || max_replay_bytes.is_some() {
+        return Ok(named);
     }
-    if !is_probe && matches!(seed, ArchiveSeed::Lazy) && execution.used_archive {
-        archive_scanned_all = true;
+    // Measured on the whole rebuild that only names the skills, and beside the index of what is left out: a text takes the
+    // room of neither.
+    let window = tail_options.context_window;
+    let kept = named.tokens.saturating_add(index_room(opts, window));
+    let room = restore_room(in_window(opts.sizes.skills, window, opts.token_calibration), before, kept, ceiling);
+    skills.restore_within(room, &named.tail.volatile, ctx.tail.meter);
+    if skills.restores_any() {
+        let restored = lay_out(skills);
+        if restored.tokens <= named.tokens.saturating_add(room) {
+            return Ok(restored);
+        }
     }
-    let rep_max_cost = execution.recovery_compact_tokens.map(|_| ctx.tail.meter.compact_message(&execution.messages[0]));
-    let rep_min_cost =
-        execution.recovery_compact_tokens.and_then(|_| execution.min_messages.as_ref().map(|min_msgs| ctx.tail.meter.compact_message(&min_msgs[0])));
-    let summary_min = envelope.summary_min.take();
-    let volatile_min = execution.min_messages.map(|min_exec| post_process_tail(min_exec, skills, &latest_user, &continuation, opts));
-    let volatile = post_process_tail(execution.messages, skills, &latest_user, &continuation, opts);
-    let tail = Tail { latest_user, turn_input, volatile, omitted_groups: execution.omitted_groups };
-    let mut layout = build_layout_live(ctx, req.messages, history, live.index, envelope, tail, round_end(opts));
-    if let Some(volatile_min) = volatile_min {
-        let summary_for_min = summary_min.or_else(|| layout.summary.clone());
-        let stable_head_min = make_stable_head(&live.index.protected_prefix, &summary_for_min, turn_input, &previous_ack, &volatile_min);
-        let mut assembled_min = stable_head_min;
-        assembled_min.extend(volatile_min);
-        let finalized_min = finalize_assembled_with_effort(req.messages, live.index.last_effort.as_ref(), &assembled_min, round_end(opts));
-        let mandatory_from_min = history.cost(&finalized_min).saturating_sub(layout.summary_cost.min);
-        let mandatory_from_max = layout.mandatory_cost.max;
-        layout.mandatory_cost = if let Some(rec_bound) = execution.recovery_compact_tokens {
-            let rec_max_c = rep_max_cost.expect("recovery present");
-            let rec_min_c = rep_min_cost.expect("recovery present");
-            Bound {
-                min: mandatory_from_min.saturating_sub(rec_min_c.saturating_sub(rec_bound.min)),
-                max: mandatory_from_max.saturating_add(rec_bound.max.saturating_sub(rec_max_c)),
-            }
-        } else {
-            Bound { min: mandatory_from_min, max: mandatory_from_max }
-        };
-        layout.finalized_min = Some(finalized_min);
-    } else if let Some(rec_bound) = execution.recovery_compact_tokens {
-        let rec_max_c = rep_max_cost.expect("recovery present");
-        let mandatory_from_max = layout.mandatory_cost.max;
-        layout.mandatory_cost = Bound {
-            min: mandatory_from_max.saturating_sub(rec_max_c.saturating_sub(rec_bound.min)),
-            max: mandatory_from_max.saturating_add(rec_bound.max.saturating_sub(rec_max_c)),
-        };
-    }
-    Ok(Some(LiveLayoutResult { layout, tracked_redacted, archive_scanned_all, recovery_bytes_slack: execution.recovery_bytes_slack }))
+    Ok(named)
 }
 
 /// The preview carries the real summary envelope but no invented AI text.
@@ -1087,7 +1171,7 @@ fn fresh_budget(target: u64, budget_tokens: u64, layout: &Layout, opts: &FreshOp
     if opts.max_budget_tokens <= budget_tokens {
         return Ok(target);
     }
-    let required = layout.mandatory_cost.max + layout.summary_cost.max;
+    let required = layout.mandatory_cost + layout.summary_cost;
     Ok(effective_budget(opts.max_budget_tokens, opts.reserve_tokens)?.min(target.max(required)))
 }
 
@@ -1135,8 +1219,8 @@ fn assert_mandatory_fits(
 
 /// Re-seeds the first user message with the last effort the transcript
 /// recorded, so the rebuilt transcript keeps the session's effort.
-fn rebase_effort_with(last: Option<&EffortSnapshot>, mut after: Vec<AgentMessage>) -> Vec<AgentMessage> {
-    let Some(last) = last else {
+fn rebase_effort(before: &[AgentMessage], mut after: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    let Some(last) = before.iter().rev().find_map(|m| m.effort.clone()) else {
         return after;
     };
     for m in &mut after {
@@ -1144,7 +1228,7 @@ fn rebase_effort_with(last: Option<&EffortSnapshot>, mut after: Vec<AgentMessage
     }
     if let Some(first_user) = after.iter_mut().find(|m| m.role() == Role::User) {
         let mut seeded = last.clone();
-        seeded.initial_effort = last.effort.clone();
+        seeded.initial_effort = last.effort;
         first_user.effort = Some(seeded);
     }
     after
@@ -1180,28 +1264,6 @@ pub(super) async fn fresh_context_compact_messages_with_skills(
     fresh_context_compact_messages_with_skills_and_room(ctx, messages, budget_tokens, opts, resolver, file_restorer, None).await.map(|planned| planned.result)
 }
 
-/// A held summary over `messages[..anchor]`, laid out as a compaction at the anchor would have laid it out, and the
-/// messages from the anchor on after it verbatim: the head fits what the target leaves them.
-pub(super) async fn fresh_context_compact_anchored(
-    ctx: &FreshContext<'_>,
-    messages: &[AgentMessage],
-    anchor: usize,
-    budget_tokens: u64,
-    opts: &FreshOptions,
-    resolver: Option<&dyn CurrentSkills>,
-    file_restorer: Option<&dyn FileRestorer>,
-) -> Result<FreshResult, FreshError> {
-    let (covered, verbatim) = messages.split_at(anchor.min(messages.len()));
-    let head_budget = budget_tokens.saturating_sub(ctx.tail.meter.compact_messages(verbatim)).max(1);
-    // The turn goes on in the verbatim messages: the head takes no active-turn continuation and leaves its last round open;
-    // the round the whole request ends on is closed once, over the assembled list.
-    let head_opts = FreshOptions { active_turn: false, open_end: true, ..opts.clone() };
-    let head = fresh_context_compact_messages_with_skills(ctx, covered, head_budget, &head_opts, resolver, file_restorer).await?;
-    let mut assembled = head.messages;
-    assembled.extend_from_slice(verbatim);
-    Ok(FreshResult { messages: finalize_assembled(messages, messages, &assembled, round_end(opts)), fresh_context: head.fresh_context })
-}
-
 /// The handoff's fresh replay of `bytes` must leave the room its summary needs within the Antigravity CLI byte `limit`.
 fn check_replay_room(layout: &Layout, bytes: usize, limit: usize, opts: &FreshOptions) -> Result<(), FreshError> {
     if bytes.saturating_add(layout.extra_room_bytes) <= limit {
@@ -1227,31 +1289,6 @@ fn check_replay_room(layout: &Layout, bytes: usize, limit: usize, opts: &FreshOp
     Err(FreshError::HandoffReplayOverflow { message: cannot_fit(), available_room_bytes: limit.saturating_sub(mandatory_bytes) })
 }
 
-fn populate_tracked_redacted(live: &LiveView<'_>, tracked: &mut HashMap<(usize, usize), JsonValue>) {
-    for (live_idx, msg) in live.iter_raw() {
-        if msg.role() != Role::Assistant || msg.tool_calls().is_empty() {
-            continue;
-        }
-        for (call_idx, call) in msg.tool_calls().iter().enumerate() {
-            if super::file_restore::is_tracked_tool(call.name.as_str())
-                && let Some(redacted) = super::redact::redact_arguments(&call.arguments)
-                && super::file_restore::tracked_args_differ(call.name.as_str(), &call.arguments, &redacted)
-            {
-                tracked.insert((live_idx, call_idx), redacted);
-            }
-        }
-    }
-}
-
-pub(super) struct CompactParams<'a> {
-    pub(super) messages: &'a [AgentMessage],
-    pub(super) budget_tokens: u64,
-    pub(super) opts: &'a FreshOptions,
-    pub(super) resolver: Option<&'a dyn CurrentSkills>,
-    pub(super) file_restorer: Option<&'a dyn FileRestorer>,
-    pub(super) min_handoff_room_bytes: Option<usize>,
-}
-
 pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     ctx: &FreshContext<'_>,
     messages: &[AgentMessage],
@@ -1262,480 +1299,184 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     min_handoff_room_bytes: Option<usize>,
 ) -> Result<PlannedFresh, FreshError> {
     let target = effective_budget(budget_tokens, opts.reserve_tokens)?;
-    let base = sanitized_cow(messages);
-    let mut history = LazyCostMemo::new(ctx.tail.meter, &base);
     let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
-    let tail_reminder = opts.tail_reminder.as_deref();
-    if !opts.force && !history.base_tokens_exceed(target) && max_replay_bytes.is_none_or(|limit| projected_fresh_replay_bytes(&base, tail_reminder) <= limit) {
+    let base = sanitized_cow(messages);
+    let fits = || {
+        !tokens_exceed(ctx.tail.meter, &base, target)
+            && max_replay_bytes.is_none_or(|limit| projected_fresh_replay_bytes(&base, opts.tail_reminder.as_deref()) <= limit)
+    };
+    if !opts.force && fits() {
         return Ok(PlannedFresh { result: FreshResult { messages: base.into_owned(), fresh_context: false }, summary_body_tokens: 0 });
     }
-    let index = SourceIndex::build(&base);
-    let params = CompactParams { messages, budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes };
-    fresh_context_compact_with_index(ctx, &base, &index, &mut history, &params).await
+    let input = FreshInput::of(ctx, messages, base).await;
+    fresh_context_compact_input(ctx, &input, &FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes }).await
 }
 
-pub(super) async fn fresh_context_compact_with_index(
-    ctx: &FreshContext<'_>,
-    base: &[AgentMessage],
-    index: &SourceIndex,
-    history: &mut LazyCostMemo<'_>,
-    params: &CompactParams<'_>,
-) -> Result<PlannedFresh, FreshError> {
-    let opts = params.opts;
-    let messages = params.messages;
-    let budget_tokens = params.budget_tokens;
+/// One pass over `input`, made whether or not the conversation fits as it is.
+pub(super) async fn fresh_context_compact_input(ctx: &FreshContext<'_>, input: &FreshInput<'_>, params: &FreshParams<'_>) -> Result<PlannedFresh, FreshError> {
+    let &FreshParams { budget_tokens, opts, resolver, file_restorer, .. } = params;
     let target = effective_budget(budget_tokens, opts.reserve_tokens)?;
     let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
     let tail_reminder = opts.tail_reminder.as_deref();
-    if !opts.force && !history.base_tokens_exceed(target) && max_replay_bytes.is_none_or(|limit| projected_fresh_replay_bytes(base, tail_reminder) <= limit) {
-        return Ok(PlannedFresh { result: FreshResult { messages: base.to_vec(), fresh_context: false }, summary_body_tokens: 0 });
-    }
-    let mut live = LiveView::new(base, index);
-    let skills_live_first = if index.has_any_skills_hint { Some(live.materialize_all(ctx).await) } else { None };
-    let skills_live_second: Option<Vec<AgentMessage>>;
-    let mut skills = match skills_live_first.as_deref() {
-        Some(owned) => SkillState::read(owned, params.resolver, index.skill_window_start, opts.preview).await.map_err(FreshError::Failed)?,
-        None => SkillState::empty(),
-    };
-    let mut active_skills_live: Option<&[AgentMessage]> = skills_live_first.as_deref();
-    let layout_req = LayoutRequest { messages, budget_tokens, opts, max_replay_bytes, min_handoff_room_bytes: params.min_handoff_room_bytes };
-    let mut layout_res = fresh_layout_live(ctx, history, &live, &skills, &layout_req, None).await?.expect("exact layout");
-    let mut budget = fresh_budget(target, budget_tokens, &layout_res.layout, opts)?;
-    let replay_overflows = |finalized: &[AgentMessage]| max_replay_bytes.is_some_and(|limit| projected_fresh_replay_bytes(finalized, tail_reminder) > limit);
-    let mut replay_bytes = None;
-    let mut replay_needs_room = |layout: &Layout| {
-        max_replay_bytes.is_some_and(|limit| {
-            let bytes = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
-            replay_bytes = Some(bytes);
-            bytes.saturating_add(layout.extra_room_bytes) > limit
-        })
-    };
+    let referenced;
+    let mut source = &input.source;
+    let mut before = Before::new(ctx.tail.meter, input);
+    let mut skills = SkillState::read(&source.live, resolver, opts.preview, &opts.restore_time).await;
+    // Restored files and skills never widen the conversation past this, so the next compaction stays well away.
+    let widest = if opts.max_budget_tokens > budget_tokens { effective_budget(opts.max_budget_tokens, opts.reserve_tokens)? } else { target };
+    let ceiling = opts.restore_ceiling.unwrap_or(target).min(widest);
+    let mut layout = fresh_layout(ctx, input, source, &mut skills, params, &mut before, ceiling).await?;
+    let mut budget = fresh_budget(target, budget_tokens, &layout, opts)?;
+    let replay_overflows = |bytes: Option<usize>| max_replay_bytes.zip(bytes).is_some_and(|(limit, bytes)| bytes > limit);
+    // The latest request is kept verbatim — except its attachments: when they
+    // are what does not fit (or the provider already refused the request as
+    // too long), they travel by reference instead of failing the turn.
     if (opts.reference_latest_attachments
-        || mandatory_overflows(budget, layout_res.layout.mandatory_cost.max, &layout_res.layout.summary)
-        || replay_needs_room(&layout_res.layout))
-        && let Some(latest) = index.latest_user_live_idx
-        && ctx.attachments.has_referencable_media(live.raw(latest))
+        || mandatory_overflows(budget, layout.mandatory_cost, &layout.summary)
+        || replay_overflows(layout.replay_bytes.map(|bytes| bytes.saturating_add(layout.extra_room_bytes))))
+        && let Some(latest) = latest_actual_user_instruction_index(&source.live)
+        && ctx.attachments.has_referencable_media(&source.live[latest])
     {
-        drop(skills);
-        let latest_msg = live.materialize_one(ctx, latest).await.into_owned();
-        live.latest_override = Some(ctx.attachments.reference_media(&latest_msg).await);
-        skills_live_second = if index.has_any_skills_hint { Some(live.materialize_all(ctx).await) } else { None };
-        skills = match skills_live_second.as_deref() {
-            Some(owned) => SkillState::read(owned, params.resolver, index.skill_window_start, opts.preview).await.map_err(FreshError::Failed)?,
-            None => SkillState::empty(),
-        };
-        active_skills_live = skills_live_second.as_deref();
-        layout_res = fresh_layout_live(ctx, history, &live, &skills, &layout_req, None).await?.expect("exact layout");
-        replay_bytes = None;
-        budget = fresh_budget(target, budget_tokens, &layout_res.layout, opts)?;
+        let mut by_reference = source.clone();
+        by_reference.live[latest] = ctx.attachments.reference_media(&source.live[latest]).await;
+        referenced = by_reference;
+        source = &referenced;
+        skills = SkillState::read(&source.live, resolver, opts.preview, &opts.restore_time).await;
+        layout = fresh_layout(ctx, input, source, &mut skills, params, &mut before, ceiling).await?;
+        budget = fresh_budget(target, budget_tokens, &layout, opts)?;
     }
-    let layout = layout_res.layout;
-    let mut tracked_redacted = layout_res.tracked_redacted;
-    assert_mandatory_fits(ctx, budget, layout.mandatory_cost.max, &layout.summary, opts.context_window, &layout.tail.latest_user)?;
-    let mut known_final_bytes = if let Some(limit) = max_replay_bytes {
-        let bytes = replay_bytes.unwrap_or_else(|| projected_fresh_replay_bytes(&layout.finalized, tail_reminder));
+    assert_mandatory_fits(ctx, budget, layout.mandatory_cost, &layout.summary, opts.context_window, &layout.tail.latest_user)?;
+    if let Some((limit, bytes)) = max_replay_bytes.zip(layout.replay_bytes) {
         check_replay_room(&layout, bytes, limit, opts)?;
-        Some(bytes)
-    } else {
-        None
-    };
-    let room_uncapped = budget as i64 - layout.mandatory_cost.max as i64;
+    }
+    let room_uncapped = budget as i64 - layout.mandatory_cost as i64;
     let room = match opts.handoff_token_cap.filter(|cap| *cap > 0) {
         Some(cap) => room_uncapped.min(cap as i64),
         None => room_uncapped,
     };
-    if layout.summary.is_some() && layout.summary_cost.max as i64 > room {
+    if layout.summary.is_some() && layout.summary_cost as i64 > room {
         return Err(FreshError::Failed(format!(
             "freshContextCompactMessages: complete handoff exceeds the compact budget={room}; refusing to drop older context"
         )));
     }
     let meter = ctx.tail.meter;
-    let marker = window_marker(0);
-    let marker_cost = meter.compact_message(&marker);
-    let committed = layout.mandatory_cost.max + layout.summary_cost.max;
-    let skill_budget = (target / 5).min(25_000).min(budget.saturating_sub(committed));
-    let (skill_available, mut restored) = if skill_budget > marker_cost && skills.can_restore() {
-        let split = layout.stable_head.len();
-        let mut with_marker = layout.stable_head.clone();
-        with_marker.push(marker.clone());
-        with_marker.extend(layout.tail.volatile.iter().cloned());
-        let with_marker_cost = history.cost(&finalize_assembled_with_effort(messages, index.last_effort.as_ref(), &with_marker, round_end(opts)));
-        let base_with_window = if messages.get(split).is_some_and(|m| m.source == Some(Source::CompactSkillWindow) || m.text() == marker.text()) {
-            with_marker_cost.max(history.cost(&sanitized_cow(&with_marker)))
-        } else {
-            with_marker_cost
-        };
-        let available = budget.saturating_sub(base_with_window).min(skill_budget - marker_cost);
-        (available, skills.restore(active_skills_live.expect("skills live"), &layout.tail.volatile, available, meter))
-    } else {
-        (0, Vec::new())
+    // What the media of a message costs can change while the pass waits.
+    let size_now = |messages: &[AgentMessage], tokens: u64| {
+        let media = messages.iter().any(|m| matches!(m.message.content, Content::Parts(_)));
+        if media { meter.compact_messages(messages) } else { tokens }
     };
-    let assemble_skills = |items: &[AgentMessage]| -> Vec<AgentMessage> {
-        let mut stable = layout.stable_head.clone();
-        stable.push(marker.clone());
-        stable.extend(items.iter().cloned());
-        stable.extend(layout.tail.volatile.iter().cloned());
-        finalize_assembled_with_effort(messages, index.last_effort.as_ref(), &stable, round_end(opts))
-    };
-    let mut known_final_tokens = Some(committed);
-    let after_skills = if restored.is_empty() {
-        layout.finalized
-    } else {
-        let candidate = assemble_skills(&restored);
-        if !replay_overflows(&candidate) {
-            known_final_bytes = None;
-            known_final_tokens = None;
-            candidate
-        } else {
-            let reload = skills.reload_only(&layout.tail.volatile, skill_available, meter);
-            if !reload.is_empty() {
-                let fallback = assemble_skills(&reload);
-                if !replay_overflows(&fallback) {
-                    restored = reload;
-                    known_final_bytes = None;
-                    known_final_tokens = None;
-                    fallback
-                } else {
-                    restored.clear();
-                    layout.finalized
-                }
-            } else {
-                restored.clear();
-                layout.finalized
-            }
-        }
-    };
+    let rebuilt = layout.finalized;
     let replace_conversation = replaces_conversation(opts);
-    let cwd = params.file_restorer.and_then(FileRestorer::cwd);
-    let disk_restorer = params.file_restorer.filter(|r| r.reads_disk());
-    if !layout_res.archive_scanned_all && (replace_conversation || layout.tail.omitted_groups > 0 || live.previous_file_restore().is_some()) {
-        populate_tracked_redacted(&live, &mut tracked_redacted);
+    let cwd = file_restorer.and_then(FileRestorer::cwd);
+    // A preview measures the names alone.
+    let timed = file_restorer.filter(|r| r.reads_disk() && !opts.preview).map(|inner| TimedRestorer { inner, time: opts.restore_time.clone() });
+    let disk_restorer = timed.as_ref().map(|r| r as &dyn FileRestorer);
+    let archive = layout.transcript.as_ref().map(|transcript| transcript.sha256.as_str());
+    let mut file_state = FileRestoreState::extract(
+        &source.live,
+        source.previous_file_restore.as_ref(),
+        &layout.tail.volatile,
+        cwd,
+        disk_restorer,
+        archive,
+        replace_conversation,
+    )
+    .await;
+    let window = if opts.context_window > 0 { opts.context_window } else { budget_tokens };
+    let index_tokens = in_window(opts.sizes.index, window, opts.token_calibration);
+    if replace_conversation {
+        file_state.list_dropped(&source.live, &rebuilt, meter, index_tokens);
     }
-    let file_state =
-        FileRestoreState::extract_live(live.iter_raw(), Some(&tracked_redacted), live.previous_file_restore(), &layout.tail.volatile, cwd, disk_restorer).await;
-    if has_media_parts(&after_skills) {
-        known_final_tokens = None;
-    }
-    let result = if file_state.should_emit(replace_conversation, layout.tail.omitted_groups) {
-        let after_skills_tokens = known_final_tokens.unwrap_or_else(|| history.cost(&after_skills));
-        let available_budget = budget.saturating_sub(after_skills_tokens);
-        // `reclaimed_cap` only competes with `available_budget` and `candidate_tokens < before_tokens` where `candidate_tokens <= budget`.
-        let cap_needed = after_skills_tokens.saturating_add(available_budget.saturating_mul(2)).saturating_add(2).max(budget.saturating_add(1));
-        let before_tokens_bounded = history.base_tokens_capped(cap_needed);
-        let reclaimed_cap = before_tokens_bounded.saturating_sub(after_skills_tokens) / 2;
-        let restore_opts = RestoreOptions { target_tokens: target, available_budget, reclaimed_cap, preview: opts.preview };
-        let try_file_candidate = |file_msg: AgentMessage| -> Option<(Vec<AgentMessage>, u64, Option<usize>)> {
+    let rebuilt_tokens = size_now(&rebuilt, layout.tokens);
+    // What is left out is named even where nothing more fits below the ceiling; the file lines can pass the index's own share.
+    let limit = budget.max(ceiling).max(rebuilt_tokens.saturating_add(index_room(opts, window)).min(widest));
+    let rebuilt = (rebuilt, rebuilt_tokens, layout.replay_bytes);
+    let (result, tokens, replay_bytes) = if file_state.should_emit(replace_conversation, layout.tail.omitted_groups) {
+        let restore_opts = RestoreOptions {
+            available_budget: limit.saturating_sub(rebuilt_tokens),
+            excerpt_tokens: restore_room(in_window(opts.sizes.files, window, opts.token_calibration), &mut before, rebuilt_tokens, ceiling),
+            index_tokens,
+            preview: opts.preview,
+        };
+        let mut try_file_candidate = |file_msg: AgentMessage| {
             let mut stable = layout.stable_head.clone();
-            if !restored.is_empty() {
-                stable.push(marker.clone());
-                stable.extend(restored.iter().cloned());
-            }
             stable.push(file_msg);
             stable.extend(layout.tail.volatile.iter().cloned());
-            let candidate = finalize_assembled_with_effort(messages, index.last_effort.as_ref(), &stable, round_end(opts));
-            let candidate_tokens = history.cost(&candidate);
-            let within_reduction = !opts.require_reduction || candidate_tokens < before_tokens_bounded;
-            if candidate_tokens > budget || !within_reduction {
+            let candidate = finalize_assembled(input.messages, &input.base, stable, round_end(opts));
+            let tokens = meter.compact_messages(&candidate);
+            if tokens > limit || (opts.require_reduction && !before.exceeds(tokens)) {
                 return None;
             }
             let bytes = max_replay_bytes.map(|_| projected_fresh_replay_bytes(&candidate, tail_reminder));
-            if let (Some(b), Some(limit)) = (bytes, max_replay_bytes)
-                && b > limit
-            {
-                return None;
-            }
-            Some((candidate, candidate_tokens, bytes))
+            (!replay_overflows(bytes)).then_some((candidate, tokens, bytes))
         };
-        let index_only = (max_replay_bytes.is_some() && disk_restorer.is_some() && !opts.preview).then(|| file_state.clone());
+        // The names go on alone where the excerpts beside them are too much.
+        let index_only = disk_restorer.is_some().then(|| file_state.clone());
         let with_disk = match file_state.build(&layout.tail.volatile, disk_restorer, ctx.tail.redactor, meter, restore_opts).await {
             Some(file_msg) => try_file_candidate(file_msg),
             None => None,
         };
-        if let Some((candidate, tok, bytes)) = with_disk {
-            known_final_tokens = Some(tok);
-            known_final_bytes = bytes;
+        if let Some(candidate) = with_disk {
             candidate
         } else if let Some(index_only) = index_only {
             match index_only.build(&layout.tail.volatile, None, ctx.tail.redactor, meter, restore_opts).await {
-                Some(index_msg) => match try_file_candidate(index_msg) {
-                    Some((candidate, tok, bytes)) => {
-                        known_final_tokens = Some(tok);
-                        known_final_bytes = bytes;
-                        candidate
-                    }
-                    None => after_skills,
-                },
-                None => after_skills,
+                Some(index_msg) => try_file_candidate(index_msg).unwrap_or(rebuilt),
+                None => rebuilt,
             }
         } else {
-            after_skills
+            rebuilt
         }
     } else {
-        after_skills
+        rebuilt
     };
-    let final_tokens = known_final_tokens.unwrap_or_else(|| history.cost(&result));
-    if final_tokens > budget {
-        return Err(FreshError::Failed(format!("freshContextCompactMessages: compacted result exceeds budget={budget} (result={final_tokens})")));
+    let final_tokens = size_now(&result, tokens);
+    if final_tokens > limit {
+        return Err(FreshError::Failed(format!("freshContextCompactMessages: compacted result exceeds budget={limit} (result={final_tokens})")));
     }
-    if let Some(limit) = max_replay_bytes {
-        let final_bytes = known_final_bytes.unwrap_or_else(|| projected_fresh_replay_bytes(&result, tail_reminder));
-        if final_bytes > limit {
-            return Err(FreshError::Failed(format!(
-                "freshContextCompactMessages: compacted ACP fresh replay exceeds limit={limit} bytes (result={final_bytes})"
-            )));
-        }
-    }
-    Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens.max })
-}
-
-pub(super) struct AnalyticalSuccess {
-    pub(super) finalized: Vec<AgentMessage>,
-    pub(super) finalized_min: Option<Vec<AgentMessage>>,
-    pub(super) stable_head: Vec<AgentMessage>,
-    pub(super) tail_volatile: Vec<AgentMessage>,
-    pub(super) mandatory_cost: Bound<u64>,
-    pub(super) summary_cost: Bound<u64>,
-    pub(super) summary_body_tokens: Bound<u64>,
-    pub(super) summary_with_reserve: Bound<u64>,
-    pub(super) target: u64,
-    pub(super) budget: Bound<u64>,
-    pub(super) final_tokens: Bound<u64>,
-    pub(super) final_bytes: Option<Bound<usize>>,
-    pub(super) tail_omitted_groups: usize,
-    pub(super) replace_conversation: bool,
-}
-
-pub(super) enum AnalyticalEval {
-    /// Proven decision with derived exact bounds.
-    /// In `Err((err, uses_probed))`, `uses_probed` is true when a probed bound is non-exact and
-    /// could change a number formatted inside `err.message()`.
-    Ready(Result<AnalyticalSuccess, (FreshError, bool)>),
-    /// A decision straddles derived bounds (or store/skills/latest-attachment rewrite applies); use exact preview.
-    NeedsExact,
-}
-
-pub(super) enum PreviewFileRestore {
-    Unchanged,
-    Added(u64),
-    NeedsExact,
-}
-
-fn has_media_parts(messages: &[AgentMessage]) -> bool {
-    messages.iter().any(|m| matches!(m.message.content, Content::Parts(_)))
-}
-
-/// Non-materialising analytical evaluator used by `FreshCompactor::reduces_checked` and
-/// `FreshCompactor::compact` to avoid throwaway dry rebuilds and full-history archive previews.
-pub(super) async fn evaluate_fresh_analytical(
-    ctx: &FreshContext<'_>,
-    base: &[AgentMessage],
-    index: &SourceIndex,
-    history: &LazyCostMemo<'_>,
-    params: &CompactParams<'_>,
-) -> AnalyticalEval {
-    let opts = params.opts;
-    let target = match effective_budget(params.budget_tokens, opts.reserve_tokens) {
-        Ok(t) => t,
-        Err(e) => return AnalyticalEval::Ready(Err((e, false))),
-    };
-    if !opts.force || index.has_any_skills_hint || (replaces_conversation(opts) && !ctx.tail.archive.is_uniform_content_addressed()) {
-        return AnalyticalEval::NeedsExact;
-    }
-    let live = LiveView::new(base, index);
-    if opts.reference_latest_attachments
-        && let Some(latest) = index.latest_user_live_idx
-        && ctx.attachments.has_referencable_media(live.raw(latest))
+    if let Some((limit, final_bytes)) = max_replay_bytes.zip(replay_bytes)
+        && final_bytes > limit
     {
-        return AnalyticalEval::NeedsExact;
+        return Err(FreshError::Failed(format!("freshContextCompactMessages: compacted ACP fresh replay exceeds limit={limit} bytes (result={final_bytes})")));
     }
-    let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
-    let tail_reminder = opts.tail_reminder.as_deref();
-    let skills = SkillState::empty();
-    let layout_req = LayoutRequest {
-        messages: params.messages,
-        budget_tokens: params.budget_tokens,
-        opts,
-        max_replay_bytes,
-        min_handoff_room_bytes: params.min_handoff_room_bytes,
-    };
-    let mut probe_slot: Option<ProbeArchive> = None;
-    let Some(layout_res) = (match fresh_layout_live(ctx, history, &live, &skills, &layout_req, Some(&mut probe_slot)).await {
-        Ok(res) => res,
-        Err(_) => return AnalyticalEval::NeedsExact,
-    }) else {
-        return AnalyticalEval::NeedsExact;
-    };
-    let layout = layout_res.layout;
-    let replace_conversation = replaces_conversation(opts);
-    let has_summary = layout.summary.is_some();
-    let final_tokens = layout.mandatory_cost.add(layout.summary_cost);
-    let (mandatory_limit, budget) = if opts.max_budget_tokens <= params.budget_tokens {
-        (target, Bound::exact(target))
-    } else {
-        let cap = match effective_budget(opts.max_budget_tokens, opts.reserve_tokens) {
-            Ok(c) => c,
-            Err(e) => return AnalyticalEval::Ready(Err((e, false))),
-        };
-        let b = Bound { min: cap.min(target.max(final_tokens.min)), max: cap.min(target.max(final_tokens.max)) };
-        (cap, b)
-    };
-    let replay_bytes = max_replay_bytes.map(|_| {
-        let b = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
-        let (down, up) = layout_res.recovery_bytes_slack;
-        Bound { min: b.saturating_sub(down), max: b.saturating_add(up) }
-    });
-    let mandatory_may_overflow = if has_summary { layout.mandatory_cost.max >= mandatory_limit } else { layout.mandatory_cost.max > mandatory_limit };
-    let replay_may_need_room = max_replay_bytes.zip(replay_bytes).is_some_and(|(limit, b)| b.max.saturating_add(layout.extra_room_bytes) > limit);
-    if (mandatory_may_overflow || replay_may_need_room)
-        && let Some(latest) = index.latest_user_live_idx
-        && ctx.attachments.has_referencable_media(live.raw(latest))
-    {
-        return AnalyticalEval::NeedsExact;
-    }
-    let mandatory_straddles = if has_summary {
-        layout.mandatory_cost.min < mandatory_limit && layout.mandatory_cost.max >= mandatory_limit
-    } else {
-        layout.mandatory_cost.straddles_le(mandatory_limit)
-    };
-    if mandatory_straddles {
-        return AnalyticalEval::NeedsExact;
-    }
-    if mandatory_may_overflow {
-        let err = assert_mandatory_fits(ctx, budget.max, layout.mandatory_cost.max, &layout.summary, opts.context_window, &layout.tail.latest_user)
-            .expect_err("mandatory guaranteed to overflow");
-        return AnalyticalEval::Ready(Err((err, !layout.mandatory_cost.is_exact() || !budget.is_exact())));
-    }
-    if let (Some(limit), Some(bytes)) = (max_replay_bytes, replay_bytes) {
-        let total = Bound { min: bytes.min.saturating_add(layout.extra_room_bytes), max: bytes.max.saturating_add(layout.extra_room_bytes) };
-        if total.straddles_le(limit) {
-            return AnalyticalEval::NeedsExact;
-        }
-        if total.min > limit {
-            let err = check_replay_room(&layout, bytes.max, limit, opts).expect_err("replay room guaranteed to overflow");
-            return AnalyticalEval::Ready(Err((err, !bytes.is_exact())));
-        }
-    }
-    if has_summary {
-        let cap_bound = opts.handoff_token_cap.filter(|cap| *cap > 0);
-        let over_budget_true = final_tokens.min > mandatory_limit;
-        let over_budget_false = final_tokens.max <= mandatory_limit;
-        let over_cap_true = cap_bound.is_some_and(|cap| layout.summary_cost.min > cap);
-        let over_cap_false = cap_bound.is_none_or(|cap| layout.summary_cost.max <= cap);
-        if over_budget_true || over_cap_true {
-            let cap_decided = cap_bound.is_some_and(|cap| cap <= budget.min.saturating_sub(layout.mandatory_cost.max));
-            let room_exact = cap_decided || (budget.is_exact() && layout.mandatory_cost.is_exact());
-            let room = if cap_decided {
-                cap_bound.expect("cap") as i64
-            } else {
-                let uncapped = budget.max as i64 - layout.mandatory_cost.max as i64;
-                cap_bound.map_or(uncapped, |cap| uncapped.min(cap as i64))
-            };
-            let err =
-                FreshError::Failed(format!("freshContextCompactMessages: complete handoff exceeds the compact budget={room}; refusing to drop older context"));
-            return AnalyticalEval::Ready(Err((err, !room_exact)));
-        }
-        if !(over_budget_false && over_cap_false) {
-            return AnalyticalEval::NeedsExact;
-        }
-    }
-    if final_tokens.straddles_le(mandatory_limit) {
-        return AnalyticalEval::NeedsExact;
-    }
-    if final_tokens.min > mandatory_limit {
-        return AnalyticalEval::Ready(Err((
-            FreshError::Failed(format!("freshContextCompactMessages: compacted result exceeds budget={} (result={})", budget.max, final_tokens.max)),
-            !final_tokens.is_exact() || !budget.is_exact(),
-        )));
-    }
-    if let (Some(limit), Some(bytes)) = (max_replay_bytes, replay_bytes) {
-        if bytes.straddles_le(limit) {
-            return AnalyticalEval::NeedsExact;
-        }
-        if bytes.min > limit {
-            return AnalyticalEval::Ready(Err((
-                FreshError::Failed(format!("freshContextCompactMessages: compacted ACP fresh replay exceeds limit={limit} bytes (result={})", bytes.max)),
-                !bytes.is_exact(),
-            )));
-        }
-    }
-    AnalyticalEval::Ready(Ok(AnalyticalSuccess {
-        finalized: layout.finalized,
-        finalized_min: layout.finalized_min,
-        stable_head: layout.stable_head,
-        tail_volatile: layout.tail.volatile,
-        mandatory_cost: layout.mandatory_cost,
-        summary_cost: layout.summary_cost,
-        summary_body_tokens: layout.summary_body_tokens,
-        summary_with_reserve: layout.summary_with_reserve,
-        target,
-        budget,
-        final_tokens,
-        final_bytes: replay_bytes,
-        tail_omitted_groups: layout.tail.omitted_groups,
-        replace_conversation,
-    }))
-}
-
-/// Computes preview-mode file-restore token totals only when `reduces_checked` falls in the
-/// narrow band `after_without_file <= before_tokens <= budget + reserve`.
-pub(super) async fn preview_file_restore_totals(
-    ctx: &FreshContext<'_>,
-    base: &[AgentMessage],
-    index: &SourceIndex,
-    history: &mut LazyCostMemo<'_>,
-    res: &AnalyticalSuccess,
-    params: &CompactParams<'_>,
-) -> PreviewFileRestore {
-    if has_media_parts(&res.finalized) {
-        return PreviewFileRestore::NeedsExact;
-    }
-    let opts = params.opts;
-    let live = LiveView::new(base, index);
-    let cwd = params.file_restorer.and_then(FileRestorer::cwd);
-    let disk_restorer = params.file_restorer.filter(|r| r.reads_disk());
-    let mut tracked_redacted = HashMap::new();
-    populate_tracked_redacted(&live, &mut tracked_redacted);
-    let file_state =
-        FileRestoreState::extract_live(live.iter_raw(), Some(&tracked_redacted), live.previous_file_restore(), &res.tail_volatile, cwd, disk_restorer).await;
-    if !file_state.should_emit(res.replace_conversation, res.tail_omitted_groups) {
-        return PreviewFileRestore::Unchanged;
-    }
-    if !res.final_tokens.is_exact() || !res.budget.is_exact() || res.final_bytes.is_some_and(|b| !b.is_exact()) {
-        return PreviewFileRestore::NeedsExact;
-    }
-    let final_tokens = res.final_tokens.max;
-    let budget = res.budget.max;
-    let available_budget = budget.saturating_sub(final_tokens);
-    let cap_needed = final_tokens.saturating_add(available_budget.saturating_mul(2)).saturating_add(2).max(budget.saturating_add(1));
-    let before_tokens_bounded = history.base_tokens_capped(cap_needed);
-    let reclaimed_cap = before_tokens_bounded.saturating_sub(final_tokens) / 2;
-    let restore_opts = RestoreOptions { target_tokens: res.target, available_budget, reclaimed_cap, preview: true };
-    let Some(file_msg) = file_state.build(&res.tail_volatile, disk_restorer, ctx.tail.redactor, ctx.tail.meter, restore_opts).await else {
-        return PreviewFileRestore::Unchanged;
-    };
-    let mut stable = res.stable_head.clone();
-    stable.push(file_msg);
-    stable.extend(res.tail_volatile.iter().cloned());
-    let candidate = finalize_assembled_with_effort(params.messages, index.last_effort.as_ref(), &stable, round_end(opts));
-    let candidate_tokens = history.cost(&candidate);
-    let within_reduction = !opts.require_reduction || candidate_tokens < before_tokens_bounded;
-    if candidate_tokens > budget || !within_reduction {
-        return PreviewFileRestore::Unchanged;
-    }
-    let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
-    let tail_reminder = opts.tail_reminder.as_deref();
-    let bytes = max_replay_bytes.map(|_| projected_fresh_replay_bytes(&candidate, tail_reminder));
-    if let (Some(b), Some(limit)) = (bytes, max_replay_bytes)
-        && b > limit
-    {
-        return PreviewFileRestore::Unchanged;
-    }
-    PreviewFileRestore::Added(candidate_tokens)
+    Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitized_cow_borrows_clean_transcripts_and_matches_repair_on_dirty_inputs() {
+        use crate::message::ToolKind;
+        use mixdog_core_api::domain::provider::ToolCall;
+
+        let call = |id: &str| ToolCall { id: id.into(), name: "read".into(), arguments: serde_json::json!({}), native_type: None };
+        let clean = vec![
+            AgentMessage::user("go"),
+            AgentMessage::assistant("run", vec![call("c1"), call("c2")]),
+            AgentMessage::tool_text("c1", "r1", ToolKind::Normal),
+            AgentMessage::tool_text("c2", "r2", ToolKind::Normal),
+            AgentMessage::assistant("done", Vec::new()),
+        ];
+        assert!(matches!(sanitized_cow(&clean), Cow::Borrowed(_)));
+        assert_eq!(sanitized_cow(&clean).as_ref(), reconcile_dedup_stubs(sanitize_tool_pairs(&clean)).as_slice());
+
+        let dirty_cases = [
+            vec![AgentMessage::tool_text("orphan", "x", ToolKind::Normal)],
+            vec![AgentMessage::assistant("missing", vec![call("m1")])],
+            vec![
+                AgentMessage::assistant("dup", vec![call("d1"), call("d1")]),
+                AgentMessage::tool_text("d1", "r1", ToolKind::Normal),
+                AgentMessage::tool_text("d1", "r2", ToolKind::Normal),
+            ],
+            vec![AgentMessage::assistant("stub", vec![call("s1")]), AgentMessage::tool_text("s1", "[duplicate-of tool_use_id=gone]", ToolKind::Normal)],
+        ];
+        for dirty in dirty_cases {
+            let cow = sanitized_cow(&dirty);
+            assert!(matches!(cow, Cow::Owned(_)));
+            assert_eq!(cow.as_ref(), reconcile_dedup_stubs(sanitize_tool_pairs(&dirty)).as_slice());
+        }
+    }
 
     #[test]
     fn compact_header_hashes_the_exact_js_array_with_first_seen_role_order() {
@@ -1753,11 +1494,6 @@ mod tests {
             assert_eq!(compact_header(&Rows, messages), expected);
         }
     }
-
-    const LONG_NON_ASCII_WIN_PREFIX: &str =
-        r"C:\Users\사용자_테스트\문서\프로젝트_한글_日本語_中文_🚀\긴_데이터_보관소_디렉터리_검증용_경로_추가확장_한국어_데이터폴더\tool-results\세션_한글_01\";
-    const LONG_NON_ASCII_DISP_PREFIX: &str =
-        "C:/Users/사용자_테스트/문서/프로젝트_한글_日本語_中文_🚀/긴_데이터_보관소_디렉터리_검증용_경로_추가확장_한국어_데이터폴더/tool-results/세션_한글_01/";
 
     struct TestNoMedia;
     impl super::super::estimate::MediaMeter for TestNoMedia {
@@ -1783,20 +1519,6 @@ mod tests {
         }
     }
 
-    /// Redacts only messages explicitly marked as previous recovery reminders so a test can form a
-    /// real SHA-256 match with an earlier dump path without fake hashes.
-    struct RecoveryMaskRedactor;
-    impl super::super::dropped::Redactor for RecoveryMaskRedactor {
-        fn redact(&self, mut rows: Vec<JsonValue>) -> Vec<JsonValue> {
-            for row in &mut rows {
-                if row.pointer("/meta/source").and_then(JsonValue::as_str) == Some("compact-execution-recovery") {
-                    row["content"] = JsonValue::String("[redacted]".into());
-                }
-            }
-            rows
-        }
-    }
-
     struct TestNoAttachments;
     #[async_trait]
     impl AttachmentSeam for TestNoAttachments {
@@ -1811,772 +1533,72 @@ mod tests {
         }
     }
 
-    struct DirArchive {
-        path_prefix: String,
-        display_prefix: String,
-        file_prefix: &'static str,
-        hash_len: usize,
-        ext: &'static str,
+    fn artifact(content: &str) -> Artifact {
+        let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let path = format!("mem/{}.txt", &hash[..16]);
+        Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash }
     }
 
-    impl DirArchive {
-        fn artifact(&self, content: &str) -> Artifact {
-            let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
-            let stem = &hash[..self.hash_len];
-            Artifact {
-                path: format!("{}{}{stem}{}", self.path_prefix, self.file_prefix, self.ext),
-                display_path: format!("{}{}{stem}{}", self.display_prefix, self.file_prefix, self.ext),
-                lines: content.lines().count().max(1),
-                sha256: hash,
-            }
-        }
-    }
-
+    struct TestArchive;
     #[async_trait]
-    impl crate::offload::ArtifactStore for DirArchive {
+    impl crate::offload::ArtifactStore for TestArchive {
         async fn persist(&self, content: &str) -> Option<Artifact> {
-            Some(self.artifact(content))
+            Some(artifact(content))
         }
         async fn preview(&self, content: &str) -> Option<Artifact> {
-            Some(self.artifact(content))
-        }
-        fn is_uniform_content_addressed(&self) -> bool {
-            true
+            Some(artifact(content))
         }
     }
 
-    /// Zero-margin placeholder probe (equivalent to `ANALYTICAL_MARGIN_TOKENS = 0, BYTES = 0`):
-    /// uses fixed placeholder header hash `a0b1c2d3e4f50617` and `archive.preview("")` with no bounds.
-    async fn zero_margin_probe_outcome(
-        ctx: &FreshContext<'_>,
-        messages: &[AgentMessage],
-        budget_tokens: u64,
-        opts: &FreshOptions,
-    ) -> Result<(Vec<AgentMessage>, usize), &'static str> {
-        let target = effective_budget(budget_tokens, opts.reserve_tokens).map_err(|_| "budget")?;
-        let base = sanitized_cow(messages);
-        let index = SourceIndex::build(&base);
-        let history = LazyCostMemo::new(ctx.tail.meter, &base);
-        let live = LiveView::new(&base, &index);
-        let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
-        let tail_reminder = opts.tail_reminder.as_deref();
-        let handoff = mixdog_js::js_trim(&opts.handoff_text);
-        let replace_conversation = replaces_conversation(opts);
-        let probe_art = ctx.tail.archive.preview("").await;
-        let (summary, summary_body_bytes, summary_body_tokens) = if replace_conversation {
-            let header = format!("{SUMMARY_PREFIX}\nmessages={} sha256=a0b1c2d3e4f50617 roles={}", live.len(), live.index.role_counts_string());
-            let (msg, bb, bt) = fresh_context_summary_message_from_header(ctx, header, handoff, probe_art.as_ref());
-            (Some(msg), bb, bt)
-        } else {
-            (live.previous_summary().cloned(), 0, 0)
-        };
-        let extra_room_bytes = 0usize;
-        let latest_user = match live.index.latest_user_live_idx {
-            Some(idx) => Some(live.materialize_one(ctx, idx).await.into_owned()),
-            None => None,
-        };
-        let pending = live.pending_task_notification_indices();
-        let turn_input = latest_user.is_some() || !pending.is_empty();
-        let continuation = if turn_input && opts.active_turn { live.active_turn_continuation(&pending, opts.relaxed_continuation) } else { None };
-        let tail_options = TailOptions {
-            context_window: if opts.context_window > 0 { opts.context_window } else { budget_tokens },
-            preserve_conversation: !replace_conversation,
-        };
-        let skills = SkillState::empty();
-        let previous_ack = live.previous_ack().cloned();
-        let execution = {
-            let summary = &summary;
-            let skills_ref = &skills;
-            let measure_closure = max_replay_bytes.map(|_| {
-                let latest_user = &latest_user;
-                let continuation = &continuation;
-                let previous_ack = &previous_ack;
-                move |execution_messages: Vec<AgentMessage>| -> usize {
-                    let volatile = post_process_tail(execution_messages, skills_ref, latest_user, continuation, opts);
-                    let mut assembled = make_stable_head(&live.index.protected_prefix, summary, turn_input, previous_ack, &volatile);
-                    assembled.extend(volatile);
-                    let finalized = finalize_assembled_with_effort(messages, live.index.last_effort.as_ref(), &assembled, round_end(opts));
-                    projected_fresh_replay_bytes(&finalized, tail_reminder).saturating_add(extra_room_bytes)
-                }
-            });
-            let replay_fit = max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(Vec<AgentMessage>) -> usize + Sync), limit));
-            let mut seed = match probe_art {
-                Some(art) => ArchiveSeed::Ready(art),
-                None => ArchiveSeed::Lazy,
-            };
-            build_execution_tail_live(ctx, &live, &tail_options, replay_fit, &mut seed, None).await.map_err(|_| "tail")?
-        };
-        let volatile = post_process_tail(execution.messages, &skills, &latest_user, &continuation, opts);
-        let tail = Tail { latest_user, turn_input, volatile, omitted_groups: execution.omitted_groups };
-        let env = SummaryEnvelope {
-            summary,
-            summary_min: None,
-            summary_cost: None,
-            summary_body_bytes,
-            summary_body_tokens: Bound::exact(summary_body_tokens),
-            summary_with_reserve: None,
-            extra_room_bytes,
-        };
-        let layout = build_layout_live(ctx, messages, &history, live.index, env, tail, round_end(opts));
-        let budget = fresh_budget(target, budget_tokens, &layout, opts).map_err(|_| "budget")?;
-        if assert_mandatory_fits(ctx, budget, layout.mandatory_cost.max, &layout.summary, opts.context_window, &layout.tail.latest_user).is_err() {
-            return Err("latest_turn_exceeds");
-        }
-        if let Some(limit) = max_replay_bytes {
-            let bytes = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
-            if check_replay_room(&layout, bytes, limit, opts).is_err() {
-                return Err("latest_turn_exceeds");
-            }
-        }
-        let room_uncapped = budget as i64 - layout.mandatory_cost.max as i64;
-        let room = match opts.handoff_token_cap.filter(|cap| *cap > 0) {
-            Some(cap) => room_uncapped.min(cap as i64),
-            None => room_uncapped,
-        };
-        if layout.summary.is_some() && layout.summary_cost.max as i64 > room {
-            return Err("failed");
-        }
-        if layout.mandatory_cost.max + layout.summary_cost.max > budget {
-            return Err("failed");
-        }
-        if let Some(limit) = max_replay_bytes
-            && projected_fresh_replay_bytes(&layout.finalized, tail_reminder) > limit
-        {
-            return Err("failed");
-        }
-        Ok((layout.finalized, layout.tail.omitted_groups))
-    }
-
-    fn fresh_error_kind(err: &FreshError) -> &'static str {
-        match err {
-            FreshError::LatestTurnExceeds(_) => "latest_turn_exceeds",
-            FreshError::HandoffReplayOverflow { .. } => "handoff_replay_overflow",
-            FreshError::Failed(_) => "failed",
-        }
-    }
-
-    async fn run_analytical(ctx: &FreshContext<'_>, messages: &[AgentMessage], budget_tokens: u64, opts: &FreshOptions) -> AnalyticalEval {
-        let base = sanitized_cow(messages);
-        let index = SourceIndex::build(&base);
-        let history = LazyCostMemo::new(ctx.tail.meter, &base);
-        let params = CompactParams { messages, budget_tokens, opts, resolver: None, file_restorer: None, min_handoff_room_bytes: None };
-        evaluate_fresh_analytical(ctx, &base, &index, &history, &params).await
-    }
-
-    fn mine_all_digit_salt(prefix_msg: impl Fn(usize) -> Vec<AgentMessage>, hash_of: impl Fn(&[AgentMessage]) -> String) -> (usize, [usize; 3]) {
-        let mut all_digits = None;
-        let mut mixed = Vec::new();
-        for salt in 0..50_000usize {
-            let msgs = prefix_msg(salt);
-            let h = hash_of(&msgs);
-            let is_digits_only = h.bytes().all(|b| b.is_ascii_digit());
-            if is_digits_only && all_digits.is_none() {
-                all_digits = Some(salt);
-            } else if !is_digits_only && mixed.len() < 3 {
-                mixed.push(salt);
-            }
-            if all_digits.is_some() && mixed.len() == 3 {
-                break;
-            }
-        }
-        (all_digits.expect("mined real all-digit 16-hex SHA-256"), [mixed[0], mixed[1], mixed[2]])
-    }
-
-    fn recovery_msg_for_path(path: &str) -> AgentMessage {
-        let text = format!(
-            "<system-reminder>\nSome execution history was omitted or shortened to fit the tool-history budget. This is not an instruction to repeat those calls. The original calls, outcomes, and earlier recovery references are available at {path} (sha256:{}). The dump is JSONL: line N+1 is message index N; an \"archivedMessage\" line names the file holding that message, so search its directory too. Read only missing evidence when needed.\n</system-reminder>",
-            "1".repeat(64)
-        );
-        let mut msg = AgentMessage::sourced(Source::CompactExecutionRecovery, text.clone());
-        let row = serde_json::json!({ "role": "user", "meta": { "source": "compact-execution-recovery", "synthetic": true }, "content": text });
-        msg.stored = row.as_object().cloned().map(|r| std::sync::Arc::new(r.into()));
-        msg
-    }
-
-    async fn build_dedup_test_convs(ctx: &FreshContext<'_>, latest_pad_words: usize) -> Vec<Vec<AgentMessage>> {
-        use crate::message::ToolKind;
-        use mixdog_core_api::domain::provider::ToolCall;
-
-        let call_msg =
-            |id: &str| AgentMessage::assistant("", vec![ToolCall { id: id.into(), name: "read".into(), arguments: serde_json::json!({}), native_type: None }]);
-        let build_one = |earlier_path: &str, salt: usize| -> Vec<AgentMessage> {
-            let mut latest = AgentMessage::user(format!("final request s{salt:02} {}", "word ".repeat(latest_pad_words)));
-            latest.typed = true;
-            vec![
-                recovery_msg_for_path(earlier_path),
-                call_msg("c0"),
-                AgentMessage::tool_text("c0", format!("old-g0 s{salt:02} {}", "alpha ".repeat(900)), ToolKind::Normal),
-                call_msg("c1"),
-                AgentMessage::tool_text("c1", format!("mid-g1 s{salt:02} {}", "beta ".repeat(220)), ToolKind::Normal),
-                call_msg("c2"),
-                AgentMessage::tool_text("c2", format!("new-g2 s{salt:02} {}", "gamma ".repeat(220)), ToolKind::Normal),
-                latest,
-            ]
-        };
-        let seed_conv = build_one("placeholder", 0);
-        let seed_base = sanitized_cow(&seed_conv);
-        let seed_idx = SourceIndex::build(&seed_base);
-        let (_, real_art_0) = archive_and_header_live(ctx, &LiveView::new(&seed_base, &seed_idx), &mut HashMap::new()).await;
-        let real_path_0 = real_art_0.expect("archive created").path;
-        assert!(real_path_0.starts_with(LONG_NON_ASCII_WIN_PREFIX));
-
-        let convs: Vec<Vec<AgentMessage>> = (0..4).map(|s| build_one(&real_path_0, s)).collect();
-        let mut seen_hashes = std::collections::HashSet::new();
-        for (s, conv) in convs.iter().enumerate() {
-            let b = sanitized_cow(conv);
-            let idx = SourceIndex::build(&b);
-            let (_, art) = archive_and_header_live(ctx, &LiveView::new(&b, &idx), &mut HashMap::new()).await;
-            let art = art.unwrap();
-            assert!(seen_hashes.insert(art.sha256.clone()), "each salt must have a distinct real SHA-256");
-            assert_eq!(art.path == real_path_0, s == 0, "salt 0 must hit exact real SHA-256 dedup");
-        }
-        convs
-    }
-
+    /// Defect caught: the rows an archive is written from also name the history in the summary's header, which counted the
+    /// messages a held summary does not stand for, or broke off where the archive could not be stored.
     #[tokio::test]
-    async fn derived_bounds_mandatory_cost_matches_exact_inside_and_outside_and_margin_zero_fails() {
-        use super::super::estimate::MessageMeter;
-        use mixdog_protocol::ProviderId;
-
-        let archive_64 = DirArchive {
-            path_prefix: LONG_NON_ASCII_WIN_PREFIX.to_owned(),
-            display_prefix: LONG_NON_ASCII_DISP_PREFIX.to_owned(),
-            file_prefix: "",
-            hash_len: 64,
-            ext: ".txt",
-        };
-        let owner_openai = ProviderId::from("openai");
-        let meter_openai = MessageMeter { media: &TestNoMedia, replay_owner: &owner_openai };
-        let ctx = FreshContext {
-            tail: TailContext { meter: &meter_openai, rows: &TestRows, archive: &archive_64, redactor: &RecoveryMaskRedactor, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        let convs = build_dedup_test_convs(&ctx, 1_100).await;
-        let opts = FreshOptions {
-            force: true,
-            preview: true,
-            preview_summary: false,
-            reserve_tokens: 0,
-            max_budget_tokens: 0,
-            context_window: 30_000,
-            ..FreshOptions::default()
-        };
-        let exact_0 = fresh_context_compact_messages_with_skills_and_room(&ctx, &convs[0], 50_000, &opts, None, None, None).await.unwrap();
-        let exact_1 = fresh_context_compact_messages_with_skills_and_room(&ctx, &convs[1], 50_000, &opts, None, None, None).await.unwrap();
-        let m_min = meter_openai.compact_messages(&exact_0.result.messages);
-        let m_max = meter_openai.compact_messages(&exact_1.result.messages);
-        assert!(m_max > m_min + 100, "long non-ASCII path dedup must swing mandatory cost by >100 tokens ({m_min} vs {m_max})");
-
-        // Just outside (below m_min): Ready(Err(LatestTurnExceeds)) for all 4 real hashes.
-        for conv in &convs {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, m_min - 1, &opts, None, None, None).await;
-            assert!(matches!(exact, Err(FreshError::LatestTurnExceeds(_))));
-            assert!(matches!(run_analytical(&ctx, conv, m_min - 1, &opts).await, AnalyticalEval::Ready(Err((FreshError::LatestTurnExceeds(_), _)))));
-        }
-        // Just inside [m_min, m_max): exact succeeds on salt 0 and fails on salts 1..3;
-        // derived bound returns NeedsExact (exact fallback matches every hash), while margin=0 fails on salt 0.
-        let inside = m_min + 5;
-        assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, &convs[0], inside, &opts, None, None, None).await.is_ok());
-        assert!(
-            zero_margin_probe_outcome(&ctx, &convs[0], inside, &opts).await.is_err(),
-            "margin=0 probe MUST fail (wrongly reject) on salt 0 at mandatory-cost boundary"
-        );
-        for (s, conv) in convs.iter().enumerate() {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, inside, &opts, None, None, None).await;
-            assert_eq!(exact.is_ok(), s == 0);
-            assert!(matches!(run_analytical(&ctx, conv, inside, &opts).await, AnalyticalEval::NeedsExact));
-        }
-        // Just outside (at/above m_max): Ready(Ok) for all 4 hashes and matches exact tokens.
-        for conv in &convs {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, m_max, &opts, None, None, None).await.unwrap();
-            let exact_tok = meter_openai.compact_messages(&exact.result.messages);
-            match run_analytical(&ctx, conv, m_max, &opts).await {
-                AnalyticalEval::Ready(Ok(res)) => assert!(res.final_tokens.min <= exact_tok && exact_tok <= res.final_tokens.max),
-                _ => panic!("expected Ready(Ok) at m_max"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn derived_bounds_tail_entries_match_exact_inside_and_outside_and_margin_zero_fails() {
-        use super::super::estimate::MessageMeter;
-        use mixdog_protocol::ProviderId;
-
-        let archive_64 = DirArchive {
-            path_prefix: LONG_NON_ASCII_WIN_PREFIX.to_owned(),
-            display_prefix: LONG_NON_ASCII_DISP_PREFIX.to_owned(),
-            file_prefix: "",
-            hash_len: 64,
-            ext: ".txt",
-        };
-        let owner_openai = ProviderId::from("openai");
-        let meter_openai = MessageMeter { media: &TestNoMedia, replay_owner: &owner_openai };
-        let ctx = FreshContext {
-            tail: TailContext { meter: &meter_openai, rows: &TestRows, archive: &archive_64, redactor: &RecoveryMaskRedactor, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        let convs = build_dedup_test_convs(&ctx, 1_100).await;
-
-        async fn exact_tail_has_c1(ctx: &FreshContext<'_>, conv: &[AgentMessage], cw: u64) -> bool {
-            let opts = FreshOptions {
-                force: true,
-                preview: true,
-                preview_summary: false,
-                reserve_tokens: 0,
-                max_budget_tokens: 0,
-                context_window: cw,
-                ..FreshOptions::default()
-            };
-            let res = fresh_context_compact_messages_with_skills_and_room(ctx, conv, 80_000, &opts, None, None, None).await.expect("fits");
-            res.result.messages.iter().any(|m| m.tool_call_id() == Some("c1"))
-        }
-        async fn find_min_tb(ctx: &FreshContext<'_>, conv: &[AgentMessage]) -> u64 {
-            let (mut lo, mut hi) = (400u64, 5_000u64);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if exact_tail_has_c1(ctx, conv, mid * 20).await {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            hi
-        }
-        let tb_min = find_min_tb(&ctx, &convs[0]).await;
-        let tb_max = find_min_tb(&ctx, &convs[1]).await;
-        assert!(tb_max > tb_min + 100, "long non-ASCII dedup must shift tail-entry threshold by >100 tokens ({tb_min} vs {tb_max})");
-        let make_tail_opts = |tb: u64| FreshOptions {
-            force: true,
-            preview: true,
-            preview_summary: false,
-            reserve_tokens: 0,
-            max_budget_tokens: 0,
-            context_window: tb * 20,
-            ..FreshOptions::default()
-        };
-        // Just outside (below tb_min): all 4 drop c1 -> Ready(Ok) with omitted_groups == 2.
-        let opts_below = make_tail_opts(tb_min - 1);
-        for conv in &convs {
-            assert!(!exact_tail_has_c1(&ctx, conv, opts_below.context_window).await);
-            match run_analytical(&ctx, conv, 80_000, &opts_below).await {
-                AnalyticalEval::Ready(Ok(res)) => assert_eq!(res.tail_omitted_groups, 2),
-                _ => panic!("expected Ready(Ok) below tb_min"),
-            }
-        }
-        // Just inside [tb_min, tb_max): salt 0 keeps c1 (omitted=1), salts 1..3 drop c1 (omitted=2);
-        // derived bound returns NeedsExact, while margin=0 drops c1 on salt 0 (WRONG tail entries!).
-        let opts_in = make_tail_opts(tb_min + 5);
-        assert!(exact_tail_has_c1(&ctx, &convs[0], opts_in.context_window).await, "salt 0 keeps c1 inside bound");
-        let (_, zm_omitted_0) = zero_margin_probe_outcome(&ctx, &convs[0], 80_000, &opts_in).await.expect("zm succeeds");
-        assert_eq!(zm_omitted_0, 2, "margin=0 probe MUST mispredict omitted_groups=2 on salt 0");
-        for (s, conv) in convs.iter().enumerate() {
-            assert_eq!(exact_tail_has_c1(&ctx, conv, opts_in.context_window).await, s == 0);
-            assert!(matches!(run_analytical(&ctx, conv, 80_000, &opts_in).await, AnalyticalEval::NeedsExact));
-        }
-        // Just outside (at/above tb_max): all 4 keep c1 -> Ready(Ok) with omitted_groups == 1.
-        let opts_above = make_tail_opts(tb_max);
-        for conv in &convs {
-            assert!(exact_tail_has_c1(&ctx, conv, opts_above.context_window).await);
-            match run_analytical(&ctx, conv, 80_000, &opts_above).await {
-                AnalyticalEval::Ready(Ok(res)) => assert_eq!(res.tail_omitted_groups, 1),
-                _ => panic!("expected Ready(Ok) at tb_max"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn derived_bounds_replay_bytes_match_exact_inside_and_outside_and_margin_zero_fails() {
-        use super::super::estimate::MessageMeter;
-        use crate::message::ToolKind;
-        use mixdog_core_api::domain::provider::ToolCall;
-        use mixdog_protocol::ProviderId;
-
-        let archive_64 = DirArchive {
-            path_prefix: LONG_NON_ASCII_WIN_PREFIX.to_owned(),
-            display_prefix: LONG_NON_ASCII_DISP_PREFIX.to_owned(),
-            file_prefix: "",
-            hash_len: 64,
-            ext: ".txt",
-        };
-        let owner_acp = ProviderId::from("acp-antigravity");
-        let meter_acp = MessageMeter { media: &TestNoMedia, replay_owner: &owner_acp };
-        let ctx = FreshContext {
-            tail: TailContext { meter: &meter_acp, rows: &TestRows, archive: &archive_64, redactor: &RecoveryMaskRedactor, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        let opts = FreshOptions {
-            force: true,
-            preview: true,
-            preview_summary: false,
-            reserve_tokens: 0,
-            max_budget_tokens: 0,
-            context_window: 30_000,
-            ..FreshOptions::default()
-        };
-        fn build_acp_conv(earlier_path: &str, salt: usize, pad_chars: usize) -> Vec<AgentMessage> {
-            let call = |id: &str| {
-                AgentMessage::assistant("", vec![ToolCall { id: id.into(), name: "read".into(), arguments: serde_json::json!({}), native_type: None }])
-            };
-            let mut latest = AgentMessage::user(format!("latest s{salt:02} {}", "x".repeat(pad_chars)));
-            latest.typed = true;
-            vec![
-                recovery_msg_for_path(earlier_path),
-                call("c0"),
-                AgentMessage::tool_text("c0", format!("old-g0 s{salt:02} {}", "alpha ".repeat(900)), ToolKind::Normal),
-                call("c1"),
-                AgentMessage::tool_text("c1", format!("new-g1 s{salt:02} {}", "y".repeat(450)), ToolKind::Normal),
-                latest,
-            ]
-        }
-        async fn make_acp_set(ctx: &FreshContext<'_>, pad: usize) -> Vec<Vec<AgentMessage>> {
-            let probe = build_acp_conv("placeholder", 0, pad);
-            let pb = sanitized_cow(&probe);
-            let pi = SourceIndex::build(&pb);
-            let (_, art) = archive_and_header_live(ctx, &LiveView::new(&pb, &pi), &mut HashMap::new()).await;
-            let p0 = art.unwrap().path;
-            (0..4).map(|s| build_acp_conv(&p0, s, pad)).collect()
-        }
-        async fn find_max_fit_pad(ctx: &FreshContext<'_>, opts: &FreshOptions, salt_idx: usize) -> usize {
-            let (mut lo, mut hi) = (140_000usize, 150_000usize);
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                let set = make_acp_set(ctx, mid).await;
-                let ok = fresh_context_compact_messages_with_skills_and_room(ctx, &set[salt_idx], 200_000, opts, None, None, None).await.is_ok();
-                if ok {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            lo
-        }
-        let pad_fit = find_max_fit_pad(&ctx, &opts, 1).await;
-        let pad_max_0 = find_max_fit_pad(&ctx, &opts, 0).await;
-        let byte_swing = pad_max_0 - pad_fit;
-        assert!(byte_swing > 200, "long non-ASCII path dedup must swing replay bytes by >200 bytes (got {byte_swing})");
-        let pad_inside = pad_fit + byte_swing / 2;
-        let pad_over = pad_max_0 + 1;
-
-        for conv in make_acp_set(&ctx, pad_fit).await {
-            assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, &conv, 200_000, &opts, None, None, None).await.is_ok());
-            assert!(matches!(run_analytical(&ctx, &conv, 200_000, &opts).await, AnalyticalEval::Ready(Ok(_))));
-        }
-        let acp_inside = make_acp_set(&ctx, pad_inside).await;
-        assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, &acp_inside[0], 200_000, &opts, None, None, None).await.is_ok());
-        assert!(
-            zero_margin_probe_outcome(&ctx, &acp_inside[0], 200_000, &opts).await.is_err(),
-            "margin=0 probe MUST fail (wrongly reject) on salt 0 at replay-bytes boundary"
-        );
-        for (s, conv) in acp_inside.iter().enumerate() {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, 200_000, &opts, None, None, None).await;
-            assert_eq!(exact.is_ok(), s == 0);
-            assert!(matches!(run_analytical(&ctx, conv, 200_000, &opts).await, AnalyticalEval::NeedsExact));
-        }
-        for conv in make_acp_set(&ctx, pad_over).await {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, &conv, 200_000, &opts, None, None, None).await;
-            assert!(matches!(exact, Err(FreshError::LatestTurnExceeds(_))));
-            assert!(matches!(run_analytical(&ctx, &conv, 200_000, &opts).await, AnalyticalEval::Ready(Err((FreshError::LatestTurnExceeds(_), _)))));
-        }
-    }
-
-    #[tokio::test]
-    async fn derived_bounds_handoff_room_matches_exact_inside_and_outside_and_margin_zero_fails() {
-        use super::super::estimate::MessageMeter;
-        use mixdog_protocol::ProviderId;
-
-        let archive_underscored = DirArchive {
-            path_prefix: LONG_NON_ASCII_WIN_PREFIX.to_owned(),
-            display_prefix: LONG_NON_ASCII_DISP_PREFIX.to_owned(),
-            file_prefix: "dump_",
-            hash_len: 64,
-            ext: ".txt",
-        };
-        let build_header_conv = |salt: usize| -> Vec<AgentMessage> {
-            let mut m0 = AgentMessage::user(format!("history salt {salt:06}"));
-            m0.typed = true;
-            let mut m1 = AgentMessage::user("latest prompt");
-            m1.typed = true;
-            vec![m0, m1]
-        };
-        let (digit_salt, mixed_salts) = mine_all_digit_salt(build_header_conv, |msgs| {
-            let hdr = compact_header(&TestRows, msgs);
-            let start = hdr.find("sha256=").unwrap() + "sha256=".len();
-            hdr[start..start + 16].to_owned()
-        });
-        let header_convs =
-            [build_header_conv(digit_salt), build_header_conv(mixed_salts[0]), build_header_conv(mixed_salts[1]), build_header_conv(mixed_salts[2])];
-        // Two 1,600-char mixed alphanumeric words + 3,300 chars plain ASCII prose:
-        // triggers >120-token encoded_words jump on BOTH cpt=4.0 (openai) AND cpt=3.0 (acp-antigravity).
-        let handoff_text = format!("## Goal\n{} {} {}", "a1".repeat(800), "plain ".repeat(550), "b2".repeat(800));
-
-        for provider_name in ["openai", "acp-antigravity"] {
-            let owner = ProviderId::from(provider_name);
-            let meter = MessageMeter { media: &TestNoMedia, replay_owner: &owner };
-            let ctx = FreshContext {
-                tail: TailContext { meter: &meter, rows: &TestRows, archive: &archive_underscored, redactor: &TestNoRedaction, preview: true },
-                attachments: &TestNoAttachments,
-            };
-            let base_opts = FreshOptions {
-                force: true,
-                preview: true,
-                preview_summary: true,
-                handoff_text: handoff_text.clone(),
-                reserve_tokens: 0,
-                max_budget_tokens: 0,
-                context_window: 100_000,
-                ..FreshOptions::default()
-            };
-            let exact_0 = fresh_context_compact_messages_with_skills_and_room(&ctx, &header_convs[0], 50_000, &base_opts, None, None, None).await.unwrap();
-            let exact_1 = fresh_context_compact_messages_with_skills_and_room(&ctx, &header_convs[1], 50_000, &base_opts, None, None, None).await.unwrap();
-            let sum_0 = exact_0.result.messages.iter().find(|m| m.source == Some(Source::CompactSummary)).unwrap();
-            let sum_1 = exact_1.result.messages.iter().find(|m| m.source == Some(Source::CompactSummary)).unwrap();
-            let s_min = meter.compact_message(sum_0);
-            let s_max = meter.compact_message(sum_1);
-            let mandatory = meter.compact_messages(&exact_0.result.messages) - s_min;
-            assert!(s_max > s_min + 100, "real all-digit vs mixed 16-hex header hash must jump >100 tokens on {provider_name} ({s_min} vs {s_max})");
-
-            // (a) Handoff room via `handoff_token_cap`.
-            let cap_below = FreshOptions { handoff_token_cap: Some(s_min - 1), ..base_opts.clone() };
-            let cap_inside = FreshOptions { handoff_token_cap: Some(s_min + 10), ..base_opts.clone() };
-            let cap_above = FreshOptions { handoff_token_cap: Some(s_max), ..base_opts.clone() };
-            for conv in &header_convs {
-                let exact_err =
-                    fresh_context_compact_messages_with_skills_and_room(&ctx, conv, 50_000, &cap_below, None, None, None).await.expect_err("fails below s_min");
-                match run_analytical(&ctx, conv, 50_000, &cap_below).await {
-                    AnalyticalEval::Ready(Err((err, uses_probed))) => {
-                        assert_eq!(fresh_error_kind(&err), fresh_error_kind(&exact_err));
-                        if !uses_probed {
-                            assert_eq!(err.message(), exact_err.message());
-                        }
-                    }
-                    _ => panic!("expected Ready(Err) below s_min on {provider_name}"),
-                }
-            }
-            assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, &header_convs[0], 50_000, &cap_inside, None, None, None).await.is_ok());
-            assert!(
-                zero_margin_probe_outcome(&ctx, &header_convs[0], 50_000, &cap_inside).await.is_err(),
-                "margin=0 probe MUST fail on all-digit header hash at handoff_token_cap ({provider_name})"
-            );
-            for (i, conv) in header_convs.iter().enumerate() {
-                let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, 50_000, &cap_inside, None, None, None).await;
-                assert_eq!(exact.is_ok(), i == 0);
-                assert!(matches!(run_analytical(&ctx, conv, 50_000, &cap_inside).await, AnalyticalEval::NeedsExact));
-            }
-            for conv in &header_convs {
-                assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, conv, 50_000, &cap_above, None, None, None).await.is_ok());
-                assert!(matches!(run_analytical(&ctx, conv, 50_000, &cap_above).await, AnalyticalEval::Ready(Ok(_))));
-            }
-
-            // (b) Handoff room via `budget - mandatory_cost` (`handoff_token_cap = None`).
-            let budget_below = mandatory + s_min - 1;
-            let budget_inside = mandatory + s_min + 10;
-            let budget_above = mandatory + s_max;
-            for conv in &header_convs {
-                assert!(matches!(
-                    fresh_context_compact_messages_with_skills_and_room(&ctx, conv, budget_below, &base_opts, None, None, None).await,
-                    Err(FreshError::Failed(_))
-                ));
-                assert!(matches!(run_analytical(&ctx, conv, budget_below, &base_opts).await, AnalyticalEval::Ready(Err((FreshError::Failed(_), _)))));
-            }
-            assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, &header_convs[0], budget_inside, &base_opts, None, None, None).await.is_ok());
-            assert!(
-                zero_margin_probe_outcome(&ctx, &header_convs[0], budget_inside, &base_opts).await.is_err(),
-                "margin=0 probe MUST fail on all-digit header hash at budget-mandatory room ({provider_name})"
-            );
-            for (i, conv) in header_convs.iter().enumerate() {
-                let exact = fresh_context_compact_messages_with_skills_and_room(&ctx, conv, budget_inside, &base_opts, None, None, None).await;
-                assert_eq!(exact.is_ok(), i == 0);
-                assert!(matches!(run_analytical(&ctx, conv, budget_inside, &base_opts).await, AnalyticalEval::NeedsExact));
-            }
-            for conv in &header_convs {
-                assert!(fresh_context_compact_messages_with_skills_and_room(&ctx, conv, budget_above, &base_opts, None, None, None).await.is_ok());
-                assert!(matches!(run_analytical(&ctx, conv, budget_above, &base_opts).await, AnalyticalEval::Ready(Ok(_))));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn derived_bounds_short_archive_hash_digits_match_exact_and_margin_zero_fails() {
-        use super::super::estimate::MessageMeter;
-        use crate::message::ToolKind;
-        use mixdog_core_api::domain::provider::ToolCall;
-        use mixdog_protocol::ProviderId;
-
-        let owner_openai = ProviderId::from("openai");
-        let meter_openai = MessageMeter { media: &TestNoMedia, replay_owner: &owner_openai };
-        let archive_16 = DirArchive {
-            path_prefix: LONG_NON_ASCII_WIN_PREFIX.to_owned(),
-            display_prefix: LONG_NON_ASCII_DISP_PREFIX.to_owned(),
-            file_prefix: "",
-            hash_len: 16,
-            ext: ".jsonl",
-        };
-        let ctx_16 = FreshContext {
-            tail: TailContext { meter: &meter_openai, rows: &TestRows, archive: &archive_16, redactor: &TestNoRedaction, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        let build_snap_conv = |salt: usize| -> Vec<AgentMessage> {
-            let before_snap = format!("{} {} {}", "a1".repeat(500), "plain ".repeat(350), "b2".repeat(500));
-            let snap_1 = format!("{before_snap}\nSnapshot: p1-s1\nstate {salt:06}");
-            let snap_2 = "Snapshot: p1-s2\nnewer state";
-            let mut latest = AgentMessage::user("continue");
-            latest.typed = true;
-            vec![
-                AgentMessage::assistant("", vec![ToolCall { id: "b1".into(), name: "browser".into(), arguments: serde_json::json!({}), native_type: None }]),
-                AgentMessage::tool_text("b1", snap_1, ToolKind::Normal),
-                AgentMessage::assistant("", vec![ToolCall { id: "b2".into(), name: "browser".into(), arguments: serde_json::json!({}), native_type: None }]),
-                AgentMessage::tool_text("b2", snap_2, ToolKind::Normal),
-                latest,
-            ]
-        };
-        let (snap_digit_salt, snap_mixed_salts) = mine_all_digit_salt(build_snap_conv, |msgs| {
-            let mut out = String::new();
-            for m in msgs {
-                out.push_str(&mixdog_js::json_stringify(&TestRows.row(m)));
-                out.push('\n');
-            }
-            let h = format!("{:x}", Sha256::digest(out.as_bytes()));
-            h[..16].to_owned()
-        });
-        let snap_convs = [
-            build_snap_conv(snap_digit_salt),
-            build_snap_conv(snap_mixed_salts[0]),
-            build_snap_conv(snap_mixed_salts[1]),
-            build_snap_conv(snap_mixed_salts[2]),
-        ];
-        let snap_opts = FreshOptions {
-            force: true,
-            preview: true,
-            preview_summary: false,
-            reserve_tokens: 0,
-            max_budget_tokens: 0,
-            context_window: 100_000,
-            ..FreshOptions::default()
-        };
-        let snap_exact_0 = fresh_context_compact_messages_with_skills_and_room(&ctx_16, &snap_convs[0], 50_000, &snap_opts, None, None, None).await.unwrap();
-        let snap_exact_1 = fresh_context_compact_messages_with_skills_and_room(&ctx_16, &snap_convs[1], 50_000, &snap_opts, None, None, None).await.unwrap();
-        let snap_min = meter_openai.compact_messages(&snap_exact_0.result.messages);
-        let snap_max = meter_openai.compact_messages(&snap_exact_1.result.messages);
-        assert!(snap_max > snap_min + 100, "real 16-hex archive filename digits must swing superseded observation by >100 tokens ({snap_min} vs {snap_max})");
-        let snap_inside = snap_min + 10;
-        assert!(fresh_context_compact_messages_with_skills_and_room(&ctx_16, &snap_convs[0], snap_inside, &snap_opts, None, None, None).await.is_ok());
-        assert!(
-            zero_margin_probe_outcome(&ctx_16, &snap_convs[0], snap_inside, &snap_opts).await.is_err(),
-            "margin=0 probe MUST fail on all-digit 16-hex archive filename at mandatory-cost boundary"
-        );
-        for (i, conv) in snap_convs.iter().enumerate() {
-            let exact = fresh_context_compact_messages_with_skills_and_room(&ctx_16, conv, snap_inside, &snap_opts, None, None, None).await;
-            assert_eq!(exact.is_ok(), i == 0);
-            assert!(matches!(run_analytical(&ctx_16, conv, snap_inside, &snap_opts).await, AnalyticalEval::NeedsExact));
-            assert!(matches!(run_analytical(&ctx_16, conv, snap_max, &snap_opts).await, AnalyticalEval::Ready(Ok(_))));
-            assert!(matches!(run_analytical(&ctx_16, conv, snap_min - 1, &snap_opts).await, AnalyticalEval::Ready(Err((FreshError::LatestTurnExceeds(_), _)))));
-        }
-    }
-
-    #[tokio::test]
-    async fn probe_archive_falls_back_on_whitespace_rejecting_and_size_dependent_stores() {
-        use super::super::estimate::MessageMeter;
-        use crate::message::ToolKind;
-        use mixdog_core_api::domain::provider::ToolCall;
-        use mixdog_protocol::ProviderId;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct WhitespaceRejectingArchive {
-            opt_in: bool,
-            preview_calls: AtomicUsize,
-        }
-        impl WhitespaceRejectingArchive {
-            fn make(&self, content: &str) -> Option<Artifact> {
-                if content.trim().is_empty() {
-                    return None;
-                }
-                let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
-                let path = format!("ws/{}.txt", &hash[..16]);
-                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash })
-            }
-        }
+    async fn the_header_written_with_the_archive_is_that_of_the_covered_messages() {
+        struct Failing;
         #[async_trait]
-        impl crate::offload::ArtifactStore for WhitespaceRejectingArchive {
-            async fn persist(&self, content: &str) -> Option<Artifact> {
-                self.make(content)
+        impl crate::offload::ArtifactStore for Failing {
+            async fn persist(&self, _: &str) -> Option<Artifact> {
+                None
             }
-            async fn preview(&self, content: &str) -> Option<Artifact> {
-                self.preview_calls.fetch_add(1, Ordering::Relaxed);
-                self.make(content)
-            }
-            fn is_uniform_content_addressed(&self) -> bool {
-                self.opt_in
+            async fn preview(&self, _: &str) -> Option<Artifact> {
+                None
             }
         }
-
-        struct SizeDependentArchive;
-        #[async_trait]
-        impl crate::offload::ArtifactStore for SizeDependentArchive {
-            async fn persist(&self, content: &str) -> Option<Artifact> {
-                self.preview(content).await
-            }
-            async fn preview(&self, content: &str) -> Option<Artifact> {
-                let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
-                let path = if content.len() < 64 { format!("s/{hash}.txt") } else { format!("s/{}/{hash}.txt", "long_dir_".repeat(40)) };
-                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash })
-            }
-        }
-
-        let owner = ProviderId::from("openai");
+        let owner = mixdog_protocol::ProviderId::from("openai");
         let meter = MessageMeter { media: &TestNoMedia, replay_owner: &owner };
-        let conv = vec![
-            AgentMessage::user("first turn"),
-            AgentMessage::assistant(
-                "run tool",
-                vec![ToolCall { id: "t1".into(), name: "bash".into(), arguments: serde_json::json!({"cmd": "ls"}), native_type: None }],
-            ),
-            AgentMessage::tool_text("t1", "x".repeat(40_000), ToolKind::Normal),
-            AgentMessage::assistant(
-                "run tool 2",
-                vec![ToolCall { id: "t2".into(), name: "bash".into(), arguments: serde_json::json!({"cmd": "pwd"}), native_type: None }],
-            ),
-            AgentMessage::tool_text("t2", "ok", ToolKind::Normal),
-            AgentMessage::user("latest question"),
-        ];
-        let opts_sum = FreshOptions {
-            force: true,
-            preview: true,
-            preview_summary: true,
-            reserve_tokens: 0,
-            max_budget_tokens: 0,
-            context_window: 10_000,
-            ..FreshOptions::default()
-        };
-        let opts_rules = FreshOptions { preview_summary: false, ..opts_sum.clone() };
+        // A row of its own file: a store that fails stops the archive there.
+        let live = [AgentMessage::user("x".repeat(20_000)), AgentMessage::assistant("done", Vec::new()), AgentMessage::user("next")];
+        for archive in [&TestArchive as &dyn crate::offload::ArtifactStore, &Failing] {
+            let tail = TailContext { meter: &meter, rows: &TestRows, archive, redactor: &TestNoRedaction, preview: false };
+            let ctx = FreshContext { tail, attachments: &TestNoAttachments };
+            for covered in 0..=live.len() {
+                let (_, header) = archive_and_header(&ctx, &live, covered).await;
+                assert_eq!(header, compact_header(&TestRows, &live[..covered]), "{covered}");
+            }
+        }
+    }
 
-        // 1. Even if a store opts in, returning None for ""/"\n\n" must yield Unbounded -> NeedsExact, NEVER archive failure.
-        let ws_opt_in = WhitespaceRejectingArchive { opt_in: true, preview_calls: AtomicUsize::new(0) };
-        assert!(matches!(ProbeArchive::probe(&ws_opt_in).await, ProbeArchive::Unbounded));
-        let ctx_ws_opt = FreshContext {
-            tail: TailContext { meter: &meter, rows: &TestRows, archive: &ws_opt_in, redactor: &TestNoRedaction, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        assert!(matches!(run_analytical(&ctx_ws_opt, &conv, 8_000, &opts_sum).await, AnalyticalEval::NeedsExact));
-        assert!(matches!(run_analytical(&ctx_ws_opt, &conv, 8_000, &opts_rules).await, AnalyticalEval::NeedsExact));
-        let exact = fresh_context_compact_messages_with_skills_and_room(&ctx_ws_opt, &conv, 8_000, &opts_sum, None, None, None)
-            .await
-            .expect("exact compaction succeeds for whitespace-rejecting store");
-        let summary = exact.result.messages.iter().find(|m| m.source == Some(Source::CompactSummary)).expect("summary present");
-        assert!(summary.text().contains(TRANSCRIPT_POINTER_LEAD), "real archive pointer must be present");
-
-        // 2. Default (non-opt-in) whitespace-rejecting store must not even receive synthetic probe calls.
-        let ws_default = WhitespaceRejectingArchive { opt_in: false, preview_calls: AtomicUsize::new(0) };
-        assert!(matches!(ProbeArchive::probe(&ws_default).await, ProbeArchive::Unbounded));
-        assert_eq!(ws_default.preview_calls.load(Ordering::Relaxed), 0);
-
-        // 3. Size-dependent custom store (default opt-in = false) must not be trusted by analytical probing.
-        assert!(matches!(ProbeArchive::probe(&SizeDependentArchive).await, ProbeArchive::Unbounded));
-        let ctx_size = FreshContext {
-            tail: TailContext { meter: &meter, rows: &TestRows, archive: &SizeDependentArchive, redactor: &TestNoRedaction, preview: true },
-            attachments: &TestNoAttachments,
-        };
-        assert!(matches!(run_analytical(&ctx_size, &conv, 8_000, &opts_sum).await, AnalyticalEval::NeedsExact));
-        assert!(matches!(run_analytical(&ctx_size, &conv, 8_000, &opts_rules).await, AnalyticalEval::NeedsExact));
+    /// Defect caught: measuring only as much of the conversation as the answer needs changed the answer.
+    #[tokio::test]
+    async fn restore_room_is_what_the_whole_conversation_measured_gives() {
+        let owner = mixdog_protocol::ProviderId::from("openai");
+        let meter = MessageMeter { media: &TestNoMedia, replay_owner: &owner };
+        let tail = TailContext { meter: &meter, rows: &TestRows, archive: &TestArchive, redactor: &TestNoRedaction, preview: true };
+        let ctx = FreshContext { tail, attachments: &TestNoAttachments };
+        // The orphaned result makes the repaired form another one.
+        let mut messages: Vec<AgentMessage> = (0..12).map(|i| AgentMessage::user("word ".repeat(40 * i + 1))).collect();
+        messages.push(AgentMessage::tool_text("orphan", "x ".repeat(500), crate::message::ToolKind::Normal));
+        let input = FreshInput::read(&ctx, &messages).await;
+        let whole = meter.compact_messages(&messages).min(meter.compact_messages(&input.base));
+        for share in [0, 1, 100, 10_000] {
+            for kept in [0, whole / 3, whole - 1, whole, whole + 7] {
+                for ceiling in [0, kept, kept + 50, 1_000_000] {
+                    let expected = share.min(whole.saturating_sub(kept) / 2).min(ceiling.saturating_sub(kept));
+                    assert_eq!(restore_room(share, &mut Before::new(&meter, &input), kept, ceiling), expected, "{share} {kept} {ceiling}");
+                }
+                assert_eq!(Before::new(&meter, &input).exceeds(kept), whole > kept, "{kept}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2605,7 +1627,7 @@ mod tests {
             fn reads_disk(&self) -> bool {
                 true
             }
-            async fn read_slice(&self, _path: &str, _window: Option<LineWindow>, _max_chars: usize) -> DiskReadOutcome {
+            async fn read_slice(&self, _path: &str, _window: Option<LineWindow>, _edited: Option<&str>, _max_chars: usize) -> DiskReadOutcome {
                 self.read_called.store(true, Ordering::Relaxed);
                 self.media_tokens.store(10_000, Ordering::Relaxed);
                 DiskReadOutcome::Content(DiskFileSlice { start_line: 1, end_line: 3, total_lines: 3, body: "fn main() {}\n".into(), truncated: false })
@@ -2617,9 +1639,8 @@ mod tests {
         let restorer = RisingMediaRestorer { media_tokens, read_called: AtomicBool::new(false) };
         let owner = ProviderId::from("openai");
         let meter = MessageMeter { media: &media, replay_owner: &owner };
-        let archive = DirArchive { path_prefix: "mem/".into(), display_prefix: "mem/".into(), file_prefix: "", hash_len: 16, ext: ".txt" };
         let ctx = FreshContext {
-            tail: TailContext { meter: &meter, rows: &TestRows, archive: &archive, redactor: &TestNoRedaction, preview: false },
+            tail: TailContext { meter: &meter, rows: &TestRows, archive: &TestArchive, redactor: &TestNoRedaction, preview: false },
             attachments: &TestNoAttachments,
         };
         let latest_with_media = AgentMessage::new(Message::new(
@@ -2649,7 +1670,7 @@ mod tests {
             handoff_text: "## Goal\n- continue".into(),
             reserve_tokens: 0,
             max_budget_tokens: 0,
-            context_window: 8_000,
+            context_window: 200_000,
             ..FreshOptions::default()
         };
         let err = fresh_context_compact_messages_with_skills_and_room(&ctx, &conv, 8_000, &opts, None, Some(&restorer), None)

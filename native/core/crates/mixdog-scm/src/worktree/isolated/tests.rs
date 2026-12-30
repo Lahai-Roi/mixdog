@@ -224,7 +224,7 @@ async fn dirty_lead_snapshot_main_linked_worktree_and_subfolder() {
     verify_dirty_snapshot_scenario(&linked_sub, &linked_sub.join("sub/pkg"), &data, "subfolder").await;
 }
 
-/// Whole-patch integrate covers binary edits, renames, deletions, multi-turn commits inside the
+/// Whole-patch integrate covers binary edits, renames, deletions, a file replaced by a directory, multi-turn commits inside the
 /// copy, and no-op integrate when the copy has no effective diff.
 #[tokio::test]
 async fn binary_rename_delete_multiturn_commits_and_noop_integrate() {
@@ -239,6 +239,7 @@ async fn binary_rename_delete_multiturn_commits_and_noop_integrate() {
     write_file(&repo.join("asset.bin"), &bin_v1);
     write_file(&repo.join("old.txt"), "rename me\nline2\n");
     write_file(&repo.join("drop.txt"), "delete me\n");
+    write_file(&repo.join("entry"), "old file\n");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "base"]);
 
@@ -259,6 +260,8 @@ async fn binary_rename_delete_multiturn_commits_and_noop_integrate() {
     git(&wt1, &["add", "asset.bin"]);
     git(&wt1, &["commit", "-m", "worker intermediate commit"]);
     std::fs::remove_file(wt1.join("drop.txt")).unwrap();
+    std::fs::remove_file(wt1.join("entry")).unwrap();
+    write_file(&wt1.join("entry/child.txt"), "nested\n");
 
     let head_before = rev(&repo, "HEAD");
     let res = iso
@@ -274,6 +277,7 @@ async fn binary_rename_delete_multiturn_commits_and_noop_integrate() {
     assert!(!repo.join("old.txt").exists());
     assert_eq!(std::fs::read_to_string(repo.join("renamed.txt")).unwrap(), "rename me\nline2\n");
     assert!(!repo.join("drop.txt").exists());
+    assert_eq!(std::fs::read_to_string(repo.join("entry/child.txt")).unwrap(), "nested\n", "a file replaced by a directory");
 
     // (b) Worker with no effective diff: integrate removes copy cleanly with empty touched_paths.
     let w2 = iso
@@ -455,6 +459,108 @@ async fn worktreeinclude_links_copies_and_dependency_setup() {
     assert!(dep_res.copy_removed);
     assert_eq!(dep_res.touched_paths, vec!["app.py"]);
     assert_eq!(std::fs::read_to_string(dep_repo.join("app.py")).unwrap(), "VALUE = 2\n");
+}
+
+/// Project folders `dirs` of a repository, each a pip project the main checkout installed, so its setup is planned: a `venv`
+/// step run by `venv.py` with the given source, then a `pip` step run by the environment's own Python.
+fn write_pip_projects(repo: &Path, dirs: &[(&str, &str)]) {
+    init_repo(repo);
+    write_file(&repo.join(".gitignore"), ".venv/\n__pycache__/\n.env.local\n");
+    write_file(&repo.join(".env.local"), "A=1\n");
+    write_file(&repo.join("app.py"), "VALUE = 1\n");
+    for (dir, venv) in dirs {
+        let project = repo.join(dir);
+        write_quick_python_modules(&project);
+        write_file(&project.join("requirements.txt"), "# offline\n");
+        if !venv.is_empty() {
+            write_file(&project.join("venv.py"), venv);
+        }
+        std::fs::create_dir_all(project.join(".venv")).unwrap();
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+}
+
+const FAILING_VENV: &str = "import sys\nopen('left.txt', 'w').write('junk')\nopen('requirements.txt', 'a').write('# junk')\nopen('../.env.local', 'a').write('B=2')\nprint('TOKEN=output-secret')\nsys.exit(3)\n";
+
+/// A setup command that fails and one that cannot start are named in the copy's record without their output, the others still run, and
+/// whatever a finished or a failed one left belongs to the copy's baseline, not to the worker's change.
+#[tokio::test]
+async fn failed_dependency_setups_are_named_and_what_setups_left_is_never_integrated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let made = "import os, sys\nopen('made.txt', 'w').write('made')\nsys.path.remove(os.path.dirname(__file__))\nimport venv\nvenv.main(['--without-pip', *sys.argv[1:]])\n";
+    write_pip_projects(&repo, &[("a", FAILING_VENV), ("b", made), ("c", FAILING_VENV)]);
+    write_file(&repo.join("app.py"), "VALUE = 2\n");
+    git(&repo, &["add", "app.py"]);
+    write_file(&repo.join("app.py"), "VALUE = 3\n");
+
+    let iso = make_engine(&tmp.path().join("data"));
+    let cancel = CancellationToken::new();
+    let worker = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: repo.clone(), owner_session_id: "lead".into(), worker_tag: "w".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let failures = &worker.setup_failures;
+    assert_eq!(failures.len(), 4, "{failures:#?}");
+    for (at, dir) in [(0, "a"), (2, "c")] {
+        let (exited, unstarted) = (&failures[at], &failures[at + 1]);
+        assert!(exited.starts_with(&format!("pip ({dir}): \"")) && exited.ends_with("\" -m venv .venv (exit code 3)"), "{exited}");
+        assert!(unstarted.starts_with(&format!("pip ({dir}): \"")) && unstarted.ends_with("-r requirements.txt (could not be started)"), "{unstarted}");
+    }
+    assert_eq!(iso.get_worker(&worker.id, &cancel).await.unwrap().unwrap().setup_failures, *failures);
+
+    let copy = PathBuf::from(&worker.worktree_root);
+    assert!(copy.join("b/.venv/pip-args.txt").exists(), "the setups after a failed one still run");
+    assert_eq!(std::fs::read_to_string(copy.join("b/made.txt")).unwrap(), "made", "what a completed setup left stays");
+    assert_eq!(std::fs::read_to_string(copy.join("a/left.txt")).unwrap(), "junk", "and what a failed one left");
+    assert!(iso.worker_is_unchanged(&worker, &cancel).await.unwrap(), "the setup's own files are no change of the worker");
+    assert_eq!(rev(&repo, &format!("{}^{{tree}}", worker.base_ref)), worker.baseline_tree, "the baseline is pinned");
+    assert_eq!(blob(&copy, ":app.py"), "VALUE = 2\n", "the staged state survives the setup");
+
+    write_file(&copy.join("app.py"), "VALUE = 4\n");
+    let res = iso
+        .integrate_worker(IntegrateWorkerRequest { worker_id: worker.id, lead_cwd: repo.clone(), owner_session_id: Some("lead".into()) }, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(res.touched_paths, ["app.py"], "nothing a setup left is taken for the worker's change");
+    assert!(!repo.join("a/left.txt").exists() && !repo.join("b/made.txt").exists(), "nor reaches the Lead's tree");
+}
+
+/// A cancel while a later setup runs is a cancellation, whatever failed before it, and leaves no copy.
+#[tokio::test]
+async fn a_cancel_after_a_failed_dependency_setup_stays_a_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data, running) = (tmp.path().join("repo"), tmp.path().join("data"), tmp.path().join("running"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let blocking = format!("import time\nopen({:?}, 'w').close()\ntime.sleep(600)\n", running.to_string_lossy());
+    write_pip_projects(&repo, &[("a", FAILING_VENV), ("b", &blocking)]);
+
+    let iso = make_engine(&data);
+    let cancel = CancellationToken::new();
+    let create = iso.create_worker(
+        CreateWorkerRequest { lead_cwd: repo.clone(), owner_session_id: "lead".into(), worker_tag: "w".into(), limits: IsolationLimits::default() },
+        &cancel,
+    );
+    let stop = async {
+        while !running.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    tokio::pin!(create);
+    let created = tokio::select! {
+        created = &mut create => created,
+        () = stop => create.await,
+    };
+    assert_eq!(created.unwrap_err().reason, IsolationReason::Cancelled);
+    assert!(iso.list_workers_whole(&CancellationToken::new()).await.unwrap().is_empty());
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1, "the cancelled copy is removed");
 }
 
 /// Unchanged detection checks HEAD, index, working tree, copied `.worktreeinclude` files, and
@@ -796,6 +902,31 @@ async fn conflicting_later_user_edits_are_refused_atomically_and_preserve_copy()
     let merged_long = std::fs::read_to_string(repo.join("long.txt")).unwrap();
     assert!(merged_long.starts_with("worker-line-1\n"), "worker hunk must land: {merged_long}");
     assert!(merged_long.ends_with("user-later-line-30\n"), "later user save must NEVER be overwritten: {merged_long}");
+
+    // (e) A non-empty directory in Lead's tree where the worker added a file refuses the whole patch: the mergeable edit of
+    // the other file is not written either.
+    let w_dir = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: repo.clone(), owner_session_id: "lead".into(), worker_tag: "w-dir".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let wt_dir = PathBuf::from(&w_dir.effective_cwd);
+    write_file(&wt_dir.join("long.txt"), merged_long.replacen("line-2\n", "worker-line-2\n", 1));
+    write_file(&wt_dir.join("collide"), "worker-file-at-dir\n");
+    let user_dir = merged_long.replacen("line-29\n", "user-unstaged-line-29\n", 1);
+    write_file(&repo.join("long.txt"), &user_dir);
+    write_file(&repo.join("collide/keep.txt"), "important-dir-file\n");
+    let err_dir = iso
+        .integrate_worker(IntegrateWorkerRequest { worker_id: w_dir.id.clone(), lead_cwd: repo.clone(), owner_session_id: Some("lead".into()) }, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err_dir.reason, IsolationReason::PatchMismatch);
+    assert!(err_dir.paths.iter().any(|p| p == "collide"), "must report colliding directory path: {:?}", err_dir.paths);
+    assert_eq!(std::fs::read_to_string(repo.join("long.txt")).unwrap(), user_dir);
+    assert_eq!(std::fs::read_to_string(repo.join("collide/keep.txt")).unwrap(), "important-dir-file\n");
+    assert!(wt_dir.exists(), "copy must be kept on directory collision mismatch");
 }
 
 /// Startup housekeeping never writes to Lead's destination tree even when legacy journal files
@@ -1060,52 +1191,6 @@ async fn racing_integrations_serialize_and_cancelled_integrate_keeps_copy() {
     assert_eq!(err.reason, IsolationReason::Cancelled);
     assert!(!repo.join("extra.txt").exists());
     assert!(Path::new(&w3.worktree_root).exists());
-}
-
-/// Adding a file where a non-empty directory exists in Lead's tree alongside an edit to another
-/// file must refuse with `PatchMismatch` before touching any destination file, preserving Lead's
-/// unstaged edit and keeping the worker copy.
-#[tokio::test]
-async fn directory_collision_mismatch_writes_nothing_and_preserves_user_edits() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    let data = tmp.path().join("data");
-    std::fs::create_dir_all(&repo).unwrap();
-    init_repo(&repo);
-    let long_base: String = (1..=20).map(|i| format!("line-{i}\n")).collect();
-    write_file(&repo.join("other.txt"), &long_base);
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "base"]);
-
-    let iso = make_engine(&data);
-    let cancel = CancellationToken::new();
-    let w = iso
-        .create_worker(
-            CreateWorkerRequest { lead_cwd: repo.clone(), owner_session_id: "lead".into(), worker_tag: "w-dir".into(), limits: IsolationLimits::default() },
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let wt = PathBuf::from(&w.effective_cwd);
-    write_file(&wt.join("other.txt"), long_base.replacen("line-1\n", "worker-line-1\n", 1));
-    write_file(&wt.join("collide"), "worker-file-at-dir\n");
-
-    // Lead has an unstaged edit on a non-overlapping line of `other.txt` AND a non-empty directory `collide/`.
-    let user_other = long_base.replacen("line-20\n", "user-unstaged-line-20\n", 1);
-    write_file(&repo.join("other.txt"), &user_other);
-    write_file(&repo.join("collide/keep.txt"), "important-dir-file\n");
-
-    let err = iso
-        .integrate_worker(IntegrateWorkerRequest { worker_id: w.id.clone(), lead_cwd: repo.clone(), owner_session_id: Some("lead".into()) }, &cancel)
-        .await
-        .unwrap_err();
-    assert_eq!(err.reason, IsolationReason::PatchMismatch);
-    assert!(err.paths.iter().any(|p| p == "collide"), "must report colliding directory path: {:?}", err.paths);
-
-    // Nothing in Lead's tree was written or unlinked, and the worker copy is kept.
-    assert_eq!(std::fs::read_to_string(repo.join("other.txt")).unwrap(), user_other);
-    assert_eq!(std::fs::read_to_string(repo.join("collide/keep.txt")).unwrap(), "important-dir-file\n");
-    assert!(wt.exists(), "copy must be kept on directory collision mismatch");
 }
 
 /// Integration keeps a copy after a clean apply only when copied `.worktreeinclude` files or
@@ -1537,46 +1622,6 @@ async fn replaced_include_link_counts_as_worker_work_and_cleanup_preserves_regul
         .unwrap();
     assert!(res_del.copy_removed, "empty copy with only a deleted include link should be removed");
     assert_eq!(std::fs::read_to_string(repo.join("local.cfg")).unwrap(), "lead-config=1\n");
-}
-
-/// Deleting a tracked file and replacing that path with a directory containing new files in the
-/// same patch passes the post-apply existence check cleanly.
-#[tokio::test]
-async fn integrate_accepts_deleted_file_replaced_by_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    let data = tmp.path().join("data");
-    std::fs::create_dir_all(&repo).unwrap();
-    init_repo(&repo);
-    write_file(&repo.join("entry"), "old file\n");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "base"]);
-
-    let iso = make_engine(&data);
-    let cancel = CancellationToken::new();
-    let w = iso
-        .create_worker(
-            CreateWorkerRequest {
-                lead_cwd: repo.clone(),
-                owner_session_id: "lead".into(),
-                worker_tag: "w-file-to-dir".into(),
-                limits: IsolationLimits::default(),
-            },
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let wt = PathBuf::from(&w.effective_cwd);
-    std::fs::remove_file(wt.join("entry")).unwrap();
-    write_file(&wt.join("entry/child.txt"), "nested\n");
-
-    let res = iso
-        .integrate_worker(IntegrateWorkerRequest { worker_id: w.id.clone(), lead_cwd: repo.clone(), owner_session_id: Some("lead".into()) }, &cancel)
-        .await
-        .unwrap();
-    assert!(res.copy_removed, "clean file-to-directory integrate should remove the copy");
-    assert!(repo.join("entry").is_dir(), "entry must be a directory after apply");
-    assert_eq!(std::fs::read_to_string(repo.join("entry/child.txt")).unwrap(), "nested\n");
 }
 
 /// A worker copy whose index marks tracked files `assume-unchanged` or `skip-worktree` must never

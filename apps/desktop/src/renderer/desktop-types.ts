@@ -110,7 +110,7 @@ export type TranscriptItem = RecordValue & {
 
 export type TranscriptRoomRow = {
   id?: string;
-  kind: 'user' | 'speech' | 'pass' | 'cap' | 'stopped' | 'interrupted' | 'typing';
+  kind: 'user' | 'speech' | 'pass' | 'cap' | 'stopped' | 'interrupted' | 'notice' | 'typing';
   speaker?: string;
   name?: string;
   /** A typing row: nobody types, the room is choosing the next speaker (the core's hand-off band). */
@@ -122,6 +122,9 @@ export type TranscriptRoomRow = {
   /** A failed pass: every member a run of failures stands for, and why. */
   names?: string[];
   reason?: string;
+  /** What a notice, or the refused audio or video of a failed pass, is worded by. */
+  code?: string;
+  params?: Record<string, string>;
   limit?: 'rounds' | 'messages' | 'usage';
   /** A usage-limit stop: what ran out, on which model, and when it resets. */
   usage?: {
@@ -157,6 +160,10 @@ export type Toast = RecordValue & {
   /** `text` is the app's own sentence: an error toast heads with it as written. */
   headline?: boolean;
   action?: ToastAction;
+  /** Stays until it is closed: by the user, or by its owner. */
+  standing?: boolean;
+  /** The user closed it. */
+  onDismiss?(): void;
 };
 export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'abandoned';
 export type TodoTask = {
@@ -214,10 +221,14 @@ export type Snapshot = RecordValue & {
   replayPending?: true;
   /** A provisional stored tail, not a live lane or a completed recovery. */
   transcriptPreview?: true;
+  /** A preview this phone stored of its last view (remote-stored-view.ts): shown while the PC is not connected yet. */
+  transcriptStored?: true;
   /** The host is restoring this session's subscription and has not finished: the state shown is the one held before. Read
    *  by the pane's watch only (use-session-lane-read.ts); the frame after the restore does not carry it. */
   restoreOwed?: true;
   streamingTail?: TranscriptItem | null;
+  /** The thought the model is at (`kind: 'thought'`), its words so far; it joins `items` under its own id once whole. */
+  streamingThought?: TranscriptItem | null;
   busy?: boolean;
   commandBusy?: boolean;
   queued?: unknown[];
@@ -247,7 +258,6 @@ export type Snapshot = RecordValue & {
   /** Setup tool `open`: navigate to the settings surface named by this slash
    *  command. `seq` increases per request so a repeat of the same command
    *  still fires. */
-  uiOpenRequest?: { command: string; seq: number; at?: number } | null;
   setupUiRequest?: { id: string; at: number } | null;
   /** Setup tool mutation: settings readers re-read; `seq` increases per change. */
   setupChanged?: { action: string; seq: number; at?: number } | null;
@@ -272,7 +282,6 @@ export type Snapshot = RecordValue & {
   contextTokens?: number;
   contextDefaultPercent?: number;
   selectedContextWindow?: number;
-  thinking?: unknown;
   spinner?: RecordValue | null;
   /** The session's open turn loop (the core's runtime `turnLoop`), absent while none is open: its start and what holds it. */
   turnLoop?: {
@@ -314,6 +323,8 @@ export type Snapshot = RecordValue & {
       taskId?: string;
       task_id?: string;
       command?: string;
+      /** What the core names the command by on its row (`row_label`). */
+      label?: string;
       cwd?: string;
       startedAt?: number | string | null;
       /** Killed, but not every process is confirmed gone; the folder stays held. */
@@ -324,6 +335,7 @@ export type Snapshot = RecordValue & {
       taskId?: string;
       task_id?: string;
       command?: string;
+      label?: string;
       cwd?: string;
       startedAt?: number | string | null;
       status?: string;

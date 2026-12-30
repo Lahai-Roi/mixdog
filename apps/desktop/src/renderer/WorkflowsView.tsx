@@ -190,7 +190,7 @@ export function WorkflowsPane({ api = window.mixdogDesktop, active = true }: { a
         <WorkflowEditorDialogs
           api={api}
           editors={editors}
-          models={models}
+          catalog={values.quickProviderModels}
           providerSetup={providerSetup}
           webSearchModels={webSearchModels}
           providerNames={providerNames}
@@ -211,7 +211,11 @@ export function WorkflowsPane({ api = window.mixdogDesktop, active = true }: { a
             getReorderProps={workflowOrder.getReorderProps}
             later={later}
             onNew={editors.newWorkflow}
-            onOpen={(id, name, deletable, armDelete) => void openEditor(id, name, deletable, armDelete)}
+            onOpen={(id, name, deletable, armDelete) => {
+              // Only the list knows that a saved pack stands over a shipped one.
+              const row = workflows.find((workflow) => workflow.id === id);
+              void openEditor(id, name, deletable, armDelete, row?.overridesBuiltIn === true);
+            }}
             openRowMenu={openRowMenu}
           />
           {/* The Lead runs on the Main route; its work rules come from the selected
@@ -259,7 +263,7 @@ export function WorkflowsPane({ api = window.mixdogDesktop, active = true }: { a
                 type="button"
                 className="schedules-row utilities-row sidebar-resource-row workflows-agent-summary-row workflows-default-agent-summary-row"
                 style={{ order: defaultAgentOrder.orderedIds.indexOf('web-search') }}
-                title={t('Use when running the web_search tool.')}
+                data-tooltip={t('Agent settings')}
                 disabled={busy}
                 aria-label={t('Edit Web Search')}
                 onClick={() =>
@@ -269,7 +273,6 @@ export function WorkflowsPane({ api = window.mixdogDesktop, active = true }: { a
                     route: webSearchRoute,
                     capability: 'setWebSearchRoute',
                     modelKind: 'webSearch',
-                    description: t('Use when running the web_search tool.'),
                     readOnlyDefinition: true,
                     instructions: BUILTIN_INSTRUCTIONS['web-search'],
                   })

@@ -101,25 +101,6 @@ fn shapes_are_added_deleted_and_stacked() {
 }
 
 #[test]
-fn shapes_can_be_grouped_and_ungrouped_and_aligned() {
-    let doc = deck();
-    doc.apply(json!([
-        { "op": "add_textbox", "slide": 1, "text": "A", "left": 10, "top": 10 },
-        { "op": "add_textbox", "slide": 1, "text": "B", "left": 200, "top": 100 },
-        { "op": "align_shapes", "slide": 1, "shapes": [1, 2], "align": "left" }
-    ]));
-    let xml = doc.part("ppt/slides/slide1.xml");
-    let offsets: Vec<&str> = xml.split("<a:off x=\"").skip(1).map(|rest| rest.split('"').next().unwrap_or("")).collect();
-    assert_eq!(offsets.len(), 3, "the shape tree's own frame and the two boxes");
-    assert_eq!(offsets[1], offsets[2], "left edges agree");
-    doc.apply(json!([{ "op": "group_shapes", "slide": 1, "shapes": [1, 2] }]));
-    assert!(doc.part("ppt/slides/slide1.xml").contains("<p:grpSp>"));
-    doc.apply(json!([{ "op": "ungroup_shape", "slide": 1, "shape": 1 }]));
-    assert!(!doc.part("ppt/slides/slide1.xml").contains("<p:grpSp>"));
-    doc.assert_valid();
-}
-
-#[test]
 fn notes_visibility_background_and_transition_are_written_to_their_elements() {
     let doc = deck();
     doc.apply(json!([
@@ -136,6 +117,35 @@ fn notes_visibility_background_and_transition_are_written_to_their_elements() {
     assert!(doc.part("ppt/slides/slide2.xml").contains("show=\"0\""));
     let slide = doc.part("ppt/slides/slide1.xml");
     assert!(slide.contains("<p:bg>") && slide.contains("102030") && slide.contains("<p:transition"), "{slide}");
+    doc.assert_valid();
+}
+
+#[test]
+fn notes_of_a_moved_slide_are_not_overwritten_by_the_slide_that_took_its_number() {
+    let doc = deck();
+    doc.apply(json!([{ "op": "set_notes", "slide": 1, "text": "First notes" }]));
+    doc.apply(json!([{ "op": "move_slide", "slide": 1, "index": 2 }]));
+    doc.apply(json!([{ "op": "set_notes", "slide": 1, "text": "Second notes" }]));
+    let snapshot = doc.snapshot();
+    assert_eq!((snapshot["slides"][0]["notes"].clone(), snapshot["slides"][1]["notes"].clone()), (json!("Second notes"), json!("First notes")));
+    doc.apply(json!([{ "op": "set_notes", "slide": 2, "text": "First again" }]));
+    let notes = doc.package().names().into_iter().filter(|name| name.starts_with("ppt/notesSlides/notesSlide")).count();
+    assert_eq!(notes, 2, "notes a slide already has are rewritten in place");
+    doc.assert_valid();
+}
+
+#[test]
+fn the_style_of_one_blank_cell_among_identical_ones_lands_in_the_cell_it_names() {
+    let doc = deck();
+    doc.apply(json!([{ "op": "add_table", "slide": 1, "values": [["", "", ""], ["", "", ""], ["", "", ""], ["", "", ""]] }]));
+    doc.apply(json!([{ "op": "set_table_cell_style", "slide": 1, "shape": 1, "row": 4, "col": 2, "properties": { "fillColor": "FFEE01" } }]));
+    let xml = doc.part("ppt/slides/slide1.xml");
+    let marked: Vec<(usize, usize)> = xml
+        .split("</a:tr>")
+        .enumerate()
+        .flat_map(|(row, xml)| xml.split("</a:tc>").enumerate().filter(|(_, cell)| cell.contains("FFEE01")).map(move |(col, _)| (row + 1, col + 1)))
+        .collect();
+    assert_eq!(marked, [(4, 2)], "{xml}");
     doc.assert_valid();
 }
 

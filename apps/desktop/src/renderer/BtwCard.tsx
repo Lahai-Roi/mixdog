@@ -106,8 +106,16 @@ function CopyAnswerButton({ text }: { text: string }) {
 }
 
 /** The field under an answer that asks on in the same side chat. */
-function FollowUpField({ onAsk }: { onAsk(question: string): void }) {
-  const [draft, setDraft] = useState('');
+function FollowUpField({
+  begun = '',
+  onDraft,
+  onAsk,
+}: {
+  begun?: string;
+  onDraft?(text: string): void;
+  onAsk(question: string): void;
+}) {
+  const [draft, setDraft] = useState(begun);
   const question = draft.trim();
   return (
     <form
@@ -124,7 +132,10 @@ function FollowUpField({ onAsk }: { onAsk(question: string): void }) {
         value={draft}
         aria-label={t('Ask a follow-up')}
         placeholder={t('Ask a follow-up')}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          onDraft?.(event.target.value);
+        }}
       />
       <button type="submit" className="btw-reply-send" aria-label={t('Send')} disabled={!question}>
         <ArrowUp size={14} aria-hidden="true" />
@@ -138,11 +149,16 @@ export function BtwCard({
   onClose,
   onRetry,
   onFollowUp,
+  reply,
+  onReply,
 }: {
   card: BtwCardState;
   onClose(): void;
   onRetry(): void;
   onFollowUp?(question: string): void;
+  /** The follow-up begun under the card. */
+  reply?: string;
+  onReply?(text: string): void;
 }) {
   const phone = usePhoneSurfaceMarked();
   const pending = card.status === 'pending';
@@ -218,7 +234,9 @@ export function BtwCard({
           </div>
         )}
       </div>
-      {onFollowUp && answer !== null && answerReady && <FollowUpField onAsk={onFollowUp} />}
+      {onFollowUp && answer !== null && answerReady && (
+        <FollowUpField begun={reply} onDraft={onReply} onAsk={onFollowUp} />
+      )}
     </section>
   );
 }

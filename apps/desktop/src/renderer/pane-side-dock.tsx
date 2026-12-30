@@ -1,11 +1,4 @@
-import {
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useRetainedDiff } from './use-retained-diff';
 import { FolderTree } from 'lucide-react';
 import type { SideFileChrome } from './side-surface-strip';
@@ -20,11 +13,11 @@ import { useVisualizeAvailable } from './visualize-store-bridge';
 import { publishPhoneDockSwitch, type PhoneDockSwitchItem } from './phone-dock-switch';
 import {
   clampPaneDockHeight,
-  commitWidthPref,
   PANE_SIDE_DOCK_DEFAULT_HEIGHT,
   PANE_SIDE_DOCK_HEIGHT_KEY,
   PANE_SIDE_DOCK_MIN_HEIGHT,
   paneDockResizeAxis,
+  panelWidthDrag,
   useDiffColumnResize,
   useDockCellWidth,
   useDockCloseRequest,
@@ -33,7 +26,6 @@ import {
   useDockMounting,
   useDockRoomHeight,
   useInlineDockFlag,
-  usePanelWidthDrag,
   useSessionPanelShown,
   useSheetExit,
   useSidePanelPlacement,
@@ -43,13 +35,9 @@ import { PaneDockSurfaceSlot } from './pane-side-dock-surface-slot';
 import { DeferredPersistentSurface } from './PaneSurfaceGate';
 import { isActiveResize, onActiveResizeEnd } from './resize-gesture';
 import {
-  PANE_SIDE_DOCK_WIDTH_KEY,
-  PANE_SIDE_DOCK_DEFAULT_WIDTH,
   PANE_SIDE_DOCK_MIN_WIDTH,
   PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH,
   PANE_SIDE_DOCK_MAX_WIDTH,
-  PANE_SIDE_DOCK_DIFF_WIDTH_KEY,
-  PANE_SIDE_DOCK_DIFF_DEFAULT_WIDTH,
   PANE_SIDE_DOCK_SHEET_FRAME_WIDTH,
   PANE_DOCK_BROWSER_SURFACE,
   PANE_DOCK_TERMINAL_SURFACE,
@@ -60,11 +48,19 @@ import {
   paneDiffShowing,
   paneDockActiveRoot,
   readStoredWidth,
-  readSharedDockWidth,
   type PaneSideDockDiff,
   type PaneSideDockFolder,
   type PaneSideDockEntry,
 } from './pane-side-dock-model';
+import {
+  type PaneDockContent,
+  pairedPanelFloor,
+  paneDockContent,
+  paneDockDefaultWidth,
+  paneDockWidthKey,
+  setPaneDockWidth,
+  useChosenPaneDockWidth,
+} from './pane-side-dock-width';
 
 import { DIFF_STARTUP_DELAY_MS, ReadyGitDiffPane } from './app-shell-components';
 import { FileText as FileIcon } from 'lucide-react';
@@ -74,25 +70,28 @@ import { DownloadSessionContext } from './project-file-download';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { DesktopLoadingSurface } from './RendererRecovery';
 import { EntryOnScreenContext } from './use-session-entry-trace';
+import { DockOpenContext } from './surface-activity';
 import { useMobileRemoteSurface } from './mobile-surface';
 import {
   WorkbenchSidePanel,
-  type WorkbenchSideTitleDragProps,
   type WorkbenchSideViewDescriptor,
   type WorkbenchSideViewGroup,
   type WorkbenchSideViewId,
-  type WorkbenchSideViewPlacement,
 } from './workbench-side-view-layout';
 import { t } from './i18n';
-import { syncComposerCardLayouts } from './composer-card-layout';
+import { syncZoneFits } from './composer-zone-fit';
 import { syncTranscriptWidths } from './transcript-list-resize-patch';
 import { sideFileKey, type PaneSideDockFile } from './side-file-tabs';
-import { SessionRailCard } from './SessionRailCard';
+import { SessionRailCard, type SidePanelPart } from './SessionRailCard';
 import { paneDockRailLayout } from './pane-side-dock-layout';
-import { sessionRailFit, useSessionRailWidth } from './session-rail-layout';
+import {
+  registerSessionRailRoom,
+  sessionRailFit,
+  type SessionRailRoom,
+  useSessionRailWidth,
+} from './session-rail-layout';
 
 export {
-  PANE_SIDE_DOCK_DEFAULT_WIDTH,
   PANE_SIDE_DOCK_MIN_WIDTH,
   PANE_SIDE_DOCK_MAX_WIDTH,
   PANE_SIDE_DOCK_DIFF_DEFAULT_WIDTH,
@@ -124,24 +123,10 @@ export {
   withPaneDockDiffOpened,
   withPaneDockDiffClosed,
   readStoredWidth,
-  readSharedDockWidth,
 } from './pane-side-dock-model';
 export type { PaneSideDockDiff, PaneSideDockFolder, PaneSideDockEntry } from './pane-side-dock-model';
 export type { PaneSideDockFile };
 export { paneDockRailLayout, useRetainedDiff };
-
-function useDockWidthPrefs() {
-  const [dockPref, setDockPref] = useState(readSharedDockWidth);
-  const [diffPref, setDiffPref] = useState(() =>
-    readStoredWidth(
-      PANE_SIDE_DOCK_DIFF_WIDTH_KEY,
-      PANE_SIDE_DOCK_MIN_WIDTH,
-      PANE_SIDE_DOCK_MAX_WIDTH,
-      PANE_SIDE_DOCK_DIFF_DEFAULT_WIDTH
-    )
-  );
-  return { dockPref, setDockPref, diffPref, setDiffPref };
-}
 
 /** The desktop header row for the diff and the panel views. */
 function PaneDockChromeRow({
@@ -285,6 +270,8 @@ type PaneSideDockProps = {
   sessionId?: string;
   /** The New Task draft this pane shows instead: its session panel shows as a session's does. */
   draftId?: string;
+  /** What stands under the session sections in the pane's side panel. */
+  panelParts?: readonly SidePanelPart[];
   /** True while the pane is handing over and this dock stays frozen on the outgoing tab. */
   handingOver?: boolean;
   /** Incoming conversation's dock open state during hand-over so its hidden composer lays out for its future rail. */
@@ -300,6 +287,8 @@ type PaneSideDockProps = {
   onCloseFile?(): void;
   /** A file tab's own close (confirming that tab's unsaved edits). */
   onCloseFileTab?(fileKey: string): void;
+  /** Closes several file tabs, not all, confirming each one's unsaved edits; `show` takes the active one's place. */
+  onCloseFileTabs?(fileKeys: readonly string[], show?: string): void;
   onActivateFile?(fileKey: string): void;
   /** "Keep open": the preview tab becomes a normal tab. */
   onKeepFile?(fileKey: string): void;
@@ -308,18 +297,6 @@ type PaneSideDockProps = {
   /** The project Files tree a transcript folder link revealed; draws its own
    *  DockHeaderRow in its slot. */
   renderFilesSurface?(folder: PaneSideDockFolder, active: boolean, side: { onClose: () => void }): ReactNode;
-  onMoveGroup(
-    sourceRoot: WorkbenchSideViewId,
-    targetSide: 'left' | 'right',
-    targetRoot: WorkbenchSideViewId | null,
-    placement: WorkbenchSideViewPlacement
-  ): void;
-  onMoveView(
-    sourceId: WorkbenchSideViewId,
-    targetSide: 'left' | 'right',
-    targetRoot: WorkbenchSideViewId | null,
-    placement: WorkbenchSideViewPlacement
-  ): void;
   onFocusPane(): void;
   /** A side file tab holds unsaved edits (`fileKey`: sideFileKey). */
   isFileDirty?(fileKey: string): boolean;
@@ -339,7 +316,7 @@ type PaneSideDockProps = {
   /** The Problems body scoped to the side file; shown in a split under the
    *  editor, never in the main pane's bottom panel. */
   renderFileProblems?(file: PaneSideDockFile): ReactNode;
-  renderView(id: WorkbenchSideViewId, active: boolean, titleDragProps: WorkbenchSideTitleDragProps): ReactNode;
+  renderView(id: WorkbenchSideViewId, active: boolean): ReactNode;
 };
 
 /** Which child of an open unit is showing; every flag is false while folded. */
@@ -375,18 +352,6 @@ function paneDockShowing(entry: PaneSideDockEntry, openNow: boolean) {
     sessionDiffPanelShowing,
   };
 }
-
-/** The panel column's drag range: the same for every surface. */
-const PANE_SIDE_DOCK_WIDTH_RANGE = {
-  min: PANE_SIDE_DOCK_MIN_WIDTH,
-  max: PANE_SIDE_DOCK_MAX_WIDTH,
-  initial: PANE_SIDE_DOCK_DEFAULT_WIDTH,
-};
-const PANE_SIDE_DOCK_AGENT_SESSION_WIDTH_RANGE = {
-  min: PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH,
-  max: PANE_SIDE_DOCK_MAX_WIDTH,
-  initial: PANE_SIDE_DOCK_DEFAULT_WIDTH,
-};
 
 /** Expanded, the panel fills the sheet (minus its borders and the diff pair column). */
 function expandedAsideWidth(
@@ -440,6 +405,7 @@ function renderPaneDockSurfaces(
     | 'onClose'
     | 'onCloseFile'
     | 'onCloseFileTab'
+    | 'onCloseFileTabs'
     | 'onActivateFile'
     | 'onKeepFile'
     | 'onCloseFolder'
@@ -475,6 +441,7 @@ function renderPaneDockSurfaces(
     onClose,
     onCloseFile,
     onCloseFileTab,
+    onCloseFileTabs,
     onActivateFile,
     onKeepFile,
     onCloseFolder,
@@ -517,6 +484,7 @@ function renderPaneDockSurfaces(
         renderFileProblems={renderFileProblems}
         onActivateFile={onActivateFile}
         onCloseFileTab={onCloseFileTab}
+        onCloseFileTabs={onCloseFileTabs}
         onKeepFile={onKeepFile}
         onCloseFile={onCloseFile}
         onClose={onClose}
@@ -548,19 +516,20 @@ function renderPaneDockSurfaces(
   return surfaces;
 }
 
-/** An open view that a surface of the dock may cover: nothing in it is on screen then. */
-function CoverableView({ covered, children }: { covered: boolean; children: ReactNode }) {
+/** A view that a surface of the dock may cover, or that goes with the dock: nothing in it is on screen then. */
+function CoverableView({ covered, open, children }: { covered: boolean; open: boolean; children: ReactNode }) {
   const onScreen = useContext(EntryOnScreenContext) && !covered;
-  return <EntryOnScreenContext.Provider value={onScreen}>{children}</EntryOnScreenContext.Provider>;
+  return (
+    <EntryOnScreenContext.Provider value={onScreen}>
+      <DockOpenContext.Provider value={open}>{children}</DockOpenContext.Provider>
+    </EntryOnScreenContext.Provider>
+  );
 }
 
 /** The [diff | panel] row under the header: the paired diff column and the
  *  embedded right-side panel that hosts the views and the stacked surfaces. */
 function renderPaneDockMain(
-  props: Pick<
-    PaneSideDockProps,
-    'entry' | 'groups' | 'descriptors' | 'onSelect' | 'onMoveGroup' | 'onMoveView' | 'renderView'
-  >,
+  props: Pick<PaneSideDockProps, 'entry' | 'groups' | 'descriptors' | 'onSelect' | 'renderView'>,
   {
     openNow,
     closing,
@@ -569,7 +538,9 @@ function renderPaneDockMain(
     surfaces,
     surfacesActive,
     asideWidth,
-    panelWidthDrag,
+    onWidthDrag,
+    onWidthReset,
+    widthKey,
     widthRange,
     widthResizable,
   }: {
@@ -580,12 +551,14 @@ function renderPaneDockMain(
     surfaces: ReactNode;
     surfacesActive: boolean;
     asideWidth: number;
-    panelWidthDrag: ReturnType<typeof usePanelWidthDrag>;
-    widthRange: typeof PANE_SIDE_DOCK_WIDTH_RANGE;
+    onWidthDrag: ReturnType<typeof panelWidthDrag>;
+    onWidthReset: () => void;
+    widthKey: string;
+    widthRange: { min: number; max: number; initial: number };
     widthResizable: boolean;
   }
 ) {
-  const { entry, groups, descriptors, onSelect, onMoveGroup, onMoveView, renderView } = props;
+  const { entry, groups, descriptors, onSelect, renderView } = props;
   return (
     <div className="pane-side-dock-main">
       {diffColumn}
@@ -601,19 +574,24 @@ function renderPaneDockMain(
         surfacesActive={surfacesActive}
         descriptors={descriptors}
         onSelect={onSelect}
-        onMoveGroup={onMoveGroup}
-        onMoveView={onMoveView}
+        widthStorageKey={widthKey}
         widthOverride={asideWidth}
-        onWidthDrag={panelWidthDrag}
+        onWidthDrag={onWidthDrag}
+        onWidthReset={onWidthReset}
         widthRange={widthRange}
         resizable={widthResizable}
         // A sub-agent's conversation under a surface is not shown, so it runs nothing until uncovered; Visualize stays
         // open under it, and its pages count as unseen; the other views keep what they show (a Changes list's turn
         // behind its stacked diff).
-        renderView={(id, active, titleDragProps) => {
+        renderView={(id, active) => {
           if (!dockBodyMounted) return null;
-          const view = renderView(id, id === 'agent-session' ? active && !surfacesActive : active, titleDragProps);
-          return id === 'visualize' ? <CoverableView covered={surfacesActive}>{view}</CoverableView> : view;
+          const view = renderView(id, id === 'agent-session' ? active && !surfacesActive : active);
+          if (id !== 'visualize') return view;
+          return (
+            <CoverableView covered={surfacesActive} open={openNow}>
+              {view}
+            </CoverableView>
+          );
         }}
         hiddenKey={dockBodyMounted ? 'body' : ''}
       />
@@ -718,10 +696,7 @@ function expandedHostStyle(
  *  falls back to the first group when the stored view (Profile remembered
  *  from a home thread) is not among this session's groups, so the header and
  *  showing flags must read that same view, not the stale one. */
-export function paneDockEntryInGroups(
-  entry: PaneSideDockEntry,
-  groups: readonly WorkbenchSideViewGroup[]
-): PaneSideDockEntry {
+function paneDockEntryInGroups(entry: PaneSideDockEntry, groups: readonly WorkbenchSideViewGroup[]): PaneSideDockEntry {
   if (entry.view === null || groups.length === 0) return entry;
   const view = entry.view;
   if (groups.some((group) => group.includes(view))) return entry;
@@ -739,6 +714,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
     focused,
     sessionId = '',
     draftId = '',
+    panelParts,
     handingOver = false,
     incomingRail,
     terminalSessionId = '',
@@ -758,7 +734,9 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const { browserShowing, terminalShowing, widthSurfaceShowing, diffShowing, sessionDiffPanelShowing } = showing;
   // The dock measures its own pane cell (see resolveDockLayout).
-  const { dockPref, setDockPref, diffPref, setDiffPref } = useDockWidthPrefs();
+  const panelContent = paneDockContent(entry);
+  const dockChosen = useChosenPaneDockWidth(panelContent);
+  const diffPref = useChosenPaneDockWidth('diff') ?? paneDockDefaultWidth('diff');
   // The dock header mounts the diff controls; the pane body shares this state.
   const diffView = useDiffViewState('pane-side-dock');
   const inlineDock = useRef(false);
@@ -772,14 +750,15 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
   const bodyProps = closing ? { ...props, entry: lastOpenEntry.current } : props;
   const bodyOpen = openNow || closing;
   const bodyShowing = paneDockShowing(bodyProps.entry, bodyOpen);
-  // The header's toggle shows a session's or a draft's panel at every width, never on the phone.
-  const railWanted = useSessionPanelShown() && Boolean(sessionId || draftId) && !mobileSheet;
+  // The header's toggle shows a session's or a draft's panel, or one with a view attached, at every width, never on
+  // the phone.
+  const railWanted = useSessionPanelShown() && Boolean(sessionId || draftId || panelParts?.length) && !mobileSheet;
   const railPref = useSessionRailWidth();
   const hostMounted = groups.length > 0;
   useConversationCover(openNow && focused && hostMounted, hostRef);
   const layoutAt = useRef<(width: number) => string>(String);
   const cellWidth = useDockCellWidth(hostRef, hostMounted, `${openNow}:${railWanted}`, layoutAt);
-  // Desktop placement (Settings → Side panel position); the phone sheet keeps
+  // Desktop placement (Settings → Utility panel position); the phone sheet keeps
   // its overlay grammar, so it always resolves to the right-hand layout.
   const desktopPlacement = useSidePanelPlacement();
   const placement = mobileSheet ? 'right' : desktopPlacement;
@@ -808,7 +787,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
     openNow
   );
   const dockExpanded = expanded && openNow && !mobileSheet;
-  useExpandedDock(dockExpanded);
+  useExpandedDock(dockExpanded, hostRef);
   const hostStyle =
     expandedHostStyle(dockExpanded, expandedRect) ?? (bottom && openNow ? { height: dockHeight } : undefined);
   const heightDrag = useDockHeightDrag({
@@ -822,19 +801,13 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
   });
   const previewPanelWidthRef = useRef<(width: number | null) => void>(() => {});
   const previewDiffWidthRef = useRef<(width: number | null) => void>(() => {});
-  const panelWidthDrag = usePanelWidthDrag({
-    dockPref,
-    setDockPref,
-    storageKey: PANE_SIDE_DOCK_WIDTH_KEY,
-    preview: (width) => previewPanelWidthRef.current(width),
-  });
   const diffResizeProps = useDiffColumnResize({
     diffPref,
-    setDiffPref,
+    setDiffPref: (width) => setPaneDockWidth('diff', width, false),
     getDiffWidth: () => diffWidth,
     minWidth: PANE_SIDE_DOCK_MIN_WIDTH,
     maxWidth: PANE_SIDE_DOCK_MAX_WIDTH,
-    commitWidth: (width) => commitWidthPref(PANE_SIDE_DOCK_DIFF_WIDTH_KEY, width),
+    commitWidth: (width) => setPaneDockWidth('diff', width, true),
     preview: (width) => previewDiffWidthRef.current(width),
   });
   const retainedDiff = useRetainedDiff(entry.diff);
@@ -853,6 +826,8 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
   // The pane edge this render commits (recorded below); its layout effect
   // re-measures the transcripts it narrowed or widened in the same frame,
   // deferring until drag end while a pointer resize is active.
+  const railRoom = useRef<() => SessionRailRoom>(() => 'none');
+  useEffect(() => registerSessionRailRoom(leafId, () => railRoom.current()), [leafId]);
   const committedEdge = useRef('');
   const syncedEdge = useRef('');
   const pendingTranscriptSync = useRef(false);
@@ -863,7 +838,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
       pendingTranscriptSync.current = true;
       return;
     }
-    syncComposerCardLayouts();
+    syncZoneFits();
     syncTranscriptWidths({ dockInset: true });
   });
   useEffect(
@@ -871,7 +846,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
       onActiveResizeEnd(() => {
         if (!pendingTranscriptSync.current) return;
         pendingTranscriptSync.current = false;
-        syncComposerCardLayouts();
+        syncZoneFits();
         syncTranscriptWidths({ dockInset: true });
       }),
     []
@@ -881,8 +856,9 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
   // Below the chat the unit owns the cell's width (its two borders and the
   // panel's column aside): no conversation floor to leave beside it, so it
   // never overlays.
-  const railLayoutFor = (panelPref: number, diffPrefValue: number, width = cellWidth) =>
-    paneDockRailLayout({
+  const railLayoutFor = (panelChosen: number | null, diffPrefValue: number, width = cellWidth) => {
+    const panelPref = panelChosen ?? paneDockDefaultWidth(panelContent);
+    return paneDockRailLayout({
       cellWidth: width,
       bottom,
       sheetFrame,
@@ -895,14 +871,20 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
         sessionMin: showing.agentSessionShowing ? PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH : PANE_SIDE_DOCK_MIN_WIDTH,
         sessionPref: panelPref,
         panelPref,
+        panelFloor: pairedPanelFloor(panelContent, panelChosen),
         diffPref: diffPrefValue,
       },
     });
-  const layout = railLayoutFor(dockPref, diffPref);
+  };
+  const layout = railLayoutFor(dockChosen, diffPref);
   const railFits = (width: number) => width <= 0 || sessionRailFit({ cellWidth: width, railPref }).width > 0;
+  railRoom.current = () => {
+    if (mobileSheet || !railFits(cellWidth)) return 'none';
+    return openNow && !bottom ? 'covered' : 'free';
+  };
   // All that this render takes from the cell's width; a closed dock's own widths show nowhere.
   layoutAt.current = (width) => {
-    const { dock, rail } = railLayoutFor(dockPref, diffPref, width);
+    const { dock, rail } = railLayoutFor(dockChosen, diffPref, width);
     return JSON.stringify([openNow && dock, rail, railFits(width)]);
   };
   const { width: railWidth, reserve: railReserve } = layout.rail;
@@ -930,7 +912,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
       diffEl?.style.setProperty('--pane-dock-diff-width', `${columnWidth}px`);
       return;
     }
-    const previewLayout = railLayoutFor(nextDockPref ?? dockPref, nextDiffPref ?? diffPref);
+    const previewLayout = railLayoutFor(nextDockPref ?? dockChosen, nextDiffPref ?? diffPref);
     const previewOverlay = previewLayout.dock.overlay && !bottom;
     const previewAside = expandedAsideWidth(
       previewLayout.dock.baseAsideWidth,
@@ -943,7 +925,9 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
       diffEl.style.setProperty('--pane-dock-diff-width', `${previewLayout.dock.diffWidth}px`);
     }
   };
-  previewPanelWidthRef.current = (next) => applyDockPreview(next, null);
+  // A stacked diff is all the column shows, at the diff's width.
+  const columnContent: PaneDockContent = twoDepth ? 'diff' : panelContent;
+  previewPanelWidthRef.current = (next) => (twoDepth ? applyDockPreview(null, next) : applyDockPreview(next, null));
   previewDiffWidthRef.current = (next) => applyDockPreview(null, next);
   const railVisible = railWanted && !railCovered;
   committedEdge.current = `${placement}|${openNow}|${overlay}|${dockExpanded}|${asideWidth}|${pairShowing ? diffWidth : 0}|${bottom ? dockHeight : 0}|${railVisible}|${railWidth}|${railReserve}`;
@@ -1032,10 +1016,19 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
               surfaces,
               surfacesActive: bodyShowing.sessionSurfaceShowing || twoDepth,
               asideWidth,
-              panelWidthDrag,
-              widthRange: bodyShowing.agentSessionShowing
-                ? PANE_SIDE_DOCK_AGENT_SESSION_WIDTH_RANGE
-                : PANE_SIDE_DOCK_WIDTH_RANGE,
+              onWidthDrag: panelWidthDrag(
+                (width) => previewPanelWidthRef.current(width),
+                (width) => setPaneDockWidth(columnContent, width, true)
+              ),
+              onWidthReset: () => setPaneDockWidth(columnContent, null, true),
+              widthKey: paneDockWidthKey(columnContent),
+              widthRange: {
+                min: bodyShowing.agentSessionShowing
+                  ? PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH
+                  : PANE_SIDE_DOCK_MIN_WIDTH,
+                max: PANE_SIDE_DOCK_MAX_WIDTH,
+                initial: paneDockDefaultWidth(columnContent),
+              },
               // Below the chat the panel fills the width; only the diff pair
               // keeps its width edge (between the diff and the panel).
               widthResizable: !bottom || pairShowing,
@@ -1050,6 +1043,7 @@ export function PaneSideDock(rawProps: PaneSideDockProps) {
           width={railWidth}
           reserve={railReserve}
           covered={railCovered}
+          parts={panelParts}
           incoming={incomingRailSlot}
           onFocusPane={focused ? undefined : onFocusPane}
         />

@@ -34,6 +34,7 @@ for (const name of [
   'MixdogMessagingService',
   'MixdogNativeHost',
   'MixdogKeys',
+  'MixdogViewKeys',
   'NativePushCrypto',
   'MixdogFileSave',
   'FileSaveSessions',
@@ -70,6 +71,7 @@ for (const file of [
   'App/MixdogNativeBridge.swift',
   'App/MixdogViewController.swift',
   'App/AppDelegate.swift',
+  'App/SceneDelegate.swift',
   'Shared/NativePushCrypto.swift',
   'Shared/MixdogKeychain.swift',
   'NotificationService/NotificationService.swift',
@@ -99,6 +101,24 @@ check(
   'extension point'
 );
 check(read('ios/App/App/Info.plist').includes('remote-notification'), 'remote-notification background mode');
+// An app built with the iOS 27 SDK starts only with a scene manifest, and opened URLs then reach the scene delegate alone.
+const infoPlist = read('ios/App/App/Info.plist');
+const sceneDelegate = read('ios/App/App/SceneDelegate.swift');
+check(
+  infoPlist.includes('<key>UIApplicationSceneManifest</key>') &&
+    infoPlist.includes('<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>') &&
+    /<key>UISceneStoryboardFile<\/key>\s*<string>Main<\/string>/u.test(infoPlist),
+  'scene manifest'
+);
+check(
+  /willConnectTo[\s\S]*loadViewIfNeeded\(\)[\s\S]*connectionOptions\.urlContexts/u.test(sceneDelegate) &&
+    sceneDelegate.includes('ApplicationDelegateProxy.shared.application(.shared, open:'),
+  'ios opened URLs reach Capacitor on a cold and a warm start'
+);
+check(
+  read('ios/App/Podfile').includes("build_settings.delete('IPHONEOS_DEPLOYMENT_TARGET')"),
+  'Podfile keeps every pod at the platform version (Xcode 27 refuses targets below iOS 15)'
+);
 
 // Origin allow-list: no wildcard navigation, bridge restricted to allowed origins.
 check(!('allowNavigation' in (config.server ?? {})), 'capacitor.config.json must not set server.allowNavigation');
@@ -113,6 +133,13 @@ check(
 check(
   nativeHost.includes('isMainFrame') && nativeHost.includes('OriginPolicy.isBundled(origin)'),
   'android main-frame / bundled-only setAllowedOrigins'
+);
+check(
+  nativeHost.includes('optJSONArray("hostIds")') &&
+    read(`${javaDir}MixdogMessagingService.java`).includes(
+      'if (!OriginPolicy.showsPushFrom(hostId, MixdogOrigins.hostIds(this))) return;'
+    ),
+  'android shows no push from a PC removed from the phone'
 );
 const webViewClientJava = read(`${javaDir}MixdogWebViewClient.java`);
 check(
@@ -286,6 +313,46 @@ check(
 check(
   swiftBridge.includes('decidePolicyFor') && viewController.includes('MixdogNavigationDelegate'),
   'ios navigation guard'
+);
+const swiftService = read('ios/App/NotificationService/NotificationService.swift');
+const swiftForgotten = sliceSection(swiftService, '!MixdogKeychain.showsPush(from: hostId)', 'content.title = title');
+check(
+  swiftBridge.includes('MixdogKeychain.saveHostIds(args?["hostIds"] as? [String])') &&
+    swiftForgotten.includes('content.sound = nil') &&
+    swiftForgotten.includes('content.userInfo = ["mxHostId": hostId]') &&
+    swiftForgotten.includes('return contentHandler(content)') &&
+    /MixdogKeychain\.showsPush\(from: hostId\) \? \[\.banner, \.list, \.sound\] : \[\]/u.test(swiftBridge),
+  'ios shows no text, sound or action of a push from a PC removed from the phone, and nothing with the app open'
+);
+const viewKeysJava = read(`${javaDir}MixdogViewKeys.java`);
+const swiftKeychain = read('ios/App/Shared/MixdogKeychain.swift');
+check(
+  viewKeysJava.includes('"AndroidKeyStore"') &&
+    nativeHost.includes('MixdogViewKeys.keepOnly(activity, pcs);') &&
+    manifest.includes('android:allowBackup="false"') &&
+    swiftKeychain.includes('kSecAttrAccessibleWhenUnlockedThisDeviceOnly') &&
+    swiftBridge.includes('MixdogKeychain.keepViewKeys(of: pcs)'),
+  'the stored view keys live in the system key store and go with a PC removed from the phone'
+);
+// Each platform names the key by the origin the message came from, never by what the page says of itself.
+const javaMessage = sliceSection(nativeHost, 'public void onPostMessage(', 'private static void reply(');
+const javaViewKeys = sliceSection(viewKeysJava, 'static void handle(', 'static void keepOnly(');
+check(
+  /OriginPolicy\.originOf\(sourceOrigin\.toString\(\)\);\s*if \(!isMainFrame \|\| [^;]+\) return;[\s\S]*MixdogViewKeys\.handle\(\s*activity,\s*method,\s*origin,/u.test(
+    javaMessage
+  ) &&
+    javaViewKeys.includes('StoredViewHosts.keyOf(origin, hostId, MixdogOrigins.pcs(app))') &&
+    javaViewKeys.indexOf('StoredViewHosts.keyOf(') < javaViewKeys.indexOf('.remove('),
+  'android gives and drops a stored view key only for the PC saved with the page’s own origin, main frame only'
+);
+const swiftMessage = sliceSection(swiftBridge, 'guard message.frameInfo.isMainFrame', 'case "takeLaunchTimes"');
+const swiftKeyOf = sliceSection(swiftBridge, 'static func viewKeyName(', 'static func isAllowed(url');
+check(
+  swiftMessage.includes('MixdogOriginPolicy.origin(of: message.frameInfo.securityOrigin)') &&
+    (swiftMessage.match(/MixdogOriginPolicy\.viewKeyName\(origin: origin, hostId: /gu) ?? []).length === 2 &&
+    (swiftMessage.match(/MixdogKeychain\.(?:view|dropView)Key\(named: name\)/gu) ?? []).length === 2 &&
+    swiftKeyOf.includes('savedPcs.contains(name)'),
+  'ios gives and drops a stored view key only for the PC saved with the page’s own origin, main frame only'
 );
 const policyCases = JSON.parse(read('test-vectors/origin-policy.json'));
 check(policyCases.allowed.length > 0 && policyCases.origin.length > 0, 'origin policy cases');

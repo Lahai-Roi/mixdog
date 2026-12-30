@@ -280,6 +280,8 @@ pub struct GeminiDecoder {
     sources: Vec<String>,
     citations: Vec<Value>,
     open: Option<ItemKind>,
+    /// The last thought text relayed ended its line.
+    thought_line_ended: bool,
     calls: usize,
     whole_calls: usize,
     incomplete_call: bool,
@@ -351,6 +353,7 @@ impl GeminiDecoder {
             sources: Vec::new(),
             citations: Vec::new(),
             open: None,
+            thought_line_ended: false,
             calls: 0,
             whole_calls: 0,
             incomplete_call: false,
@@ -564,8 +567,10 @@ impl GeminiDecoder {
             return;
         };
         if part.get("thought") == Some(&json!(true)) {
+            let apart = self.open == Some(ItemKind::Reasoning) && !self.thought_line_ended && opens_with_heading(text);
             self.open_item(ItemKind::Reasoning, out);
-            out.push(StreamEvent::ReasoningDelta(text.to_owned()));
+            self.thought_line_ended = text.ends_with('\n');
+            out.push(StreamEvent::ReasoningDelta(if apart { format!("\n\n{text}") } else { text.to_owned() }));
         } else if self.leak.enabled() {
             // The chunk's answer text goes through the guard as one piece (`geminiChunkText`).
             self.chunk_text.push_str(text);
@@ -725,7 +730,7 @@ impl GeminiDecoder {
             _ if self.incomplete_call => {
                 return Err(truncated("stream truncated: unfinished function call", self.exposure));
             }
-            FinishKind::Complete => None,
+            FinishKind::Complete => (!holds_calls).then_some(StopReason::EndTurn),
             // A failed candidate's calls are never dispatched: Node's `geminiIncompleteError` runs before
             // `emitGeminiToolCalls`, so a cut-off turn that carries whole calls still fails.
             // An output cut that showed text is the truncated answer the session keeps (Node throws
@@ -808,6 +813,14 @@ impl GeminiDecoder {
                     summed.shift_remove(*key);
                 }
                 summed.insert(family[0].to_owned(), json!(total));
+            }
+        }
+        for keys in [["promptTokensDetails", "prompt_tokens_details"], ["cacheTokensDetails", "cache_tokens_details"]] {
+            let entries: Vec<Value> =
+                metas.iter().filter_map(|meta| keys.iter().find_map(|key| meta.get(*key)).and_then(Value::as_array)).flatten().cloned().collect();
+            if !entries.is_empty() {
+                summed.shift_remove(keys[1]);
+                summed.insert(keys[0].to_owned(), Value::Array(entries));
             }
         }
         // The context holds the first hop's prompt plus what was generated, which the summed prompt overstates: the
@@ -1009,6 +1022,14 @@ impl WireDecoder for GeminiDecoder {
     }
 }
 
+/// Whether a thought opens with a bold line of its own, as each summary does; bold words inside a sentence are no heading.
+fn opens_with_heading(text: &str) -> bool {
+    text.strip_prefix("**")
+        .and_then(|rest| rest.lines().next())
+        .and_then(|line| line.trim_end().strip_suffix("**"))
+        .is_some_and(|title| !title.is_empty() && !title.contains("**"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,6 +1085,24 @@ mod tests {
     }
 
     #[test]
+    fn a_thought_summary_starts_a_paragraph_and_its_fragments_do_not() {
+        let part = |text: &str| json!({ "text": text, "thought": true });
+        let chunk = |parts: &[Value]| format!("data: {}\n\n", json!({ "candidates": [{ "content": { "parts": parts } }] }));
+        let end = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let wire = [
+            chunk(&[part("**Reading**\n\nThe file is "), part("**large** and old.")]),
+            chunk(&[part("**Planning**\n\nNext.\n\n\n"), part("**Editing**\n\nDone.")]),
+            end.to_owned(),
+        ]
+        .concat();
+        let events = run(&mut decoder(false), &wire).unwrap();
+        let reasoning: String = events.iter().filter_map(|e| if let StreamEvent::ReasoningDelta(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(reasoning, "**Reading**\n\nThe file is **large** and old.\n\n**Planning**\n\nNext.\n\n\n**Editing**\n\nDone.");
+        let Some(StreamEvent::ReasoningReplay(replay)) = events.iter().find(|e| matches!(e, StreamEvent::ReasoningReplay(_))) else { panic!("no replay") };
+        assert_eq!(replay.items["parts"][2]["text"], "**Planning**\n\nNext.\n\n\n", "what goes back is what came");
+    }
+
+    #[test]
     fn text_thoughts_usage_and_replay_fold_at_the_end() {
         let wire = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plan\",\"thought\":true}]}}]}\n\n",
@@ -1086,7 +1125,7 @@ mod tests {
             panic!("no replay");
         };
         assert_eq!(replay.items["parts"].as_array().unwrap().len(), 3);
-        assert_eq!(events.last(), Some(&StreamEvent::Completed { stop: None, pricing_model: None, request_ms: None }));
+        assert_eq!(events.last(), Some(&StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }));
     }
 
     #[test]

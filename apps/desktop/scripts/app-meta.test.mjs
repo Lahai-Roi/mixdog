@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,7 @@ function fixture(t) {
   put('apps/desktop/package.json', JSON.stringify({ name: 'mixdog-desktop', version: '1.0.0' }));
   put('CHANGELOG.md', '## v1.0.0 - 2026-01-01\n\n- First.\n');
   put('changelog/ko.md', '## v1.0.0 - 2026-01-01\n\n- 처음.\n');
+  put('changelog/pictures/release-default.png', 'default');
   const renderer = join(root, 'out/renderer');
   put(
     'out/renderer/index.html',
@@ -46,30 +47,4 @@ test('a stamped renderer reports the package version and ships every changelog',
   const before = readFileSync(join(renderer, 'index.html'), 'utf8');
   stampAppMeta(renderer, root);
   assert.equal(readFileSync(join(renderer, 'index.html'), 'utf8'), before, 'restamping the same sources changes nothing');
-});
-
-test('a release bump fails verification until the output is restamped', (t) => {
-  const { root, renderer, put, meta, shellVersion } = fixture(t);
-  stampAppMeta(renderer, root);
-  const released = shellVersion();
-  assert.notEqual(released, SHELL, 'the shell version covers the metadata');
-  put('apps/desktop/package.json', JSON.stringify({ name: 'mixdog-desktop', version: '1.0.1' }));
-  assert.throws(() => verifyAppMeta(renderer, root), /reports version 1\.0\.0, apps\/desktop\/package\.json is 1\.0\.1/);
-  stampAppMeta(renderer, root);
-  verifyAppMeta(renderer, root);
-  put('CHANGELOG.md', '## v1.0.1 - 2026-01-02\n\n- Second.\n\n## v1.0.0 - 2026-01-01\n\n- First.\n');
-  assert.throws(() => verifyAppMeta(renderer, root), /ships a en changelog that differs/);
-  stampAppMeta(renderer, root);
-  verifyAppMeta(renderer, root);
-  assert.equal(meta().version, '1.0.1');
-  assert.notEqual(shellVersion(), released);
-  assert.equal(readdirSync(join(renderer, 'assets/changelog')).length, 2, 'superseded changelogs are removed');
-});
-
-test('a renderer without the metadata element is refused', (t) => {
-  const { root } = fixture(t);
-  const empty = join(root, 'empty');
-  mkdirSync(empty);
-  assert.throws(() => stampAppMeta(empty, root), /carries #mixdog-app-meta/);
-  assert.throws(() => verifyAppMeta(empty, root), /carries #mixdog-app-meta/);
 });

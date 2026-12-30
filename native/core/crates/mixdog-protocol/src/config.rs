@@ -35,6 +35,8 @@ pub mod keys {
     pub const QUOTA_AUTO_RESUME: &str = "quotaAutoResume";
     pub const DESKTOP: &str = "desktop";
     pub const DESKTOP_ACTIVITY_RAIL_PINS: &str = "desktop.activityRailPins";
+    /// Every activity rail item's section, place and visibility; written with the pins, under their revision.
+    pub const DESKTOP_ACTIVITY_RAIL_LAYOUT: &str = "desktop.activityRailLayout";
     pub const DESKTOP_NOTIFICATION_VOLUME: &str = "desktop.notificationVolume";
     pub const DESKTOP_ZOOM: &str = "desktop.zoom";
     pub const DESKTOP_BROWSER_PERMISSIONS: &str = "desktop.browserPermissions";
@@ -42,7 +44,14 @@ pub mod keys {
     pub const DESKTOP_SESSION_AUTO_DELETE_DAYS: &str = "desktop.sessionAutoDeleteDays";
     pub const DESKTOP_SESSION_AUTO_DELETE_CHECKPOINTS: &str = "desktop.sessionAutoDeleteCheckpoints";
     pub const DESKTOP_MARKDOWN_DEFAULT_VIEW: &str = "desktop.editor.markdownDefaultView";
+    pub const DESKTOP_REPLY_STYLE: &str = "desktop.replyStyle";
     pub const DESKTOP_RETENTION_STATE: &str = "desktop.retentionState";
+    /// When the low-disk notice was last put away on any device (epoch ms).
+    pub const DESKTOP_DISK_NOTICE_DISMISSED_AT: &str = "desktop.diskNoticeDismissedAt";
+    /// The person answered the question on taking part in the shared statistics, or put it off, on any device.
+    pub const DESKTOP_STATS_ASKED: &str = "desktop.statsAsked";
+    /// The highest version of the app whose news were seen on any device; a write only raises it.
+    pub const DESKTOP_RELEASE_SEEN: &str = "desktop.releaseSeen";
     pub const DESKTOP_UNCLASSIFIED_WORKSPACE_ROOT: &str = "desktop.unclassifiedWorkspaceRoot";
     /// Value type `NotificationPreferences`.
     pub const NOTIFICATIONS: &str = "notifications";

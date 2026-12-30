@@ -31,7 +31,7 @@ import type { RemoteZoom } from './remote-browser-view';
 import type { createPhoneTouchController } from './remote-browser-touch';
 import { SEND_BAR_SENTINEL } from './remote-send-bar';
 import { REMOTE_WEBRTC_REJECTED_MESSAGE } from './remote-webrtc-viewer';
-import type { PageTypingField, useBrowserPageInput } from './use-browser-page-input';
+import { type PageTypingField, type useBrowserPageInput, usePageWheel } from './use-browser-page-input';
 import type { StreamFrameMeta } from './use-remote-browser-stream';
 import { useTypingLine } from './use-typing-line';
 import { useZoomBarVisible } from './zoom-bar-pref';
@@ -127,8 +127,13 @@ export function RemoteAddressForm({
 }) {
   const submitAddress = (event: FormEvent) => {
     event.preventDefault();
-    go(address);
-    addressFocused.current = false;
+    leaveFor(address);
+  };
+  // The field gives up the focus, and with it the phone its keyboard; before the page goes, as leaving the field puts the
+  // address of the page shown back into it.
+  const leaveFor = (raw: string) => {
+    addressRef.current?.blur();
+    go(raw);
   };
   return (
     <form className="browser-pane-address-form" onSubmit={submitAddress}>
@@ -162,8 +167,7 @@ export function RemoteAddressForm({
               key={entry.url}
               onMouseDown={(event) => {
                 event.preventDefault();
-                go(entry.url);
-                setAddressHasFocus(false);
+                leaveFor(entry.url);
               }}
             >
               <span>{entry.title || entry.url}</span>
@@ -514,6 +518,7 @@ export function RemoteBrowserContent({
       ? new WordedError(t('Input was not sent.'))
       : actionFailure;
   useTouchContactReader(contentRef, touch);
+  usePageWheel(contentRef, input.onWheel);
   const pointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.pointerType !== 'touch') {
       finishComposition();
@@ -550,7 +555,6 @@ export function RemoteBrowserContent({
         if (event.pointerType !== 'touch') input.onPointerCancel();
         else touchLost?.(event.pointerId);
       }}
-      onWheel={input.onWheel}
       onContextMenu={(event) => event.preventDefault()}
     >
       {imageUrl && (

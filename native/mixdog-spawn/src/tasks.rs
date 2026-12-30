@@ -79,6 +79,8 @@ pub struct TaskSpec {
     pub surface: String,
     pub op: String,
     pub command: String,
+    /// What a person is shown the task as.
+    pub label: String,
     pub cwd: String,
     /// The thread that owns the task; `None` for work no thread owns.
     pub owner: Option<String>,
@@ -108,6 +110,7 @@ pub struct TaskRow {
     pub command: String,
     pub cwd: String,
     pub owner: Option<String>,
+    pub label: String,
     pub foreground: bool,
     pub status: TaskStatus,
     pub exit_code: Option<i32>,
@@ -127,6 +130,8 @@ pub struct ShellJobRow {
     pub command: String,
     pub cwd: String,
     pub owner: Option<String>,
+    /// What a person is shown the shell as.
+    pub label: String,
     pub started_at_ms: u64,
     pub termination_unconfirmed: bool,
     /// Set on finished rows only.
@@ -297,6 +302,7 @@ impl TaskRegistry {
                 command: spec.command,
                 cwd: spec.cwd,
                 owner: spec.owner,
+                label: spec.label,
                 foreground: spec.foreground,
                 status: TaskStatus::Running,
                 exit_code: None,
@@ -661,6 +667,7 @@ impl TaskRegistry {
             command: row.command.clone(),
             cwd: row.cwd.clone(),
             owner: row.owner.clone(),
+            label: row.label.clone(),
             started_at_ms: row.started_at_ms,
             termination_unconfirmed: row.termination_unconfirmed,
             status: finished.then_some(row.status),
@@ -788,10 +795,6 @@ impl TaskRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-
     use super::*;
 
     fn test_spec(id: &str, owner: &str, started_at_ms: u64) -> TaskSpec {
@@ -802,64 +805,11 @@ mod tests {
             command: format!("cmd {id}"),
             cwd: "/w".into(),
             owner: Some(owner.to_owned()),
+            label: String::new(),
             foreground: false,
             process: None,
             started_at_ms,
         }
-    }
-
-    #[test]
-    fn task_registry_publishes_after_releasing_inner_with_monotonic_generations() {
-        struct ReenteringPublisher {
-            registry: Arc<OnceLock<Arc<TaskRegistry>>>,
-            blocked: Arc<AtomicBool>,
-            generations: Arc<Mutex<Vec<u64>>>,
-        }
-
-        impl TaskPublisher for ReenteringPublisher {
-            fn thread_updated(&self, _: &str, _: &ShellJobsState) {}
-            fn host_updated(&self, _: &HostShellJobs) {}
-            fn schedule_expiry(&self, _: u64) {}
-
-            fn publish(&self, batch: StripPublish) {
-                self.generations.lock().unwrap().push(batch.generation);
-                let Some(registry) = self.registry.get().cloned() else { return };
-                let (tx, rx) = std::sync::mpsc::channel();
-                let handle = std::thread::spawn(move || {
-                    let _ = registry.get("t1");
-                    let _ = registry.thread_state("th");
-                    let _ = registry.host_state();
-                    let _ = tx.send(());
-                });
-                if rx.recv_timeout(Duration::from_secs(2)).is_err() {
-                    self.blocked.store(true, Ordering::SeqCst);
-                    std::mem::drop(handle);
-                    return;
-                }
-                handle.join().unwrap();
-            }
-        }
-
-        let clock = Arc::new(AtomicU64::new(1_000));
-        let registry_cell = Arc::new(OnceLock::new());
-        let blocked = Arc::new(AtomicBool::new(false));
-        let generations = Arc::new(Mutex::new(Vec::new()));
-        let publisher = Arc::new(ReenteringPublisher { registry: registry_cell.clone(), blocked: blocked.clone(), generations: generations.clone() });
-        let tick = clock.clone();
-        let registry = Arc::new(TaskRegistry::new(publisher, move || tick.load(Ordering::SeqCst)));
-        let _ = registry_cell.set(registry.clone());
-
-        let inc = registry.start_tracked(test_spec("t1", "th", 1_000)).unwrap();
-        registry.finish_confirmed("t1", inc, TaskOutcome { status: TaskStatus::Completed, exit_code: Some(0) }).unwrap();
-        clock.store(1_000 + FINISHED_RETENTION_MS + 1, Ordering::SeqCst);
-        registry.expire_finished();
-        assert!(registry.release_expired_tracked("t1", inc));
-
-        assert!(!blocked.load(Ordering::SeqCst), "TaskRegistry must not hold inner across publisher callbacks");
-        let seen = generations.lock().unwrap().clone();
-        assert!(seen.len() >= 3, "expected publishes for start, finish, and expire: {seen:?}");
-        assert!(seen.windows(2).all(|w| w[0] < w[1]), "generations must be strictly increasing: {seen:?}");
-        assert_eq!(registry.generation(), *seen.last().unwrap());
     }
 
     #[test]

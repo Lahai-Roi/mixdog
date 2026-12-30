@@ -2,6 +2,7 @@ import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import type { DesktopApi, DesktopDocumentPreviewPages } from '../shared/contract';
 import type { VisualizePaneSource, VisualizePaneView, VisualizeResourceFailure } from '../shared/visualize';
 import { withVisualizeFeedbackScript } from '../shared/visualize-feedback';
+import { withVisualizeSoundScript } from '../shared/visualize-sound';
 import { withVisualizeOverlay } from '../shared/visualize-annotations';
 import { errorMessageText, errorSummary } from './ErrorNotice';
 import { t } from './i18n';
@@ -29,6 +30,8 @@ import { reportVisualizeBlockedNetwork } from './visualize-store';
 import { emptyStateHost } from './empty-state-host';
 import { rememberVisualizePage, visualizePageKey, visualizePageRecord } from './visualize-page-memory';
 import { type FrameBufferSpec, PaneContent, revokesNetwork, useFrameBuffer } from './visualize-frame-buffer';
+import { onceSized } from './visualize-frame-size';
+import { enforceVisualizeFrameCap } from './visualize-live-frames';
 
 const DOCUMENT_PAGE_BATCH = 4;
 type DocumentPages = DesktopDocumentPreviewPages['pages'];
@@ -245,7 +248,7 @@ function mountRemotePage({
   onShown(): void;
 }): () => void {
   const bridged = (html: string): string => {
-    let page = withVisualizeOverlay(withVisualizeFeedbackScript(html), marks);
+    let page = withVisualizeOverlay(withVisualizeSoundScript(withVisualizeFeedbackScript(html)), marks);
     if (servesFetches && pagePath !== undefined) page = withPageFetchBridge(page, pagePath);
     page = withFrameZoomBridge(page);
     return networkAllowed ? withBlockedNetworkReporter(page) : withBlockedNetwork(page);
@@ -355,21 +358,27 @@ function RemotePageFrame({
     };
   }, [frame, frameRef]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a frame's spec never changes (a new one is a new frame)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!frame) return undefined;
-    return mountRemotePage({
-      frame,
-      srcdoc: spec.srcdoc,
-      marks: spec.marks,
-      pagePath: spec.pagePath,
-      servesFetches: spec.servesFetches,
-      sourceRef,
-      loadsLate: spec.loadsLate,
-      networkAllowed: spec.networkAllowed,
-      report: (url, resource) => latest.current.report(url, resource),
-      onResourceFailure: (failure) => latest.current.onResourceFailure?.(failure),
-      onShown: () => latest.current.onShown?.(),
+    const mount = () =>
+      mountRemotePage({
+        frame,
+        srcdoc: spec.srcdoc,
+        marks: spec.marks,
+        pagePath: spec.pagePath,
+        servesFetches: spec.servesFetches,
+        sourceRef,
+        loadsLate: spec.loadsLate,
+        networkAllowed: spec.networkAllowed,
+        report: (url, resource) => latest.current.report(url, resource),
+        onResourceFailure: (failure) => latest.current.onResourceFailure?.(failure),
+        onShown: () => latest.current.onShown?.(),
+      });
+    let end = onceSized(frame, () => {
+      end = mount();
+      enforceVisualizeFrameCap();
     });
+    return () => end();
   }, [frame]);
   return (
     <iframe
@@ -717,7 +726,12 @@ export function RemotePaneContent({
       <div className="visualize-script-pane">
         {error || failures.length ? (
           <div className="visualize-resource-failures" role="status">
-            {error ? <div className="visualize-resource-failures-title">{error}</div> : null}
+            {error ? (
+              <>
+                <div className="visualize-resource-failures-title">{error}</div>
+                {retry}
+              </>
+            ) : null}
             {failures.length ? (
               <>
                 <div className="visualize-resource-failures-title">

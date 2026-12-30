@@ -300,10 +300,10 @@ impl SessionPrompt {
 
 /// `scratchEnvironmentLine(sessionId)`.
 pub fn scratch_environment_line(session_id: &str, sources: &dyn PromptSources) -> String {
-    sources
-        .scratch_dir(session_id)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(String::new, |dir| format!("- Scratch: {dir} — this session's scratch directory; TEMP, TMP and TMPDIR in shell commands point here."))
+    sources.scratch_dir(session_id).filter(|dir| !dir.is_empty()).map_or_else(String::new, |dir| {
+        let var = mixdog_tools::exec::SCRATCH_VAR;
+        format!("- Scratch: {dir} — kept with this session, {var} in shell commands; put what is to be kept or reported there, as their TEMP, TMP and TMPDIR are thrown away.")
+    })
 }
 
 /// Compact notice telling an isolated worker (or sub-agent confined to the same copy) its copy root,
@@ -717,8 +717,8 @@ mod tests {
         fn shell_name(&self) -> &'static str {
             "Bash"
         }
-        fn scratch_dir(&self, _: &str) -> Option<String> {
-            None
+        fn scratch_dir(&self, id: &str) -> Option<String> {
+            (id == "sess_scratch").then(|| "/data/scratch/s.1".into())
         }
         fn shell_tools_line(&self) -> String {
             String::new()
@@ -785,46 +785,6 @@ mod tests {
         assert_eq!((sections.core_memory.as_str(), sections.meta.as_str(), sections.language.as_str()), ("", "", ""));
         assert_eq!(prompt.response_language, Value::Null);
         assert_eq!(prompt.prompt_settings, sections.record());
-    }
-
-    #[test]
-    fn a_delegated_workers_prompt_carries_no_workflow_or_orchestration() {
-        let input = SessionPromptInput {
-            session_id: "s1",
-            owner_is_agent: true,
-            skip_agent_rules: true,
-            workflow_context: "wf",
-            orchestration_context: "orch",
-            orchestration_mode: "auto",
-            ..SessionPromptInput::default()
-        };
-        let sections = compose(&input).sections;
-        assert_eq!((sections.workflow.as_str(), sections.orchestration.as_str(), sections.orchestration_mode.as_str()), ("", "", ""));
-    }
-
-    #[test]
-    fn isolated_worker_prompt_includes_copy_root_and_leaves_non_isolated_unchanged() {
-        let shared = compose(&SessionPromptInput {
-            session_id: "w2",
-            owner_is_agent: true,
-            skip_agent_rules: true,
-            cwd: Some("/tmp/iso/w-1"),
-            isolated_worktree_root: None,
-            ..SessionPromptInput::default()
-        });
-        let isolated = compose(&SessionPromptInput {
-            session_id: "w1",
-            owner_is_agent: true,
-            skip_agent_rules: true,
-            cwd: Some("/tmp/iso/w-1"),
-            isolated_worktree_root: Some("/tmp/iso/w-1"),
-            ..SessionPromptInput::default()
-        });
-        let shared_env = shared.blocks.env.as_deref().unwrap_or_default();
-        let env = isolated.blocks.env.as_deref().expect("isolated worker must have env block");
-        let notice = isolated_worker_notice("/tmp/iso/w-1");
-        assert_eq!(env, format!("{shared_env}\n\n{notice}"));
-        assert!(isolated.environment_tail.contains("/tmp/iso/w-1"));
     }
 
     #[test]

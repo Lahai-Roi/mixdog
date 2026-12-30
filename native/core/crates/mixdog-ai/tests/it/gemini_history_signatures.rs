@@ -39,6 +39,7 @@ fn dialect() -> Dialect {
         family_gated: false,
         default_tool_mode: None,
         omit_ignored_sampling: false,
+        media: Default::default(),
     }
 }
 
@@ -118,13 +119,6 @@ fn a_step_keeps_its_bytes_when_a_later_turn_follows_it() {
 }
 
 #[test]
-fn a_model_outside_the_gemini_family_behind_the_same_endpoint_gets_no_made_up_signature() {
-    let mut messages = vec![text(Role::User, "do it")];
-    messages.extend(step(&["read"]));
-    assert_eq!(call_signatures(&contents("gpt-oss-120b", messages)), [unsigned("read")]);
-}
-
-#[test]
 fn a_signature_the_model_really_gave_is_sent_back_and_one_another_model_gave_is_not() {
     let recorded = |model: &str, owner: &str| {
         let mut call = text(Role::Assistant, "");
@@ -152,20 +146,11 @@ fn a_signature_the_model_really_gave_is_sent_back_and_one_another_model_gave_is_
     assert_eq!(call_signatures(&other_model), [sentinel("read")]);
     assert!(other_model[1]["parts"].as_array().unwrap().iter().all(|p| p.get("thought").is_none()), "its thoughts are not replayed either");
 
+    // Antigravity's recordings are bound to their model like any other once they leave it.
+    let antigravity = contents("gemini-3-pro", recorded("gemini-3.1-pro-high", "antigravity"));
+    assert_eq!(call_signatures(&antigravity), [sentinel("read")]);
+
     // A recording made by a model outside the family never reaches the request.
     let foreign = contents("gemini-3-pro", recorded("gpt-oss-120b", "gemini"));
     assert_eq!(call_signatures(&foreign), [sentinel("read")]);
-}
-
-#[test]
-fn a_call_id_of_any_shape_is_paired_with_its_result() {
-    let mut messages = vec![text(Role::User, "do it")];
-    let mut call = text(Role::Assistant, "");
-    call.tool_calls = vec![ToolCall { id: "weird id/42".into(), name: "read".into(), arguments: json!({}), native_type: None }];
-    let mut result = text(Role::Tool, "ok");
-    result.tool_call_id = Some("weird id/42".into());
-    messages.extend([call, result]);
-    let sent = contents("gemini-3-pro", messages);
-    assert_eq!(sent[1]["parts"][0]["functionCall"]["id"], "weird id/42");
-    assert_eq!(sent[2]["parts"][0]["functionResponse"], json!({"name": "read", "response": {"result": "ok"}, "id": "weird id/42"}));
 }

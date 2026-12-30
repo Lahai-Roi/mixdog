@@ -11,6 +11,7 @@ use mixdog_rt::MaintenanceIo;
 use rusqlite::OpenFlags;
 use serde_json::Value;
 
+use crate::corrections::Correction;
 use crate::db::Connection;
 use crate::error::LedgerError;
 use crate::error::Result;
@@ -56,9 +57,10 @@ use stats_reads::{Claim, ReadKey, StatsReads};
 #[allow(clippy::disallowed_methods, reason = "opens a connection inside a lane job; never on an async task")]
 pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    // Reads by mapping the file (shared with the OS page cache) instead of copying pages into a private 2 MB cache: the
-    // usage scans read the same pages again and again.
-    conn.execute_batch("PRAGMA query_only=1; PRAGMA mmap_size=268435456")?;
+    // Reads by mapping the file (shared with the OS page cache), as much of it as SQLite maps, instead of copying pages into a
+    // private 2 MB cache: the usage scans read the same pages again and again. What a scan sorts stays in memory while it
+    // runs: past 2 MB it would be written to a file.
+    conn.execute_batch("PRAGMA query_only=1; PRAGMA mmap_size=2147418112; PRAGMA temp_store=MEMORY")?;
     Ok(conn)
 }
 
@@ -171,6 +173,7 @@ impl UsageReader {
 
     /// `getUsageStats`.
     pub async fn usage_stats(self: &Arc<Self>, options: UsageStatsOptions, now: i64) -> Result<Value> {
+        let now = options.clock(now)?;
         self.run_named("usage_stats", ReadLane::Interactive, move |conn| {
             let period = stats_period(&options, now)?;
             Ok(StatsData::read(conn, &rollup_query_for(period.as_ref()), now)?.snapshot(&options, period.as_ref(), now))
@@ -179,12 +182,13 @@ impl UsageReader {
     }
 
     pub(crate) async fn stamped_stats(self: &Arc<Self>, stamp: String, options: UsageStatsOptions, now: i64) -> Result<Value> {
+        let now = options.clock(now)?;
         let period = stats_period(&options, now)?;
         let query = rollup_query_for(period.as_ref());
         let key = ReadKey { stamp, query: query.clone(), today: crate::time::day_key(now) };
         #[cfg(test)]
         self.probe.pause("claim").await;
-        let data = match self.stats.claim(format!("{options:?}"), key) {
+        let data = match self.stats.claim(format!("{:?}", options.whole()), key, options.as_of.is_some()) {
             Claim::Ready(data) => data,
             Claim::Join(rx) => {
                 #[cfg(test)]
@@ -242,9 +246,9 @@ impl UsageReader {
         self.run_named("unpriced_pending", ReadLane::Maintenance, move |conn| unpriced_records(conn, now, None)).await
     }
 
-    /// The unpriced records timed after `latest`, the newest one of the last check.
-    pub async fn unpriced_after(self: &Arc<Self>, now: i64, latest: Option<i64>) -> Result<Pending> {
-        self.run_named("unpriced_after", ReadLane::Maintenance, move |conn| unpriced_records(conn, now, latest)).await
+    /// The unpriced records the check `last` did not examine: appended after it, or timed after its newest one.
+    pub async fn unpriced_after(self: &Arc<Self>, now: i64, last: Pending) -> Result<Pending> {
+        self.run_named("unpriced_after", ReadLane::Maintenance, move |conn| unpriced_records(conn, now, Some(last))).await
     }
 
     #[cfg(test)]
@@ -260,6 +264,24 @@ impl UsageReader {
     /// The rows a repair examines (`selectUsageRepairCandidates`).
     pub async fn repair_candidates(self: &Arc<Self>, options: RepairOptions) -> Result<Vec<Candidate>> {
         self.run_named("repair_candidates", ReadLane::Maintenance, move |conn| select_candidates(conn, &options)).await
+    }
+
+    /// [`Self::repair_candidates`] for what the check `last` did not examine; every unpriced record when some of it cannot be
+    /// found any more in the snapshot they are read from.
+    pub(crate) async fn repair_candidates_after(self: &Arc<Self>, options: RepairOptions, last: Pending) -> Result<Vec<Candidate>> {
+        self.run_named("repair_candidates", ReadLane::Maintenance, move |conn| {
+            if last.finds_all(unpriced_records(conn, options.through_ts, Some(last))?) {
+                select_candidates(conn, &RepairOptions { since_ts: last.latest, appended_after: Some(last.appended), ..options })
+            } else {
+                select_candidates(conn, &options)
+            }
+        })
+        .await
+    }
+
+    /// The records an earlier release stored wrong.
+    pub(crate) async fn corrections(self: &Arc<Self>) -> Result<Vec<Correction>> {
+        self.run_named("corrections", ReadLane::Maintenance, crate::corrections::plan).await
     }
 
     /// The change token of a group of sessions (see [`read_usage_token`]).
@@ -278,6 +300,11 @@ impl UsageReader {
     /// `getQuotaHistory` (before the account service adds its labels).
     pub async fn quota_history(self: &Arc<Self>, options: QuotaHistoryOptions, in_use: std::collections::BTreeMap<String, String>, now: i64) -> Result<Value> {
         self.run_named("quota_history", ReadLane::Interactive, move |conn| get_quota_history(conn, &options, &in_use, now)).await
+    }
+
+    /// A read of the shared statistics (`crate::share`): for a screen that waits for it, or below normal priority.
+    pub async fn share<T: Send + 'static>(self: &Arc<Self>, waited_for: bool, read: impl FnOnce(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        self.run_named("share", if waited_for { ReadLane::Interactive } else { ReadLane::Maintenance }, read).await
     }
 }
 

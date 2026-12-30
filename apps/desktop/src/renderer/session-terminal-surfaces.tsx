@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { disposeTerminalPane } from './lazy-widgets';
 import { reportRendererFailure } from './RendererRecovery';
 import { deferredModule, useDeferredModule } from './deferred-module';
-import type { SessionTerminalTabs as SessionTerminalTabsComponent } from './SessionTerminalTabs';
+import type { SessionTerminalPlace, SessionTerminalTabs as SessionTerminalTabsComponent } from './SessionTerminalTabs';
+import { useSideViewArrangement } from './side-view-title';
 import { releaseSessionTerminalTabs, sessionTerminalId } from './session-terminal-tabs';
 
 const sessionTerminalTabsModule = deferredModule(() => import('./SessionTerminalTabs'));
@@ -26,6 +27,7 @@ import {
 } from './surface-slots';
 import { cachedShellProfiles, loadShellProfiles } from './terminal-shell-profiles';
 import { syncExpandedSurfaceFlag } from './expanded-surface-flag';
+import { ArrivedPanel } from './separate/ArrivedPanel';
 import { registerTerminalPathOpener, type TerminalPathRequest } from './terminal-links';
 
 type TerminalSurfaceSlot = {
@@ -34,6 +36,7 @@ type TerminalSurfaceSlot = {
   /** Its sheet slides closed: pixels kept, interaction gone (applySurfaceInteractivity). */
   exiting: boolean;
   cwd: string | null;
+  place?: SessionTerminalPlace;
 };
 
 type TerminalSurface = {
@@ -62,6 +65,7 @@ type SessionTerminalSurfaceRenderProps = {
   attachOnly: boolean;
   expanded: boolean;
   onToggleExpanded(): void;
+  place?: SessionTerminalPlace;
 };
 
 type SessionTerminalSurfaceRenderer = (props: SessionTerminalSurfaceRenderProps) => ReactNode;
@@ -88,7 +92,8 @@ interface SessionTerminalSurfaceController {
     active: boolean,
     foreground: boolean,
     cwd: string | null,
-    exiting?: boolean
+    exiting?: boolean,
+    place?: SessionTerminalPlace
   ): void;
   unregisterSlot(sessionId: string, node: HTMLDivElement): void;
   prewarm(sessionId: string): void;
@@ -104,15 +109,19 @@ const renderDefaultTerminalSurface: SessionTerminalSurfaceRenderer = ({
   attachOnly,
   expanded,
   onToggleExpanded,
+  place,
 }) => (
-  <LazySessionTerminalTabs
-    sessionId={sessionId}
-    cwd={cwd}
-    active={active}
-    attachOnly={attachOnly}
-    expanded={expanded}
-    onToggleExpanded={onToggleExpanded}
-  />
+  <ArrivedPanel kind="terminal" sessionId={sessionId}>
+    <LazySessionTerminalTabs
+      sessionId={sessionId}
+      cwd={cwd}
+      active={active}
+      attachOnly={attachOnly}
+      expanded={expanded}
+      onToggleExpanded={onToggleExpanded}
+      place={place}
+    />
+  </ArrivedPanel>
 );
 
 export function useSessionTerminalSurfaces(
@@ -196,6 +205,7 @@ export function useSessionTerminalSurfaces(
             surface.expanded = !surface.expanded;
             commit(surface);
           },
+          place: selected?.[1].place,
         })
       );
     },
@@ -233,12 +243,13 @@ export function useSessionTerminalSurfaces(
       active: boolean,
       foreground: boolean,
       cwd: string | null,
-      exiting = false
+      exiting = false,
+      place?: SessionTerminalPlace
     ) => {
       let surface = surfaces.current.get(sessionId);
       if (!surface && active) surface = ensure(sessionId, cwd);
       if (!surface) return;
-      surface.slots.set(node, { active, foreground: foreground && !exiting, exiting, cwd });
+      surface.slots.set(node, { active, foreground: foreground && !exiting, exiting, cwd, place });
       // The real open: from here its panes start or change shells as usual.
       if (active && !exiting) surface.warm = false;
       commit(surface);
@@ -345,6 +356,7 @@ export function SessionTerminalSlot({
   foreground,
   cwd,
   exiting = false,
+  attachedLeafId,
   onOpenPath,
 }: {
   controller: SessionTerminalSurfaceController;
@@ -353,6 +365,8 @@ export function SessionTerminalSlot({
   foreground: boolean;
   cwd: string | null;
   exiting?: boolean;
+  /** The pane whose side panel this slot stands in; absent in a dock. */
+  attachedLeafId?: string;
   /** Opens a `path:line:column` the terminal links, in this slot's dock. */
   onOpenPath?(request: TerminalPathRequest): void;
 }) {
@@ -365,12 +379,18 @@ export function SessionTerminalSlot({
     if (!active || !opens) return undefined;
     return registerTerminalPathOpener(sessionId, (request) => openPath.current?.(request));
   }, [active, opens, sessionId]);
+  // The terminal draws in a React root of its own, where this tree's context does not reach.
+  const arrangement = useSideViewArrangement();
+  const place = useMemo(
+    () => (arrangement ? { arrangement, attachedLeafId } : undefined),
+    [arrangement, attachedLeafId]
+  );
   useLayoutEffect(() => {
     const node = slotRef.current;
     if (!node) return undefined;
-    controller.registerSlot(sessionId, node, active, foreground, cwd, exiting);
+    controller.registerSlot(sessionId, node, active, foreground, cwd, exiting, place);
     return () => controller.unregisterSlot(sessionId, node);
-  }, [active, controller, cwd, exiting, foreground, sessionId]);
+  }, [active, controller, cwd, exiting, foreground, place, sessionId]);
   useSlotRemeasure(slotRef, active, controller, sessionId);
   return <div ref={slotRef} className="session-terminal-slot" data-terminal-session-id={sessionId} />;
 }

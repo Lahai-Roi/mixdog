@@ -1,0 +1,37 @@
+/* The small card of a version that only mends, at the foot of the left panel (ReleaseBanner.tsx). */
+.release-banner {
+  --glass: rgb(255 255 255 / 8%);
+  --glass-hover: rgb(255 255 255 / 14%);
+  --glass-press: rgb(255 255 255 / 20%);
+  --glass-ink: var(--mx-text);
+  --glass-sign: var(--mx-text-muted);
+  --glass-key: var(--mx-accent);
+  --glass-edge: inset 0 0 0 1px rgb(255 255 255 / 8%);
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 10px 10px;
+  padding: 8px;
+  border-radius: var(--mx-radius-xl);
+  color: var(--mx-text);
+  background: var(--mx-composer-surface);
+  box-shadow: var(--mx-composer-edge);
+  touch-action: pan-y;
+  user-select: none;
+}
+html[data-mixdog-theme="light"] .release-banner {
+  --glass: #fff;
+  --glass-hover: #fff;
+  --glass-press: #fff;
+  --glass-edge: inset 0 0 0 1px rgb(38 52 84 / 14%), 0 1px 2px rgb(38 52 84 / 6%);
+}
+html[data-mixdog-theme="light"] .release-banner .release-glass:not(#_):hover {
+  box-shadow:
+    inset 0 0 0 1px rgb(38 52 84 / 22%),
+    0 2px 6px rgb(38 52 84 / 12%);
+}
+html[data-mixdog-theme="light"] .release-banner .release-glass:not(#_):active {
+  box-shadow: inset 0 0 0 1px rgb(38 52 84 / 30%);
+}

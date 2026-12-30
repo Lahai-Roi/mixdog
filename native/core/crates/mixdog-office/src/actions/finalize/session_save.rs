@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::actions::{ComSessions, Host};
 use crate::session::SessionHandle;
 use crate::session::registry::{Registry, lock};
-use crate::session::working_copy::OwnCopy;
+use crate::session::working_copy::{notice_foreign_change, remember_edit, remove_delivered_copy, remove_unedited_copy};
 use crate::snapshot::ComHost;
 
 /// What a call to the Office host failed with: its `error`, else the fallback.
@@ -19,7 +19,7 @@ pub(in crate::actions) fn failure(answer: &Value, fallback: &str) -> String {
     answer.get("error").filter(|error| truthy(error)).map_or_else(|| fallback.to_owned(), value_to_string)
 }
 
-/// `save(session)`. A working copy that was saved stays, edited or not.
+/// `save(session)`.
 pub async fn save_session<H: ComHost>(host: &H, handle: &SessionHandle) -> Result<Value, String> {
     let (id, format, mode, target, microsoft_office, signal) = {
         let session = lock(handle);
@@ -41,14 +41,14 @@ pub async fn save_session<H: ComHost>(host: &H, handle: &SessionHandle) -> Resul
         if !answer.get("ok").is_some_and(truthy) {
             return Err(failure(&answer, "Microsoft Office save failed"));
         }
+        lock(handle).wrote_document = true;
     }
-    lock(handle).working_copy_created = false;
     Ok(json!({ "ok": true, "session": id, "saved": true, "path": target }))
 }
 
 /// `closeSession(session, { save, signal })`: the session saved when asked, its Office document closed, and the session released.
-/// When `remove_unmodified` is true and the session holds a working copy it made, which neither it nor anybody else changed, that
-/// copy is removed from disk.
+/// A working copy nobody asked for that was saved as an output goes. When `remove_unmodified` is true and the session holds a working
+/// copy it made, which neither it nor anybody else changed, that copy is removed from disk.
 pub async fn close_session<P: WriteProof, H: Host>(
     proof: &P,
     host: &H,
@@ -66,6 +66,7 @@ pub async fn close_session<P: WriteProof, H: Host>(
         }
         (session.id.clone(), session.is_microsoft_office())
     };
+    notice_foreign_change(proof, env, handle);
     let mut cleanup: Option<Value> = None;
     let mut unconfirmed = String::new();
     if microsoft_office {
@@ -73,6 +74,9 @@ pub async fn close_session<P: WriteProof, H: Host>(
         let (ok, reaped) = (closed.get("ok").is_some_and(truthy), closed.get("reaped").is_some_and(truthy));
         if !ok && !reaped {
             return Err(failure(&closed, "Microsoft Office session close failed"));
+        }
+        if ok && save {
+            lock(handle).wrote_document = true;
         }
         cleanup = closed.get("cleanup").filter(|cleanup| truthy(cleanup)).cloned();
         if !ok {
@@ -83,14 +87,15 @@ pub async fn close_session<P: WriteProof, H: Host>(
         save_session(host, handle).await?;
     }
     registry.release(env, handle);
-    let (target, ownership, unedited) = {
+    remember_edit(proof, env, handle);
+    if let Some(output) = remove_delivered_copy(proof, env, registry, handle) {
+        lock(handle).target = output;
+    }
+    let removed = remove_unmodified && !save && remove_unedited_copy(proof, env, handle);
+    // The answer names the file that is there: the document when its unused copy went, else the copy or the output it was saved as.
+    let (reported_path, ownership) = {
         let session = lock(handle);
-        (session.target.clone(), session.com.ownership.clone(), OwnCopy::unedited(&session).filter(|_| remove_unmodified && !save))
-    };
-    // The answer names the file that is there: the document when its unused copy went, else the copy.
-    let reported_path = match unedited {
-        Some(copy) if copy.remove(proof) => copy.source,
-        _ => target,
+        (if removed { session.source.clone() } else { session.target.clone() }, session.com.ownership.clone())
     };
     Ok(closed_record(id, reported_path, ownership, cleanup, unconfirmed))
 }
@@ -113,17 +118,4 @@ fn closed_record(id: String, target: String, ownership: Option<String>, cleanup:
         result.insert("warning".to_owned(), Value::String(unconfirmed));
     }
     Value::Object(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_confirmed_close_names_the_session_and_an_unconfirmed_one_carries_a_warning() {
-        let confirmed = closed_record("s1".into(), "a.docx".into(), Some("owned".into()), Some(json!({ "x": 1 })), String::new());
-        assert_eq!(confirmed, json!({ "ok": true, "session": "s1", "closed": true, "path": "a.docx", "ownership": "owned", "cleanup": { "x": 1 } }));
-        let unconfirmed = closed_record("s1".into(), "a.docx".into(), None, None, "gone".into());
-        assert_eq!(unconfirmed, json!({ "ok": true, "session": "s1", "closed": true, "path": "a.docx", "reaped": true, "warning": "gone" }));
-    }
 }

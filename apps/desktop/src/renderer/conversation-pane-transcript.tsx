@@ -25,6 +25,8 @@ import {
   MarkdownProjectContext,
   MarkdownSessionContext,
 } from './MarkdownLink';
+import { groupSteps, type TranscriptRowModel } from './transcript-rows';
+import { shownIndex, wholeRows } from './turn-fold';
 import type { PromptNav as PromptNavComponent } from './prompt-nav';
 import type { ReplySelectionMenu as ReplySelectionMenuComponent } from './ReplySelectionMenu';
 
@@ -80,7 +82,6 @@ function LazyPromptNav(props: ComponentProps<typeof PromptNavComponent>) {
   const Component = mod.PromptNav;
   return <Component {...props} />;
 }
-import type { TranscriptRowModel } from './transcript-rows';
 import { useScrollProgress } from './scroll-progress';
 import { TranscriptList } from './TranscriptList';
 import { createDrawnTurnChanges } from './turn-changes-model';
@@ -203,7 +204,7 @@ function TranscriptRowContexts({
 type RenderRow = (row: TranscriptRowModel, index: number, rows: readonly TranscriptRowModel[]) => ReactNode;
 
 function rowHoldsItem(row: TranscriptRowModel, itemId: string): boolean {
-  if (row._tag === 'ToolActivity') return row.items.some((item) => item.id === itemId);
+  if (row._tag === 'ToolActivity') return groupSteps(row).some((item) => item.id === itemId);
   if (row._tag === 'AssistantPart') return row.item.id === itemId || row.completion?.id === itemId;
   if (row._tag === 'UserMessage' || row._tag === 'Error') return row.item?.id === itemId;
   return false;
@@ -219,11 +220,13 @@ function useUndoCutRows(
 ): { renderRow: RenderRow; atEnd: boolean } {
   const cut = undoCutOf(useMessageUndo()?.pending);
   const itemId = cut?.afterItemId;
-  const held = itemId ? rows.some((row) => rowHoldsItem(row, itemId)) : false;
+  const at = itemId ? wholeRows(rows).findIndex((row) => rowHoldsItem(row, itemId)) : -1;
+  const held = at >= 0;
+  const cutKey = held ? rows[shownIndex(rows, at)]?.key : undefined;
   const cutRow = useMemo<RenderRow>(() => {
-    if (!itemId || !held) return renderRow;
+    if (cutKey === undefined) return renderRow;
     return (row, index, all) =>
-      rowHoldsItem(row, itemId) ? (
+      row.key === cutKey ? (
         <>
           {renderRow(row, index, all)}
           <MessageUndoMarker />
@@ -231,7 +234,7 @@ function useUndoCutRows(
       ) : (
         renderRow(row, index, all)
       );
-  }, [renderRow, itemId, held]);
+  }, [renderRow, cutKey]);
   return { renderRow: cutRow, atEnd: Boolean(cut) && !held && !historyActive };
 }
 
@@ -386,7 +389,7 @@ export function ConversationTranscript({
             openFile={links.openFile}
             openFolder={links.openFolder}
             turnChangesSurface={links.turnChangesSurface}
-            rows={timeline.transcriptRows}
+            rows={wholeRows(timeline.transcriptRows)}
           >
             {timeline.transcriptListShown && (
               <TranscriptList
@@ -403,7 +406,6 @@ export function ConversationTranscript({
                 onSelectionAutoScroll={follow.handleSelectionAutoScroll}
                 onSelectionHold={follow.handleSelectionHold}
                 onFollowYield={follow.pause}
-                onFollowReturn={follow.resume}
                 setAnchorBottomRef={view.setTranscriptAnchorBottomRef}
                 scrollToEndRef={view.scrollToEndRef}
                 renderRow={rowsWithCut.renderRow}
@@ -440,7 +442,7 @@ export function ConversationTranscript({
       {source.transcriptHistoryFailed && (
         <div className="mx-toast transcript-history-failed" role="alert" data-tone="error">
           <span className="mx-toast-copy">{t('Part of this conversation could not be loaded.')}</span>
-          <Button className="mx-toast-action" onClick={source.retryTranscriptHistory}>
+          <Button size="sm" className="mx-toast-action" onClick={source.retryTranscriptHistory}>
             {t('Retry')}
           </Button>
         </div>

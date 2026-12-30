@@ -328,6 +328,11 @@ pub fn provider_model_cache_row(name: &str, m: &Value, web_search_capable: bool)
     put("latest", flag(m, "latest"));
     put("description", if truthy(m.get("description")) { m["description"].clone() } else { Value::from("") });
     put("supportsVision", flag(m, "supportsVision"));
+    for key in ["supportsAudioInput", "supportsVideoInput"] {
+        if let Some(stated @ Value::Bool(_)) = m.get(key) {
+            put(key, stated.clone());
+        }
+    }
     put("supportsFunctionCalling", flag(m, "supportsFunctionCalling"));
     put("supportsWebSearch", Value::Bool(web_search_capable));
     put("supportsPromptCaching", flag(m, "supportsPromptCaching"));
@@ -434,11 +439,6 @@ pub fn developer_option_enabled(id: &str, stored: &Value) -> bool {
 /// gated provider answers to its stored Developer option.
 pub fn provider_available(name: &str, client_mode: bool, stored_developer: &Value) -> bool {
     client_mode || developer_option_for_provider(name).is_none_or(|id| developer_option_enabled(id, stored_developer))
-}
-
-/// `providerUnavailableError(name)`'s message.
-pub fn provider_unavailable_message(name: &str) -> String {
-    format!("Provider \"{name}\" is disabled: its Developer option was switched off before the request was sent.")
 }
 
 // hydration

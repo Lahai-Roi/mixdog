@@ -76,13 +76,8 @@
   box-shadow: var(--mx-popup-shadow);
 }
 .branch-menu-search-frame {
-  flex: 0 0 28px;
+  flex: none;
   margin: 0 0 6px;
-}
-/* Inside a popup the field sits on the popup surface, like the model picker's
-   search; the rail's sunken sheet fill read as a black hole here. */
-.schedules-search.branch-menu-search-frame {
-  background: transparent;
 }
 /* The "…" trigger takes the end mark's place on hover or focus, the name
    staying where it is; right-click opens the same menu. */
@@ -240,7 +235,11 @@ html[data-mixdog-mobile-tabs] .branch-menu-item {
   font-size: var(--mx-font-supporting);
   font-weight: var(--mx-weight-regular);
 }
-/* "Other branches: N": the header of the folded group is its toggle. */
+.branch-menu-list > .branch-menu-label:first-child,
+.branch-menu-list > .branch-menu-label[data-group="past"] {
+  margin-top: 0;
+}
+/* "Past worktrees: N", "Other branches: N": the header of a folded group is its toggle. */
 .branch-menu-group-toggle {
   width: 100%;
   height: 100%;
@@ -265,7 +264,8 @@ html[data-mixdog-mobile-tabs] .branch-menu-item {
 }
 /* The foot, the same in every host: one line of buttons at any width, Clean
    up at its end. A label the line cannot hold gives way to its icon
-   (useOneLineFoot), never to a second line. */
+   (useOneLineFoot), never to a second line. A New Task's box stands under the
+   rows' icons and holds the buttons at the end. */
 .composer-island-panel-foot.branch-menu-foot {
   flex-wrap: nowrap;
   gap: 6px;
@@ -301,14 +301,20 @@ html[data-mixdog-mobile-tabs] .branch-menu-item > span {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-html[data-mixdog-mobile-tabs] .branch-menu-search-frame {
-  padding-inline: 7px;
-}
 .composer-island-panel-foot.branch-menu-foot .composer-island-button[data-icon-only] > span {
   display: none;
 }
 .composer-island-panel-foot.branch-menu-foot .composer-island-button[data-pending][aria-disabled="true"] {
   opacity: 1;
+}
+.branch-menu-worktree {
+  flex: none;
+  margin-inline-end: auto;
+  padding-inline-start: 6px;
+  white-space: nowrap;
+}
+.branch-menu-worktree ~ .composer-island-panel-foot-end {
+  margin-inline-start: 0;
 }
 /* In the chip's popup the foot sits inside its padding and never sizes it. */
 .branch-menu > .branch-menu-foot {
@@ -358,19 +364,6 @@ html[data-mixdog-mobile-tabs] .branch-menu-search-frame {
 .branch-menu-body {
   display: flex;
   flex-direction: column;
-}
-.composer-island .composer-island-branch-panel .branch-menu-search-frame {
-  flex: 0 0 auto;
-  min-height: 32px;
-  margin: 0 0 6px;
-}
-.composer-island .composer-island-branch-panel .branch-menu-search-frame > .branch-menu-search {
-  font-size: var(--mx-font-meta);
-  font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-meta);
-}
-html[data-mixdog-mobile-tabs] .composer-island .composer-island-branch-panel .branch-menu-search-frame {
-  min-height: var(--mx-touch, 44px);
 }
 .branch-menu-body > .branch-menu-list {
   max-height: min(320px, 40dvh);
@@ -521,7 +514,7 @@ html[data-mixdog-mobile-tabs]
    preview of the paths, then what each choice does. */
 .worktree-carry-paths {
   max-height: 96px;
-  margin: 0 20px 10px;
+  margin: 0;
   padding: 6px 10px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -539,7 +532,7 @@ html[data-mixdog-mobile-tabs]
 }
 .worktree-carry-choices {
   margin: 0;
-  padding: 0 20px 4px;
+  padding: 0;
   list-style: none;
   display: grid;
   gap: 8px;

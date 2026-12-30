@@ -1,4 +1,5 @@
-//! Skill state restored at a fresh-context boundary, independently of the conversation summary.
+//! The skills a conversation loaded, across a compaction: a text stays with the load the tail keeps, those loaded last come
+//! back as they are on disk within their room, and every other skill becomes one line that asks for its reload.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,16 +10,26 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::estimate::MessageMeter;
+use super::file_restore::RestoreTime;
 use super::messages::call_arguments;
 use crate::message::{AgentMessage, Source, ToolKind};
 use crate::native_search::NativeDefinitions;
-use crate::skill_update::{LoadedBody, latest_skill_bodies};
+use crate::skill_update::latest_skill_bodies;
 
-/// The current delivery after enablement and scope checks. Preview resolves the body and
-/// linked tools but leaves `result` unset so existing native payloads are not rewritten.
+const LOADED: &str = "Loaded skill: ";
+const LOADED_BUILTIN: &str = "Loaded built-in skill: ";
+const GONE: &str = "its instructions are no longer in this conversation. Load it again with the Skill tool before any work it covers.";
+/// The compactions in a row that carry a skill's text with nothing loading it again. Nothing in a conversation tells whether
+/// the work still follows it; after these a line asks for its reload.
+const MAX_CARRIED: u64 = 3;
+/// In a restored text's `meta`: how many compactions have carried it.
+const CARRIED: &str = "carried";
+const RESTORED_LOAD: &str = "skill-restore-";
+
+/// The current delivery after enablement and scope checks. Preview resolves the body but leaves `result` unset so
+/// existing native payloads are not rewritten.
 pub struct CurrentSkill {
     pub body: String,
-    pub tools: Vec<String>,
     pub result: Option<CurrentSkillResult>,
 }
 
@@ -31,53 +42,29 @@ pub struct CurrentSkillResult {
 pub trait CurrentSkills: Send + Sync {
     async fn resolve(&self, name: &str, preview: bool) -> Result<Option<CurrentSkill>, String>;
 
-    /// Activate dependencies only when the host has adopted the restored body.
+    /// Activate dependencies only when the host has adopted the kept body.
     async fn activate(&self, _name: &str, _body: &str) -> Result<(), String> {
         Ok(())
     }
 }
 
-const MAX_IDLE: u64 = 3;
-
-fn runtime_row(source: &str, text: String, meta: Value) -> AgentMessage {
-    let mut meta = meta.as_object().expect("skill metadata object").clone();
-    meta.insert("source".into(), json!(source));
-    meta.insert("synthetic".into(), json!(true));
-    crate::message_row::message_of(&json!({"role": "user", "content": text, "meta": meta})).expect("runtime skill row")
+fn reload_line(name: &str) -> AgentMessage {
+    crate::message_row::message_of(&json!({
+        "role": "user",
+        "content": format!("[mixdog-runtime] Skill \"{name}\" was active earlier; {GONE}"),
+        "meta": { "skill": name, "source": "compact-skill-reload", "synthetic": true },
+    }))
+    .expect("runtime skill row")
 }
 
-pub(super) fn window_marker(span: usize) -> AgentMessage {
-    runtime_row("compact-skill-window", "[mixdog-runtime] Compact boundary.".to_owned(), json!({"span": span}))
-}
-
-fn reload_line(name: &str, idle: u64) -> AgentMessage {
-    runtime_row(
-        "compact-skill-reload",
-        format!(
-            "[mixdog-runtime] Skill \"{name}\" was active earlier, but Compact did not keep its instructions. Reload it with the Skill tool before relying on them."
-        ),
-        json!({"skill": name, "idle": idle}),
-    )
-}
-
-fn meta<'a>(row: &'a AgentMessage, field: &str) -> Option<&'a Value> {
-    row.stored.as_ref()?.get("meta")?.get(field)
+/// The skill a reload line names.
+fn reload_name(row: &AgentMessage) -> Option<&str> {
+    (row.source == Some(Source::CompactSkillReload)).then_some(())?;
+    row.stored.as_ref()?.get("meta")?.get("skill")?.as_str()
 }
 
 fn skill_name(call: &ToolCall) -> String {
     js_trim(call_arguments(&call.arguments).get("name").and_then(Value::as_str).unwrap_or_default()).to_owned()
-}
-
-fn native_references(message: &AgentMessage) -> impl Iterator<Item = &str> {
-    message
-        .message
-        .native_tool_search
-        .as_ref()
-        .and_then(|native| native.get("toolReferences"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
 }
 
 fn is_loader(call: &ToolCall) -> bool {
@@ -92,148 +79,133 @@ fn set_result(message: &mut AgentMessage, summary: String, native: Option<Value>
 fn successful_load(message: &AgentMessage, legacy: bool) -> bool {
     message.message.native_tool_search.is_some() || {
         let text = message.text();
-        text.starts_with("Loaded skill: ")
-            || text.starts_with("Loaded built-in skill: ")
-            || (legacy && !message.message.is_error && js_trim(&text).starts_with("<skill>"))
+        text.starts_with(LOADED) || text.starts_with(LOADED_BUILTIN) || (legacy && !message.message.is_error && js_trim(&text).starts_with("<skill>"))
     }
 }
 
-struct Loader<'a> {
-    owner: &'a AgentMessage,
-    call: &'a ToolCall,
-    result: &'a AgentMessage,
+/// The result of a load whose instructions did not stay; it opens as `summary` does, by which a load is known, and keeps what
+/// that says of the tools.
+fn gone_result(name: &str, summary: &str) -> String {
+    let lead = if summary.starts_with(LOADED_BUILTIN) { LOADED_BUILTIN } else { LOADED };
+    let tools = summary.find('\n').filter(|_| summary.starts_with(lead)).map_or("", |at| &summary[at..]);
+    format!("{lead}{name}, but {GONE}{tools}")
 }
 
-pub(super) struct SkillState<'a> {
+fn times_carried(body: &AgentMessage) -> u64 {
+    body.stored.as_ref().and_then(|row| row.get("meta")?.get(CARRIED)?.as_u64()).unwrap_or_default()
+}
+
+fn restored_body(skill: &CurrentSkill, carried: u64) -> AgentMessage {
+    crate::message_row::message_of(&json!({ "role": "user", "content": skill.body, "meta": { "source": "skill", CARRIED: carried } })).expect("skill row")
+}
+
+/// One step that loads again those of `skills` whose load told of tools: their definitions stand in its results.
+fn restored_loads(skills: &[(&str, &CurrentSkill)]) -> Vec<AgentMessage> {
+    let mut definitions = NativeDefinitions::default();
+    let (mut calls, mut results) = (Vec::new(), Vec::new());
+    for (name, skill) in skills {
+        let Some(result) = skill.result.as_ref().filter(|result| result.native.is_some() || result.summary.contains('\n')) else { continue };
+        let digest = Sha256::digest(name.as_bytes()).iter().take(12).map(|byte| format!("{byte:02x}")).collect::<String>();
+        let id = format!("{RESTORED_LOAD}{digest}");
+        let mut row = AgentMessage::tool_text(&id, &result.summary, ToolKind::Normal);
+        row.message.native_tool_search = result.native.clone().and_then(|native| definitions.take_new(native));
+        calls.push(ToolCall { id, name: "Skill".to_owned(), arguments: json!({ "name": name }), native_type: None });
+        results.push(row);
+    }
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let mut step = AgentMessage::assistant("", calls);
+    step.source = Some(Source::CompactSkillRestore);
+    std::iter::once(step).chain(results).collect()
+}
+
+/// A row of the step an earlier compaction wrote to load skills again: the next one writes its own.
+pub(super) fn is_restored_load(message: &AgentMessage) -> bool {
+    let restored = |id: &str| id.starts_with(RESTORED_LOAD);
+    message.tool_call_id().is_some_and(restored) || (!message.tool_calls().is_empty() && message.tool_calls().iter().all(|call| restored(&call.id)))
+}
+
+/// The skill each loader call of `messages` names, and whether the older viewer was called.
+fn loader_calls(messages: &[AgentMessage]) -> HashMap<String, (String, bool)> {
+    let calls = messages.iter().flat_map(|m| m.tool_calls()).filter(|call| is_loader(call));
+    calls.map(|call| (call.id.clone(), (skill_name(call), call.name == "skill_view"))).collect()
+}
+
+struct LoadedSkill {
+    name: String,
+    /// The compactions that carried its text since it was last loaded; `None` where a line stands for it.
+    carried: Option<u64>,
+}
+
+pub(super) struct SkillState {
+    /// `None` for a skill that is gone; one that could not be read in time is not here.
     current: HashMap<String, Option<CurrentSkill>>,
-    bodies: Vec<LoadedBody>,
-    previous: Vec<(String, u64)>,
-    loaders: HashMap<String, Vec<(usize, Loader<'a>)>>,
-    last_use: HashMap<String, usize>,
+    /// Every skill loaded so far, by its latest load.
+    loaded: Vec<LoadedSkill>,
+    /// The names of those whose text the rebuild brings back beside its tail.
+    restored: Vec<String>,
 }
 
-impl<'a> SkillState<'a> {
-    pub(super) fn empty() -> Self {
-        Self { current: HashMap::new(), bodies: Vec::new(), previous: Vec::new(), loaders: HashMap::new(), last_use: HashMap::new() }
-    }
-
-    pub(super) async fn read(live: &'a [AgentMessage], resolver: Option<&dyn CurrentSkills>, window: usize, preview: bool) -> Result<Self, String> {
-        let bodies = latest_skill_bodies(live);
-        let loaded: HashSet<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
-        let mut previous: Vec<(String, u64)> = Vec::new();
+impl SkillState {
+    pub(super) async fn read(live: &[AgentMessage], resolver: Option<&dyn CurrentSkills>, preview: bool, time: &RestoreTime) -> Self {
+        let mut loaded: Vec<LoadedSkill> = Vec::new();
+        let mut load = |name: &str, carried: Option<u64>| {
+            loaded.retain(|existing| existing.name != name);
+            loaded.push(LoadedSkill { name: name.to_owned(), carried });
+        };
         let mut calls = HashMap::new();
-        let mut loaders: HashMap<String, Vec<(usize, Loader<'_>)>> = HashMap::new();
-        for (index, message) in live.iter().enumerate() {
-            if message.source == Some(Source::CompactSkillReload)
-                && let Some(name) = meta(message, "skill").and_then(Value::as_str)
-                && !loaded.contains(name)
-            {
-                previous.retain(|(existing, _)| existing != name);
-                previous.push((name.to_owned(), meta(message, "idle").and_then(Value::as_u64).unwrap_or_default()));
+        for message in live {
+            if let Some(name) = reload_name(message) {
+                load(name, None);
             }
-            for call in message.tool_calls().iter().filter(|call| is_loader(call)) {
-                calls.insert(call.id.as_str(), (message, call));
-            }
-            if let Some((owner, call)) = message.tool_call_id().and_then(|id| calls.get(id).copied())
+            calls.extend(message.tool_calls().iter().filter(|call| is_loader(call)).map(|call| (call.id.as_str(), call)));
+            if let Some(call) = message.tool_call_id().and_then(|id| calls.get(id))
                 && successful_load(message, call.name == "skill_view")
             {
                 let name = skill_name(call);
                 if !name.is_empty() {
-                    loaders.entry(name).or_default().push((index, Loader { owner, call, result: message }));
+                    load(&name, Some(0));
                 }
             }
+            for body in latest_skill_bodies(std::slice::from_ref(message)) {
+                load(&body.name, Some(times_carried(message)));
+            }
         }
-        let mut state = Self { current: HashMap::new(), bodies, previous, loaders, last_use: HashMap::new() };
+        let mut current = HashMap::new();
         if let Some(resolver) = resolver {
-            for name in state.bodies.iter().map(|b| &b.name).chain(state.previous.iter().map(|(name, _)| name)).chain(state.loaders.keys()) {
-                if !state.current.contains_key(name) {
-                    state.current.insert(name.clone(), resolver.resolve(name, preview).await?);
+            for skill in &loaded {
+                match time.within(resolver.resolve(&skill.name, preview)).await {
+                    Some(Ok(found)) => drop(current.insert(skill.name.clone(), found)),
+                    Some(Err(error)) => tracing::warn!(skill = %skill.name, %error, "could not read a skill for the compaction"),
+                    None => tracing::warn!(skill = %skill.name, "a skill was not read in time for the compaction"),
                 }
             }
         }
-        if state.can_restore() {
-            state.last_use = state.usage(live, window);
-        }
-        Ok(state)
-    }
-
-    pub(super) fn can_restore(&self) -> bool {
-        !self.bodies.is_empty() || !self.previous.is_empty()
-    }
-
-    fn available(&self, name: &str) -> bool {
-        !matches!(self.current.get(name), Some(None))
-    }
-
-    fn usage(&self, live: &[AgentMessage], window: usize) -> HashMap<String, usize> {
-        let mut skills_of_tool: HashMap<&str, Vec<&str>> = HashMap::new();
-        for name in self.bodies.iter().map(|b| b.name.as_str()).chain(self.previous.iter().map(|(name, _)| name.as_str())) {
-            let skill = self.current.get(name).and_then(Option::as_ref);
-            let declared = skill.into_iter().flat_map(|skill| skill.tools.iter().map(String::as_str));
-            let current = skill
-                .and_then(|skill| skill.result.as_ref())
-                .and_then(|result| result.native.as_ref())
-                .and_then(|native| native.get("toolReferences"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str);
-            let historical = self.loaders.get(name).into_iter().flatten().flat_map(|(_, loader)| native_references(loader.result));
-            for tool in declared.chain(current).chain(historical) {
-                skills_of_tool.entry(tool).or_default().push(name);
-            }
-        }
-        let mut use_at = HashMap::new();
-        for (at, message) in live.iter().enumerate().skip(window) {
-            for call in message.tool_calls() {
-                if is_loader(call) {
-                    use_at.insert(skill_name(call), at);
-                    continue;
-                }
-                let arguments;
-                let name = if call.name == "call_tool" {
-                    arguments = call_arguments(&call.arguments);
-                    arguments.get("name").and_then(Value::as_str).unwrap_or_default()
-                } else {
-                    call.name.as_str()
-                };
-                let mcp = name
-                    .strip_prefix("functions.")
-                    .unwrap_or(name)
-                    .strip_prefix("mcp__")
-                    .and_then(|name| name.split_once("__"))
-                    .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
-                    .map(|(server, _)| format!("mcp:{server}"));
-                let matched =
-                    skills_of_tool.get(name).into_iter().flatten().chain(mcp.as_deref().and_then(|server| skills_of_tool.get(server)).into_iter().flatten());
-                for skill in matched {
-                    use_at.insert((*skill).to_owned(), at);
-                }
-            }
-        }
-        for body in self.bodies.iter().filter(|body| body.index >= window) {
-            let at = use_at.entry(body.name.clone()).or_default();
-            *at = (*at).max(body.index);
-        }
-        use_at
+        Self { current, loaded, restored: Vec::new() }
     }
 
     /// Keep execution call/result pairing, but don't carry stale instructions, reload reminders,
     /// or native definitions from a skill whose current delivery has changed.
     pub(super) fn reconcile_tail(&self, tail: &mut Vec<AgentMessage>) {
-        tail.retain(|m| {
-            !matches!(m.source, Some(Source::CompactSkillReload | Source::CompactSkillWindow | Source::SkillUpdateNotice))
-                && !crate::project::is_injected_skill_body(m)
+        tail.retain_mut(|m| {
+            if matches!(m.source, Some(Source::CompactSkillReload | Source::CompactSkillWindow | Source::SkillUpdateNotice)) {
+                return false;
+            }
+            let Some(body) = latest_skill_bodies(std::slice::from_ref(m)).pop() else { return true };
+            match self.current.get(&body.name) {
+                Some(None) => return false,
+                Some(Some(skill)) if skill.body != body.body => *m = AgentMessage::sourced(Source::Skill, skill.body.clone()),
+                _ => {}
+            }
+            true
         });
-        let calls: HashMap<String, (String, bool)> = tail
-            .iter()
-            .flat_map(|m| m.tool_calls())
-            .filter(|call| is_loader(call))
-            .map(|call| (call.id.clone(), (skill_name(call), call.name == "skill_view")))
-            .collect();
-        let mut definitions = NativeDefinitions::default();
+        let calls = loader_calls(tail);
+        let held = self.held(tail);
+        let mut definitions = NativeDefinitions::held(&self.restored_rows());
         for message in tail.iter_mut() {
             if let Some((name, legacy)) = message.tool_call_id().and_then(|id| calls.get(id))
+                && !name.is_empty()
                 && successful_load(message, *legacy)
             {
                 match self.current.get(name) {
@@ -244,178 +216,86 @@ impl<'a> SkillState<'a> {
                         ),
                         None,
                     ),
-                    Some(Some(current)) => {
-                        // Older viewers could return the instructions inline rather than a separate body.
-                        let inline = *legacy && message.message.native_tool_search.is_none() && js_trim(&message.text()).starts_with("<skill>");
-                        if let Some(result) = &current.result
-                            && !inline
-                        {
-                            set_result(message, result.summary.clone(), result.native.clone());
+                    // Older viewers could return the instructions inline rather than a separate body.
+                    Some(Some(_)) if *legacy && self.whole_inline(name, message) => {}
+                    None if js_trim(&message.text()).starts_with("<skill>") => {}
+                    current => {
+                        let result = current.and_then(Option::as_ref).and_then(|current| current.result.as_ref());
+                        let native = result.map_or_else(|| message.message.native_tool_search.clone(), |result| result.native.clone());
+                        if !held.contains(name) {
+                            let summary = gone_result(name, &result.map_or_else(|| message.text(), |result| result.summary.clone()));
+                            set_result(message, summary, native);
+                        } else if let Some(result) = result {
+                            set_result(message, result.summary.clone(), native);
                         }
                     }
-                    None => {}
                 }
             }
             message.message.native_tool_search = message.message.native_tool_search.take().and_then(|payload| definitions.take_new(payload));
         }
     }
 
-    fn body_and_loader(&self, body: &LoadedBody, live: &[AgentMessage], retained: &HashSet<&str>) -> Vec<AgentMessage> {
-        let name = &body.name;
-        let skill = self.current.get(name).and_then(Option::as_ref);
-        let loader = self.loaders.get(name).and_then(|entries| entries.iter().rev().find(|(at, _)| *at < body.index)).map(|(_, loader)| loader);
-        let old_native = loader.and_then(|loader| loader.result.message.native_tool_search.as_ref());
-        let current = skill.and_then(|skill| skill.result.as_ref());
-        let native = current.map_or(old_native, |result| result.native.as_ref());
-        let mut messages = Vec::new();
-        if let Some(native) = native
-            && !loader.is_some_and(|loader| retained.contains(loader.call.id.as_str()))
-        {
-            let call = loader.map_or_else(
-                || {
-                    let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
-                    ToolCall { id: format!("skill-restore-{}", &digest[..24]), name: "Skill".to_owned(), arguments: json!({"name": name}), native_type: None }
-                },
-                |loader| loader.call.clone(),
-            );
-            let mut owner = AgentMessage::assistant("", vec![call.clone()]);
-            if let Some(loader) = loader {
-                owner.message_id = loader.owner.message_id.clone();
-            } else {
-                owner.source = Some(Source::CompactSkillRestore);
-            }
-            let summary = current.map_or_else(|| native.get("summary").and_then(Value::as_str).unwrap_or_default(), |result| result.summary.as_str());
-            let result = if let Some(loader) = loader
-                && old_native == Some(native)
-                && (current.is_none() || loader.result.text() == summary)
-            {
-                loader.result.clone()
-            } else {
-                let mut result = AgentMessage::tool_text(call.id, summary, ToolKind::Normal);
-                result.message.native_tool_search = Some(native.clone());
-                result.message_id = loader.and_then(|loader| loader.result.message_id.clone());
-                result
-            };
-            messages.extend([owner, result]);
-        }
-        messages.push(match skill {
-            Some(skill) if skill.body != body.body => AgentMessage::sourced(Source::Skill, skill.body.clone()),
-            _ => live[body.index].clone(),
-        });
-        messages
+    /// The skills whose instructions stand in the rebuild: those restored, and those `tail` holds.
+    fn held(&self, tail: &[AgentMessage]) -> HashSet<String> {
+        self.in_tail(tail).into_iter().chain(self.restored.iter().cloned()).collect()
     }
 
-    fn carried_reminders(&self) -> Vec<(&str, u64)> {
-        self.previous
+    /// The skills whose instructions stand in `tail`: as a message of their own, or whole in an older viewer's result.
+    fn in_tail(&self, tail: &[AgentMessage]) -> HashSet<String> {
+        let calls = loader_calls(tail);
+        let inline = tail.iter().filter_map(|m| {
+            let (name, legacy) = calls.get(m.tool_call_id()?)?;
+            (*legacy && self.whole_inline(name, m)).then(|| name.clone())
+        });
+        latest_skill_bodies(tail).into_iter().map(|body| body.name).chain(inline).collect()
+    }
+
+    fn whole_inline(&self, name: &str, result: &AgentMessage) -> bool {
+        matches!(self.current.get(name), Some(Some(skill)) if js_trim(&skill.body) == js_trim(&result.text()))
+    }
+
+    /// Chooses the skills whose current text goes on, latest loaded first: whole or not at all, within `room` tokens. One that
+    /// `tail` holds itself needs no room, and one that was only a line, or that [`MAX_CARRIED`] compactions carried with no load
+    /// of it since, is not among them.
+    pub(super) fn restore_within(&mut self, room: u64, tail: &[AgentMessage], meter: &MessageMeter<'_>) {
+        let in_tail = self.in_tail(tail);
+        let mut left = room;
+        self.restored.clear();
+        for skill in self.loaded.iter().rev().filter(|skill| !in_tail.contains(&skill.name)) {
+            let Some(current) = self.current.get(&skill.name).and_then(Option::as_ref) else { continue };
+            let Some(carried) = skill.carried.filter(|carried| *carried < MAX_CARRIED) else { continue };
+            let mut rows = vec![restored_body(current, carried + 1)];
+            rows.extend(restored_loads(&[(skill.name.as_str(), current)]));
+            let cost = meter.compact_messages(&rows);
+            if cost <= left {
+                left -= cost;
+                self.restored.push(skill.name.clone());
+            }
+        }
+    }
+
+    pub(super) fn restores_any(&self) -> bool {
+        !self.restored.is_empty()
+    }
+
+    /// The rows of the restored skills: each text, then one step with the loads of those that bring tools.
+    pub(super) fn restored_rows(&self) -> Vec<AgentMessage> {
+        let kept: Vec<(&LoadedSkill, &CurrentSkill)> = self
+            .loaded
             .iter()
-            .filter(|(name, _)| self.available(name))
-            .filter_map(|(name, idle)| {
-                if self.last_use.contains_key(name) {
-                    Some((name.as_str(), 0))
-                } else if *idle < MAX_IDLE {
-                    Some((name.as_str(), idle + 1))
-                } else {
-                    None
-                }
-            })
-            .collect()
+            .filter(|skill| self.restored.contains(&skill.name))
+            .filter_map(|skill| Some((skill, self.current.get(&skill.name)?.as_ref()?)))
+            .collect();
+        let mut rows: Vec<AgentMessage> = kept.iter().map(|(skill, current)| restored_body(current, skill.carried.unwrap_or_default() + 1)).collect();
+        rows.extend(restored_loads(&kept.iter().map(|(skill, current)| (skill.name.as_str(), *current)).collect::<Vec<_>>()));
+        rows
     }
 
-    pub(super) fn restore(&self, live: &[AgentMessage], tail: &[AgentMessage], budget: u64, meter: &MessageMeter<'_>) -> Vec<AgentMessage> {
-        let retained: HashSet<&str> = tail.iter().filter_map(AgentMessage::tool_call_id).collect();
-        let bodies: Vec<_> = self.bodies.iter().filter(|body| self.available(&body.name)).collect();
-        let mut reminders = self.carried_reminders();
-        let reminder_cost = |name, idle| meter.message(&reload_line(name, idle));
-        let idle_of = |name: &str| u64::from(!self.last_use.contains_key(name));
-        let mut reserved = reminders.iter().map(|(name, idle)| reminder_cost(name, *idle)).sum::<u64>()
-            + bodies.iter().map(|body| reminder_cost(&body.name, idle_of(&body.name))).sum::<u64>();
-        let mut ranked = bodies.clone();
-        ranked.sort_by_key(|body| {
-            let used = self.last_use.contains_key(&body.name);
-            let recency = self.last_use.get(&body.name).copied().unwrap_or(body.index);
-            std::cmp::Reverse((recency, used, body.index))
-        });
-        let mut restored = Vec::new();
-        let mut tokens = 0;
-        let mut kept = HashSet::new();
-        let mut definitions = NativeDefinitions::default();
-        for native in tail.iter().filter_map(|message| message.message.native_tool_search.as_ref()) {
-            definitions.record(native);
-        }
-        for body in ranked {
-            let mut messages = self.body_and_loader(body, live, &retained);
-            let mut with_body = definitions.clone();
-            if let Some(result) = messages.get_mut(1)
-                && let Some(native) = result.message.native_tool_search.take()
-            {
-                result.message.native_tool_search = with_body.take_new(native);
-                if result.message.native_tool_search.is_none() {
-                    // No schema needs a synthetic call/result once the tail owns it.
-                    messages.drain(..2);
-                }
-            }
-            let cost = meter.compact_messages(&messages);
-            let own = reminder_cost(&body.name, idle_of(&body.name));
-            if tokens + cost + reserved - own <= budget {
-                tokens += cost;
-                reserved -= own;
-                kept.insert(body.name.as_str());
-                definitions = with_body;
-                restored.push(messages);
-            }
-        }
-        reminders.extend(bodies.into_iter().filter(|body| !kept.contains(body.name.as_str())).map(|body| (body.name.as_str(), idle_of(&body.name))));
-        let lines = reminders
-            .into_iter()
-            .rev()
-            .filter_map(|(name, idle)| {
-                let line = reload_line(name, idle);
-                let cost = meter.message(&line);
-                if tokens + cost > budget {
-                    return None;
-                }
-                tokens += cost;
-                Some(line)
-            })
-            .collect::<Vec<_>>();
-        distinct_message_ids(restored, lines, tail)
+    /// One line for each skill loaded so far whose text neither `tail` nor the restored rows hold. A line stays for as long as
+    /// the skill does: work it covers would otherwise go on without its rules.
+    pub(super) fn reload_lines(&self, tail: &[AgentMessage]) -> Vec<AgentMessage> {
+        let held = self.held(tail);
+        let names = self.loaded.iter().map(|skill| &skill.name);
+        names.filter(|name| !held.contains(*name) && !matches!(self.current.get(*name), Some(None))).map(|name| reload_line(name)).collect()
     }
-
-    pub(super) fn reload_only(&self, tail: &[AgentMessage], budget: u64, meter: &MessageMeter<'_>) -> Vec<AgentMessage> {
-        let mut reminders = self.carried_reminders();
-        reminders.extend(
-            self.bodies.iter().filter(|body| self.available(&body.name)).map(|body| (body.name.as_str(), u64::from(!self.last_use.contains_key(&body.name)))),
-        );
-        let mut tokens = 0;
-        let lines = reminders
-            .into_iter()
-            .rev()
-            .filter_map(|(name, idle)| {
-                let line = reload_line(name, idle);
-                let cost = meter.message(&line);
-                if tokens + cost > budget {
-                    return None;
-                }
-                tokens += cost;
-                Some(line)
-            })
-            .collect::<Vec<_>>();
-        distinct_message_ids(Vec::new(), lines, tail)
-    }
-}
-
-fn distinct_message_ids(restored: Vec<Vec<AgentMessage>>, lines: Vec<AgentMessage>, tail: &[AgentMessage]) -> Vec<AgentMessage> {
-    let mut ids: HashSet<_> = tail.iter().filter_map(|m| m.message_id.clone()).collect();
-    restored
-        .into_iter()
-        .rev()
-        .flatten()
-        .map(|mut message| {
-            if message.message_id.as_ref().is_some_and(|id| !ids.insert(id.clone())) {
-                message.message_id = None;
-            }
-            message
-        })
-        .chain(lines.into_iter().rev())
-        .collect()
 }

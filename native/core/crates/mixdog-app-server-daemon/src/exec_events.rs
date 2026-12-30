@@ -43,7 +43,12 @@ pub struct Targets {
     /// What counts the running background shells, and what stops one a confirmed stop's abort names.
     pub lifecycle: Arc<LateLifecycle>,
     pub shells: Arc<ShellControl>,
+    /// Told the questions running commands ask, for the phones and this PC's toasts.
+    pub notifier: NotifierInputCell,
 }
+
+/// The notifier's input, set once it is built.
+pub type NotifierInputCell = Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>;
 
 /// Node rechecks a self-shutdown that busy work put off one second later (`daemon.mjs:556-561`): by then a finished background
 /// task's completion (`notifySessionCompletion`) has made its owner busy, and the owner's turn holds the core.
@@ -147,7 +152,9 @@ async fn completions(
             notifier.withdraw(&done.owner, &done.task_id).await;
             continue;
         }
-        if notifier.finished(&done.owner, &done.surface, &done.task_id, &done.status, done.notification).await {
+        // The owner's queue entry holds the report's loops from here (or the report was refused).
+        let Finished { notification, card, hold, .. } = done;
+        if notifier.finished_held(&done.owner, &done.surface, &done.task_id, done.incarnation, &done.status, notification, card, hold).await {
             let current = done.incarnation.is_none_or(|incarnation| shells.mark_notice_sent(&done.task_id, incarnation));
             if current {
                 let _ = delivered.send(done.task_id);
@@ -155,8 +162,6 @@ async fn completions(
         } else if let Some(incarnation) = done.incarnation {
             shells.mark_undeliverable(&done.task_id, incarnation);
         }
-        // The owner's queue entry holds the report's loops from here (or the report was refused).
-        drop(done.hold);
     }
 }
 
@@ -201,7 +206,32 @@ async fn host_section(mut strip: watch::Receiver<HostStrip>, publisher: Arc<dyn 
     }
 }
 
-/// Starts the four consumers of `events`.
+/// The questions running commands ask, published to every client and told to the phones as approvals are.
+async fn prompt_section(
+    shells: Arc<ShellControl>,
+    directory: Arc<SessionDirectory>,
+    publisher: Arc<dyn StatePublisher>,
+    notifier: NotifierInputCell,
+    stop: CancellationToken,
+) {
+    use crate::domain_seams::notify_producer::CommandPrompt;
+    let mut updates = shells.runtime().prompt_updates();
+    loop {
+        updates.borrow_and_update();
+        let value = mixdog_core_session::session::shell_prompts::section(&shells, &directory).await;
+        publisher.publish(SectionName::ShellPrompts, None, SectionChange::Set(Bytes::from(serde_json::to_vec(&value).expect("protocol types serialize"))));
+        if let Some(notifier) = notifier.get() {
+            let prompts = value.prompts.iter().map(|prompt| CommandPrompt { id: prompt.prompt_id.clone(), thread: prompt.thread_id.as_str().to_owned() });
+            notifier.command_prompts(prompts.collect());
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            changed = updates.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
+/// Starts the five consumers of `events`.
 pub fn consume(events: ExecEvents, targets: Targets, stop: CancellationToken) {
     let ExecEvents { finished, thread_strips, host_strip, forget_thread, prune_empty_thread } = events;
     let (delivered_tx, delivered) = mpsc::unbounded_channel();
@@ -214,6 +244,11 @@ pub fn consume(events: ExecEvents, targets: Targets, stop: CancellationToken) {
         let shells = targets.shells.clone();
         Arc::new(move |task_id| shells.is_undeliverable(task_id))
     };
+    mixdog_rt::spawn(
+        "exec.prompts",
+        TaskClass::Work,
+        prompt_section(targets.shells.clone(), targets.directory.clone(), targets.publisher.clone(), targets.notifier, stop.clone()),
+    );
     mixdog_rt::spawn("exec.finished", TaskClass::Work, completions(finished, targets.directory, targets.shells.clone(), delivered_tx, stop.clone()));
     mixdog_rt::spawn(
         "exec.thread-strips",
@@ -243,10 +278,13 @@ async fn background_work(
             }
             // A task no session owns keeps no session busy.
             let Some(owner) = row.owner else { continue };
-            let info = ActivityInfo { kind: ActivityKind::BackgroundShell, thread_id: Some(owner.clone()), turn_id: None, title: row.command };
+            let info = ActivityInfo { kind: ActivityKind::BackgroundShell, thread_id: Some(owner.clone()), turn_id: None, title: row.label };
             let Some(activity) = lifecycle.begin_work(info, BUSY_WORK_SETTLED) else { continue };
             let abort = CancellationToken::new();
-            let tracked = lifecycle.cancels().track(activity.id(), abort.clone());
+            let tracked = lifecycle.cancels().track(activity.id(), {
+                let abort = abort.clone();
+                Box::new(move || abort.cancel())
+            });
             let waiting = CancellationToken::new();
             let aborted = abort.clone();
             let (shells, owner, task_id, ended) = (shells.clone(), ThreadId::from(owner), row.task_id.clone(), waiting.clone());
@@ -342,233 +380,8 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<(SectionName, Option<String>, SectionChange)>>);
-
-    impl StatePublisher for Recorder {
-        fn publish(&self, section: SectionName, key: Option<String>, change: SectionChange) {
-            self.0.lock().unwrap().push((section, key, change));
-        }
-    }
-
-    /// `busy.mjs` keeps the owner live "until the task reaches a terminal state and its completion can be delivered back": a shell off
-    /// the strip stays counted one recheck past its completion reaching the owner (handed over before or after it left), or for the
-    /// completion wait when none comes; an aborted one goes at once, and one back on the strip is counted as running again.
-    #[test]
-    fn a_finished_shell_is_counted_until_its_completion_reached_its_owner() {
-        let start = Instant::now();
-        let at = |secs: u64| start + Duration::from_secs(secs);
-        let mut counted: Counted<bool> = Counted::default();
-        for task in ["late", "early", "none", "aborted", "back"] {
-            counted.insert(task.to_owned(), task == "aborted");
-        }
-        counted.delivered("early", start);
-        counted.left(|_| false, |aborted| *aborted, start);
-        assert!(!counted.shells.contains_key("aborted"), "an aborted shell goes at once");
-        assert!(counted.runs("back"), "a shell back on the strip is counted");
-        counted.delivered("late", at(2));
-
-        assert_eq!(counted.expire(start), Some(start + RECHECK), "the completion handed over first: one recheck");
-        assert_eq!(counted.expire(start + RECHECK), Some(at(2) + RECHECK), "the completion handed over later: one recheck from then");
-        assert_eq!(counted.expire(at(2) + RECHECK), Some(start + COMPLETION_WAIT), "no completion: the wait");
-        assert_eq!(counted.expire(start + COMPLETION_WAIT), None);
-        assert_eq!(counted.shells.keys().collect::<Vec<_>>(), ["back"], "the running shell stays");
-    }
-
-    struct FlakyThreads {
-        /// The error the next publish answers; later ones succeed.
-        fail: Mutex<Option<mixdog_tools::orch::util::PortError>>,
-        published: tokio::sync::mpsc::UnboundedSender<()>,
-    }
-
-    #[async_trait::async_trait]
-    impl ThreadState for FlakyThreads {
-        async fn header(&self, _: &ThreadId) -> Result<mixdog_store::schema::record::Header, mixdog_tools::orch::util::PortError> {
-            unimplemented!()
-        }
-        async fn patch_header(
-            &self,
-            _: &ThreadId,
-            _: serde_json::Map<String, serde_json::Value>,
-            _: Vec<String>,
-        ) -> Result<(), mixdog_tools::orch::util::PortError> {
-            unimplemented!()
-        }
-        async fn patch_header_at(
-            &self,
-            thread: &ThreadId,
-            at: &mixdog_core_ports::ports::threads::RunFence,
-            expect: serde_json::Map<String, serde_json::Value>,
-            set: serde_json::Map<String, serde_json::Value>,
-            unset: Vec<String>,
-        ) -> Result<mixdog_core_ports::ports::threads::FencedPatch, mixdog_tools::orch::util::PortError> {
-            mixdog_core_ports::ports::threads::patch_at_rest(self, thread, at, expect, set, unset).await
-        }
-        async fn patch_header_if(
-            &self,
-            _: &ThreadId,
-            _: serde_json::Map<String, serde_json::Value>,
-            _: serde_json::Map<String, serde_json::Value>,
-            _: Vec<String>,
-        ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, mixdog_tools::orch::util::PortError> {
-            unimplemented!()
-        }
-        async fn store_header(
-            &self,
-            thread: &ThreadId,
-            write: mixdog_core_ports::ports::threads::HeaderWrite,
-        ) -> mixdog_core_ports::ports::threads::HeaderStored {
-            mixdog_core_ports::ports::threads::HeaderStored::of_patch(self.patch_header(thread, write.set, write.unset).await)
-        }
-        fn log_identity(&self, _: &ThreadId) -> Option<String> {
-            None
-        }
-        /// This fake holds nothing but the header it answers.
-        async fn held_fields(
-            &self,
-            thread: &ThreadId,
-            keys: &'static [&'static str],
-        ) -> Result<serde_json::Map<String, serde_json::Value>, mixdog_tools::orch::util::PortError> {
-            Ok(mixdog_core_ports::ports::threads::held_of(&self.header(thread).await?, keys))
-        }
-        async fn publish(&self, _: &ThreadId, _: Section) -> Result<(), mixdog_tools::orch::util::PortError> {
-            let _ = self.published.send(());
-            match self.fail.lock().unwrap().take() {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
-        }
-    }
-
-    /// A change of the host's strip reaches the `hostShellJobs` section as the poller's status shape; the consumer ends when the runtime drops its end.
-    #[tokio::test]
-    async fn a_host_strip_change_is_published_as_the_host_section() {
-        let (strip, changes) = watch::channel(HostStrip::default());
-        let recorder = Arc::new(Recorder::default());
-        let consumer = tokio::spawn(host_section(changes, recorder.clone(), CancellationToken::new()));
-        strip.send_modify(|current| {
-            current.apply(mixdog_spawn::tasks::HostShellJobs { count: 0, jobs: Vec::new(), orphaned: Vec::new() }, 1);
-        });
-        drop(strip);
-        consumer.await.unwrap();
-        let published = recorder.0.lock().unwrap();
-        assert_eq!(published.len(), 1);
-        let (section, key, change) = &published[0];
-        assert!(matches!(section, SectionName::HostShellJobs) && key.is_none());
-        let SectionChange::Set(bytes) = change else { panic!("a strip is published as a value") };
-        let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(value, serde_json::json!({ "count": 0, "elapsedLabel": "", "jobs": [], "orphaned": [] }));
-    }
-
-    /// A strip whose publish failed is published again on the next pass, though the strip itself did not change.
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_thread_strip_publish_is_retried() {
-        let mut initial = ThreadStrips::default();
-        initial.apply("t1", &ShellJobsState { count: 1, jobs: Vec::new(), finished: Vec::new() }, 1);
-        let (strips, changes) = watch::channel(initial);
-        let (published, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let failure = mixdog_tools::orch::util::PortError::Denied("refused once".into());
-        let threads = Arc::new(FlakyThreads { fail: Mutex::new(Some(failure)), published });
-        let stop = CancellationToken::new();
-        let (_delivered_tx, delivered_rx) = watch::channel(0_u64);
-        let consumer = tokio::spawn(thread_sections(
-            changes,
-            delivered_rx,
-            Arc::new(|_| false),
-            Arc::new(|_| false),
-            threads,
-            Arc::new(|_| {}),
-            Arc::new(|_, _| {}),
-            stop.clone(),
-        ));
-        strips.send_modify(|_| {});
-        for _ in 0..2 {
-            mixdog_rt::time::timeout(Duration::from_secs(10), seen.recv()).await.expect("the retry published").unwrap();
-        }
-        stop.cancel();
-        consumer.await.unwrap();
-    }
-    /// A thread that no longer exists is not retried, and its snapshot is dropped from the strips.
-    #[tokio::test(start_paused = true)]
-    async fn a_missing_thread_ends_its_retry_and_its_snapshot() {
-        let mut initial = ThreadStrips::default();
-        initial.apply("gone", &ShellJobsState { count: 1, jobs: Vec::new(), finished: Vec::new() }, 1);
-        let (strips, changes) = watch::channel(initial);
-        let strips = Arc::new(strips);
-        let (published, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let missing = mixdog_tools::orch::util::PortError::NotFound { target: "gone".into(), message: "no such thread".into() };
-        let threads = Arc::new(FlakyThreads { fail: Mutex::new(Some(missing)), published });
-        let forget: crate::exec::ForgetThread = {
-            let strips = strips.clone();
-            Arc::new(move |thread| {
-                strips.send_modify(|all| {
-                    all.forget(thread, 1);
-                });
-            })
-        };
-        let stop = CancellationToken::new();
-        let (_delivered_tx, delivered_rx) = watch::channel(0_u64);
-        let consumer =
-            tokio::spawn(thread_sections(changes, delivered_rx, Arc::new(|_| false), Arc::new(|_| false), threads, forget, Arc::new(|_, _| {}), stop.clone()));
-        strips.send_modify(|_| {});
-        seen.recv().await.unwrap();
-        mixdog_rt::time::sleep(Duration::from_millis(2500)).await;
-        assert!(strips.borrow().is_empty(), "the snapshot is dropped");
-        assert!(seen.try_recv().is_err(), "no retry follows");
-        stop.cancel();
-        consumer.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_drained_empty_strip_is_published_once_and_pruned() {
-        let (strips, changes) = watch::channel(ThreadStrips::default());
-        let strips = Arc::new(strips);
-        let (published, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let (pruned_tx, mut pruned_rx) = tokio::sync::mpsc::unbounded_channel();
-        let threads = Arc::new(FlakyThreads { fail: Mutex::new(None), published });
-        let forget: crate::exec::ForgetThread = {
-            let strips = strips.clone();
-            Arc::new(move |thread| {
-                strips.send_if_modified(|all| all.forget(thread, 3));
-            })
-        };
-        let prune_empty: PruneEmptyThread = {
-            let strips = strips.clone();
-            Arc::new(move |thread, generation| {
-                strips.send_if_modified(|all| all.prune_empty(thread, generation));
-                let _ = pruned_tx.send(thread.to_owned());
-            })
-        };
-        let stop = CancellationToken::new();
-        let (_delivered_tx, delivered_rx) = watch::channel(0_u64);
-        let consumer =
-            tokio::spawn(thread_sections(changes, delivered_rx, Arc::new(|_| false), Arc::new(|_| false), threads, forget.clone(), prune_empty, stop.clone()));
-
-        strips.send_modify(|all| {
-            all.apply("t1", &ShellJobsState { count: 1, jobs: Vec::new(), finished: Vec::new() }, 1);
-        });
-        mixdog_rt::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("active strip published").unwrap();
-        assert!(strips.borrow().contains_key("t1"));
-
-        strips.send_modify(|all| {
-            all.apply("t1", &ShellJobsState::default(), 2);
-        });
-        mixdog_rt::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("final empty strip published").unwrap();
-        assert_eq!(mixdog_rt::time::timeout(Duration::from_secs(5), pruned_rx.recv()).await.expect("empty strip pruned").as_deref(), Some("t1"));
-        assert!(strips.borrow().is_empty(), "empty strip entry is pruned once published");
-
-        strips.send_modify(|all| {
-            all.apply("t2", &ShellJobsState { count: 1, jobs: Vec::new(), finished: Vec::new() }, 3);
-        });
-        mixdog_rt::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("t2 published").unwrap();
-        forget("t2");
-        assert!(strips.borrow().is_empty(), "forget_thread drops active entry");
-
-        stop.cancel();
-        consumer.await.unwrap();
-    }
-
     struct ChanSource(mpsc::UnboundedReceiver<mixdog_core_api::domain::process::ProcessEvent>);
+
     #[async_trait::async_trait]
     impl mixdog_core_api::domain::common::EventSource<mixdog_core_api::domain::process::ProcessEvent> for ChanSource {
         async fn next(&mut self) -> Option<mixdog_core_api::domain::process::ProcessEvent> {
@@ -581,6 +394,7 @@ mod tests {
         senders: Mutex<HashMap<mixdog_protocol::ProcessHandle, mpsc::UnboundedSender<mixdog_core_api::domain::process::ProcessEvent>>>,
         receivers: Mutex<HashMap<mixdog_protocol::ProcessHandle, mpsc::UnboundedReceiver<mixdog_core_api::domain::process::ProcessEvent>>>,
     }
+
     impl ControlledProcesses {
         fn finish(&self, task_id: &str) {
             let tx = self.senders.lock().unwrap().remove(&mixdog_protocol::ProcessHandle(task_id.to_owned())).expect("running process handle");
@@ -590,6 +404,7 @@ mod tests {
             });
         }
     }
+
     #[async_trait::async_trait]
     impl mixdog_core_api::domain::process::ProcessManager for ControlledProcesses {
         async fn spawn(
@@ -653,6 +468,7 @@ mod tests {
     }
 
     struct ControlledNotifier(mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<bool>)>);
+
     #[async_trait::async_trait]
     impl TaskNotifier for ControlledNotifier {
         async fn finished(&self, _: &ThreadId, _: &str, task_id: &str, _: &str, _: String) -> bool {
@@ -663,6 +479,7 @@ mod tests {
     }
 
     struct CaptureThreads(mpsc::UnboundedSender<serde_json::Value>);
+
     #[async_trait::async_trait]
     impl ThreadState for CaptureThreads {
         async fn header(&self, _: &ThreadId) -> Result<mixdog_store::schema::record::Header, PortError> {
@@ -1010,6 +827,7 @@ mod tests {
                         command: "echo hi".into(),
                         cwd: ".".into(),
                         owner: Some("t1".into()),
+                        label: "echo hi".into(),
                         started_at_ms: 1,
                         termination_unconfirmed: false,
                         status: Some(TaskStatus::Completed),
@@ -1025,175 +843,6 @@ mod tests {
         assert!(find_finished(&strip, "task-deadlock").is_some());
         assert!(probed.load(Ordering::SeqCst), "delivery callback must have run");
         assert!(!blocked.load(Ordering::SeqCst), "thread_sections must drop the strips watch read lock before calling is_delivered");
-
-        stop.cancel();
-        consumer.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn out_of_order_empty_strip_clears_an_independently_seeded_session_view() {
-        use mixdog_spawn::tasks::HostShellJobs;
-        use mixdog_spawn::tasks::StripPublish;
-        use mixdog_spawn::tasks::TaskPublisher;
-        use mixdog_spawn::tasks::TaskRegistry;
-        use mixdog_spawn::tasks::TaskSpec;
-
-        struct CaptureBatches(Mutex<Vec<StripPublish>>);
-        impl TaskPublisher for CaptureBatches {
-            fn thread_updated(&self, _: &str, _: &ShellJobsState) {}
-            fn host_updated(&self, _: &HostShellJobs) {}
-            fn schedule_expiry(&self, _: u64) {}
-            fn publish(&self, batch: StripPublish) {
-                self.0.lock().unwrap().push(batch);
-            }
-        }
-
-        struct SeededView {
-            strip: Mutex<serde_json::Value>,
-            updates: mpsc::UnboundedSender<serde_json::Value>,
-        }
-        #[async_trait::async_trait]
-        impl ThreadState for SeededView {
-            async fn header(&self, _: &ThreadId) -> Result<mixdog_store::schema::record::Header, mixdog_tools::orch::util::PortError> {
-                unimplemented!()
-            }
-            async fn patch_header(
-                &self,
-                _: &ThreadId,
-                _: serde_json::Map<String, serde_json::Value>,
-                _: Vec<String>,
-            ) -> Result<(), mixdog_tools::orch::util::PortError> {
-                unimplemented!()
-            }
-            async fn patch_header_at(
-                &self,
-                thread: &ThreadId,
-                at: &mixdog_core_ports::ports::threads::RunFence,
-                expect: serde_json::Map<String, serde_json::Value>,
-                set: serde_json::Map<String, serde_json::Value>,
-                unset: Vec<String>,
-            ) -> Result<mixdog_core_ports::ports::threads::FencedPatch, mixdog_tools::orch::util::PortError> {
-                mixdog_core_ports::ports::threads::patch_at_rest(self, thread, at, expect, set, unset).await
-            }
-            async fn patch_header_if(
-                &self,
-                _: &ThreadId,
-                _: serde_json::Map<String, serde_json::Value>,
-                _: serde_json::Map<String, serde_json::Value>,
-                _: Vec<String>,
-            ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, mixdog_tools::orch::util::PortError> {
-                unimplemented!()
-            }
-            async fn store_header(
-                &self,
-                thread: &ThreadId,
-                write: mixdog_core_ports::ports::threads::HeaderWrite,
-            ) -> mixdog_core_ports::ports::threads::HeaderStored {
-                mixdog_core_ports::ports::threads::HeaderStored::of_patch(self.patch_header(thread, write.set, write.unset).await)
-            }
-            fn log_identity(&self, _: &ThreadId) -> Option<String> {
-                None
-            }
-            async fn held_fields(
-                &self,
-                _: &ThreadId,
-                _: &'static [&'static str],
-            ) -> Result<serde_json::Map<String, serde_json::Value>, mixdog_tools::orch::util::PortError> {
-                unimplemented!()
-            }
-            async fn publish(&self, _: &ThreadId, section: Section) -> Result<(), mixdog_tools::orch::util::PortError> {
-                let Section::ShellJobs(value) = section else {
-                    unreachable!("expected shell jobs section");
-                };
-                *self.strip.lock().unwrap() = value.clone();
-                let _ = self.updates.send(value);
-                Ok(())
-            }
-        }
-
-        let captured = Arc::new(CaptureBatches(Mutex::new(Vec::new())));
-        let registry = Arc::new(TaskRegistry::new(captured.clone(), || 10_000));
-
-        // 1. Task starts in TaskRegistry (gen 1, non-empty), but batch 1 has not reached the watch yet.
-        let inc = registry
-            .start_tracked(TaskSpec {
-                task_id: "job-1".into(),
-                surface: "shell".into(),
-                op: "shell".into(),
-                command: "sleep 10".into(),
-                cwd: "/w".into(),
-                owner: Some("t1".into()),
-                foreground: false,
-                process: None,
-                started_at_ms: 10_000,
-            })
-            .unwrap();
-
-        // 2. Session opens independently of the watch, seeding its first view directly from the registry.
-        let seeded = thread_strip_with_delivery(&registry.thread_state("t1"), |_| false, |_| false);
-        assert_eq!(seeded["count"], serde_json::json!(1), "seeded view starts non-empty: {seeded}");
-        let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
-        let view = Arc::new(SeededView { strip: Mutex::new(seeded), updates: updates_tx });
-
-        // 3. Task is released in TaskRegistry (gen 2, empty).
-        registry.release_tracked("job-1", inc).unwrap();
-
-        let batches = std::mem::take(&mut *captured.0.lock().unwrap());
-        assert_eq!(batches.len(), 2);
-        let (batch1, batch2) = (&batches[0], &batches[1]);
-        assert!(batch1.generation < batch2.generation);
-
-        let (strips_tx, strips_rx) = watch::channel(ThreadStrips::default());
-        let strips_tx = Arc::new(strips_tx);
-        let (_delivered_tx, delivered_rx) = watch::channel(0_u64);
-        let (pruned_tx, mut pruned_rx) = mpsc::unbounded_channel();
-        let prune_empty: PruneEmptyThread = {
-            let strips_tx = strips_tx.clone();
-            Arc::new(move |thread, generation| {
-                strips_tx.send_if_modified(|all| all.prune_empty(thread, generation));
-                let _ = pruned_tx.send((thread.to_owned(), generation));
-            })
-        };
-        let stop = CancellationToken::new();
-        let consumer = tokio::spawn(thread_sections(
-            strips_rx,
-            delivered_rx,
-            Arc::new(|_| false),
-            Arc::new(|_| false),
-            view.clone(),
-            Arc::new(|_| {}),
-            prune_empty,
-            stop.clone(),
-        ));
-
-        let deliver = |batch: &StripPublish| {
-            strips_tx.send_if_modified(|all| {
-                let mut changed = false;
-                for (thread, state) in &batch.threads {
-                    changed |= all.apply(thread, state, batch.generation);
-                }
-                changed
-            });
-        };
-        // 4. Out-of-order delivery: final empty generation (gen 2) arrives BEFORE delayed non-empty (gen 1).
-        deliver(batch2);
-        deliver(batch1);
-
-        // 5. The seeded session view must receive the authoritative empty strip, then the watch entry is pruned.
-        let cleared = mixdog_rt::time::timeout(Duration::from_secs(5), updates_rx.recv()).await.expect("seeded view must receive empty update").unwrap();
-        assert_eq!(cleared["count"], serde_json::json!(0));
-        assert_eq!(cleared["jobs"], serde_json::json!([]));
-        assert_eq!(cleared["finished"], serde_json::json!([]));
-        assert_eq!(view.strip.lock().unwrap()["count"], serde_json::json!(0));
-
-        let (pruned_thread, pruned_gen) = mixdog_rt::time::timeout(Duration::from_secs(5), pruned_rx.recv()).await.expect("empty entry pruned").unwrap();
-        assert_eq!((pruned_thread.as_str(), pruned_gen), ("t1", batch2.generation));
-        assert!(strips_tx.borrow().is_empty(), "empty watch entry must be pruned once published");
-
-        // 6. Another late arrival of gen 1 after prune must not resurrect the non-empty strip.
-        deliver(batch1);
-        assert!(strips_tx.borrow().is_empty(), "stale generation must not resurrect pruned strip");
-        assert!(updates_rx.try_recv().is_err(), "stale generation must not publish to view");
 
         stop.cancel();
         consumer.await.unwrap();

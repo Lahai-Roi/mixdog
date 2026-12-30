@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
-import { useActivityRailPins } from './use-activity-rail-pins';
+import { activityRailPinsOf } from '../shared/activity-rail-layout';
+import { useActivityRailLayout } from './use-activity-rail-layout';
 import { useBrowserFeatureInstalled } from './browser-feature-install';
 import { isSshConnectionWindow } from './desktop-connection';
 import {
@@ -8,7 +9,7 @@ import {
   desktopUtilityDockTabEnabled,
 } from './desktop-feature-config';
 import { OPEN_DOCK_TAB_EVENT, SET_DOCK_OPEN_EVENT, type OpenDockTabDetail } from './open-dock-tab-event';
-import { paneActiveSelection, type PaneLeaf } from './pane-layout';
+import { paneActiveSelection } from './pane-layout';
 import type { UtilityDockTab } from './UtilityDock';
 import { DEFAULT_SIDEBAR_VIEW_ORDER, type SidebarViewGroup } from './sidebar-view-layout';
 import {
@@ -17,7 +18,8 @@ import {
   type WorkbenchSide,
   type WorkbenchSideViewId,
 } from './workbench-side-view-layout';
-import { paneDockOwnerOf, type PaneSideDockDiff } from './pane-side-dock-model';
+import { paneDockOpenNow, paneDockOwnerOf, paneDockOwners, type PaneSideDockDiff } from './pane-side-dock-model';
+import { useSidePanelPlacement } from './pane-side-dock-hooks';
 import { usePaneSideDocks } from './pane-side-dock-state';
 import {
   isSessionSidePanelView,
@@ -26,36 +28,41 @@ import {
   sessionPanelViewIn,
   sessionSideDockEntryForSession,
 } from './session-side-surface-policy';
-import { paneDockGroupsFor, paneRightGroupsFor } from './routines-tile';
+import { paneDockGroupsFor, paneRightGroupsFor, readRoutinesTilePreference } from './routines-tile';
+import { browserSurfaceRevealPlan } from './session-browser-policy';
+import { sessionRailRoom } from './session-rail-layout';
+import { getSessionPanelShown } from './side-panel-preferences';
+import { useMobileRemoteSurface } from './mobile-surface';
+import { useSideViewPlaces } from './use-side-view-places';
+import { withTabsOut } from './separate/out-parts';
 import { useStableEvent } from './use-stable-event';
+import { answerOtherPanelViewOpen } from './visualize-store';
 import { allowVisualizeReveal, suppressVisualizeReveal } from './visualize-store-bridge';
 import { clearTerminalFocusRequest, requestTerminalFocus } from './terminal-command-request';
 import type { usePaneWorkspace } from './pane-workspace-state';
 import type { useSessionPaneSurfaces } from './use-session-pane-surfaces';
 
-/** The owner keys of a pane's conversation tabs (sessions and New Task drafts). */
-function paneTabOwners(tabs: PaneLeaf['tabs']): string[] {
-  return tabs.flatMap((tab) => {
-    const owner = paneDockOwnerOf(tab);
-    return owner ? [owner] : [];
-  });
-}
-
 interface AppSideDockOptions {
-  paneWorkspace: ReturnType<typeof usePaneWorkspace>;
+  paneWorkspace: Pick<ReturnType<typeof usePaneWorkspace>, 'leaves' | 'focusedLeafId'>;
   sessionSurfaces: ReturnType<typeof useSessionPaneSurfaces>;
   applySidebarOpen: (open: boolean) => void;
+  /** The only views the window offers; every one of the app without it. */
+  offered?: ReadonlySet<WorkbenchSideViewId>;
 }
 
 type ActiveSideViews = Record<WorkbenchSide, WorkbenchSideViewId | null>;
 
 function useActiveSideViews(layout: Parameters<typeof initialActiveWorkbenchSideViews>[0]) {
-  const { pins: railPins } = useActivityRailPins();
-  const startSideViews = initialActiveWorkbenchSideViews(layout, railPins);
+  const { layout: rail } = useActivityRailLayout();
+  const startSideViews = initialActiveWorkbenchSideViews(layout, activityRailPinsOf(rail));
   const startSideViewsRef = useRef(startSideViews);
   startSideViewsRef.current = startSideViews;
   const [pickedSideViews, setPickedSideViews] = useState<ActiveSideViews | null>(null);
-  const activeSideViews = pickedSideViews ?? startSideViews;
+  const current = pickedSideViews ?? startSideViews;
+  // A picked view that left the left side (moved to the side panel, taken out) leaves the start view.
+  const present =
+    current.left !== null && layout.left.some((group) => group.includes(current.left as (typeof group)[number]));
+  const activeSideViews = present ? current : { ...current, left: startSideViews.left };
   const setActiveSideViews = useCallback((action: SetStateAction<ActiveSideViews>) => {
     setPickedSideViews((picked) => {
       const current = picked ?? startSideViewsRef.current;
@@ -65,7 +72,7 @@ function useActiveSideViews(layout: Parameters<typeof initialActiveWorkbenchSide
   return { activeSideViews, setActiveSideViews };
 }
 
-export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOpen }: AppSideDockOptions) {
+export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOpen, offered }: AppSideDockOptions) {
   const {
     sessionDiffs,
     sessionPanelViews,
@@ -82,30 +89,38 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
   // Changes slot; a coding pane's phone switch lists it once the agent has
   // shown something (pane-side-dock).
   const availableSideViews = useMemo<WorkbenchSideViewId[]>(
-    () => [
-      ...(desktopFeatureEnabled('sessions') ? ['sessions' as const] : []),
-      'studio' as const,
-      ...DEFAULT_SIDEBAR_VIEW_ORDER.filter((panel) => desktopSidebarDestinationEnabled(panel)),
-      // The Ports panel belongs to server windows.
-      ...(isSshConnectionWindow() ? ['ports' as const] : []),
-      // Shown only on an agent's home thread (paneRightGroupsFor).
-      'routines' as const,
-      // Shown only on a group room (paneRightGroupsFor).
-      'room' as const,
-      'session-diff' as const,
-      'visualize' as const,
-      ...(browserFeatureInstalled ? ['browser' as const] : []),
-      'terminal' as const,
-      ...(['agents', 'search', 'source-control', 'pull-requests'] as const).filter((panel) =>
-        desktopUtilityDockTabEnabled(panel)
-      ),
-    ],
-    [browserFeatureInstalled]
+    () =>
+      [
+        ...(desktopFeatureEnabled('sessions') ? ['sessions' as const] : []),
+        'studio' as const,
+        ...DEFAULT_SIDEBAR_VIEW_ORDER.filter((panel) => desktopSidebarDestinationEnabled(panel)),
+        // The Ports panel belongs to server windows.
+        ...(isSshConnectionWindow() ? ['ports' as const] : []),
+        // Shown only on an agent's home thread (paneRightGroupsFor).
+        'routines' as const,
+        // Shown only on a group room (paneRightGroupsFor).
+        'room' as const,
+        'session-diff' as const,
+        'visualize' as const,
+        ...(browserFeatureInstalled ? ['browser' as const] : []),
+        'terminal' as const,
+        ...(['agents', 'search', 'source-control', 'pull-requests'] as const).filter((panel) =>
+          desktopUtilityDockTabEnabled(panel)
+        ),
+        ...(desktopFeatureEnabled('usage') ? ['usage' as const] : []),
+        'files' as const,
+      ].filter((id) => !offered || offered.has(id)),
+    [browserFeatureInstalled, offered]
   );
-  const workbenchSideLayout = useWorkbenchSideViewLayout(availableSideViews);
+  // The phone combines nothing: every view opens in its own place there.
+  const workbenchSideLayout = useWorkbenchSideViewLayout(availableSideViews, useMobileRemoteSurface());
   const sidebarViewGroups = useMemo<readonly SidebarViewGroup[]>(
     () =>
-      [...workbenchSideLayout.layout.left, ...workbenchSideLayout.layout.right]
+      [
+        ...workbenchSideLayout.layout.left,
+        ...workbenchSideLayout.layout.right,
+        ...(workbenchSideLayout.layout.panel ?? []).map((id) => [id]),
+      ]
         .map(
           (group) =>
             group.filter((id) =>
@@ -132,7 +147,7 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     groups: paneDockGroupsFor(workbenchSideLayout.layout.right),
     sessionOf: ownerOfLeaf,
     // Owned dock state follows its tab.
-    paneSessions: Object.fromEntries(paneWorkspace.leaves.map((leaf) => [leaf.id, paneTabOwners(leaf.tabs)])),
+    paneSessions: withTabsOut(paneDockOwners(paneWorkspace.leaves)),
   });
   const { surfacesMigrated, migrateLegacyTerminals } = sessionSurfaces;
   useEffect(() => {
@@ -165,6 +180,32 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     (leafId: string, sessionId: string) =>
       workbenchSideLayout.layout.right.length > 0 && displayedDockEntry(leafId, sessionId).entry.open
   );
+  const dockCoversSidePanel = useSidePanelPlacement() !== 'bottom';
+  /** Whether a dock opened in pane `leafId` would cover a view the user attached to the side panel. A window-wide one
+   *  follows the focus into that pane, so it counts there before the pane is focused too. */
+  const attachedViewShows = (leafId: string) =>
+    dockCoversSidePanel &&
+    Boolean(workbenchSideLayout.layout.panel?.length) &&
+    getSessionPanelShown() &&
+    sessionRailRoom(leafId) !== 'none';
+  /** Whether the user has a view other than Visualize open where `sessionId`'s dock opens, in the pane showing it or,
+   *  behind another tab, the pane it comes back in: in the dock itself, or attached to the side panel a dock covers.
+   *  The Routines tile the app filled in by itself is none of theirs. */
+  const otherDockViewOpen = useStableEvent((sessionId: string) => {
+    if (workbenchSideLayout.layout.right.length === 0) return false;
+    const owners = paneWorkspace.leaves.map((leaf) => ({ leafId: leaf.id, sessionId: sessionOfLeaf(leaf.id) }));
+    const leafId =
+      browserSurfaceRevealPlan(owners, sessionId, paneWorkspace.focusedLeafId).leafId ??
+      paneWorkspace.leaves.find((leaf) => leaf.tabs.some((tab) => tab.kind === 'session' && tab.id === sessionId))
+        ?.id ??
+      '';
+    const { entry } = displayedDockEntry(leafId, sessionId);
+    // A session no tab holds opens in the focused pane.
+    if (!paneDockOpenNow(entry)) return attachedViewShows(leafId || paneWorkspace.focusedLeafId);
+    if (entry.surface !== '') return true;
+    return entry.view !== 'visualize' && !(entry.view === 'routines' && readRoutinesTilePreference() === null);
+  });
+  useEffect(() => answerOtherPanelViewOpen(otherDockViewOpen), [otherDockViewOpen]);
   // Session-owned surfaces (visualize, browser, terminal, session diff) open
   // the dock without touching the pane entry's own `open`, so the back button
   // must follow what is displayed, not the raw pane entry.
@@ -172,9 +213,11 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     displayedDockEntry(paneWorkspace.focusedLeafId).entry.open && workbenchSideLayout.layout.right.length > 0;
   const [sidebarDiff, setSidebarDiff] = useState<{ view: WorkbenchSideViewId; diff: PaneSideDockDiff } | null>(null);
   const closeSidebarDiff = useCallback(() => setSidebarDiff(null), []);
+  const { groupFor } = workbenchSideLayout;
   useEffect(() => {
-    if (sidebarDiff && activeSideViews.left !== sidebarDiff.view) setSidebarDiff(null);
-  }, [activeSideViews.left, sidebarDiff]);
+    if (sidebarDiff && !(activeSideViews.left && groupFor(activeSideViews.left).includes(sidebarDiff.view)))
+      setSidebarDiff(null);
+  }, [activeSideViews.left, groupFor, sidebarDiff]);
 
   const dismissDockEntry = (
     leafId: string,
@@ -213,7 +256,12 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     const sessionId = sessionOfLeaf(leafId);
     // The pane as this tab sees it: another session's file tabs or diff are not its own.
     const owner = ownerOfLeaf(leafId);
-    const rawEntry = paneDockEntryForSession(paneSideDocks.entryFor(leafId), owner);
+    const stored = paneDockEntryForSession(paneSideDocks.entryFor(leafId), owner);
+    // A terminal remembered from before it moved to the side panel is not the dock's to open again.
+    const rawEntry =
+      stored.surface === 'terminal' && workbenchSideLayout.sideOf('terminal') === 'panel'
+        ? { ...stored, surface: '' as const }
+        : stored;
     const selectedSurface = sessionSideSurfaces.get(sessionId) ?? null;
     const groups = groupsForSession(sessionId);
     const selectedPanelView = sessionPanelViewIn(groups, sessionPanelViews.get(sessionId));
@@ -273,14 +321,27 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     const { sessionId, entry } = displayedDockEntry(leafId);
     dismissDockEntry(leafId, sessionId, entry);
   });
+  const uncoverSidePanel = useStableEvent((leafId: string) => {
+    closePaneRightRegion(leafId);
+    // One that stood under the surface shown would come up instead.
+    const sessionId = sessionOfLeaf(leafId);
+    if (sessionSideSurfaces.has(sessionId)) setSessionSideSurface(sessionId, null);
+  });
+  const sideViewPlaces = useSideViewPlaces({
+    workbench: workbenchSideLayout,
+    activeLeft: activeSideViews.left,
+    setActiveSideViews,
+    applySidebarOpen,
+    leafIds: paneWorkspace.leaves.map((leaf) => leaf.id),
+    focusedLeafId: paneWorkspace.focusedLeafId,
+    sessionOfLeaf,
+    ownerOfLeaf,
+    paneSideDocks,
+    uncoverSidePanel,
+    sessionSurfaces,
+  });
   const openDockTab = useStableEvent((tab: UtilityDockTab) => {
-    if (!desktopUtilityDockTabEnabled(tab)) return;
-    if (workbenchSideLayout.sideOf(tab) === 'left') {
-      setActiveSideViews((current) => (current.left === tab ? current : { ...current, left: tab }));
-      applySidebarOpen(true);
-      return;
-    }
-    paneSideDocks.open(paneWorkspace.focusedLeafId, tab);
+    if (desktopUtilityDockTabEnabled(tab)) sideViewPlaces.showSideView(tab);
   });
   useEffect(() => {
     const onOpen = (event: Event) => openDockTab((event as CustomEvent<OpenDockTabDetail>).detail.tab);
@@ -302,6 +363,7 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     activeSideViews,
     setActiveSideViews,
     paneSideDocks,
+    displayedDockEntry,
     sessionDockOpen,
     focusedPaneDockOpen,
     sidebarDiff,
@@ -310,5 +372,6 @@ export function useAppSideDocks({ paneWorkspace, sessionSurfaces, applySidebarOp
     toggleDock,
     closePaneRightRegion,
     openDockTab,
+    sideViewPlaces,
   };
 }

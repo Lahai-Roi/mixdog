@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use super::*;
 
 /// Admits a folder-changing action (merge, folder cleanup, branch deletion): refuses while a
-/// session or worker runs in an affected folder, or a background command does; `removing`
-/// refuses while any session still uses one. Then holds the folders (Mixdog checkouts only; an
+/// session or worker runs in an affected folder, or a background command does; `removing` as
+/// every removal does ([`Inner::take_unused`]). Then holds the folders (Mixdog checkouts only; an
 /// external checkout is only checked) so new Mixdog work there waits until the admission drops.
 pub(super) struct Admission {
     pub inner: Arc<Inner>,
@@ -17,6 +17,8 @@ pub(super) struct Admission {
     /// Also install folder and activity holds on external linked checkouts (used by explicit
     /// per-project shadow snapshot cleanup).
     pub hold_external: bool,
+    /// The user asked for it in the app ([`Inner::take_unused`]).
+    pub by_user: bool,
 }
 
 impl Inner {
@@ -59,35 +61,37 @@ impl Inner {
         Ok(())
     }
 
-    /// Checks stored/live sessions and running shell jobs overlapping `wanted`; returns retained
-    /// consumer session ids when admitted.
-    async fn check_folder_consumers_and_jobs(&self, wanted: &[String], actor: Option<&str>, removing: bool) -> Result<Vec<String>, ScmFailure> {
+    /// The stored and the live sessions that have their place in one of `folders`; a closed sub-agent only while a turn still
+    /// runs in it.
+    async fn sessions_in(&self, folders: &[String]) -> Result<Vec<LiveSession>, ScmFailure> {
         let live = self.host.live_sessions();
         let mut consumers: BTreeMap<String, LiveSession> = self.host.stored_consumers().await?.into_iter().map(|s| (s.id.clone(), s)).collect();
         for session in live.into_iter().filter(|s| !s.closed) {
             consumers.insert(session.id.clone(), session);
         }
-        let affected: Vec<&LiveSession> = consumers.values().filter(|s| s.cwd.as_deref().is_some_and(|cwd| wanted.iter().any(|f| is_within(f, cwd)))).collect();
+        let uses = |s: &LiveSession| (s.active || !s.owner_closed) && s.cwd.as_deref().is_some_and(|cwd| folders.iter().any(|f| is_within(f, cwd)));
+        Ok(consumers.into_values().filter(uses).collect())
+    }
+
+    /// Refuses while another session than `actor` and its workers, or a background command, works in one of `wanted`.
+    pub(super) async fn check_folder_consumers_and_jobs(&self, wanted: &[String], actor: Option<&str>) -> Result<(), ScmFailure> {
+        let affected = self.sessions_in(wanted).await?;
         let blocking: Vec<String> = affected
             .iter()
-            .filter(|s| {
-                removing
-                    || (s.active && !actor.is_some_and(|a| s.id == a || s.owner_session_id.as_deref() == Some(a) || s.parent_session_id.as_deref() == Some(a)))
-            })
+            .filter(|s| s.active && !actor.is_some_and(|a| s.id == a || s.owner_session_id.as_deref() == Some(a) || s.parent_session_id.as_deref() == Some(a)))
             .map(|s| s.id.clone())
             .collect();
         if !blocking.is_empty() {
             return Err(folder_in_use(blocking));
         }
-        let jobs = self.host.running_jobs().await;
-        if jobs.iter().any(|j| !j.terminal && wanted.iter().any(|f| is_within(f, &j.cwd))) {
+        if self.job_in(wanted).await? {
             return Err(errors::busy(RefusalReason::FolderShellJobs));
         }
-        let ids: Vec<String> = affected.iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = affected.into_iter().map(|s| s.id).collect();
         if self.host.shell_job_count(&ids).await > 0 {
             return Err(errors::busy(RefusalReason::FolderShellJobs));
         }
-        Ok(consumers.keys().cloned().collect())
+        Ok(())
     }
 
     /// Read-only probe matching [`Admission::admit`] without installing any mutating folder hold.
@@ -95,8 +99,8 @@ impl Inner {
         if self.gate.is_checkout_busy(folder) {
             return Ok(true);
         }
-        match self.check_folder_consumers_and_jobs(&[folder.to_owned()], None, false).await {
-            Ok(_) => Ok(false),
+        match self.check_folder_consumers_and_jobs(&[folder.to_owned()], None).await {
+            Ok(()) => Ok(false),
             Err(failure) if failure.code() == Some(errors::WORKTREE_BUSY_JOBS) => Ok(true),
             Err(other) => Err(other),
         }
@@ -113,6 +117,13 @@ impl FolderAdmission for Admission {
         wanted.sort();
         wanted.dedup();
         let mut holds: Vec<Box<dyn Send>> = Vec::new();
+        if removing {
+            for folder in &wanted {
+                holds.push(inner.take_unused(std::path::Path::new(folder), actor, false, self.by_user).await?);
+            }
+            let retained_session_ids = inner.sessions_in(&wanted).await?.into_iter().map(|session| session.id).collect();
+            return Ok(Admitted { retained_session_ids, hold: Some(Box::new(holds)) });
+        }
         let mut checkouts = Vec::new();
         for folder in &wanted {
             let checkout = inner.of(folder, &cancel).await?;
@@ -126,8 +137,8 @@ impl FolderAdmission for Admission {
             checkouts.push((folder.clone(), checkout));
         }
         holds.push(Box::new(inner.gate.hold_activity(&checkouts, actor)?));
-        let retained_session_ids = inner.check_folder_consumers_and_jobs(&wanted, actor, removing).await?;
-        Ok(Admitted { retained_session_ids, hold: Some(Box::new(holds)) })
+        inner.check_folder_consumers_and_jobs(&wanted, actor).await?;
+        Ok(Admitted { retained_session_ids: Vec::new(), hold: Some(Box::new(holds)) })
     }
 }
 
@@ -160,6 +171,11 @@ impl Inner {
                 Some(_) => self.ops.worktree_containing(&workspace.cwd, cancel).await?,
                 None => self.ops.session_worktree(session, cancel).await?,
             };
+            // The branch is what a merge needs: a checkout the idle cleanup took is not made again for it.
+            let entry = match entry {
+                Some(entry) => Some(entry),
+                None => self.ops.wt.retired_of_session(session, cancel).await?.map(|retired| retired.record),
+            };
             let entry = entry.ok_or_else(|| errors::missing(None, None, None))?;
             assert_retained_fits(&entry, &project, &workspace.project_path)?;
             if !same_path(&entry.project_path, &workspace.project_path) {
@@ -168,7 +184,7 @@ impl Inner {
             entry.branch
         };
         let branch = branch.ok_or_else(|| errors::missing(None, None, None))?;
-        let admission = Admission { inner: self.clone(), actor: Some(session.to_owned()), hold_external: false };
+        let admission = Admission { inner: self.clone(), actor: Some(session.to_owned()), hold_external: false, by_user: false };
         self.ops.wt.merge_confirmed_target(std::path::Path::new(&workspace.project_path), &branch, target, &admission, cancel).await
     }
 
@@ -179,6 +195,7 @@ impl Inner {
         session: &str,
         input: MergeWorkspace,
         own_turn: bool,
+        by_user: bool,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
         if !input.confirmed {
@@ -193,7 +210,7 @@ impl Inner {
         if !input.cleanup || merged["merged"] != true {
             return Ok(merged);
         }
-        self.merged_with_cleanup_notice(session, merged, own_turn, cancel).await
+        self.merged_with_cleanup_notice(session, merged, own_turn, by_user, cancel).await
     }
 
     async fn merged_with_cleanup_notice(
@@ -201,6 +218,7 @@ impl Inner {
         session: &str,
         merged: JsonValue,
         own_turn: bool,
+        by_user: bool,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
         if !self.ops.settings.worktree_settings().await.auto_cleanup {
@@ -209,7 +227,7 @@ impl Inner {
                 vec![("cleanup", json!({ "removed": false, "reason": "auto-cleanup-off", "message": "Auto cleanup is off; the worktree is kept." }))],
             ));
         }
-        match self.cleanup_merged(session, own_turn, cancel).await {
+        match self.cleanup_merged(session, own_turn, by_user, cancel).await {
             Ok(removed) => Ok(with_fields(
                 merged,
                 vec![("cleanup", removed["removed"].clone()), ("revision", removed["revision"].clone()), ("workspace", removed["workspace"].clone())],
@@ -230,19 +248,15 @@ impl Inner {
         }
     }
 
-    async fn cleanup_merged(self: &Arc<Self>, session: &str, own_turn: bool, cancel: &CancellationToken) -> Result<JsonValue, ScmFailure> {
+    async fn cleanup_merged(self: &Arc<Self>, session: &str, own_turn: bool, by_user: bool, cancel: &CancellationToken) -> Result<JsonValue, ScmFailure> {
         if self.workspace(session)?.is_bound() {
             return Err(folder_in_use(vec![session.to_owned()]));
         }
-        let entry = self.ops.session_worktree(session, cancel).await?;
-        let admission = Admission { inner: self.clone(), actor: Some(session.to_owned()), hold_external: false };
-        let folders: Vec<PathBuf> = entry.iter().map(|e| PathBuf::from(&e.path)).collect();
-        let _admitted = admission.admit(&folders, true).await?;
-        self.remove_worktree(session, false, None, own_turn, cancel).await
+        self.remove_worktree(session, false, None, own_turn, by_user, cancel).await
     }
 
     /// Remove managed worktree `entry` this session owns but does not work in now, without
-    /// entering it first: the folder's consumers still refuse, as do dirty or unmerged work
+    /// entering it first: whoever works in the folder still refuses, as do dirty or unmerged work
     /// without `force` and other sessions' references.
     pub(super) async fn remove_owned(
         self: &Arc<Self>,
@@ -261,7 +275,7 @@ impl Inner {
             return Err(errors::busy_with("folder-in-use", Some(vec![session.to_owned()]), None, None));
         }
         let path = row["path"].as_str().unwrap_or_default().to_owned();
-        let admission = Admission { inner: self.clone(), actor: Some(session.to_owned()), hold_external: false };
+        let admission = Admission { inner: self.clone(), actor: Some(session.to_owned()), hold_external: false, by_user: false };
         let _admitted = admission.admit(&[PathBuf::from(&path)], true).await?;
         let removed = self.ops.wt.remove(entry_id, force, Some(session), cancel).await?;
         Ok(json!({ "removed": removed, "entryId": entry_id, "path": path }))
@@ -271,13 +285,11 @@ impl Inner {
     pub(super) async fn remove_orphan(self: &Arc<Self>, row: &JsonValue, force: bool, cancel: &CancellationToken) -> Result<JsonValue, ScmFailure> {
         let id = row["id"].as_str().unwrap_or_default().to_owned();
         let path = row["path"].as_str().unwrap_or_default().to_owned();
-        let admission = Admission { inner: self.clone(), actor: None, hold_external: false };
+        let admission = Admission { inner: self.clone(), actor: None, hold_external: false, by_user: false };
         let _admitted = admission.admit(&[PathBuf::from(&path)], true).await?;
         // The scope is read again under the admission (`removeOrphanWorktree`): an owner that came back
         // or a session the store still keeps refuses.
-        let live = (self.live)();
-        let retained = self.sessions.stored_session_ids().await?;
-        let removed = self.ops.wt.remove_orphaned(&id, force, &live, &retained, false, cancel).await?;
+        let removed = self.ops.wt.remove_orphaned(&id, force, &(self.live)(), &self.sessions, false, cancel).await?;
         Ok(json!({ "removed": removed, "entryId": id, "path": path }))
     }
 
@@ -285,15 +297,15 @@ impl Inner {
     /// `listWorktrees()` (`worktree-maintenance.mjs`: no details, snapshots left out), over the
     /// stored and live sessions as they are now.
     pub(super) async fn list_rows(&self, cancel: &CancellationToken) -> Result<Vec<JsonValue>, ScmFailure> {
-        // Without details the list weighs no cleanup limit, so `now` is never read.
         let now = mixdog_rt::wall_clock!().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let rows = self.ops.wt.list_with_retention(&self.sessions, &(self.live)(), false, now, cancel).await?;
         Ok(mixdog_scm::worktree::listing::without_snapshots(rows))
     }
 
-    /// The listed worktree matching `predicate` whose owner is gone and that the list reports
-    /// removable: no owner lane can remove it.
+    /// The worktree matching `predicate` whose owner is gone or gave it up: no owner lane can remove it.
     pub(super) async fn orphan(&self, cancel: &CancellationToken, predicate: impl Fn(&JsonValue) -> bool) -> Result<Option<JsonValue>, ScmFailure> {
-        Ok(self.list_rows(cancel).await?.into_iter().find(|row| predicate(row) && row["ownerLive"] == false && row["removable"] == true))
+        let rows = self.ops.wt.list_managed(&(self.live)(), &self.sessions.stored_session_ids().await?, false, false, cancel).await?;
+        let rows = mixdog_scm::worktree::listing::without_snapshots(rows);
+        Ok(rows.into_iter().find(|row| predicate(row) && row["ownerLive"] == false && row["removable"] == true))
     }
 }

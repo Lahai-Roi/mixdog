@@ -48,13 +48,13 @@ struct State {
     excel_registrations: u32,
     windows: Vec<FakeWindow>,
     foreground: i64,
-    refuse_foreground: bool,
     processes: Vec<FakeProcess>,
+    /// The processes that start later, each with how many more process listings pass before it.
+    starting: Vec<(u32, FakeProcess)>,
     installed: HashSet<String>,
     fonts: FontSet,
     files: BTreeMap<String, Vec<u8>>,
     locked: HashSet<String>,
-    temp_dir: PathBuf,
     guids: u64,
     on_next_guid: Option<Box<dyn FnOnce() + Send>>,
     slept_ms: u64,
@@ -80,13 +80,12 @@ impl FakePlatform {
                 excel_registrations: 0,
                 windows: Vec::new(),
                 foreground: 0,
-                refuse_foreground: false,
                 processes: Vec::new(),
+                starting: Vec::new(),
                 installed: HashSet::new(),
                 fonts: FontSet::default(),
                 files: BTreeMap::new(),
                 locked: HashSet::new(),
-                temp_dir: PathBuf::from("C:\\Temp\\"),
                 guids: 0,
                 on_next_guid: None,
                 slept_ms: 0,
@@ -118,13 +117,13 @@ impl FakePlatform {
         self.state().foreground = hwnd;
     }
 
-    /// When set, `activate_window` leaves the foreground where it is and reports false.
-    pub fn set_refuse_foreground(&self, refuse: bool) {
-        self.state().refuse_foreground = refuse;
-    }
-
     pub fn add_process(&self, process_id: i32, name: &str, start_ticks: i64) {
         self.state().processes.push(FakeProcess { process_id, name: name.to_string(), start_ticks, alive: true });
+    }
+
+    /// A process that starts once the processes were listed `listings` times: in the middle of what a test runs.
+    pub fn add_process_after_listings(&self, listings: u32, process_id: i32, name: &str, start_ticks: i64) {
+        self.state().starting.push((listings, FakeProcess { process_id, name: name.to_string(), start_ticks, alive: true }));
     }
 
     pub fn install(&self, prog_id: &str) {
@@ -236,14 +235,10 @@ impl Platform for FakePlatform {
         if hwnd == 0 {
             return false;
         }
-        let refuse = state.refuse_foreground;
         let Some(window) = state.windows.iter_mut().find(|window| window.hwnd == hwnd) else { return false };
         // SW_RESTORE or SW_SHOW: the window is shown and no longer minimised.
         window.visible = true;
         window.iconic = false;
-        if refuse {
-            return false;
-        }
         state.foreground = hwnd;
         true
     }
@@ -266,7 +261,17 @@ impl Platform for FakePlatform {
     }
 
     fn process_ids_by_name(&self, name: &str) -> Vec<i32> {
-        self.state().processes.iter().filter(|process| process.alive && process.name.eq_ignore_ascii_case(name)).map(|process| process.process_id).collect()
+        let mut state = self.state();
+        let listed =
+            state.processes.iter().filter(|process| process.alive && process.name.eq_ignore_ascii_case(name)).map(|process| process.process_id).collect();
+        for (listings, process) in std::mem::take(&mut state.starting) {
+            if listings > 1 {
+                state.starting.push((listings - 1, process));
+            } else {
+                state.processes.push(process);
+            }
+        }
+        listed
     }
 
     fn process_start_ticks(&self, process_id: i32) -> i64 {
@@ -285,8 +290,8 @@ impl Platform for FakePlatform {
         false
     }
 
-    fn kill_process(&self, process_id: i32) -> bool {
-        match self.state().processes.iter_mut().find(|process| process.alive && process.process_id == process_id) {
+    fn kill_process(&self, process_id: i32, start_ticks: i64) -> bool {
+        match self.state().processes.iter_mut().find(|process| process.alive && process.process_id == process_id && process.start_ticks == start_ticks) {
             Some(process) => {
                 process.alive = false;
                 true
@@ -316,7 +321,7 @@ impl Platform for FakePlatform {
     }
 
     fn temp_dir(&self) -> PathBuf {
-        self.state().temp_dir.clone()
+        PathBuf::from("C:\\Temp\\")
     }
 
     fn new_guid_n(&self) -> String {

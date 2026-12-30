@@ -177,11 +177,14 @@ test('release CSP script-src hash caches across requests and invalidates on rele
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const get = (headers = {}) =>
     new Promise((resolve, reject) => {
-      const req = request({ host: '127.0.0.1', port: server.address().port, path: '/', method: 'GET', headers }, (res) => {
-        const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-      });
+      const req = request(
+        { host: '127.0.0.1', port: server.address().port, path: '/', method: 'GET', headers },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        }
+      );
       req.on('error', reject);
       req.end();
     });
@@ -260,11 +263,14 @@ test('identity and live-gzip representations maintain distinct validators on the
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const get = (headers = {}) =>
     new Promise((resolve, reject) => {
-      const req = request({ host: '127.0.0.1', port: server.address().port, path: '/app.js', method: 'GET', headers }, (res) => {
-        const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-      });
+      const req = request(
+        { host: '127.0.0.1', port: server.address().port, path: '/app.js', method: 'GET', headers },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        }
+      );
       req.on('error', reject);
       req.end();
     });

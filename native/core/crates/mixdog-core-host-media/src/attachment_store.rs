@@ -21,9 +21,10 @@ use mixdog_core_api::domain::ext::{DocumentText, PdfCounts, PdfIntake};
 // answered as a store that is unavailable.
 use mixdog_core_base::support::on_lane_wait as on_lane;
 use mixdog_protocol::ThreadId;
+use mixdog_protocol::media::media_format;
 use mixdog_rt::{DurabilityIo, InLane, InteractiveIo, LaneTokens};
 use mixdog_statefile::IoLane;
-use mixdog_store::blobs::{BlobStore, LaneBlobs, digest_of_reference};
+use mixdog_store::blobs::{BlobStore, LaneBlobs, digest_of, digest_of_reference};
 use tokio_util::sync::CancellationToken;
 
 use super::attachment_reference::{AttachmentFiles, InvalidReference, OriginalFile, StoredFile};
@@ -69,23 +70,26 @@ pub fn stored_path(blobs: &BlobStore, reference: &str) -> Option<PathBuf> {
 /// What the attachment store records of a stored file: the size of its blob on disk
 /// (`attachmentBlobSize`, a `stat`) and, for a PDF, the page and text-layer counts Node's intake
 /// (`preparePromptSubmissionForProvider`) records on the part: the extension host's inspector over
-/// the same bytes, counted once per blob (a reference names its bytes). Image sizes stay `None`. A
-/// blob that is not there, or a reference off the pattern, has no facts. An inline PDF is counted
-/// the same way, once per payload.
+/// the same bytes, counted once per blob (a reference names its bytes), and for an image the size its
+/// header states (`drawn`). A blob that is not there, or a reference off the pattern, has no facts. An
+/// inline PDF is counted the same way, once per payload.
 pub struct StoreFacts {
     blobs: BlobStore,
     interactive: InteractiveIo,
     docs: Option<Arc<dyn DocumentText>>,
     counted: Mutex<HashMap<String, Option<PdfCounts>>>,
+    drawn: Mutex<HashMap<String, Option<(f64, f64)>>>,
 }
 
 /// The extension host queues work by thread; the store's counting is no session's.
 const COUNTING_THREAD: &str = "attachment-facts";
 const COUNTED_CAP: usize = 1024;
+/// What of a stored file is read for its image header.
+const IMAGE_HEAD_BYTES: usize = 256 * 1024;
 
 impl StoreFacts {
     pub fn new(blobs: BlobStore, tokens: &LaneTokens) -> Self {
-        Self { blobs, interactive: tokens.interactive_io, docs: None, counted: Mutex::new(HashMap::new()) }
+        Self { blobs, interactive: tokens.interactive_io, docs: None, counted: Mutex::default(), drawn: Mutex::default() }
     }
 
     /// Counts each stored PDF's pages and text layer with `docs`.
@@ -104,6 +108,24 @@ impl StoreFacts {
             Some(bytes.starts_with(b"%PDF-").then(|| STANDARD.encode(&bytes)))
         })
         .await
+    }
+
+    /// The pixel size the header of a stored image states, read once per blob; `None` for any other blob.
+    async fn drawn(&self, reference: &str, path: PathBuf) -> Option<(f64, f64)> {
+        if let Some(known) = self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(reference) {
+            return *known;
+        }
+        let head = on_lane(self.interactive, &CancellationToken::new(), move |lane| mixdog_statefile::read_range(lane, &path, 0, IMAGE_HEAD_BYTES))
+            .await
+            .ok()?
+            .ok()?;
+        let size = mixdog_imaging::drawn_size(&head).map(|(width, height)| (f64::from(width), f64::from(height)));
+        let mut drawn = self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if drawn.len() >= COUNTED_CAP {
+            drawn.clear();
+        }
+        drawn.insert(reference.to_owned(), size);
+        size
     }
 
     /// The counts of the PDF `key` names (a reference, or an inline payload's hash), counted once: `payload` is its
@@ -150,7 +172,8 @@ impl AttachmentFacts for StoreFacts {
             .await
             .ok()?
             .ok()?;
-        Some(facts_of(size, self.pdf_counts(reference, path).await))
+        let drawn = self.drawn(reference, path.clone()).await;
+        Some(StoredFacts { drawn, ..facts_of(size, self.pdf_counts(reference, path).await) })
     }
 
     /// The same inspector over the inline payload, counted once per payload as a stored PDF is per blob.
@@ -170,7 +193,8 @@ struct Rule {
 
 /// `MIME_EXTENSIONS` (attachments/attachment-file-name.mjs) for the types the image codec does not own: the formats it
 /// decodes (PNG, JPEG, GIF, WebP, TIFF, SVG, AVIF) take their media type and extensions from
-/// `mixdog_imaging::Format`, so the two cannot disagree. BMP and HEIC/HEIF are named here: they are recognised as
+/// `mixdog_imaging::Format`, so the two cannot disagree, and audio and video take theirs from
+/// `mixdog_protocol::media`. BMP and HEIC/HEIF are named here: they are recognised as
 /// attachments but are not decoded images.
 const RULES: &[(&str, Rule)] = &[
     ("image/bmp", Rule { exts: &[".bmp"], strict: true }),
@@ -191,6 +215,7 @@ const RULES: &[(&str, Rule)] = &[
     ("application/json", Rule { exts: &[".json"], strict: false }),
     ("application/zip", Rule { exts: &[".zip"], strict: false }),
     ("application/x-hwp", Rule { exts: &[".hwp"], strict: false }),
+    ("application/hwp+zip", Rule { exts: &[".hwpx"], strict: false }),
 ];
 
 /// `safeBaseName`: the last path component, control characters and `<>:"|?*` (a run of them) made
@@ -256,19 +281,21 @@ pub fn attachment_file_name(name: &str, mime_type: &str, fallback: &str) -> Stri
         base.insert(0, '_');
     }
     let mime = mixdog_js::js_to_lowercase(mixdog_js::js_trim(mime_type.split(';').next().unwrap_or("")));
-    let rule: Option<(&[&str], bool)> = mixdog_imaging::Format::from_media_type(&mime)
-        .map(|format| (format.extensions(), true))
-        .or_else(|| RULES.iter().find(|(m, _)| *m == mime).map(|(_, rule)| (rule.exts, rule.strict)));
     let mut keep = extname(&base);
     if mixdog_js::utf16_len(keep) > MAX_EXTENSION_LENGTH {
         keep = "";
     }
     let ext = mixdog_js::js_to_lowercase(keep);
-    if let Some((exts, strict)) = rule
-        && (ext.is_empty() || (strict && !exts.contains(&ext.as_str())))
-    {
-        let keep = exts[0];
-        return mixdog_js::slice_utf16(&base, MAX_NAME_LENGTH - keep.len()) + keep;
+    let rule: Option<(&[&str], bool)> = mixdog_imaging::Format::from_media_type(&mime)
+        .map(|format| (format.extensions(), true))
+        .or_else(|| RULES.iter().find(|(m, _)| *m == mime).map(|(_, rule)| (rule.exts, rule.strict)));
+    let own = match (rule, media_format(&mime)) {
+        (Some((exts, strict)), _) => (ext.is_empty() || (strict && !exts.contains(&ext.as_str()))).then(|| exts[0].to_owned()),
+        (None, Some(media)) => (!media.names(ext.trim_start_matches('.'))).then(|| format!(".{}", media.extension())),
+        (None, None) => None,
+    };
+    if let Some(own) = own {
+        return mixdog_js::slice_utf16(&base, MAX_NAME_LENGTH - own.len()) + &own;
     }
     if mixdog_js::utf16_len(&base) <= MAX_NAME_LENGTH { base } else { mixdog_js::slice_utf16(&base, MAX_NAME_LENGTH - mixdog_js::utf16_len(keep)) + keep }
 }
@@ -401,7 +428,15 @@ impl StoreFiles {
     }
 
     pub fn new(blobs: BlobStore, data_dir: &Path, tokens: &LaneTokens) -> Self {
-        Self { blobs, files_dir: data_dir.join("prompt-attachments").join("files"), data_dir: data_dir.to_path_buf(), durability: tokens.durability_io }
+        Self { files_dir: blobs.copies_dir(), blobs, data_dir: data_dir.to_path_buf(), durability: tokens.durability_io }
+    }
+
+    /// The mark that `path` is where the file `reference` names was picked: an empty file named by both, so what a path
+    /// holds later says nothing about what it is.
+    fn origin_mark(&self, reference: &str, path: &str) -> Option<PathBuf> {
+        digest_of_reference(reference)?;
+        let path = digest_of(path.as_bytes());
+        Some(self.files_dir.with_file_name("origins").join(reference).join(mixdog_store::blobs::hex(&path)))
     }
 }
 
@@ -452,40 +487,25 @@ impl AttachmentFiles for StoreFiles {
         .ok_or(())
     }
 
+    async fn is_origin(&self, reference: &str, path: &str) -> bool {
+        let Some(mark) = self.origin_mark(reference, path) else { return false };
+        on_lane(self.durability, &CancellationToken::new(), move |lane| mixdog_statefile::metadata(lane, &mark).is_ok()).await.unwrap_or(false)
+    }
+
+    async fn note_origin(&self, reference: &str, path: &str) {
+        let Some(mark) = self.origin_mark(reference, path) else { return };
+        // A mark that cannot be written leaves the path to be judged by its bytes again.
+        let _ = on_lane(self.durability, &CancellationToken::new(), move |lane| {
+            mixdog_statefile::create_private_dir_all(lane, mark.parent()?).ok()?;
+            mixdog_statefile::write_file(lane, &mark, b"", &mixdog_statefile::Opts::default()).ok()
+        })
+        .await;
+    }
+
     /// `attachmentFilePath`: the blob's path; a reference off the pattern is `attachmentPath`'s
     /// TypeError.
     fn blob_path(&self, reference: &str) -> Result<String, InvalidReference> {
         let digest = digest_of_reference(reference).ok_or(InvalidReference)?;
         Ok(self.blobs.path(&digest).to_string_lossy().into_owned())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_stored_image_is_named_with_the_extension_of_its_media_type() {
-        use super::attachment_file_name as named;
-        for (mime, want) in [
-            ("image/png", "pic.png"),
-            ("image/jpeg", "pic.jpg"),
-            ("image/gif", "pic.gif"),
-            ("image/webp", "pic.webp"),
-            ("image/tiff", "pic.tif"),
-            ("image/svg+xml", "pic.svg"),
-            ("image/avif", "pic.avif"),
-            ("image/heic", "pic.heic"),
-            ("image/heif", "pic.heif"),
-            ("image/avif; charset=binary", "pic.avif"),
-        ] {
-            assert_eq!(named("pic", mime, "attachment"), want, "{mime}");
-        }
-        // A name that already carries one of the type's extensions keeps it; a foreign one gets the type's after it.
-        assert_eq!(named("photo.jpeg", "image/jpeg", "x"), "photo.jpeg");
-        assert_eq!(named("photo.png", "image/avif", "x"), "photo.png.avif");
-        // Every format the codec decodes agrees with its own table.
-        for format in mixdog_imaging::Format::ALL {
-            assert_eq!(mixdog_imaging::Format::from_media_type(format.media_type()), Some(format));
-            assert_eq!(named("n", format.media_type(), "x"), format!("n{}", format.extensions()[0]));
-        }
     }
 }

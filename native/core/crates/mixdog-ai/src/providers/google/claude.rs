@@ -15,10 +15,13 @@ use serde_json::json;
 use super::maas::VertexModel;
 use super::serving::claude_needs_interleaved_beta;
 use super::serving::claude_pricing_model;
+use crate::claude_floors;
 use crate::providers::anthropic::AnthropicDecoder;
 use crate::providers::anthropic::CapsLookup;
+use crate::providers::anthropic::THINKING_TOKEN_COUNT;
 use crate::providers::anthropic::errors::classify_response;
 use crate::providers::anthropic::vertex_body;
+use crate::providers::anthropic::vertex_summarizes_thinking;
 
 /// `VERTEX_ANTHROPIC_VERSION`.
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
@@ -34,7 +37,7 @@ fn path_id(id: &str) -> String {
 /// The HTTP request of a Claude send to the location base `base`.
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn wire(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, base: &str) -> Result<WireRequest, ProviderError> {
-    let (mut body, tool_search) = vertex_body(caps, request, &model.id)?;
+    let (mut body, features) = vertex_body(caps, request, &model.id)?;
     body.shift_remove("model");
     body.insert("anthropic_version".into(), json!(VERTEX_ANTHROPIC_VERSION));
     // `vertexClaudeBetas`: interleaved thinking only for a manual budget with tools on a model that documents it.
@@ -44,8 +47,11 @@ pub fn wire(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, base
     if manual && tools && claude_needs_interleaved_beta(&model.id) {
         betas.push(INTERLEAVED_THINKING_BETA);
     }
-    if tool_search {
+    if features.tool_search {
         betas.push(TOOL_SEARCH_BETA);
+    }
+    if features.thinking_token_count {
+        betas.push(THINKING_TOKEN_COUNT);
     }
     if !betas.is_empty() {
         body.insert("anthropic_beta".into(), json!(betas));
@@ -65,6 +71,23 @@ pub fn wire(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, base
     })
 }
 
+/// Whether `response` refused `wire` for the count or the summary of the thinking it asks for: that is then off for the model on
+/// this route, and the request is to be built again without it.
+pub fn refused_thinking_extra(response: &ErrorResponse, wire: &WireRequest, model: &VertexModel) -> bool {
+    use claude_floors::Feature::ThinkingDisplay;
+    use claude_floors::Feature::ThinkingTokenCount;
+    let Some(feature) = claude_floors::rejection(response.status, &String::from_utf8_lossy(&response.body)) else { return false };
+    let asked = serde_json::from_slice::<Value>(&wire.body).is_ok_and(|body| match feature {
+        ThinkingTokenCount => body["anthropic_beta"].as_array().is_some_and(|betas| betas.iter().any(|beta| beta == THINKING_TOKEN_COUNT)),
+        ThinkingDisplay => body.pointer("/thinking/display").is_some(),
+        _ => false,
+    });
+    if asked {
+        claude_floors::mark_unsupported(feature, "vertex-ai", &model.id);
+    }
+    asked
+}
+
 /// A refused Claude send: Vertex's error body read as Anthropic's (`applyAnthropicErrorContract` over the body text).
 pub fn classify(response: &ErrorResponse) -> ProviderError {
     let mut error = classify_response(response);
@@ -80,10 +103,12 @@ pub struct ClaudeDecoder {
     pricing_model: String,
 }
 
-pub fn decoder(model: &VertexModel, location: &str, known: std::collections::HashSet<String>) -> ClaudeDecoder {
+pub fn decoder(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, location: &str, known: std::collections::HashSet<String>) -> ClaudeDecoder {
     ClaudeDecoder {
         // `buildAnthropicTurnResult(parsed, { useModel: model })`; the replay is Anthropic's (`createProviderReplay('anthropic', …)`).
-        inner: AnthropicDecoder::for_model(ProviderId::from("anthropic"), &model.id).with_known_tools(known),
+        inner: AnthropicDecoder::for_model(ProviderId::from("anthropic"), &model.id)
+            .with_known_tools(known)
+            .sorting_notes(vertex_summarizes_thinking(caps, request, &model.id)),
         pricing_model: claude_pricing_model(&model.id, location),
     }
 }

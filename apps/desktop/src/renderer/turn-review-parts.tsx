@@ -9,6 +9,7 @@ import { TurnReviewDigestDiff } from './turn-review-digest-diff';
 import { TurnReviewFilesMenu } from './turn-review-files-menu';
 import { statusLabel, statusCode, type TurnReviewFileEntry, type TurnReviewSummary } from './turn-review-model';
 import { composerRevertLeftAlone } from './use-session-diff-revert';
+import { Segmented } from './ui/segments';
 
 type HeadlineStats = { hasLineStats: boolean; additions: number; deletions: number };
 type TurnReviewSource = { key: string; label: string; summary: TurnReviewSummary };
@@ -87,17 +88,41 @@ export function turnReviewHead({
       </button>
       {expanded && (
         <div className="turn-review-controls">
-          <div className="review-style-toggle turn-review-style" role="radiogroup" aria-label={t('Diff style')}>
-            <button type="button" aria-pressed={diffStyle === 'unified'} onClick={() => setDiffStyle('unified')}>
-              {t('Unified')}
-            </button>
-            <button type="button" aria-pressed={diffStyle === 'split'} onClick={() => setDiffStyle('split')}>
-              {t('Split')}
-            </button>
-          </div>
+          <Segmented
+            size="sm"
+            label={t('Diff style')}
+            value={diffStyle}
+            options={[
+              { value: 'unified', label: t('Unified') },
+              { value: 'split', label: t('Split') },
+            ]}
+            onChange={setDiffStyle}
+          />
         </div>
       )}
     </div>
+  );
+}
+
+/** What the files segment tells: how many changed, and by how many lines. */
+export function FilesFigures({
+  count,
+  stats: { hasLineStats, additions, deletions },
+}: {
+  count: number;
+  stats: HeadlineStats;
+}) {
+  return (
+    <>
+      <IslandSegLabel text={t('Island: {{count}} files', { count })} count={count} icon="file-diff" />
+      {hasLineStats && (
+        <span className="diff-stats">
+          {additions > 0 && <i>+{additions}</i>}
+          {additions > 0 && deletions > 0 && ' '}
+          {deletions > 0 && <em>−{deletions}</em>}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -153,14 +178,7 @@ export function turnReviewSegment({
       onViewChanges={onOpenChanges ?? (() => setExpanded(true))}
       onOpenFile={onOpenChangeFile ?? (() => setExpanded(true))}
     >
-      <IslandSegLabel text={t('Island: {{count}} files', { count: fileCount })} count={fileCount} icon="file-diff" />
-      {headlineStats.hasLineStats && (
-        <span className="diff-stats">
-          {headlineStats.additions > 0 && <i>+{headlineStats.additions}</i>}
-          {headlineStats.additions > 0 && headlineStats.deletions > 0 && ' '}
-          {headlineStats.deletions > 0 && <em>−{headlineStats.deletions}</em>}
-        </span>
-      )}
+      <FilesFigures count={fileCount} stats={headlineStats} />
     </TurnReviewFilesMenu>
   );
 }

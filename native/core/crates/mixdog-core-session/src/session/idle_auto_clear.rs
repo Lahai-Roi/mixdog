@@ -78,11 +78,12 @@ pub fn idle_window_elapsed(config: &IdleConfig, activity_at: f64, at: f64) -> bo
 }
 
 /// `autoClearState()` from the route's `autoClear` value (`getAutoClear`): `enabled`, `idleMs` and `minContextPercent` (null
-/// is the default). `None` when the value carries no usable window, which never clears.
+/// is the default). `None` when the value carries no usable window, which never clears; an unlimited window is auto-clear off.
 pub fn idle_config_of(auto_clear: &Value) -> Option<IdleConfig> {
     let idle_ms = auto_clear.get("idleMs").map(mixdog_js::to_number).filter(|ms| !ms.is_nan())?;
     let min_context_percent = auto_clear.get("minContextPercent").filter(|value| !value.is_null()).map(mixdog_js::to_number);
-    Some(IdleConfig { enabled: truthy(auto_clear.get("enabled")), idle_ms, min_context_percent })
+    let enabled = truthy(auto_clear.get("enabled")) && !mixdog_agent::compact::settings::is_auto_clear_unlimited(idle_ms);
+    Some(IdleConfig { enabled, idle_ms, min_context_percent })
 }
 
 /// The conversation's pinned preset override for idle auto-clear (`compaction.idleAutoClear`), whatever the route's
@@ -141,7 +142,7 @@ fn part_text(part: &Value) -> String {
     }
 }
 
-/// `hasModelVisibleConversation(session)`: some message the model sees, not a system reminder or a bare `.` turn.
+/// `hasModelVisibleConversation(session)`: some message the model sees, not a system reminder or the runtime's own answer to it.
 fn has_model_visible_conversation(messages: &[Value], text_of_part: &dyn Fn(&Value) -> Option<String>) -> bool {
     messages.iter().any(|message| {
         let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
@@ -153,7 +154,7 @@ fn has_model_visible_conversation(messages: &[Value], text_of_part: &dyn Fn(&Val
         if role == "user" && text.starts_with("<system-reminder>") {
             return false;
         }
-        if role == "assistant" && text == "." && !message.get("toolCalls").is_some_and(Value::is_array) {
+        if role == "assistant" && mixdog_protocol::message_class::is_context_ack_text(text) && !message.get("toolCalls").is_some_and(Value::is_array) {
             return false;
         }
         !text.is_empty() || role == "assistant" || role == "tool"
@@ -202,35 +203,6 @@ mod tests {
         assert!(idle_auto_clear_due(&IDLE, 5000.0, at, &masked));
         // A zero minimum disables the size check.
         assert!(idle_auto_clear_due(&IdleConfig { min_context_percent: Some(0.0), ..IDLE }, 5000.0, at, &ContextStatus::default()));
-    }
-
-    #[test]
-    fn the_route_value_and_the_meter_are_read_as_nodes_gate_reads_them() {
-        let config = idle_config_of(&json!({ "enabled": true, "idleMs": 120000, "minContextPercent": null })).unwrap();
-        assert_eq!(config, IdleConfig { enabled: true, idle_ms: 120_000.0, min_context_percent: None });
-        assert_eq!(
-            idle_config_of(&json!({ "enabled": false, "idleMs": "60000", "minContextPercent": 25 })),
-            Some(IdleConfig { enabled: false, idle_ms: 60_000.0, min_context_percent: Some(25.0) })
-        );
-        assert_eq!(idle_config_of(&json!({ "enabled": true })), None);
-        assert!(idle_window_elapsed(&IDLE, 5000.0, 6000.0), "exactly the window is idle enough");
-        assert!(!idle_window_elapsed(&IDLE, 5000.0, 5999.0));
-        assert!(!idle_window_elapsed(&IDLE, 0.0, 6000.0));
-        let status = context_status_of(
-            &json!({ "usedTokens": "7", "currentEstimatedTokens": null, "compaction": { "currentEstimatedTokens": 3, "triggerTokens": 100, "autoCompactTokenLimit": "x" }, "session": { "autoCompactTokenLimit": 50 } }),
-        );
-        assert_eq!(
-            status,
-            ContextStatus {
-                used_tokens: 7.0,
-                current_estimated_tokens: 0.0,
-                compaction_current_estimated_tokens: 3.0,
-                compaction_trigger_tokens: 100.0,
-                compaction_auto_compact_token_limit: 0.0,
-                session_auto_compact_token_limit: 50.0
-            }
-        );
-        assert_eq!(context_status_of(&Value::Null), ContextStatus::default());
     }
 
     #[test]

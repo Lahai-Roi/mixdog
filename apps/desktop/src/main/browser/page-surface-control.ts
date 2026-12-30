@@ -7,7 +7,8 @@ import { createBrowserInputDriver } from './input';
 import { controlSessionTab, isSessionTabControl } from './tabs-close-result';
 import { normalizePageUrl } from './url-policy';
 import { BROWSER_DIALOG_BLOCKING, browserEditingInput, browserTypingInput } from '../../shared/browser-input-policy';
-import { beginEdit, browserDocumentId } from './host-state';
+import { beginEdit, browserLoadId } from './host-state';
+import type { BrowserListViewer } from './page-lists';
 import type { BrowserPageSurfaceHost } from './page-surface';
 import type { PageSurfaceState } from './page-surface-state';
 import { setBrowserPageZoom } from './page-zoom';
@@ -78,8 +79,9 @@ export function navigatePage(
 export function createPageInputDispatcher(
   host: Pick<
     BrowserPageSurfaceHost,
-    'state' | 'cdp' | 'dispatchInput' | 'urlPolicy' | 'assertUrl' | 'dialogOwner' | 'leave'
-  >
+    'state' | 'cdp' | 'dispatchInput' | 'urlPolicy' | 'assertUrl' | 'dialogOwner' | 'leave' | 'lists'
+  >,
+  viewer: BrowserListViewer = 'pane'
 ) {
   /** Each page's last press: the first half of the click its release completes. */
   const presses = new WeakMap<WebContents, Record<string, unknown>>();
@@ -105,9 +107,14 @@ export function createPageInputDispatcher(
       await host.cdp.stopDriving?.(guest, signal);
       assertDispatch();
     }
-    if (browserTypingInput(input) || (input.type === 'pointer' && input.phase === 'mousePressed')) {
+    if (
+      browserTypingInput(input) ||
+      input.type === 'choose-option' ||
+      (input.type === 'pointer' && input.phase === 'mousePressed')
+    ) {
       host.state.for(guest).userInput = true;
       host.state.for(guest).actor = 'person';
+      host.lists?.used(guest, viewer);
       // This gesture, not an earlier dialog answer, is what a window it opens
       // comes from (Chromium reports it per window).
       host.state.for(guest).personDialogAnswerAt = undefined;
@@ -149,11 +156,11 @@ export function createPageInputDispatcher(
           return started(sent);
         },
         () => {
-          const documentId = browserDocumentId(host.state, guest);
+          const documentId = browserLoadId(host.state, guest);
           return started(
             repeat(
               sender(() => {
-                if (guest.isDestroyed() || browserDocumentId(host.state, guest) !== documentId) {
+                if (guest.isDestroyed() || browserLoadId(host.state, guest) !== documentId) {
                   throw new Error('Browser page changed; input was not sent.');
                 }
                 assertUnblocked();
@@ -179,6 +186,10 @@ export function createPageInputDispatcher(
       case 'back':
       case 'forward':
         navigatePage(host, guest, input);
+        break;
+      case 'choose-option':
+        if (!host.lists) throw new Error('Browser list controls are unavailable.');
+        await host.lists.choose(guest, input, (method, params) => send(guest, method, params, signal));
         break;
       case 'text':
         await send(guest, 'Input.insertText', { text: input.text }, signal);
@@ -278,7 +289,7 @@ export function zoomGuest(
 }
 
 export function createPageSurfaceControl(host: BrowserPageSurfaceHost, state: PageSurfaceState) {
-  const { paneSizes, paneZooms, invalidateGeometry, resizeGuest, presenting } = state;
+  const { paneSizes, paneZooms, invalidateGeometry, resizeGuest, sizedTo, presenting } = state;
   const dispatchPageInput = createPageInputDispatcher(host);
 
   return async function control(
@@ -311,7 +322,9 @@ export function createPageSurfaceControl(host: BrowserPageSurfaceHost, state: Pa
     }
     if (input.type === 'resize') {
       const size = { width: Math.round(input.width), height: Math.round(input.height) };
-      paneSizes.set(sessionId, size);
+      // The pane frames a page a phone drives at the phone's size: that is no size of its own.
+      if (!host.remoteDriven?.(guest) || !sizedTo(guest, size)) paneSizes.set(sessionId, size);
+      if (host.sizes?.(sessionId, guest) === false) return;
       invalidateGeometry(guest);
       resizeGuest(guest, size);
       return;
@@ -322,7 +335,7 @@ export function createPageSurfaceControl(host: BrowserPageSurfaceHost, state: Pa
     if (input.type === 'zoom') {
       paneZooms.set(sessionId, input.factor);
       // A driving phone keeps the page at its own scale; this one waits.
-      if (host.remoteDriven?.(guest)) return;
+      if (host.remoteDriven?.(guest) || host.sizes?.(sessionId, guest) === false) return;
       zoomGuest(host, state, guest, input.factor);
       return;
     }
@@ -348,6 +361,7 @@ export function createPageSurfaceControl(host: BrowserPageSurfaceHost, state: Pa
       input.type === 'navigate' ||
       input.type === 'key' ||
       input.type === 'text' ||
+      input.type === 'choose-option' ||
       input.type === 'composition' ||
       input.type === 'composition-end'
     ) {

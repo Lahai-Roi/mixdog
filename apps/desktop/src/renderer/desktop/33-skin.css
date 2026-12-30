@@ -318,8 +318,10 @@ html[data-mixdog-skin] :is(.workbench-side-panel[data-side="left"], .main-panel)
 :root[data-mixdog-skin] .activity-rail {
   color: var(--mx-skin-chrome-muted);
 }
-:root[data-mixdog-skin] .activity-rail > button:is(:hover, :focus-visible, .selected, .is-active),
-:root[data-mixdog-skin] .workbench-side-icon-bar.is-vertical > button:is(:hover, .active) {
+:root[data-mixdog-skin] .activity-rail > button:is(:hover, :focus-visible),
+:root[data-mixdog-skin]
+  .workbench-side-icon-bar.is-vertical
+  > button:is(:hover, :focus-visible, .active, .is-active):not(.rail-update-slot) {
   color: var(--mx-skin-chrome-ink);
 }
 :root[data-mixdog-skin] .workspace-tab {
@@ -401,7 +403,7 @@ html[data-mixdog-skin]
     .compaction-divider,
     .transcript-error-notice,
     .notice
-  ):not(.message.assistant *, .mx-chat-row *) {
+  ):not(.message.assistant *, .mx-chat-row *, .tool-activity *) {
   box-sizing: border-box;
   width: fit-content;
   max-width: 100%;
@@ -410,6 +412,10 @@ html[data-mixdog-skin]
   background: var(--mx-skin-card);
   backdrop-filter: var(--mx-skin-plate-blur);
   box-shadow: inset 0 0 0 var(--mx-hairline, 1px) var(--mx-skin-edge);
+}
+/* The footer's status grows into the row's free room up to this width (12-transcript.css). */
+html[data-mixdog-skin] .response-footer > .turn-status.complete:not(.message.assistant *, .mx-chat-row *) {
+  max-width: max-content;
 }
 html[data-mixdog-skin] .tool-activity[data-surface="desktop"]:not(.message.assistant *, .mx-chat-row *) {
   position: relative;
@@ -443,7 +449,8 @@ html[data-mixdog-skin]
 html[data-mixdog-skin]
   :is(.tool-activity[data-surface="desktop"], .live-activity-status, .turn-status, .compaction-divider):not(
     .message.assistant *,
-    .mx-chat-row *
+    .mx-chat-row *,
+    .tool-activity *
   ) {
   padding-block: 6px;
 }
@@ -474,14 +481,22 @@ html[data-mixdog-skin]
 :root[data-mixdog-skin][data-mixdog-mobile-tabs] .tool-activity :is(.tool-activity-reveal, .tool-activity-content) {
   background: transparent;
 }
-/* The date divider stands on the picture too: its pill on the same plate. */
+/* A dividing line's words stand on a plate of their own, in the middle: a hairline would be lost on the picture. */
+html[data-mixdog-skin] .transcript-day-divider {
+  justify-content: center;
+}
 html[data-mixdog-skin] .transcript-day-divider > time {
+  padding: 3px 12px;
+  border-radius: var(--mx-radius-pill);
   background: var(--mx-skin-card);
   backdrop-filter: var(--mx-skin-plate-blur);
   box-shadow: inset 0 0 0 var(--mx-hairline, 1px) var(--mx-skin-edge);
 }
-/* The plate is the boundary mark; the trailing rule would dangle inside it. */
-html[data-mixdog-skin] .compaction-divider:not(.message.assistant *, .mx-chat-row *)::after {
+html[data-mixdog-skin] .compaction-divider:not(.message.assistant *, .mx-chat-row *) {
+  margin-inline: auto;
+}
+html[data-mixdog-skin] :is(.compaction-divider, .transcript-day-divider)::before,
+html[data-mixdog-skin] :is(.compaction-divider, .transcript-day-divider)::after {
   content: none;
 }
 html[data-mixdog-skin] .transcript-error-notice:not(.message.assistant *, .mx-chat-row *) {

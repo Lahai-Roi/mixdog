@@ -14,6 +14,7 @@ struct WaitingEmbedder {
 }
 
 struct NoSession;
+
 #[async_trait]
 impl SessionSource for NoSession {
     async fn session(&self, _: Option<&str>) -> Option<SessionData> {
@@ -28,6 +29,7 @@ impl SessionSource for NoSession {
 }
 
 struct OwnCallers;
+
 #[async_trait]
 impl MemoryCallers for OwnCallers {
     async fn memory_caller(&self, _: &ThreadId) -> Value {
@@ -154,6 +156,7 @@ async fn action_search_cancellation_reaches_the_inflight_embedder_without_starti
         assert_eq!(db_calls.load(Ordering::SeqCst), 0, "cancelled search must not start its hybrid SQL");
     }
 }
+
 #[tokio::test]
 async fn an_already_cancelled_core_mutation_never_reaches_the_database() {
     let db_calls = Arc::new(AtomicUsize::new(0));

@@ -1,24 +1,25 @@
 // Settings → Worktrees: how Lead sessions create git worktrees and how
 // finished ones are cleaned up (the list itself: worktree-list.tsx).
-import { ChevronDown } from 'lucide-react';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 
 import type { DesktopWorktreeSettings } from '../../shared/contract';
 import { confirmAction } from '../app-confirm';
 import { t } from '../i18n';
-import { AutoSaveRow, Group, SelectRow, ToggleRow } from './capability-controls';
+import { AutoSaveRow, SelectRow, ToggleRow } from './capability-controls';
 import {
   peekWorktreeSettings,
   saveWorktreeSettings,
   subscribeWorktreeSettings,
   watchWorktreeSettings,
 } from './worktree-settings-store';
+import { FieldNote } from '../ui/field';
+import { Fold, Group } from '../ui/group';
 
 const GIB = 1024 ** 3;
 const EXAMPLE_TASK = 'sidebar-fix';
 const PRESET_PREFIX = 'mixdog/';
 const MAX_WORKTREE_CHOICES = [5, 10, 15, 20, 30, 50];
-const UNUSED_DAY_CHOICES = [7, 14, 30, 60, 90];
+const UNUSED_DAY_CHOICES = [1, 7, 14, 30, 60, 90];
 
 /** The offered choices, then the zero option. The setup tool and the config
  *  accept any integer within the schema bounds, so a saved value outside the
@@ -68,7 +69,7 @@ export function WorktreeSettings({ active = true }: { active?: boolean }) {
   const dayOptions = choiceOptions(
     UNUSED_DAY_CHOICES,
     settings.unusedDays,
-    (count) => t('{{count}} days', { count }),
+    (count) => (count === 1 ? t('1 day') : t('{{count}} days', { count })),
     t('Never')
   );
   return (
@@ -76,8 +77,6 @@ export function WorktreeSettings({ active = true }: { active?: boolean }) {
       <Group title={t('Create')}>
         <SelectRow
           title={t('New task default')}
-          description={t('Work in the project folder or a separate worktree.')}
-          showDescription
           value={settings.newTaskDefault}
           options={[
             { value: 'branch', label: t('Current branch') },
@@ -86,7 +85,7 @@ export function WorktreeSettings({ active = true }: { active?: boolean }) {
           onChange={(value) => save({ newTaskDefault: value as DesktopWorktreeSettings['newTaskDefault'] })}
         />
       </Group>
-      <Group title={t('Cleanup')} description={t('Favorites, running sessions, and worktrees under 1h are kept.')}>
+      <Group title={t('Cleanup')} description={t('Favorites, running sessions, and worktrees under 24h are kept.')}>
         <ToggleRow
           title={t('Clean up finished worktrees automatically')}
           description={t('Never deletes uncommitted or unmerged work.')}
@@ -152,37 +151,31 @@ export function WorktreeAdvancedSettings({ active = true }: { active?: boolean }
   const [sizeError, setSizeError] = useState(false);
   if (!settings) return null;
   return (
-    <details className="worktree-advanced">
-      <summary>
-        <span>{t('Advanced')}</span>
-        <ChevronDown size={14} aria-hidden="true" />
-      </summary>
-      <Group>
-        <BranchPrefixRows prefix={settings.branchPrefix} />
-        <AutoSaveRow
-          title={t('Size warning (GiB)')}
-          name="worktreeSizeWarnGb"
-          value={String(settings.sizeWarnBytes / GIB)}
-          placeholder="2"
-          required
-          onInput={() => setSizeError(false)}
-          onSave={(value) => {
-            const bytes = Math.round(Number(value.trim()) * GIB);
-            if (!value.trim() || !Number.isSafeInteger(bytes) || Number(value) < 0) {
-              setSizeError(true);
-              return;
-            }
-            setSizeError(false);
-            saveWorktreeSettings({ sizeWarnBytes: bytes });
-          }}
-        />
-        {sizeError && (
-          <p className="settings-error" role="alert">
-            {t('Enter a number, 0 or more.')}
-          </p>
-        )}
-      </Group>
-    </details>
+    <Fold title={t('Advanced')}>
+      <BranchPrefixRows prefix={settings.branchPrefix} />
+      <AutoSaveRow
+        title={t('Size warning (GiB)')}
+        name="worktreeSizeWarnGb"
+        value={String(settings.sizeWarnBytes / GIB)}
+        placeholder="2"
+        required
+        onInput={() => setSizeError(false)}
+        onSave={(value) => {
+          const bytes = Math.round(Number(value.trim()) * GIB);
+          if (!value.trim() || !Number.isSafeInteger(bytes) || Number(value) < 0) {
+            setSizeError(true);
+            return;
+          }
+          setSizeError(false);
+          saveWorktreeSettings({ sizeWarnBytes: bytes });
+        }}
+      />
+      {sizeError && (
+        <div className="worktree-refusal">
+          <FieldNote error>{t('Enter a number, 0 or more.')}</FieldNote>
+        </div>
+      )}
+    </Fold>
   );
 }
 
@@ -254,9 +247,9 @@ function BranchPrefixRows({ prefix }: { prefix: string }) {
         />
       )}
       {error && (
-        <p className="settings-error" role="alert">
-          {error}
-        </p>
+        <div className="worktree-refusal">
+          <FieldNote error>{error}</FieldNote>
+        </div>
       )}
     </>
   );

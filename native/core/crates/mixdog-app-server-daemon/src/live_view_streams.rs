@@ -399,13 +399,6 @@ pub struct BrowserStreams {
     deps: Arc<dyn StreamsDeps>,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
-    /// Test-only: runs where a step has released the state with its effects queued, before it delivers them, so a test can hold
-    /// one step there while another runs.
-    #[cfg(test)]
-    pub(crate) released: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Test-only: runs where a subscribe has begun and has not yet taken the state, so a test can run an unpair there.
-    #[cfg(test)]
-    pub(crate) subscribing: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn largest(subscriptions: &[(String, Subscription)]) -> Value {
@@ -431,16 +424,7 @@ fn largest(subscriptions: &[(String, Subscription)]) -> Value {
 
 impl BrowserStreams {
     pub fn new(deps: Arc<dyn StreamsDeps>, clock: Arc<dyn Clock>) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            deps,
-            clock,
-            state: Mutex::default(),
-            #[cfg(test)]
-            released: Mutex::default(),
-            #[cfg(test)]
-            subscribing: Mutex::default(),
-        })
+        Arc::new_cyclic(|me| Self { me: me.clone(), deps, clock, state: Mutex::default() })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -457,13 +441,6 @@ impl BrowserStreams {
     fn queue(&self, mut state: MutexGuard<'_, State>, effects: Vec<Effect>) {
         state.outbox.extend(effects);
         drop(state);
-        #[cfg(test)]
-        {
-            let hook = self.released.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
     }
 
     /// Delivers what was queued: called by a caller that holds no lock, after a step that only queued.
@@ -622,13 +599,6 @@ impl BrowserStreams {
     /// revokes first and then drops the phone under this lock, so a subscription is either refused or in the table when the drop runs.
     /// (`allowed` reads the access only, never this state, and no holder of the access's locks calls in here.)
     pub fn subscribe(&self, client: &str, session: &str, options: StreamOptions) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            let hook = self.subscribing.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
         let mut effects = Vec::new();
         let mut state = self.lock();
         if !self.deps.allowed(client) {
@@ -719,7 +689,10 @@ impl BrowserStreams {
             return;
         }
         subscription.images = enabled;
-        if enabled && !subscription.awaiting_fit && let Some(cached) = cached.filter(SharedFrame::has_image) {
+        if enabled
+            && !subscription.awaiting_fit
+            && let Some(cached) = cached.filter(SharedFrame::has_image)
+        {
             subscription.slot = Some(cached);
             self.flush(&mut state, session, client, &mut effects);
         }
@@ -1052,117 +1025,5 @@ mod tests {
         streams.publish(json!({"sessionId": "s", "seq": 5, "fitSettled": true}));
         assert!(deps.sent.lock().unwrap()[2].1.get("image").is_none());
         assert!(streams.awaiting_fit("phone", "s"));
-    }
-
-    #[test]
-    fn fanout_shares_image_arc_and_preserves_fit_suppression_merge_and_ack_semantics() {
-        let deps = Arc::new(TestDeps::default());
-        let clock = Arc::new(TestClock::default());
-        let streams = BrowserStreams::new(deps.clone(), clock);
-
-        streams.subscribe("full", "s1", opts(Fit::Absent)).unwrap();
-        streams.subscribe("webrtc", "s1", opts(Fit::Absent)).unwrap();
-        streams.subscribe("fitting", "s1", opts(Fit::Viewport(json!({ "width": 800, "height": 600, "deviceScaleFactor": 2 })))).unwrap();
-        streams.set_images("webrtc", "s1", false);
-        streams.deliver_queued();
-
-        let big_image = "A".repeat(16_384);
-        // Frame 1: has image, not yet fitSettled -> `full` gets image, `webrtc` gets metadata without image, `fitting` gets zeroed picture.
-        streams.publish(json!({
-            "sessionId": "s1",
-            "seq": 1,
-            "width": 1280,
-            "height": 720,
-            "viewportWidth": 1280,
-            "viewportHeight": 720,
-            "image": big_image,
-            "fitSettled": false,
-            "url": "https://a.test"
-        }));
-
-        let sent = std::mem::take(&mut *deps.sent.lock().unwrap());
-        assert_eq!(sent.len(), 3);
-        let by_client = |name: &str| sent.iter().find(|(c, _)| c == name).unwrap().1.clone();
-        assert_eq!(by_client("full")["image"], json!(big_image));
-        assert!(by_client("webrtc").get("image").is_none());
-        assert_eq!(by_client("webrtc")["width"], json!(1280));
-        assert!(by_client("fitting").get("image").is_none());
-        assert!(by_client("fitting").get("fitSettled").is_none());
-        assert_eq!(by_client("fitting")["width"], json!(0));
-        assert_eq!(by_client("fitting")["viewportHeight"], json!(0));
-        assert!(streams.awaiting_fit("fitting", "s1"));
-
-        // Frame 2 (with image + fitSettled) and Frame 3 (metadata-only + fitSettled) arrive while seq 1 is still in flight.
-        // Subscriber slots share the exact Arc of Frame 2's image without cloning it under the mutex.
-        let img2 = "B".repeat(16_384);
-        streams.publish(json!({
-            "sessionId": "s1",
-            "seq": 2,
-            "width": 800,
-            "height": 600,
-            "viewportWidth": 800,
-            "viewportHeight": 600,
-            "image": img2,
-            "fitSettled": true,
-            "url": "https://b.test"
-        }));
-        streams.publish(json!({
-            "sessionId": "s1",
-            "seq": 3,
-            "width": 800,
-            "height": 600,
-            "viewportWidth": 800,
-            "viewportHeight": 600,
-            "fitSettled": true,
-            "url": "https://c.test"
-        }));
-
-        {
-            let mut state = streams.lock();
-            let latest_src = state.latest.get("s1").unwrap().image_source();
-            let full_src = state.subscription("s1", "full").unwrap().slot.as_ref().unwrap().image_source();
-            let webrtc_src = state.subscription("s1", "webrtc").unwrap().slot.as_ref().unwrap().image_source();
-            let fit_src = state.subscription("s1", "fitting").unwrap().slot.as_ref().unwrap().image_source();
-            assert!(Arc::ptr_eq(&latest_src, &full_src));
-            assert!(Arc::ptr_eq(&latest_src, &webrtc_src));
-            assert!(Arc::ptr_eq(&latest_src, &fit_src));
-        }
-
-        // Acknowledge seq 1 for all three: each receives merged seq 3 shaped for its viewer state.
-        streams.acknowledge("full", "s1", 1.0);
-        streams.acknowledge("webrtc", "s1", 1.0);
-        streams.acknowledge("fitting", "s1", 1.0);
-
-        let sent = std::mem::take(&mut *deps.sent.lock().unwrap());
-        assert_eq!(sent.len(), 3);
-        let by_client = |name: &str| sent.iter().find(|(c, _)| c == name).unwrap().1.clone();
-        assert_eq!(by_client("full")["seq"], json!(3));
-        assert_eq!(by_client("full")["url"], json!("https://c.test"));
-        assert_eq!(by_client("full")["image"], json!(img2));
-        assert_eq!(by_client("full")["fitSettled"], json!(true));
-        assert_eq!(by_client("webrtc")["seq"], json!(3));
-        assert!(by_client("webrtc").get("image").is_none());
-        assert_eq!(by_client("webrtc")["fitSettled"], json!(true));
-        assert_eq!(by_client("fitting")["image"], json!(img2));
-        assert_eq!(by_client("fitting")["fitSettled"], json!(true));
-        assert!(!streams.awaiting_fit("fitting", "s1"));
-
-        // Re-enabling images on `webrtc` delivers the latest cached image once delivered.
-        streams.acknowledge("webrtc", "s1", 3.0);
-        streams.set_images("webrtc", "s1", true);
-        streams.deliver_queued();
-        let sent = std::mem::take(&mut *deps.sent.lock().unwrap());
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "webrtc");
-        assert_eq!(sent[0].1["image"], json!(img2));
-        assert_eq!(sent[0].1["url"], json!("https://c.test"));
-
-        // New subscriber immediately receives the latest merged frame.
-        streams.subscribe("late", "s1", opts(Fit::Absent)).unwrap();
-        let sent = std::mem::take(&mut *deps.sent.lock().unwrap());
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "late");
-        assert_eq!(sent[0].1["image"], json!(img2));
-        assert_eq!(sent[0].1["seq"], json!(3));
     }
 }

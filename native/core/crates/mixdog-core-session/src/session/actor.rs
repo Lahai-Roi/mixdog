@@ -174,6 +174,7 @@ mod mutation;
 pub(in crate::session) use mutation::user_title;
 pub(in crate::session) use mutation::user_titled_keys;
 mod offload_prune;
+pub(in crate::session) use offload_prune::prune_stored;
 mod owner_opens;
 mod producer;
 mod project_move;
@@ -198,6 +199,7 @@ mod step_publication_tests;
 mod turn_end_amend;
 mod turn_ops;
 mod turn_start;
+pub use turn_start::continues_work;
 mod undo_ops;
 mod units;
 mod work_stop;
@@ -361,6 +363,8 @@ struct HeaderMoves {
     choice: bool,
     /// The record's Project move or its failure: the workspace the state shows carries them.
     project_move: bool,
+    /// The record takes the header's context reading away: a route change resets it for the new model.
+    reading_reset: bool,
 }
 
 impl HeaderMoves {
@@ -384,6 +388,8 @@ impl HeaderMoves {
                 || held,
             choice: moved(&["contextPercent", "contextTokens"]),
             project_move: moved(&[super::thread_settings::PENDING_PROJECT_MOVE, super::thread_settings::PROJECT_MOVE_FAILED]),
+            reading_reset: matches!(record, Record::Meta(MetaRecord { change: Slot::Inline(change), .. })
+                if change.set.get("lastContextTokens").and_then(Value::as_f64) == Some(0.0)),
         }
     }
 }
@@ -457,7 +463,6 @@ impl Drop for UndoFlightGuard {
 pub(crate) struct RewindPreview {
     pub revision: HistoryRevision,
     pub item: mixdog_core_api::ids::ItemId,
-    pub text: String,
 }
 
 /// The refusal of what a pending undo blocks.
@@ -473,6 +478,16 @@ fn undo_cancelled() -> CoreError {
 /// The refusal of a start whose queued work left the queue before it ran ([`SessionActor::left_queue`]).
 fn left_queue_refusal() -> CoreError {
     coded("session", TURN_STOPPED, "The queued entry left the queue before the turn started.")
+}
+
+/// The header a fork of a thread starts from. It is a conversation of its own: the external agent's session, any pending undo
+/// and the open turn loop stay the source's.
+pub(super) fn fork_header(source: &Header) -> Header {
+    let mut header = source.clone();
+    for key in [super::turn_ops::AGENT_SESSION, super::undo::PENDING_UNDO_KEY, super::undo::RETAINED_UNDO_KEY, super::turn_loop::HEADER_KEY] {
+        header.shift_remove(key);
+    }
+    header
 }
 
 pub(super) fn history_conflict() -> CoreError {
@@ -766,6 +781,8 @@ struct DoneClose<'a> {
     verb: &'static str,
     /// `turn.askResult.content`: what the run's final result says.
     result: &'a str,
+    /// The turn ended with nothing to say, which nobody asked it to ([`mixdog_agent::response::Termination::Quiet`]).
+    quiet: bool,
     /// The route the turn started with (`turn.routeMeta`).
     route_meta: &'a serde_json::Map<String, Value>,
     /// The turn's last model row: the final reply, whose completion names the turn's verb.
@@ -855,11 +872,16 @@ fn prompt_text(input: &TurnInput) -> String {
         PromptContent::Parts(parts) => parts
             .iter()
             .filter_map(|part| match part {
-                PromptPart::Text { text: Some(text), attachment_ref: None, .. } => Some(text.as_str()),
+                PromptPart::Text { text: Some(text), attachment_ref: None, attachment_reference: None, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect(),
     }
+}
+
+/// [`prompt_text`] of a queue entry's `message`.
+fn message_text(message: Value) -> String {
+    serde_json::from_value::<PromptContent>(message).map(|prompt| prompt_text(&TurnInput { prompt, options: None })).unwrap_or_default()
 }
 
 /// One queue entry taken back to the composer: what `restoreQueued` reads of it.
@@ -883,14 +905,13 @@ impl Taken {
     pub(super) fn of(queued: &Queued) -> Self {
         // `entry.text` is `promptDisplayText(content, options)` (`entry-shape.mjs:17`): the display text when it is not blank, so
         // a composer's chip tokens come back though the intake turned the pasted texts they name into stored parts
-        // (`materializePromptSubmission`); else the prompt's text.
+        // (`materializePromptSubmission`); else the prompt's text, less the captions its images come back with.
         let shown = queued.entry.pointer("/options/displayText").and_then(Value::as_str).filter(|text| !mixdog_js::js_trim(text).is_empty());
-        let text = match shown {
-            Some(shown) => shown.to_owned(),
-            None => serde_json::from_value::<PromptContent>(queued.entry["message"].clone())
-                .map(|prompt| prompt_text(&TurnInput { prompt, options: None }))
-                .unwrap_or_default(),
+        let written = || match &queued.entry["message"] {
+            Value::Array(parts) => Value::Array(super::restore_hydrate::without_captions(parts, None).into_iter().cloned().collect()),
+            message => message.clone(),
         };
+        let text = shown.map_or_else(|| message_text(written()), str::to_owned);
         let files = queued.entry["message"].as_array().map(|parts| parts.iter().filter(|part| part["type"] == "file").cloned().collect()).unwrap_or_default();
         let pasted_images = queued.entry.pointer("/options/pastedImages").cloned();
         let image_positions = super::prompt_submission::sent_image_positions(&queued.entry["message"], pasted_images.as_ref().unwrap_or(&Value::Null));
@@ -1173,12 +1194,16 @@ pub(crate) enum Inbox {
     SetupUiSettled {
         id: String,
     },
+    /// What the installs of the session's new worktree say as they run (`SetupEvent::to_value`).
+    WorktreeSetup(Value),
     /// `TaskNotifier`: a detached job of this thread finished.
     TaskNotification {
         surface: String,
         task_id: String,
         status: String,
         text: String,
+        /// What the completion's card shows beyond `text` (`completion_card_text`): stored beside it, never sent to the model.
+        card: Option<Value>,
         /// `Some(ORIGIN_CHANNEL)`: a channel notification, queued as an entry of its own
         /// (unique id, no execution) through this same path.
         origin: Option<&'static str>,
@@ -1192,6 +1217,8 @@ pub(crate) enum Inbox {
         durable: Option<oneshot::Sender<Result<(), RunError>>>,
         /// The report's hold on the turn loops waiting on its job: the entry it queues keeps it while it runs unasked.
         hold: Option<mixdog_core_api::work_provenance::WorkLease>,
+        /// Keeps the thread loaded until this is taken.
+        loaded: super::control::NoticeHold,
     },
     /// An agent status signal (`agent_activity.rs`): `named`, the job board's, a job of this thread was added or finished;
     /// otherwise one from a source that names no session.
@@ -1632,6 +1659,8 @@ pub(in crate::session) enum JobDone {
     },
     /// The Goal the runtime shows, read for the pending reminder the starting turn carries.
     ReminderGoal(Box<InputStart>, Option<Goal>),
+    /// The rows a starting turn waits for were posted, or the wait ended ([`SessionActor::end_owed_post`]).
+    OwedPosted(Box<InputStart>),
     /// The quota-failed turn has nothing a resume could replay.
     QuotaUnresumable(TurnId),
     /// `agentStatusState()` read on load or after a job of this thread changed; `listener`: the
@@ -1705,6 +1734,8 @@ pub(in crate::session) enum JobDone {
     IdlePrepDue(u64),
     /// The meter answered for the idle summary of generation `.0`: `.1`, the context is worth one.
     IdlePrepChecked(u64, bool),
+    /// The meter answered at the end of a bot's turn: `.1`, its context is worth arming the idle summary of generation `.0`.
+    IdlePrepWorth(u64, bool),
     /// The claim window of the desktop request `id` ended.
     SetupUiExpired(String),
     /// `retainedRetryInput()` for a `turn/retryFailed` that passed its first gates.
@@ -1954,11 +1985,19 @@ pub(super) struct ProvisionalToolIdentity {
     pub(super) started_at: Option<i64>,
     pub(super) at: Option<i64>,
     pub(super) input_ready_at: Option<i64>,
+    /// The card of a skill call that stands from the call on ([`super::live_end::SKILL_SHOWN`]).
+    pub(super) skill_shown: bool,
 }
 
 impl ProvisionalToolIdentity {
     fn of(id: &mixdog_core_api::ids::ItemId, started_at: Option<i64>, meta: &mixdog_protocol::ItemMeta) -> Self {
-        Self { item_id: id.clone(), started_at, at: meta.at, input_ready_at: meta.ext.get("inputReadyAt").and_then(Value::as_i64) }
+        Self {
+            item_id: id.clone(),
+            started_at,
+            at: meta.at,
+            input_ready_at: meta.ext.get("inputReadyAt").and_then(Value::as_i64),
+            skill_shown: meta.ext.contains_key(super::live_end::SKILL_SHOWN),
+        }
     }
 
     /// A stored call's card takes the id and the start times its provisional card showed.
@@ -1972,6 +2011,9 @@ impl ProvisionalToolIdentity {
         }
         if let Some(ready) = self.input_ready_at {
             meta.ext.insert("inputReadyAt".into(), Value::from(ready));
+        }
+        if self.skill_shown {
+            meta.ext.insert(super::live_end::SKILL_SHOWN.into(), Value::Bool(true));
         }
     }
 }
@@ -2013,8 +2055,9 @@ pub(crate) struct SessionActor {
     /// The line of unit reads (`units.rs`), and whether one is being read.
     unit_jobs: std::collections::VecDeque<units::UnitJob>,
     unit_reading: bool,
-    /// The text items of the running turn that settled before a tool call ([`RunShown::TextSettled`]): at the turn's
-    /// close, one no record of the turn holds is stored as a record of its own.
+    /// The text items of the running turn that settled before a tool call or a thought ([`RunShown::TextSettled`]), and its
+    /// thoughts that wait for their response's row ([`RunShown::ThoughtSettled`]): at the turn's close, one no record of the
+    /// turn holds is stored as a record of its own.
     settled_texts: Vec<mixdog_core_api::ids::ItemId>,
     /// The rows of the running turn whose commit was accepted, stored or not yet: a text one of them holds is that
     /// record's, or the settle's when its record cannot be written ([`Change::Settled`]).
@@ -2119,6 +2162,9 @@ pub(crate) struct SessionActor {
     idle_prep_timer: Option<IdlePrepTask>,
     /// An idle summary was armed since the last turn start, rewind or compaction: its timer, or the summary it started.
     idle_prep_armed: bool,
+    /// A person wrote here since the host last took up an idle summary: a bot's chat is armed for one only then. Cleared by
+    /// the host's task as its fork starts, so one a turn put off stays owed.
+    rest_owed: Arc<std::sync::atomic::AtomicBool>,
     /// The idle clock of a primary thread (armed at [`IDLE_EVICT`]) may still take the rest of [`IDLE_PREP_RETAIN`] once,
     /// while an idle summary is armed, before it unloads.
     idle_evict_extend: bool,
@@ -2130,6 +2176,8 @@ pub(crate) struct SessionActor {
     /// `turn/start` ([`Self::turn_start`]) and a queue drain ([`Self::drain_gated`]). An in-core start waited it out before it
     /// was admitted (`SessionHandle::turn_start`).
     start_hold: watch::Receiver<StartHold>,
+    /// Moves once the core stops: what the session only waits for no longer keeps the core.
+    core_stop: watch::Receiver<bool>,
     /// The session's hold on the core while it is busy ([`Self::core_busy`], [`SessionDeps::core_work`]).
     core_busy_hold: Option<Box<dyn super::BusyHold>>,
     /// The outbox entry of the last closed turn's `turnCoverage` record: the turn is settled once it is gone.
@@ -2259,6 +2307,8 @@ pub(crate) struct SessionActor {
     completed_reasons: Option<(String, Option<String>, Option<String>)>,
     /// A turn's input row facts are being read: it starts next, no other turn does.
     starting: bool,
+    /// Ends the wait of the starting turn for the rows owed before it ([`Self::post_owed`]).
+    owed_post: Option<CancellationToken>,
     /// The starting turn is a completion wake (see [`Self::ask_lock_held`]).
     starting_wake: bool,
     /// How many wakes this worker handed to the agent tool ([`super::WorkerWakes`]): each hand-off's number
@@ -2400,6 +2450,10 @@ pub(crate) struct SessionActor {
     pending: bool,
     indeterminate: bool,
     save_risk: SaveRisk,
+    /// Records wait in memory because the disk was full at their last save, for the runs to see ([`RunPort::disk_full`]).
+    disk_full: Arc<std::sync::atomic::AtomicBool>,
+    /// While they do: when they are saved again, with nothing else asking for it.
+    save_retry_at: Option<tokio::time::Instant>,
     published_storage: StorageState,
     /// A hidden input's start changed the runtime and no runtime note published it yet (`RunSlot::hidden`): a snapshot shows the
     /// runtime as last published, idle, as Node's store held it (a kickoff sets no busy until the turn's next runtime change).
@@ -2480,6 +2534,8 @@ pub(crate) struct SessionActor {
     /// This runtime's identity among every runtime of the process ([`RUNTIMES`]), minted at boot: its start and stop name it,
     /// since a reopened thread's runtime can start before the earlier one's stop lands.
     runtime: u64,
+    /// Told when the questions of other sessions this runtime shows moved ([`Self::show_handed_questions`]).
+    handed_moved: Arc<tokio::sync::Notify>,
     /// Last field: decrements the directory's live-actor count only after all actor-owned state drops.
     _lifetime: super::residency::ActorLifetimeGuard,
 }
@@ -2590,6 +2646,7 @@ impl SessionActor {
             seed: None,
             uncreated: false,
             id,
+            core_stop: cell.stop_latches.core_stop(),
             cell,
             feed,
             deferred_frames: 0,
@@ -2658,6 +2715,7 @@ impl SessionActor {
             idle_prep: Arc::default(),
             idle_prep_timer: None,
             idle_prep_armed: false,
+            rest_owed: Arc::default(),
             idle_evict_extend: false,
             pre_switch_compacted: None,
             admitted_pick: None,
@@ -2719,6 +2777,7 @@ impl SessionActor {
             agent_done: Vec::new(),
             completed_reasons: None,
             starting: false,
+            owed_post: None,
             starting_wake: false,
             wake_handoffs: 0,
             submitter: None,
@@ -2783,6 +2842,8 @@ impl SessionActor {
             pending: false,
             indeterminate: false,
             save_risk: SaveRisk::default(),
+            disk_full: Arc::default(),
+            save_retry_at: None,
             published_storage: StorageState::Ok,
             runtime_held: std::sync::atomic::AtomicBool::new(false),
             ch,
@@ -2817,6 +2878,7 @@ impl SessionActor {
             compaction_read_gate: None,
             usage_incremental: false,
             runtime: 0,
+            handed_moved: Arc::default(),
             deps,
             _lifetime: lifetime,
         }
@@ -2851,6 +2913,8 @@ impl SessionActor {
                 // The core's hold moved while a queue drain waits on it: the pump below drains once it is open (a release, a
                 // cancelled drain).
                 Ok(()) = self.start_hold.changed(), if self.drain_held => self.stepping(),
+                Ok(()) = self.core_stop.changed() => self.stepping(),
+                () = self.handed_moved.notified() => { self.stepping(); self.show_handed_questions() }
                 () = resumed_tools_settled(self.resumed_tools.as_deref()), if self.resumed_tools.is_some() => {
                     self.stepping();
                     let cancelled = self.resumed_tools.take().is_some_and(|gate| gate.is_cancelled());
@@ -2863,6 +2927,11 @@ impl SessionActor {
                 _ = sleep_until(self.rest_at), if self.rest_at.is_some() => { self.stepping(); self.on_rest() }
                 _ = sleep_until(self.agent_idle_at), if self.agent_idle_at.is_some() => { self.stepping(); self.on_agent_process_idle() }
                 _ = sleep_until(stream_delta_at), if stream_delta_at.is_some() => { self.stepping(); self.flush_stream_delta() }
+                _ = sleep_until(self.save_retry_at), if self.save_retry_at.is_some() => {
+                    self.stepping();
+                    self.save_retry_at = None;
+                    self.retry_due |= self.outbox.has_failed_writes();
+                }
                 _ = sleep_until(self.frames.due()), if self.frames.due().is_some() => {
                     self.stepping();
                     let flushed = self.frames.flush();
@@ -2922,6 +2991,9 @@ impl SessionActor {
             if let Some(follow) = &settings {
                 follow.shown();
             }
+            if self.owed_post.is_some() && self.start_ended() {
+                self.end_owed_post();
+            }
             self.hold_core_while_busy();
             self.publish_flags();
             self.stepped();
@@ -2971,7 +3043,8 @@ impl SessionActor {
         self.seed_route_config();
         self.seed_todo();
         self.runtime = RUNTIMES.fetch_add(1, SeqCst) + 1;
-        self.deps.runtime_hooks.started(&self.id, self.runtime);
+        self.deps.runtime_hooks.started(&self.id, self.runtime, self.handed_moved.clone());
+        self.show_handed_questions();
         self.load_persisted_prompts();
         self.publish_undo_scope();
         // An open loop the header kept is let go of now when nothing holds it any more (what died with an earlier process).
@@ -3031,6 +3104,11 @@ impl SessionActor {
             tracing::warn!("session {}: it ends owing draft file writes; the next open takes them", self.id.as_str());
         }
         self.cancel_toast_timers();
+        // A question nobody will answer any more leaves the chats that show a copy of it.
+        let unanswered: Vec<ApprovalId> = self.book.open_requests().map(|(aid, _)| aid).collect();
+        for aid in unanswered {
+            self.settle_question(aid, &ApprovalResolution::Interrupted { at: self.deps.clock.now_ms() });
+        }
         self.deps.runtime_hooks.stopped(&self.id, self.runtime);
         self.deps.snapshots.runtime_stopped(&self.id);
         // What its background summaries spent reaches the usage log as a run's summaries do: no run will bill it now.
@@ -3211,6 +3289,10 @@ impl SessionActor {
         if moves.window && (self.projected.header.get("contextWindow").cloned(), self.projected.header.get("rawContextWindow").cloned()) != *window_before {
             self.held_display = None;
         }
+        if moves.reading_reset && self.stats.outdated() {
+            let context = mixdog_app_protocol::v2::thread::ThreadContext { stats: Some(self.stats.json(self.turns_closed)), ..Default::default() };
+            self.accept_view_after(Some(entry), Change::Section(Section::Context(context)), Vec::new(), Vec::new());
+        }
         let figures = match self.route_status.take().filter(|_| moves.window) {
             Some(Some((pass, status))) => {
                 self.apply_measurement(pass, &status);
@@ -3348,6 +3430,13 @@ impl SessionActor {
                 Change::Section(Section::Workspace(super::thread_settings::with_project_move(workspace, &self.projected.header)))
             }
             Change::ItemStarted { turn, mut item, mut name } => {
+                if let ThreadItem::ToolCall { name: tool, input, meta, .. } = &mut item {
+                    match super::live_end::skill_card(tool, Some(input), self.deps.builtin_skills.as_ref(), std::path::Path::new(&self.cwd())) {
+                        Some(false) => return,
+                        Some(true) => drop(meta.ext.insert(super::live_end::SKILL_SHOWN.into(), Value::Bool(true))),
+                        None => {}
+                    }
+                }
                 if let ThreadItem::ToolCall { id, run, meta, .. } = &mut item {
                     if let Some(call_id) = run.call_id.as_deref()
                         && (self.early_results.contains_key(call_id)
@@ -3744,15 +3833,8 @@ impl SessionActor {
                 let _ = ack.send(Err(RunError::NotApplied));
             }
             JobDone::InputUnread { reply, error } => self.input_unread(reply, error),
-            JobDone::InputFacts(start) => {
-                // `snapshotPendingGoalReminder` reads the Goal at request preparation, after the
-                // earlier Goal calls of this thread.
-                let (goals, thread) = (self.deps.goals.clone(), self.id.clone());
-                self.goal_call(Box::pin(async move {
-                    let goal = goals.stored_goal(&thread).await.ok().flatten();
-                    JobDone::ReminderGoal(start, goal)
-                }));
-            }
+            JobDone::InputFacts(start) => self.post_owed(start),
+            JobDone::OwedPosted(start) => self.owed_posted(start),
             JobDone::ReminderGoal(start, goal) => {
                 // The read is over: the start's work rides it from here.
                 self.pending_work = None;
@@ -3821,6 +3903,7 @@ impl SessionActor {
             JobDone::IdleClearEnded(skipped) => self.idle_clear_ended(skipped),
             JobDone::IdlePrepDue(generation) => self.idle_prep_due(generation),
             JobDone::IdlePrepChecked(generation, worth) => self.idle_prep_checked(generation, worth),
+            JobDone::IdlePrepWorth(generation, worth) => self.idle_prep_worth(generation, worth),
             JobDone::SetupUiExpired(id) => self.setup_ui_settled(&id),
             JobDone::RetryChecked { op, tx, key, retained, provenance, by_user } => self.retry_checked(op, tx, key, retained, provenance, by_user),
             JobDone::QuotaSettlementFinished => {
@@ -3969,7 +4052,7 @@ impl SessionActor {
             return;
         }
         let skip_drain = std::mem::take(&mut self.skip_drain_after_settle);
-        if self.run_owed_compaction(active) {
+        if self.acked.header.get("closed") != Some(&Value::Bool(true)) && !self.compaction_refused() && self.run_owed_compaction(active) {
             self.flush_settling_retries();
             return;
         }
@@ -4245,13 +4328,13 @@ impl SessionActor {
                 self.cell.close();
                 self.resumed_tools = None;
                 self.drain_held = false;
-                self.cell.abort_compaction(&mixdog_agent::cancel::Abort::runtime_close(self.id.as_str(), "cli-exit"));
+                let abort = mixdog_agent::cancel::Abort::core_stop(self.id.as_str());
+                self.cell.abort_compaction(&abort);
                 // Node's exit drain: what a failed write left is written once more, in accept order.
                 self.shutting_down = true;
                 self.retry_due |= self.outbox.awaits_retry();
                 if let Some(run) = &self.run {
-                    // Teardown's `quiesce('cli-exit')`.
-                    run.cancel.abort_with(&mixdog_agent::cancel::Abort::runtime_close(self.id.as_str(), "cli-exit"));
+                    run.cancel.abort_with(&abort);
                 }
                 self.signal_all_attempts_stop_or_end();
                 let _ = done.send(self.close_work("exit"));
@@ -4335,6 +4418,9 @@ impl SessionActor {
             if let Some(ready) = identity.input_ready_at {
                 entry.insert("inputReadyAt".into(), Value::from(ready));
             }
+            if identity.skill_shown {
+                entry.insert(super::live_end::SKILL_SHOWN.into(), Value::Bool(true));
+            }
             if let Some(at) = identity.at {
                 entry.insert("at".into(), Value::from(at));
             }
@@ -4366,8 +4452,9 @@ impl SessionActor {
         // (`openToolCalls`): the live end counts the ones Node would give a card.
         if is_assistant && let Some(calls) = item.body.get("toolCalls").and_then(Value::as_array) {
             let now = self.deps.clock.now_ms();
+            let cwd = self.cwd();
             if let Some(run) = self.run.as_mut() {
-                run.live.tool_batch(calls, self.deps.builtin_skills.as_ref(), now);
+                run.live.tool_batch(calls, self.deps.builtin_skills.as_ref(), std::path::Path::new(&cwd), now);
             }
             self.publish_live(None);
         }
@@ -4529,7 +4616,13 @@ impl SessionActor {
     fn drain_gated(&self) -> bool {
         // A manual compaction holds the queue too (`commandBusy`, `drain.mjs` `mayStartDrain`); a turn already admitted goes on.
         // So does a Project move, recorded or under way: what queued behind it runs where the session is wanted.
-        self.starts_gated() || self.move_held() || self.compacting() || self.core_hold() != StartHold::Open
+        self.starts_gated() || self.move_held() || self.compacting() || self.core_stops() || self.core_hold() != StartHold::Open
+    }
+
+    /// The core stops: nothing of the session starts in this process any more. Its hold on starts ([`Self::core_hold`]) says so
+    /// only a moment later, and a fence sets none.
+    fn core_stops(&self) -> bool {
+        self.cell.stop_latches.core_stops()
     }
 
     /// The core's hold on new turn starts as it reads now.
@@ -4838,9 +4931,18 @@ impl SessionActor {
         }
     }
 
-    /// A finished thinking row: a display record of the turn, no message of it.
+    /// A finished thinking row: a display record of the turn, no message of it. It states when the thinking began and
+    /// ended, so its length reads the same live and reloaded.
     fn show_reasoning(&mut self, turn: &TurnId, id: &str, content: &[String]) {
-        self.show_stored(Some(turn), id, json!({ "kind": "reasoning", "id": id, "content": content }));
+        let mut row = json!({ "kind": "reasoning", "id": id, "content": content, "at": self.deps.clock.now_ms() });
+        let started = self.projected.live.iter().find_map(|live| match &live.item {
+            ThreadItem::Reasoning { id: live_id, meta, .. } if live_id.as_str() == id => meta.at,
+            _ => None,
+        });
+        if let Some(started) = started {
+            row["startedAt"] = json!(started);
+        }
+        self.show_stored(Some(turn), id, row);
     }
 
     /// The run showed text: its prompt is committed as by output until that text settles as display only
@@ -4925,7 +5027,7 @@ impl SessionActor {
 
     /// A compaction changed the context: the reading it published measured the context before it.
     pub(super) fn context_compacted(&mut self) {
-        if self.stats.compacted() {
+        if self.stats.outdated() {
             self.publish_stats();
         }
     }
@@ -4973,7 +5075,7 @@ impl SessionActor {
         card.map_or_else(|| name.clone(), |live| live.item.id().clone())
     }
 
-    /// Something comes that ends what the cards shown so far wait for (a text the calls after it stand below, another model, a
+    /// Something comes that ends what the cards shown so far wait for (a text or a thought the calls after it stand below, another model, a
     /// user's message, a compaction): no call of a retry takes any of them. Those a cut attempt left go now, `true` when there
     /// were any; those of the attempt still running go when it is cut ([`Self::hold_cut_cards`]).
     pub(super) fn pass_cards(&mut self) -> bool {
@@ -5079,8 +5181,10 @@ impl SessionActor {
             Inbox::OwnerOpen { key, row, stored } => self.owner_open(key, row, stored),
             Inbox::SetupUiRequest { id, window } => self.setup_ui_request(id, window),
             Inbox::SetupUiSettled { id } => self.setup_ui_settled(&id),
-            Inbox::TaskNotification { surface, task_id, status, text, origin, hop, live, durable, hold } => {
-                self.task_notification(&surface, task_id, status, text, origin, hop, live, durable, hold)
+            Inbox::WorktreeSetup(event) => self.worktree_setup(&event),
+            Inbox::TaskNotification { surface, task_id, status, text, card, origin, hop, live, durable, hold, loaded } => {
+                self.task_notification(&surface, task_id, status, text, card, origin, hop, live, durable, hold);
+                drop(loaded);
             }
             Inbox::AgentActivity { named } => {
                 // What holds the open loop is shown by kind: an agent of it may have moved on.
@@ -5291,6 +5395,7 @@ impl SessionActor {
         task_id: String,
         status: String,
         text: String,
+        card: Option<Value>,
         origin: Option<&'static str>,
         hop: u32,
         live: bool,
@@ -5301,9 +5406,14 @@ impl SessionActor {
         let listened = self.listened.remove(mixdog_js::js_trim(&task_id));
         // A closing or closed owner never queues a completion (`notification-bus.mjs` `notifySessionCompletion`: `if
         // (!open) return handled`): the close cancels the session's shells, and their completions must not enqueue
-        // model work for it.
+        // model work for it. Nor does the owner in a core that stops, which ends its agents and shells: its queue is the next
+        // start's.
         if origin.is_none()
-            && (self.deleting || self.tombstoned || self.cell.closed.load(SeqCst) || self.acked.header.get("closed") == Some(&Value::Bool(true)))
+            && (self.deleting
+                || self.tombstoned
+                || self.core_stops()
+                || self.cell.closed.load(SeqCst)
+                || self.acked.header.get("closed") == Some(&Value::Bool(true)))
         {
             if let Some(durable) = durable {
                 let _ = durable.send(Err(RunError::NotApplied));
@@ -5322,6 +5432,19 @@ impl SessionActor {
             return;
         };
         let acks = |durable: Option<oneshot::Sender<Result<(), RunError>>>| durable.map(Effect::ItemAck).into_iter().collect::<Vec<_>>();
+        // The lead ended the command and has its answer: an agent that has reported owes no second report for it. One whose turn runs
+        // learns of it as of any other end.
+        let unwoken = card.as_ref().is_some_and(mixdog_tools::exec::ended_by_lead) && !self.turn_busy();
+        if unwoken {
+            completions::keep_unwoken(&mut entry);
+            // No turn follows to have the agents' list read again without the command.
+            self.deps.agent_signals.session_record(self.id.as_str());
+        }
+        if let Some(card) = card
+            && let Some(execution) = entry.get_mut("execution").and_then(Value::as_object_mut)
+        {
+            execution.insert("card".into(), card);
+        }
         // Queued by the listener that showed it (`execution-delivery.mjs` `suppressDisplay`).
         if let Some(card) = listened {
             entry["suppressDisplay"] = Value::Bool(true);
@@ -5365,17 +5488,9 @@ impl SessionActor {
             }
             return;
         }
-        let mut effects = Vec::new();
-        if live && origin.is_none() && self.run.is_some() {
-            let wake_task_id = mixdog_js::js_trim(&task_id);
-            let wake_task_id = (!wake_task_id.is_empty()).then(|| wake_task_id.to_owned());
-            effects.push(Effect::WakeNotification { qid: qid.clone(), task_id: wake_task_id });
-        }
-        effects.extend(acks(durable));
         let record = Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Enqueue, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
-        self.accept_record(record, Class::Normal, Display::None, Vec::new(), effects);
-        // A running turn takes the completion where it next takes its queue; once durable, a deliverable completion
-        // ends its passive waits so it reaches the turn now.
+        self.accept_record(record, Class::Normal, Display::None, Vec::new(), acks(durable));
+        // A running turn takes the completion where it next takes its queue.
         if live && self.run.is_none() {
             self.start_next_queued();
         }

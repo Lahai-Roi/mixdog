@@ -66,6 +66,11 @@ export function normalizeBrowserPageControl(value: unknown): DesktopBrowserPageC
         throw new TypeError('Browser download action is invalid.');
       return { type: input.type, documentId, downloadId: text('downloadId', 80), act };
     }
+    case 'choose-option': {
+      const index = input.index === null ? null : number('index', 0, 100_000);
+      if (index !== null && !Number.isInteger(index)) throw new TypeError('Browser index is invalid.');
+      return { type: input.type, documentId, requestId: text('requestId', 100), index };
+    }
     case 'new-tab':
       return {
         type: input.type,

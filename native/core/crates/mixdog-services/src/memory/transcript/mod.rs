@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::memory::error::{MemoryError, Result};
-use crate::memory::ingest::NowMs;
+use crate::memory::ingest::{NowMs, SessionIngest};
 use crate::memory::pg::db::Db;
 use crate::memory::schema::{get_meta, set_meta};
 
@@ -159,7 +159,9 @@ pub struct TranscriptIngest {
     /// Per-file serialization: two ingests of one transcript never overlap.
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Per-session serialization, over the session's files of every folder: none is ingested while [`Self::hold`] is held.
-    sessions: mixdog_rt::KeyedGate,
+    session_gates: mixdog_rt::KeyedGate,
+    /// Knows the deleted sessions, whose transcripts are read no more.
+    sessions: std::sync::OnceLock<SessionIngest>,
 }
 
 /// The session a transcript file belongs to: the file's name.
@@ -169,12 +171,29 @@ pub(crate) fn session_of(path: &Path) -> String {
 
 impl TranscriptIngest {
     pub fn new(db: Db, io: TranscriptIo, now: NowMs) -> Arc<Self> {
-        Arc::new(Self { db, io, now, offsets: Offsets::new(), gates: Mutex::default(), sessions: mixdog_rt::KeyedGate::new() })
+        Arc::new(Self {
+            db,
+            io,
+            now,
+            offsets: Offsets::new(),
+            gates: Mutex::default(),
+            session_gates: mixdog_rt::KeyedGate::new(),
+            sessions: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn attach_sessions(&self, sessions: SessionIngest) {
+        let _ = self.sessions.set(sessions);
     }
 
     /// Waits out an ingest of any file of `session_id` and keeps the next ones waiting while the guard is held.
     pub(crate) async fn hold(&self, session_id: &str) -> Result<mixdog_rt::GateGuard> {
-        self.sessions.enter(session_id, &mixdog_rt::CancellationToken::new()).await.map_err(|_| MemoryError::Cancelled)
+        self.session_gates.enter(session_id, &mixdog_rt::CancellationToken::new()).await.map_err(|_| MemoryError::Cancelled)
+    }
+
+    /// Whether `session` is a deleted one, whose transcript its delete could not remove.
+    fn is_deleted(&self, session: &str) -> bool {
+        self.sessions.get().is_some_and(|sessions| sessions.is_deleted(session))
     }
 
     pub async fn load_transcript_offsets(&self) {
@@ -218,8 +237,10 @@ impl TranscriptIngest {
         let gate = self.gate(&key);
         let outcome = {
             let _turn = gate.acquire().await;
-            match self.hold(&session_of(path)).await {
-                Ok(_session) => tail::ingest_transcript_tail(self, path, cwd).await,
+            let session = session_of(path);
+            match self.hold(&session).await {
+                Ok(_) if self.is_deleted(&session) => Ok(0),
+                Ok(_held) => tail::ingest_transcript_tail(self, path, cwd).await,
                 Err(error) => Err(error),
             }
         };

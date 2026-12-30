@@ -6,6 +6,7 @@ import { createBrowserTextureBridge } from './browser-texture';
 import { installCorePort } from './core-port';
 import { createHostApi } from './host-api';
 import { installLocalStorageLink } from './local-storage-link';
+import { createSeparateBridge, separatePartArgument } from './separate';
 
 installLocalStorageLink(ipcRenderer);
 
@@ -71,6 +72,14 @@ const host = createHostApi({
   webUtils,
   browserTexture: createBrowserTextureBridge(),
 });
+const separateArgument = additionalArgument('mixdog-separate');
+const separate = separateArgument
+  ? createSeparateBridge(
+      { invokeIpc, ipcRenderer, page: window },
+      separatePartArgument(separateArgument),
+      additionalArgument('mixdog-separate-title-bar') === 'page' ? 'page' : 'system'
+    )
+  : undefined;
 
 contextBridge.exposeInMainWorld(
   'mixdogDesktopHost',
@@ -78,6 +87,7 @@ contextBridge.exposeInMainWorld(
     ...host,
     ...(bootContext ? { bootContext } : {}),
     ...(connection ? { connection } : {}),
+    ...(separate ? { separate } : {}),
   })
 );
 installCorePort(ipcRenderer, contextBridge);

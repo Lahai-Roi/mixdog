@@ -86,7 +86,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `run_automation` — Run a schedule once now, or re-run a webhook on its latest received payload; the result posts into the owning agent's thread
 - `set_webhook_config` — Webhook listener enabled state, port, or domain
 - `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
-- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI scale, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion (`toolActivityExpansion`, Settings → Display), next message suggestion, start screen, session tabs, or terminal scrollback
+- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI size, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion (`toolActivityExpansion`, Settings → Display), reply style (`replyStyle`, Settings → General), next message suggestion, start screen, session tabs, or terminal scrollback
 - `set_dictation_vocabulary` — Dictation vocabulary (the whole list)
 - `set_notification_preferences` — A paired device's notification scope, events and quiet hours
 - `add_hook_rule` — Add a before-tool hook rule
@@ -267,8 +267,8 @@ key's source.
   `summaryMode`: `smart`, `maintainer`, or `self` (Conversation model).
   `status compaction` returns them plus `aiSessionTitles`
   (`set_ai_session_titles`).
-- Memory master state (`set_memory_enabled`) controls the memory tools and
-  background cycles; Core Memory injection stays on regardless.
+- Memory master state (`set_memory_enabled`) controls the memory tools,
+  background cycles and Core Memory injection.
   `set_recap_enabled` changes only the background cycles. Core Memory entries
   are read and changed with the `memory` tool, not setup.
 - If no supported action exposes a requested Memory interval, report it as
@@ -328,10 +328,12 @@ markers are read with `status desktop`.
   (Office fonts only), so system Git and LibreOffice must already be present.
 - Memory installation downloads the embedding model; an offline or failed
   download fails the install.
-- Auto Effort is on by default where supported; it picks each turn's
-  reasoning effort with a local judge model downloaded in the background.
-  Enabling or installing it fails on unsupported machines; `status features`
-  reports `supported`, `installing` (judge download running) and `ready`.
+- Auto Effort picks each turn's reasoning effort with a local judge model
+  downloaded in the background, or with an external judge the user chose in
+  Extensions → Built-in → Auto reasoning, which downloads nothing. With the
+  local judge, enabling or installing it fails on unsupported machines;
+  `status features` reports `supported`, `installing` (judge download running)
+  and `ready`.
 - Visualize (on by default) and Media generation are toggle-only through
   `set_builtin_enabled`; `install_builtin` does not accept them.
 - Terminal follows the live Desktop terminal bridge and has no toggle.
@@ -478,16 +480,19 @@ markers are read with `status desktop`.
   `preset:one`, `preset:rose-pine`, `preset:solarized`,
   `preset:tokyo-night`; or an imported theme's id).
   Also `timeFormat` (system|12h|24h), `sidePanelPosition` (right|bottom|auto),
-  `uiScale` (0.85–1.5, step 0.05), `codeSize` (10–20), `codeLigatures`
+  `uiSize` (px, 12–21, step 0.5, default 14), `codeSize` (10–20), `codeLigatures`
   (bool) and `chatTextSize` (small|default|large|extra-large). Also
-  `composerStyle` (simple|basic|detail; the UI label "Normal" is `basic`) and
-  `questionAnswerConfirm` (bool: a single-choice pick waits for Send/Next).
+  `composerStyle` (simple|basic|detail|two; the UI labels "Normal" and "Two rows"
+  are `basic` and `two`; it starts the composer's layout over, and a layout the
+  user arranged reads as `custom`) and `questionAnswerConfirm` (bool: a
+  single-choice pick waits for Send/Next).
   The UI label "Light" is `theme: "white"`.
   Importing, exporting or removing a theme file and choosing a skin picture
   or its plate/accent/photo stay in the UI.
 - `set_appearance` General / Display fields (back in `status appearance`):
   - `nextMessageSuggestion` bool: a suggested next message after each
     finished reply (one more model call); off clears a shown one.
+  - `replyStyle` `concise` | `full` (default): turn work shown, everywhere.
   - `startScreen` `last` | `new-projectless`: from the next app launch.
   - `sessionTabs` `multiple` | `single`: open panes switch, tabs kept.
   - `terminalScrollback` lines 1000 | 5000 | 10000 (default) | 50000 |
@@ -547,7 +552,8 @@ markers are read with `status desktop`.
   names what is in effect. A manual `url` cannot carry a user name or password
   (it is stored in plain text); a proxy that needs one goes in `HTTPS_PROXY`.
 - `set_worktree_settings`: `maxWorktrees` / `unusedDays` of `0` disable that
-  cleanup criterion; setting a positive value where it was `0`, or lowering a
+  cleanup criterion (above `maxWorktrees`, only those without
+  work and unused for a day go); setting a positive value where it was `0`, or lowering a
   positive one, makes cleanup remove more, and `deleteBranch:true` also lets
   cleanup delete a removed worktree's branch (default `false`: the branch
   stays): confirm with the user first. Even then only a branch Mixdog created
@@ -563,7 +569,10 @@ markers are read with `status desktop`.
 - A Project removal unregisters it only.
 - Inspect schedules/webhooks before editing. `overwrite:true` updates an
   existing named entry and preserves omitted fields; a new schedule needs
-  instructions and exactly one of cron `time` or one-shot `at`.
+  instructions and exactly one of cron `time`, one-shot `at` or `everyMinutes`.
+- "Every 5 hours", "every 90 minutes": use `everyMinutes` (`firstAt` for the
+  first run), never a `*/5` cron, which starts over at midnight. Runs missed
+  while the PC was off give one when it is back; the next is an interval later.
 - Routine instructions say what to check and report; add a reply format only
   when the user asks. Never add a "nothing new" line ("say 변동 없음"): a run
   with nothing to tell stays silent on its own.

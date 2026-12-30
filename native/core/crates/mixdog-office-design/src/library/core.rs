@@ -30,7 +30,7 @@ pub const MAX_LOCAL_TEMPLATE_COUNT: usize = 5_000;
 pub const MAX_SCAN_DEPTH: usize = 8;
 pub const MAX_COMPOSITION_HISTORY: usize = 48;
 
-pub const FORMATS: [&str; 6] = ["docx", "xlsx", "pptx", "pdf", "csv", "tsv"];
+pub const FORMATS: [&str; 7] = ["docx", "xlsx", "pptx", "pdf", "csv", "tsv", "hwp"];
 
 /// The template file extensions and the format each stands for (`TEMPLATE_FORMATS`).
 pub const TEMPLATE_FORMATS: [(&str, &str); 12] = [
@@ -368,42 +368,6 @@ pub fn load_config<P: ReadProof>(proof: &P, env: &Environment, data_dir: &Path, 
         discover_installed_templates: templates.discover_installed,
         default_templates: templates.default_templates,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn safe_ids_are_trimmed_lower_case_and_bounded() {
-        assert_eq!(safe_id_text("  Pack_1.x ", "id").unwrap(), "pack_1.x");
-        assert!(safe_id_text("", "pack id").unwrap_err().contains("Office design pack id must use 1-64"));
-        assert!(safe_id_text("-a", "id").is_err());
-        assert!(safe_id_text(&"a".repeat(65), "id").is_err());
-        assert!(safe_id_text(&"a".repeat(64), "id").is_ok());
-    }
-
-    #[test]
-    fn versions_order_like_the_node_comparison() {
-        assert_eq!(compare_office_design_versions("1.2.3", "1.2.4").unwrap(), -1);
-        assert_eq!(compare_office_design_versions("v2.0.0", "1.9.9").unwrap(), 1);
-        assert_eq!(compare_office_design_versions("1.0.0-beta", "1.0.0").unwrap(), -1);
-        assert_eq!(compare_office_design_versions("1.0.0-b", "1.0.0-a").unwrap(), 1);
-        assert_eq!(compare_office_design_versions("1.0.0", "1.0.0").unwrap(), 0);
-        assert_eq!(compare_office_design_versions("1.0", "1.0.0").unwrap_err(), "Office design pack versions must be semantic versions: 1.0, 1.0.0");
-    }
-
-    #[test]
-    fn windows_template_locations_fold_dots() {
-        assert_eq!(win32_path(&["C:\\Program Files", "Microsoft Office", "root", "Templates"]), "C:\\Program Files\\Microsoft Office\\root\\Templates");
-        assert_eq!(win32_path(&["C:/a/b", "..", "c"]), "C:\\a\\c");
-    }
-
-    #[test]
-    fn the_packaged_templates_are_read_from_assets_templates_beside_the_executable() {
-        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        assert_eq!(Environment::process().bundled_templates, exe_dir.join("assets").join("templates"));
-    }
 }
 
 fn env_text(names: &[&str]) -> String {

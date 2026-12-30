@@ -74,6 +74,11 @@ impl Member {
         Some(String::from_utf16_lossy(&path[..len as usize]))
     }
 
+    /// The file name of its image ([`Self::image_path`]).
+    fn image(&self) -> Option<String> {
+        self.image_path().and_then(|path| path.rsplit('\\').next().map(str::to_owned))
+    }
+
     /// `None` when it can no longer be read.
     pub(crate) fn program(&self) -> Option<Program> {
         const NEVER: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -85,10 +90,10 @@ impl Member {
         Some(Program { pid: unsafe { GetProcessId(self.0) }, started, path: self.image_path()? })
     }
 
-    /// Whether it may be a console host on its way out: its image is `conhost.exe`, or can no longer be read.
+    /// Whether it may be a console host on its way out: its image is `conhost.exe`, or cannot be read ([`Self::image`]).
     /// Either is waited on with the hosts; one that is in fact a survivor is still in the job at the deadline.
     fn may_be_exiting_host(&self) -> bool {
-        self.image_path().is_none_or(|path| path.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")))
+        self.image().is_none_or(|name| is_console_host(&name))
     }
 }
 
@@ -96,6 +101,20 @@ impl Drop for Member {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
     }
+}
+
+fn is_console_host(image: &str) -> bool {
+    image.eq_ignore_ascii_case("conhost.exe")
+}
+
+/// The pid and image name of each process running in `job`, console hosts and those that cannot be read left out.
+#[cfg(feature = "core")]
+pub(crate) fn named(job: HANDLE) -> Vec<(u32, String)> {
+    let name = |pid: usize| {
+        let member = open_member(job, pid).ok().flatten().filter(|member| !member.exited())?;
+        Some((pid as u32, member.image().filter(|name| !is_console_host(name))?))
+    };
+    list_pids(job).unwrap_or_default().into_iter().filter_map(name).collect()
 }
 
 fn list_pids(job: HANDLE) -> Option<Vec<usize>> {

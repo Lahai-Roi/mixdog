@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { approvalInPlaceOf, focusApprovalCard, questionSettling } from './approval-focus';
 import { isMobileRemoteSurface } from './mobile-surface';
 import {
   modalDialogPresented,
@@ -24,6 +25,11 @@ export function scheduleComposerAutoFocus(
   const timer = window.setTimeout(() => {
     const target = textarea.current;
     if (!target || !document.hasFocus() || target.closest('[inert]') || modalDialogPresented()) return;
+    const card = approvalInPlaceOf(target);
+    if (card) {
+      focusApprovalCard(card);
+      return;
+    }
     const active = document.activeElement;
     // A rename editor (header or tab strip) opened by the same press that asked
     // for composer focus keeps the caret; stealing it would blur-commit the draft.
@@ -32,7 +38,7 @@ export function scheduleComposerAutoFocus(
     ) {
       return;
     }
-    if (preserveTyping && surfaceOwnsKeyboard(active)) return;
+    if (preserveTyping && (surfaceOwnsKeyboard(active) || active?.closest('.question-card[data-asking]'))) return;
     target.focus({ preventScroll: true });
   }, 0);
   return () => window.clearTimeout(timer);
@@ -88,7 +94,7 @@ export function usePaneTypingFocus(focusedLeafId: string, selectionKind: string 
       if (selectionKind === 'studio') typingSurfaceSelector = ".studio-root[data-surface-active='true'] textarea";
       else if (selectionKind === 'session' || selectionKind === 'new') typingSurfaceSelector = 'form.composer textarea';
       if (!typingSurfaceSelector) return;
-      if (!shouldFocusComposerFromWindowKey(event)) return;
+      if (!shouldFocusComposerFromWindowKey(event) || questionSettling(event.target)) return;
       const pane = document.querySelector<HTMLElement>(`[data-pane-id="${focusedLeafId}"]`);
       // A pane also holds its retained (inert, unpainted) conversations: the
       // shown one is the composer outside every inert subtree, wherever it

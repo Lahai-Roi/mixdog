@@ -1,20 +1,22 @@
 import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
 import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor, CapacitorCookies, CapacitorHttp } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import {
   codeRelayOrigins,
   emptyHostBook,
   extractPairingLink,
   fetchHostPresence,
+  forgetHost,
+  forgottenPcCookie,
   installPageRelayOrigin,
   pairingTextFromAppUrl,
-  launchTarget,
   parseCodeInput,
   redeemCodeAt,
   readHostBook,
   type HostBook,
+  type PairedHost,
 } from './hosts.ts';
 import { createNativeFetch } from './native-fetch.ts';
 import { openHostFlow } from './open-host.ts';
@@ -23,6 +25,7 @@ import { syncPickerNativeTheme } from './picker-theme.ts';
 import { nativeAppInfo } from '../../desktop/src/shared/native-app.ts';
 import { uiLanguageForLocale } from '../../desktop/src/shared/ui-language.ts';
 import {
+  openForgetDialog,
   pairingBackAction,
   previewFromLocation,
   renderPairing,
@@ -80,6 +83,9 @@ trackKeyboardInset(screen);
 let book: HostBook = emptyHostBook();
 // Which saved PCs their relays last reported online (by host URL).
 let presence = new Map<string, boolean>();
+// The page Android Back returns to, as MainActivity `openHostPicker` names it.
+const behind = new URLSearchParams(window.location.search).get('from') ?? '';
+let closeForget: (() => void) | null = null;
 let presenceEpoch = 0;
 let ui: ScreenState = { step: 'start' };
 let codeValue = '';
@@ -123,34 +129,50 @@ function render(): void {
   renderPairing(screen, { view: viewFor(state, strings), state, strings, codeValue }, hooks);
 }
 
-async function readPresence(priorityUrl?: string): Promise<Map<string, boolean>> {
+async function readPresence(): Promise<void> {
   const epoch = ++presenceEpoch;
   presence = new Map();
   const merge = (next: Map<string, boolean>): void => {
     if (epoch !== presenceEpoch) return;
     for (const [url, state] of next) presence.set(url, state);
   };
-  const online = await fetchHostPresence(book.hosts, relayFetch, {
-    priorityUrl,
-    onUpdate: (partial) => {
-      merge(partial);
-      if (!launching && drawn && ui.step === 'start' && !navigating && !previewing && !ui.opening) render();
-    },
+  const online = await fetchHostPresence(book.hosts, relayFetch, (partial) => {
+    merge(partial);
+    if (!launching && drawn && ui.step === 'start' && !navigating && !previewing && !ui.opening) render();
   });
   merge(online);
-  return presence;
 }
 
-/** Open the saved PC the launch rule picks; when it picks none (the last PC
- *  is offline and others are saved), the saved-PC list is the first screen.
- *  With others saved, a PC the relay then reports not connected brings the
- *  list back too. */
+// The PC a launch opened by itself that has not connected since (kept natively).
+let pendingLaunch = '';
+const deviceIdOf = (url: string): string => book.hosts.find((host) => host.url === url)?.deviceId ?? '';
+const opensLast = (): boolean =>
+  book.last !== '' && !(book.hosts.length > 1 && pendingLaunch !== '' && pendingLaunch === deviceIdOf(book.last));
+
+async function readPendingLaunch(): Promise<void> {
+  try {
+    pendingLaunch = (await nativeAppInfo()?.call?.('getPendingLaunch')) ?? '';
+  } catch {
+    // Without the bridge no launch is held back.
+  }
+}
+
+async function setPendingLaunch(hostId: string): Promise<void> {
+  pendingLaunch = hostId;
+  try {
+    await nativeAppInfo()?.call?.('setPendingLaunch', { hostId });
+  } catch {
+    // Without the bridge the native side keeps its last value.
+  }
+}
+
+/** Open the last PC at once. With others saved, a PC the relay then reports not connected brings the saved-PC list back
+ *  (`OFFLINE_LIST_MARK`), which opens nothing by itself; one that never connects gives the list at the next launch. */
 async function launch(): Promise<void> {
   const attempt = ++openGeneration;
   launching = true;
   try {
-    const target = await launchTarget(book, readPresence);
-    if (target && attempt === openGeneration) await openHost(target, undefined, attempt, book.hosts.length > 1);
+    await openHost(book.last, undefined, attempt, book.hosts.length > 1);
   } catch {
     // Opening the saved PC failed: fall through to the picker.
   }
@@ -177,9 +199,49 @@ async function openSaved(url: string): Promise<void> {
   }
 }
 
+/** A tap on a saved PC's trash button: ask first. */
+function askForget(url: string): void {
+  const host = book.hosts.find((saved) => saved.url === url);
+  if (!host || previewing || ui.opening || redeeming || ui.forgetting) return;
+  ui = { ...ui, forgetting: url };
+  armBack(true);
+  closeForget = openForgetDialog(screen, host, strings, {
+    onClose: () => {
+      ui = { ...ui, forgetting: undefined };
+      armBack(pairingBackAction(ui) !== null);
+    },
+    onForget: () => void forgetSaved(host),
+  });
+}
+
+/** Take a PC off this phone; neither the PC nor its relay is asked. */
+async function forgetSaved(host: PairedHost): Promise<void> {
+  const previous = book;
+  const mine = forgetHost(book, host.url);
+  book = mine;
+  // An open of this very PC (a scanned code, a pairing link) may still be on its way.
+  if (previous.last === host.url) cancelOpen();
+  else render();
+  try {
+    await saveBook();
+  } catch {
+    // Still stored, so still listed.
+    if (book === mine) {
+      book = previous;
+      render();
+    }
+    return;
+  }
+  // Both at once: the app may end before either has answered.
+  await Promise.all([
+    syncOrigins(),
+    CapacitorCookies.setCookie(forgottenPcCookie(host, Date.now())).catch(() => undefined),
+  ]);
+}
+
 /** Stop whatever open is running and return to the first screen. */
 function cancelOpen(): void {
-  if (ui.step === 'waiting' || ui.step === 'waiting-offline' || ui.opening) window.stop();
+  if (navigating || ui.step === 'waiting' || ui.step === 'waiting-offline' || ui.opening) window.stop();
   openGeneration += 1;
   redeeming = false;
   navigating = false;
@@ -191,12 +253,18 @@ function cancelOpen(): void {
 // its state has `mixdogBack` set. This page keeps at most ONE entry of its
 // own above the load entry, pushed the first time the screen leaves the plain
 // list, and only ever retargets it with replaceState: `mixdogBack: true`
-// while Back should cancel (code, scan result, waiting, a saved-PC open),
+// while Back should cancel (code, scan result, waiting, a saved-PC open, the
+// forget question) or the page behind this one is of a PC no longer saved,
 // false on the plain list. The page itself never traverses history, so no
 // traversal of its own can arrive late and cancel a newer step.
 let backEntry = false; // our entry is the current history entry
 let backArmed = false;
-function armBack(on: boolean): void {
+const behindForgotten = (): boolean =>
+  behind !== '' &&
+  !behind.startsWith(`${window.location.origin}/`) &&
+  !book.hosts.some((host) => behind.startsWith(host.url));
+function armBack(wanted: boolean): void {
+  const on = wanted || behindForgotten();
   if (!backEntry) {
     if (!on) return;
     window.history.pushState({ mixdogBack: true }, '');
@@ -207,8 +275,8 @@ function armBack(on: boolean): void {
   backArmed = on;
 }
 // Only Back leaves our entry (to the load entry below it). An armed entry
-// dismisses the update offer or cancels the current flow; the next step that
-// needs Back pushes the one entry again.
+// closes the forget question, dismisses the update offer or cancels the
+// current flow; the next step that needs Back pushes the one entry again.
 window.addEventListener('popstate', () => {
   const state = window.history.state as { mixdogBack?: unknown } | null;
   if (!backEntry || typeof state?.mixdogBack === 'boolean') return;
@@ -216,8 +284,13 @@ window.addEventListener('popstate', () => {
   const armed = backArmed;
   backArmed = false;
   if (!armed) return;
-  if (pairingBackAction(ui) === 'dismiss-update') onAction('update-later');
-  else cancelOpen();
+  const action = pairingBackAction(ui);
+  if (action === 'close-forget') closeForget?.();
+  else if (action === 'dismiss-update') onAction('update-later');
+  else if (action === null && behindForgotten()) {
+    armBack(true);
+    void App.minimizeApp();
+  } else cancelOpen();
 });
 
 function go(step: Step, extra: { result?: ResultKind; error?: string } = {}): void {
@@ -237,22 +310,25 @@ async function saveBook(): Promise<void> {
 let syncedOriginsKey: string | null = null;
 let syncOriginsQueue: Promise<void> = Promise.resolve();
 
-function originSetKey(origins: readonly string[]): string {
-  return [...new Set(origins)].sort().join('\n');
-}
-
 /** Tell the native side which relay origins may load (it persists them and
- *  refuses navigation to anything else). Must finish before navigating. */
+ *  refuses navigation to anything else) and which PCs are saved (a
+ *  notification from any other is not shown; on iOS, not its text; each one's
+ *  link names the relay whose pages may use its stored-view key). Must finish
+ *  before navigating. */
 function syncOrigins(): Promise<void> {
   const run = syncOriginsQueue.then(async () => {
-    const origins = originsOfBook(book);
-    const key = originSetKey(origins);
+    const allowed = {
+      origins: originsOfBook(book),
+      hostIds: book.hosts.map((host) => host.deviceId),
+      pcs: book.hosts.map((host) => host.url),
+    };
+    const key = JSON.stringify([...allowed.pcs].sort());
     if (key === syncedOriginsKey) return;
     syncedOriginsKey = null;
     try {
       const info = nativeAppInfo();
       if (!info?.call) return;
-      await info.call('setAllowedOrigins', { origins });
+      await info.call('setAllowedOrigins', allowed);
       syncedOriginsKey = key;
     } catch {
       // Without the bridge the native side keeps its last list.
@@ -275,7 +351,9 @@ async function openHost(
         book = next;
       },
       saveBook,
-      syncOrigins,
+      syncOrigins: async () => {
+        await Promise.all([syncOrigins(), setPendingLaunch(listIfOffline ? deviceIdOf(url) : '')]);
+      },
       isCurrent: () => attempt === openGeneration,
       onRedeemed: (name) => {
         ui = { ...ui, pc: name || undefined };
@@ -283,6 +361,9 @@ async function openHost(
       },
       navigate: (target) => {
         navigating = true;
+        void nativeAppInfo()
+          ?.call?.('pickerLeft')
+          .catch(() => undefined);
         window.location.href = target;
         // A refused navigation (origin not allowed, handed to the system
         // browser) leaves this page alive: end the wait with an error + retry.
@@ -521,7 +602,7 @@ function onAction(id: Action['id']): void {
       break;
     case 'update-later':
       dismissUpdate();
-      if (!manage && !ui.opening && book.last) void launch();
+      if (!manage && !ui.opening && opensLast()) void launch();
       else render();
       break;
   }
@@ -535,6 +616,7 @@ const hooks = {
   onOpenHost(url: string) {
     void openSaved(url);
   },
+  onForgetHost: askForget,
 };
 
 async function boot(): Promise<void> {
@@ -551,7 +633,8 @@ async function boot(): Promise<void> {
   // With a saved PC and nothing to manage, the picker would only flash while
   // the origins sync and the page loads: draw it only if something needs it.
   if (manage || !book.last) render();
-  await syncOrigins();
+  // A list the user reached holds no later launch back.
+  await Promise.all([syncOrigins(), manage ? setPendingLaunch('') : readPendingLaunch()]);
   void App.addListener('appUrlOpen', ({ url }) => {
     const text = pairingTextFromAppUrl(url);
     if (text !== null) void connectFrom(text);
@@ -573,8 +656,8 @@ async function boot(): Promise<void> {
   // launch: the PC page shows it. Only an offer that needs the user (Install,
   // retry) stops here.
   const holds = ui.update !== undefined && ui.update.phase !== 'downloading' && !downloadsItself;
-  if (holds) render();
-  if (!manage && !holds && book.last) {
+  if (holds || (!manage && book.last && !opensLast())) render();
+  if (!manage && !holds && opensLast()) {
     // A pairing link the app was started with is already opening its PC.
     if (openGeneration === 0) await launch();
   } else if (book.hosts.length > 0) {

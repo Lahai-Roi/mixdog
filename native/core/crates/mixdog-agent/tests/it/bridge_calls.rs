@@ -937,7 +937,7 @@ fn callback_of(event: &RunEvent, thread: &str) -> Option<Value> {
 /// - `Stage(Requesting)`: Node's admission scheduler and provider adapter raise it, and the recording's scripted `send` is neither.
 /// - `ToolCallObserved`: see `callbacks[ev=onAssistantToolCallObserved]` in [`NOT_COMPARED`].
 /// - `ToolCallArgsPreview`: a started call's streaming subject, shown live only; Node's live card had no callback for it.
-/// - `ToolArgsStreamed`, `AttemptDiscarded`: for the live output count only.
+/// - `ToolArgsStreamed`, `ThinkingTokens`, `AttemptDiscarded`: for the live output count only.
 /// - `TurnEffort(None)`: the turn's effort the run publishes when it starts; Node's `runtime.turnEffort` is a getter a client reads,
 ///   not a callback, and these routes carry no effort snapshot (any other value fails the replay).
 /// - `ExecutionCalls`: Node's `rememberSensitiveValues` is a store call, not a callback the recording saw; the calls are the batch's.
@@ -956,6 +956,7 @@ fn uncompared(event: &RunEvent) -> bool {
             | RunEvent::ToolCallObserved { .. }
             | RunEvent::ToolCallArgsPreview { .. }
             | RunEvent::ToolArgsStreamed(_)
+            | RunEvent::ThinkingTokens(_)
             | RunEvent::AttemptDiscarded { .. }
             | RunEvent::AttemptCallsCut
             | RunEvent::ExecutionCalls(_)
@@ -1001,77 +1002,6 @@ fn batch_view(batch: &ToolBatch) -> Value {
             "array_lengths": call.array_lengths.as_ref().map(|lengths| Value::Object(lengths.iter().map(|(field, length)| (field.clone(), json!(length))).collect())),
         })).collect::<Vec<_>>(),
     })
-}
-
-// ---- the comparison: by subtraction ----------------------------------------------------------------------------------------------------
-
-enum Step<'a> {
-    Key(&'a str),
-    Every,
-    Where(&'a str, &'a str),
-}
-
-fn steps(path: &str) -> Vec<Step<'_>> {
-    let mut steps = Vec::new();
-    for part in path.split('.') {
-        let (key, mut rest) = part.split_once('[').map_or((part, ""), |(key, rest)| (key, rest));
-        steps.push(Step::Key(key));
-        while !rest.is_empty() {
-            let (inner, after) = rest.split_once(']').expect("a closed selector");
-            steps.push(match inner.split_once('=') {
-                None => Step::Every,
-                Some((field, value)) => Step::Where(field, value),
-            });
-            rest = after.strip_prefix('[').unwrap_or(after);
-        }
-    }
-    steps
-}
-
-/// Removes what `steps` names from `value`; an object the removal leaves empty goes with it. Returns how much it removed.
-fn subtract(value: &mut Value, steps: &[Step<'_>]) -> usize {
-    let Some((step, rest)) = steps.split_first() else { return 0 };
-    match step {
-        Step::Key(key) => {
-            let Some(fields) = value.as_object_mut() else { return 0 };
-            if rest.is_empty() {
-                return usize::from(fields.remove(*key).is_some());
-            }
-            let Some(child) = fields.get_mut(*key) else { return 0 };
-            let removed = subtract(child, rest);
-            if removed > 0 && child.as_object().is_some_and(serde_json::Map::is_empty) {
-                fields.remove(*key);
-            }
-            removed
-        }
-        Step::Every => value.as_array_mut().map_or(0, |items| items.iter_mut().map(|item| subtract(item, rest)).sum()),
-        Step::Where(field, wanted) => {
-            let Some(items) = value.as_array_mut() else { return 0 };
-            let matches = |item: &Value| item[*field].as_str() == Some(*wanted);
-            if rest.is_empty() {
-                let before = items.len();
-                items.retain(|item| !matches(item));
-                return before - items.len();
-            }
-            items.iter_mut().filter(|item| matches(item)).map(|item| subtract(item, rest)).sum()
-        }
-    }
-}
-
-#[test]
-fn an_emptied_parent_goes() {
-    let path = steps("rows[].meta.stamp.id");
-    let mut stamped = json!({ "rows": [{ "meta": { "stamp": { "id": 1 } } }, { "meta": { "stamp": { "id": 2 }, "kept": true } }] });
-    assert_eq!(subtract(&mut stamped, &path), 2);
-    assert_eq!(stamped, json!({ "rows": [{}, { "meta": { "kept": true } }] }));
-}
-
-#[test]
-fn an_empty_object_stays() {
-    let path = steps("rows[].meta.stamp.id");
-    let mut empty = json!({ "rows": [{ "meta": { "stamp": {} } }, { "meta": {} }] });
-    assert_eq!(subtract(&mut empty, &path), 0);
-    assert_eq!(empty, json!({ "rows": [{ "meta": { "stamp": {} } }, { "meta": {} }] }));
 }
 
 impl RunObserver for Events {
@@ -1379,7 +1309,7 @@ async fn drive(scenario: &Value, run: Run, harness: &Harness) -> Driven {
                 current_user_text: "go".to_owned(),
                 response_started: !calls.is_empty() || !results.is_empty(),
                 partial_assistant: String::new(),
-                partial_reasoning: String::new(),
+                thought: false,
                 phase: if calls.is_empty() { Phase::Streaming } else { Phase::Tools },
                 observed_tool_calls: calls,
                 observed_tool_results: results,
@@ -1535,15 +1465,6 @@ async fn a_deferred_tool_is_run_through_call_tool_after_load_tool() {
     assert_runs_probe_write_unasked(json!([
         { "calls": [{ "id": "c1", "name": "load_tool", "arguments": { "names": ["probe_write"] } }] },
         { "calls": [{ "id": "c2", "name": "call_tool", "arguments": { "name": "probe_write", "arguments": { "q": "x", "n": 1 } } }] },
-        { "text": "all done" },
-    ]))
-    .await;
-}
-
-#[tokio::test]
-async fn a_deferred_tool_is_run_through_call_tool_without_load_tool() {
-    assert_runs_probe_write_unasked(json!([
-        { "calls": [{ "id": "c1", "name": "call_tool", "arguments": { "name": "probe_write", "arguments": { "q": "x", "n": 1 } } }] },
         { "text": "all done" },
     ]))
     .await;

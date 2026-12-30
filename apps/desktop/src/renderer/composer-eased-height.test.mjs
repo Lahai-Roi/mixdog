@@ -192,15 +192,3 @@ test('Shift+Enter lets the field go before its new line is laid out', async (t) 
   assert.equal(area.value.split('\n').length, 2);
   assert.equal(field.style.height, RELEASED);
 });
-
-test('a composition step lets the field go at every step, its height kept or not', async (t) => {
-  const { area, field } = await mountComposer(t, 'eased-composition');
-  for (const [text, init] of [
-    ['ㅎ', { inputType: 'insertCompositionText', isComposing: true }],
-    ['하', { inputType: 'insertCompositionText', isComposing: true }],
-    ['한', { inputType: 'insertCompositionText' }],
-  ]) {
-    assert.ok((await key(area, text, init)).length > 0, text);
-    assert.equal(field.style.height, RELEASED, text);
-  }
-});

@@ -1,101 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { useLayoutEffect, useState } from 'react';
-import { bootedGate, brandFade, harness, pushedSections, stubFades } from './initial-surfaces-fixtures.mjs';
-
-test('the boot brand fade leaves the gate once it finishes, so a later watermark starts at its final opacity', async (t) => {
-  const { view, boot } = await bootedGate(t);
-  const finished = Promise.withResolvers();
-  stubFades(t, () => [brandFade(document.querySelector('.welcome-logo'), finished.promise)]);
-  const gate = await boot(React.createElement('div', { className: 'welcome-logo' }));
-  // The fade is still running: the attribute that drives it stays.
-  assert.equal(gate.dataset.brandHandoff, 'desktop', 'the first boot fade still plays');
-  await view.settle(() => finished.resolve());
-  assert.equal(gate.dataset.brandHandoff, undefined);
-});
-
-test('an interrupted or removed boot fade (animationcancel) also settles the gate', async (t) => {
-  const { view, boot } = await bootedGate(t);
-  const finished = Promise.withResolvers();
-  stubFades(t, () => [brandFade(document.querySelector('.welcome-logo'), finished.promise)]);
-  const gate = await boot(React.createElement('div', { className: 'welcome-logo' }));
-  assert.equal(gate.dataset.brandHandoff, 'desktop');
-  await view.settle(() => finished.reject(new DOMException('cancelled', 'AbortError')));
-  assert.equal(gate.dataset.brandHandoff, undefined);
-});
-
-test('a cold slot keeps its box at once and shows its shapes only after a short beat', async () => {
-  const { JSDOM } = await import('jsdom');
-  const { readFileSync } = await import('node:fs');
-  const css = readFileSync(new URL('./initial-surface.css', import.meta.url), 'utf8');
-  const dom = new JSDOM(`<!doctype html><html><head><style>${css}</style></head><body>
-    <div class="initial-surface initial-surface--list" id="slot"><span class="initial-surface-shapes" id="shapes"></span></div>
-  </body></html>`);
-  const style = (id) => dom.window.getComputedStyle(dom.window.document.getElementById(id));
-  assert.equal(style('slot').minHeight, '112px', 'the reserved box is not delayed');
-  assert.notEqual(style('slot').opacity, '0');
-  assert.equal(style('shapes').opacity, '0');
-  assert.match(style('shapes').animation || style('shapes').animationDelay, /200ms/);
-  dom.window.close();
-});
-
-test('the boot-only hide rule keys on a class the gate drops at the hand-off', async (t) => {
-  const { JSDOM } = await import('jsdom');
-  const { readFileSync } = await import('node:fs');
-  const css = readFileSync(new URL('./desktop/19-studio.css', import.meta.url), 'utf8');
-  const markup = (className) =>
-    // A descendant that sets its own visibility (the reason for the `*`).
-    new JSDOM(`<!doctype html><html><head><style>p span { visibility: visible }</style><style>${css}</style></head><body>
-      <div class="${className}" data-ready="false"><div class="desktop-boot-gate-content"><p><span id="leaf">x</span></p></div></div>
-    </body></html>`);
-  const booting = markup('desktop-boot-gate is-booting');
-  assert.equal(
-    booting.window.getComputedStyle(booting.window.document.getElementById('leaf')).visibility,
-    'hidden',
-    'every descendant stays hidden under the cover'
-  );
-  booting.window.close();
-  // Without the boot class the rule never applies, whatever data-ready says.
-  const settled = markup('desktop-boot-gate');
-  assert.equal(settled.window.getComputedStyle(settled.window.document.getElementById('leaf')).visibility, 'visible');
-  settled.window.close();
-
-  const view = harness(t);
-  const { DesktopBootGate } = await import('./PaneSurfaceGate.tsx');
-  await view.render(React.createElement(DesktopBootGate, { ready: false }, React.createElement('div')));
-  assert.equal(view.host.querySelector('.desktop-boot-gate').classList.contains('is-booting'), true);
-  await view.render(React.createElement(DesktopBootGate, { ready: true }, React.createElement('div')));
-  await view.advance(120);
-  const gate = view.host.querySelector('.desktop-boot-gate');
-  assert.equal(gate.dataset.ready, 'true');
-  assert.equal(gate.classList.contains('is-booting'), false);
-});
-
-test('a hidden logo or no logo plays no fade, so nothing is left to wait for', async (t) => {
-  const { boot } = await bootedGate(t);
-  stubFades(t, () => []); // display:none / reduced motion / no watermark: no running animation
-  const gate = await boot(React.createElement('div', { className: 'welcome-logo' }));
-  assert.equal(gate.dataset.brandHandoff, undefined);
-});
-
-test('only the watermark fade holds the gate: other animations and other targets are ignored', async (t) => {
-  const { boot } = await bootedGate(t);
-  const never = new Promise(() => {});
-  stubFades(t, () => [
-    brandFade(document.querySelector('.welcome-logo'), never, 'some-other-animation'),
-    brandFade(document.querySelector('.not-the-logo'), never),
-  ]);
-  const gate = await boot(
-    React.createElement(
-      React.Fragment,
-      null,
-      React.createElement('div', { className: 'welcome-logo' }),
-      React.createElement('div', { className: 'not-the-logo' })
-    )
-  );
-  // Neither pending animation qualifies, so neither holds the attribute.
-  assert.equal(gate.dataset.brandHandoff, undefined);
-});
+import { harness, pushedSections } from './initial-surfaces-fixtures.mjs';
 
 test('native boot keeps the mounted content inert until its ready frame, with bounded recovery', async (t) => {
   const view = harness(t);
@@ -217,74 +123,6 @@ test('a snapshot read cut off by a dropped connection is read again once connect
   assert.equal(view.host.querySelector('output').dataset.hydrated, 'true');
 });
 
-test('start screen preference opens a projectless new conversation over both startup restore paths, otherwise the restored one', async (t) => {
-  const view = harness(t);
-  const { useAppStartupRestore } = await import('./use-app-startup-restore.ts');
-  const restoredSession = { kind: 'session', id: 's-restored' };
-  async function launch({ startFresh, restoredFromStorage }) {
-    window.localStorage.setItem('test-session', 's-last');
-    window.localStorage.setItem('test-project', '/work/a');
-    const calls = [];
-    const props = {
-      restoredFromStorage,
-      startupFocusedPaneSelection: restoredFromStorage ? restoredSession : null,
-      startupNavigationSelection: restoredFromStorage ? restoredSession : null,
-      startFresh,
-      startProjectlessTask: () => calls.push('projectless'),
-      projectCatalogReady: true,
-      snapshot: {},
-      snapshotReady: true,
-      sessions: [{ id: 's-last' }],
-      selectionRef: { current: { kind: 'new' } },
-      viewedSessionRef: { current: '' },
-      unreadViewedSessionRef: { current: '' },
-      setSelection: (selection) => calls.push(`select:${selection.id}`),
-      setStartupSettled() {},
-      activateSelection: (selection) => calls.push(`activate:${selection.kind}`),
-      openSessionRef: { current: async (id) => calls.push(`resume:${id}`) },
-      lastNewTaskPrefs: { current: null },
-      effectiveDraftProjectPath: (path) => path,
-      preferredDraftProjectPath: '',
-      setNewTaskDeferred() {},
-      resetNewTaskDraft: (path) => calls.push(`draft:${path}`),
-      lastSessionStorageKey: 'test-session',
-      lastProjectStorageKey: 'test-project',
-    };
-    function Probe() {
-      useAppStartupRestore(props);
-      return null;
-    }
-    await view.render(React.createElement(Probe));
-    return calls;
-  }
-  assert.deepEqual(await launch({ startFresh: true, restoredFromStorage: true }), ['projectless']);
-  assert.deepEqual(await launch({ startFresh: true, restoredFromStorage: false }), ['projectless']);
-  assert.deepEqual(await launch({ startFresh: false, restoredFromStorage: true }), ['select:s-restored']);
-  assert.deepEqual(await launch({ startFresh: false, restoredFromStorage: false }), ['resume:s-last']);
-});
-
-test('start screen preference defaults to a projectless draft on desktop and to the last conversation elsewhere', async (t) => {
-  harness(t);
-  const { setStartupView } = await import('./startup-view-preference.ts');
-  window.sessionStorage.clear();
-  window.localStorage.removeItem('mixdog.desktop.startup-view.v1');
-  const { startsOnProjectlessDraft: phoneLaunch } = await import('./startup-view-preference.ts?phone');
-  assert.equal(phoneLaunch(), false, 'the phone and web clients keep reopening their last conversation');
-  const previousDesktop = window.mixdogDesktop;
-  window.mixdogDesktop = { ...previousDesktop, bootContext: { bootId: 'boot-test' } };
-  try {
-    window.sessionStorage.clear();
-    const { startsOnProjectlessDraft: firstLaunch } = await import('./startup-view-preference.ts?default');
-    assert.equal(firstLaunch(), true, 'the default start screen opens a projectless new conversation');
-    window.sessionStorage.clear();
-    assert.ok(setStartupView('last'));
-    const { startsOnProjectlessDraft: relaunch } = await import('./startup-view-preference.ts?launch');
-    assert.equal(relaunch(), false, 'a launch set to the last working position resumes it');
-  } finally {
-    window.mixdogDesktop = previousDesktop;
-  }
-});
-
 test('startup restore waits for the first session listing before dropping the stored session (phone has no catalog cache)', async (t) => {
   const view = harness(t);
   const { useAppStartupRestore } = await import('./use-app-startup-restore.ts');
@@ -321,6 +159,48 @@ test('startup restore waits for the first session listing before dropping the st
   assert.deepEqual(calls, [], 'no blank task while the relay has not listed sessions');
   assert.equal(window.localStorage.getItem('test-session'), 's-last', 'the stored session survives the wait');
   await view.render(React.createElement(Probe, { sessions: [{ id: 's-last' }], sessionCatalogReady: true }));
+  assert.deepEqual(calls, ['resume:s-last']);
+});
+
+test('a conversation the phone stored opens before the PC has listed its projects; one only listed waits', async (t) => {
+  const view = harness(t);
+  const { useAppStartupRestore } = await import('./use-app-startup-restore.ts');
+  const { clearRemoteConnectionState, markStoredViewShown } = await import('./remote-connection-state.ts');
+  t.after(clearRemoteConnectionState);
+  window.localStorage.setItem('test-session', 's-last');
+  window.localStorage.setItem('test-project', '/work/a');
+  const calls = [];
+  const props = {
+    restoredFromStorage: false,
+    startupFocusedPaneSelection: null,
+    startupNavigationSelection: null,
+    projectCatalogReady: false,
+    snapshot: {},
+    snapshotReady: true,
+    sessionCatalogReady: false,
+    selectionRef: { current: { kind: 'new' } },
+    viewedSessionRef: { current: '' },
+    unreadViewedSessionRef: { current: '' },
+    setSelection() {},
+    setStartupSettled() {},
+    activateSelection: (selection) => calls.push(`activate:${selection.kind}`),
+    openSessionRef: { current: async (id) => calls.push(`resume:${id}`) },
+    lastNewTaskPrefs: { current: null },
+    effectiveDraftProjectPath: (path) => path,
+    preferredDraftProjectPath: '',
+    setNewTaskDeferred() {},
+    resetNewTaskDraft() {},
+    lastSessionStorageKey: 'test-session',
+    lastProjectStorageKey: 'test-project',
+  };
+  function Probe({ sessions }) {
+    useAppStartupRestore({ ...props, sessions });
+    return null;
+  }
+  await view.render(React.createElement(Probe, { sessions: [{ id: 's-last' }] }));
+  assert.deepEqual(calls, []);
+  markStoredViewShown();
+  await view.render(React.createElement(Probe, { sessions: [{ id: 's-last' }, { id: 's-two' }] }));
   assert.deepEqual(calls, ['resume:s-last']);
 });
 
@@ -469,7 +349,7 @@ test('a later whole list makes a failed first one good: a link to a deleted conv
   assert.deepEqual(toasts, ['Session not found on this PC.']);
 });
 
-test('a whole list that came during or before a read makes that read\'s failure no failure', async (t) => {
+test("a whole list that came during or before a read makes that read's failure no failure", async (t) => {
   const { remoteCallTimeoutError } = await import('./remote-call-deadline.ts');
   const { OPEN_SESSION_LINK_EVENT } = await import('./session-link-events.ts');
   const { DESKTOP_TOAST_EVENT } = await import('./desktop-toasts.tsx');
@@ -543,8 +423,7 @@ test('a tapped notification that launched the app ends on its conversation, what
     await t.test(name, async (sub) => {
       sub.mock.timers.enable({ apis: ['setTimeout'] });
       const start = await startWithList(sub, list, 's-tapped');
-      for (let i = 0; i < 50 && start.calls.at(-1) !== 'resume:s-tapped'; i += 1)
-        await start.view.settle(() => {});
+      for (let i = 0; i < 50 && start.calls.at(-1) !== 'resume:s-tapped'; i += 1) await start.view.settle(() => {});
       assert.deepEqual(start.calls, ['resume:s-last', 'settled:true', 'resume:s-tapped']);
     });
   }
@@ -634,7 +513,9 @@ test('remote start unmounting WorkflowSelect before app/snapshot settles release
   assert.equal(gate.dataset.ready, 'false', 'cover must stay closed while WorkflowSelect is still mounted and waiting');
   assert.equal(gate.dataset.pending, '1');
   // Restored session replaces New Task and unmounts WorkflowSelect before app/snapshot delivers workflows.
-  await view.render(React.createElement(DesktopBootGate, { ready: true }, React.createElement('div', { id: 'restored' })));
+  await view.render(
+    React.createElement(DesktopBootGate, { ready: true }, React.createElement('div', { id: 'restored' }))
+  );
   await view.advance(120);
   assert.equal(gate.dataset.ready, 'true', 'unmounting WorkflowSelect before app/snapshot must release the cover');
   assert.equal(view.host.querySelector('.desktop-boot-cover'), null);
@@ -1040,7 +921,11 @@ test('conversation boot surface releases a superseded session key before it pain
   const { act } = await import('react');
   await act(async () =>
     pane.root.render(
-      React.createElement(DesktopBootGate, { ready: true }, React.createElement(pane.PaneConversation, pane.props('s-old')))
+      React.createElement(
+        DesktopBootGate,
+        { ready: true },
+        React.createElement(pane.PaneConversation, pane.props('s-old'))
+      )
     )
   );
   await act(async () => Promise.resolve());
@@ -1378,7 +1263,11 @@ test('a split workspace in single-pane mode holds the remote boot cover only for
   });
   await flushFrames();
   await act(async () => new Promise((resolve) => setTimeout(resolve, 60)));
-  assert.equal(gate.dataset.ready, 'true', 'cover opens once the on-screen pane paints without waiting on the off-screen pane');
+  assert.equal(
+    gate.dataset.ready,
+    'true',
+    'cover opens once the on-screen pane paints without waiting on the off-screen pane'
+  );
 });
 
 test('a usable notice followed by lane arrival before reveal re-takes the hold until transcript data paints', async (t) => {
@@ -1457,7 +1346,7 @@ test('a usable notice followed by lane arrival before reveal re-takes the hold u
   );
 });
 
-test('a slow remote connect past the 15 s read watch keeps the notice unproven until connected, asks again, and settles within the fresh watch', async (t) => {
+test('a slow remote connect past the 15 s read watch raises no notice and holds the cover until the transcript paints', async (t) => {
   const { installPhonePaneDom, laneSnapshot } = await import('./test-support/phone-pane-dom.mjs');
   const { createRendererClock } = await import('../../scripts/test-renderer-clock.mjs');
   const { TRANSCRIPT_READ_TIMEOUT_MS } = await import('../shared/transcript-read-policy.ts');
@@ -1469,11 +1358,9 @@ test('a slow remote connect past the 15 s read watch keeps the notice unproven u
   pane.dom.window.clearTimeout = clock.win.clearTimeout;
   pane.dom.window.mixdogRemoteServer = 'https://mixdog.test';
   pane.dom.window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
-  let reads = 0;
   pane.dom.window.mixdogDesktop = {
     previewSession: async () => null,
     prefetchSession: () => {
-      reads += 1;
       return new Promise(() => {});
     },
     resyncSessionState: () => {},
@@ -1518,32 +1405,26 @@ test('a slow remote connect past the 15 s read watch keeps the notice unproven u
       )
     )
   );
-  // Connecting takes longer than the 15 s transcript read timeout: v158 notice shows, but cover stays closed and never paints.
+  // Connecting takes longer than the 15 s transcript read timeout, which does not run while the link is away.
   await act(async () => clock.advance(TRANSCRIPT_READ_TIMEOUT_MS + 1_000));
   await flushFrames();
   const gate = pane.dom.window.document.querySelector('.desktop-boot-gate');
-  assert.ok(
-    pane.dom.window.document.querySelector('.session-unavailable button'),
-    'v158 read watch still shows the notice on expiry'
-  );
-  assert.equal(gate.dataset.ready, 'false', 'unproven pre-connect notice must not open the cover');
+  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null, 'no notice before the link is up');
+  assert.equal(gate.dataset.ready, 'false', 'the cover stays closed while connecting');
   assert.equal(
     (pane.dom.window.__mixdogBootMetrics ?? []).some(
       (entry) => entry.surface === 'conversation' && entry.stage === 'paint'
     ),
     false,
-    'offline notice must not mark the conversation surface painted'
+    'nothing marks the conversation surface painted offline'
   );
-  // Link connects: proof is open, so the start hook asks again, clears the stale notice, and keeps the cover closed.
-  const readsBeforeConnect = reads;
   await act(async () => {
     setRemoteConnectionState('connected');
     await clock.settle();
   });
   await flushFrames();
-  assert.equal(gate.dataset.ready, 'false', 'cover must not open on a stale pre-connect notice');
-  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null, 'the ask cleared the stale notice');
-  assert.ok(reads > readsBeforeConnect, 'the ask issued a fresh read on the ready link');
+  assert.equal(gate.dataset.ready, 'false', 'connecting alone does not open the cover');
+  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null);
   // Once the transcript arrives and paints, the cover opens cleanly.
   await act(async () => {
     pane.defaultSessionLaneStore.apply({ ...laneSnapshot('s-slow-connect'), frameSource: 'live' });
@@ -1824,7 +1705,7 @@ test('data arriving after a start that ended on a notice still fires onFirstConv
   assert.equal(firstPaintFired, 1, 'data arriving after a notice-ended start still fires onFirstConversationPaint');
 });
 
-test('a read across a short link loss keeps its old 15 s deadline; its notice does not open the cover and asks again', async (t) => {
+test('a read across a short link loss has its full 15 s again once the link is back, and its cover opens on Retry', async (t) => {
   const { installPhonePaneDom } = await import('./test-support/phone-pane-dom.mjs');
   const { createRendererClock } = await import('../../scripts/test-renderer-clock.mjs');
   const { TRANSCRIPT_READ_TIMEOUT_MS } = await import('../shared/transcript-read-policy.ts');
@@ -1836,11 +1717,9 @@ test('a read across a short link loss keeps its old 15 s deadline; its notice do
   pane.dom.window.clearTimeout = clock.win.clearTimeout;
   pane.dom.window.mixdogRemoteServer = 'https://mixdog.test';
   pane.dom.window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
-  let reads = 0;
   pane.dom.window.mixdogDesktop = {
     previewSession: async () => null,
     prefetchSession: () => {
-      reads += 1;
       return new Promise(() => {});
     },
     resyncSessionState: () => {},
@@ -1888,20 +1767,20 @@ test('a read across a short link loss keeps its old 15 s deadline; its notice do
     )
   );
   await flushFrames();
-  // Short outage at 5 s -> 6 s while the initial 15 s watch keeps running.
+  // A short outage at 5 s -> 6 s stops the 15 s watch; it starts anew with the link.
   await act(async () => clock.advance(5_000));
   await act(async () => markRemoteLegLost(true));
   await act(async () => clock.advance(1_000));
   await act(async () => markRemoteLegLost(false));
-  const readsBeforeOldDeadline = reads;
-  // Old 15 s deadline expires at t = 15 s (only 9 s after return): must NOT open cover; must ask again.
+  // The first watch would have ended here, 9 s after the return.
   await act(async () => clock.advance(TRANSCRIPT_READ_TIMEOUT_MS - 6_000 + 50));
   await flushFrames();
   const gate = pane.dom.window.document.querySelector('.desktop-boot-gate');
-  assert.equal(gate.dataset.ready, 'false', 'notice from a read spanning an outage must not open the cover');
-  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null, 'ask cleared the unproven notice');
-  assert.ok(reads > readsBeforeOldDeadline, 'ask started a fresh read on the sound link');
-  // Fresh 15 s watch expires on the uninterrupted ready link: proven notice now opens the cover onto Retry.
+  assert.equal(gate.dataset.ready, 'false', 'the outage does not open the cover');
+  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null, 'no notice at the old deadline');
+  await act(async () => clock.advance(6_000 + 50));
+  await flushFrames();
+  assert.equal(gate.dataset.ready, 'false', 'a wait that spanned an outage is asked once more before the cover opens');
   await act(async () => clock.advance(TRANSCRIPT_READ_TIMEOUT_MS + 50));
   await flushFrames();
   await act(async () => clock.advance(120));
@@ -1909,7 +1788,7 @@ test('a read across a short link loss keeps its old 15 s deadline; its notice do
   assert.ok(pane.dom.window.document.querySelector('.session-unavailable button'), 'Retry is visible and interactive');
 });
 
-test('opening a cold conversation on phone while syncing keeps v158 15 s watch and Retry, and never auto-asks after reveal', async (t) => {
+test('opening a cold conversation on phone while syncing shows Retry after 15 s, and asks once by itself when connected', async (t) => {
   const { installPhonePaneDom } = await import('./test-support/phone-pane-dom.mjs');
   const { createRendererClock } = await import('../../scripts/test-renderer-clock.mjs');
   const { TRANSCRIPT_READ_TIMEOUT_MS } = await import('../shared/transcript-read-policy.ts');
@@ -1982,134 +1861,16 @@ test('opening a cold conversation on phone while syncing keeps v158 15 s watch a
       )
     );
   });
-  // v158 watch still runs during syncing and shows Retry after 15 s.
+  // The watch runs during syncing: the link is up.
   await act(async () => clock.advance(TRANSCRIPT_READ_TIMEOUT_MS + 50));
   await flushFrames();
-  assert.ok(
-    pane.dom.window.document.querySelector('.session-unavailable button'),
-    'v158 15 s watch shows Retry while syncing'
-  );
-  // When connected returns after reveal, boot start hook must NOT auto-ask.
+  assert.ok(pane.dom.window.document.querySelector('.session-unavailable button'), 'Retry shows while syncing');
   const readsAtRetry = reads;
   await act(async () => {
     setRemoteConnectionState('connected');
     await clock.settle();
   });
   await flushFrames();
-  assert.equal(reads, readsAtRetry, 'start hook never auto-asks after reveal');
-  assert.ok(
-    pane.dom.window.document.querySelector('.session-unavailable button'),
-    'Retry stays up for the user after reveal'
-  );
+  assert.equal(reads, readsAtRetry + 1, 'the standing notice is asked again once');
+  assert.equal(pane.dom.window.document.querySelector('.session-unavailable'), null, 'and goes while it is asked');
 });
-
-for (const [notice, { lane, stuckScroll, reads }] of Object.entries({
-  'a read that brought no lane': { lane: null, stuckScroll: false, reads: 1 },
-  'an entry that never showed its rows': { lane: {}, stuckScroll: true, reads: 1 },
-  'a restore that never came over an entry that never showed its rows': {
-    lane: { restoreOwed: true },
-    stuckScroll: true,
-    reads: 2,
-  },
-})) {
-  test(`an automatic ask over the notice of ${notice}: the first commit after its last retry read shows no notice, nor does any later one before a timer or frame`, async (t) => {
-    const { installPhonePaneDom, laneSnapshot } = await import('./test-support/phone-pane-dom.mjs');
-    const { createRendererClock } = await import('../../scripts/test-renderer-clock.mjs');
-    const { TRANSCRIPT_READ_TIMEOUT_MS } = await import('../shared/transcript-read-policy.ts');
-    const pane = await installPhonePaneDom(t, { mobile: false });
-    const { document } = pane.dom.window;
-    if (stuckScroll) {
-      Object.defineProperty(pane.dom.window.HTMLElement.prototype, 'scrollTop', {
-        configurable: true,
-        get: () => 0,
-        set() {},
-      });
-    }
-    // The read's watch runs on the window's timers, the entry's on the bare globals.
-    const clock = createRendererClock();
-    const timers = [pane.dom.window, globalThis].map((owner) => [owner, owner.setTimeout, owner.clearTimeout]);
-    for (const [owner] of timers) {
-      owner.setTimeout = clock.win.setTimeout;
-      owner.clearTimeout = clock.win.clearTimeout;
-    }
-    pane.dom.window.mixdogRemoteServer = 'https://mixdog.test';
-    pane.dom.window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
-    const seen = [];
-    pane.dom.window.mixdogDesktop = {
-      previewSession: async () => null,
-      prefetchSession: (_id, _limit, _trace, options) => {
-        if (options?.retry) seen.push('retry read');
-        return new Promise(() => {});
-      },
-      resyncSessionState: () => {},
-      listProviderModels: async () => [],
-      invokeCapability: async () => ({ value: { api: [], oauth: [] }, snapshot: null }),
-    };
-    const { DesktopBootGate } = await import('./PaneSurfaceGate.tsx');
-    const { _resetBootMetricsForTest } = await import('./boot-metrics.ts');
-    const { clearRemoteConnectionState, setRemoteConnectionState } = await import('./remote-connection-state.ts');
-    const { invalidateSharedModelCatalogRequest } = await import('./model-catalog-cache.ts');
-    _resetBootMetricsForTest();
-    invalidateSharedModelCatalogRequest();
-    setRemoteConnectionState('connecting');
-    t.after(() => {
-      clock.timers.clear();
-      for (const [owner, setTimer, clearTimer] of timers) {
-        owner.setTimeout = setTimer;
-        owner.clearTimeout = clearTimer;
-      }
-      invalidateSharedModelCatalogRequest();
-      clearRemoteConnectionState();
-      delete pane.dom.window.mixdogRemoteServer;
-      delete pane.dom.window.mixdogDesktop;
-      _resetBootMetricsForTest();
-    });
-    const { act } = await import('react');
-    const flushFrames = async () => {
-      for (let round = 0; round < 6; round += 1) {
-        await act(async () => {
-          await clock.settle();
-          for (const [id, callback] of [...pane.frames]) {
-            pane.frames.delete(id);
-            callback(clock.now);
-          }
-        });
-      }
-    };
-    const noticeUp = () => document.querySelector('.session-unavailable button') !== null;
-    const session = 's-asked';
-    if (lane) {
-      const { snapshot } = laneSnapshot(session);
-      const update = { sessionId: session, frameSource: 'live', snapshot: { ...snapshot, ...lane } };
-      await act(async () => pane.defaultSessionLaneStore.apply(update));
-    }
-    await act(async () =>
-      pane.root.render(
-        React.createElement(
-          DesktopBootGate,
-          { ready: true },
-          React.createElement(
-            React.Profiler,
-            { id: 'pane', onRender: () => seen.push(noticeUp() ? 'notice' : 'no notice') },
-            React.createElement(pane.PaneConversation, { ...pane.props(session), reconcileOnMount: true })
-          )
-        )
-      )
-    );
-    await flushFrames();
-    await act(async () => clock.advance(TRANSCRIPT_READ_TIMEOUT_MS + 100));
-    await flushFrames();
-    assert.ok(noticeUp(), 'the notice is up before the link is');
-    assert.equal(document.querySelector('.desktop-boot-gate').dataset.ready, 'false');
-    seen.length = 0;
-    // No timer and no frame runs from here on: only what the ask itself commits.
-    await act(async () => {
-      setRemoteConnectionState('connected');
-      await clock.settle();
-    });
-    assert.equal(seen.filter((entry) => entry === 'retry read').length, reads, 'one read for each notice that was up');
-    const after = seen.slice(seen.lastIndexOf('retry read') + 1);
-    assert.deepEqual([...new Set(after)], ['no notice'], seen.join(', '));
-    assert.equal(document.querySelector('.desktop-boot-gate').dataset.ready, 'false', 'the cover stays closed');
-  });
-}

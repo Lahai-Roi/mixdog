@@ -49,7 +49,7 @@ const ATTACHMENT_REF = /^[a-f0-9]{64}$/;
 const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
 /** Raw bytes per page of a blob: a multiple of 3, so the pages' base64 joins into the file's, and 256 Ki characters on the wire. */
 const PAGE_BYTES = 196_608;
-/** Raw bytes per range of a local file: a multiple of 3 (the pages' base64 joins), ~1.33 MiB on the wire, as a preview range. */
+/** Raw bytes per range of a local or stored file: a multiple of 3 (the pages' base64 joins), ~1.33 MiB on the wire, as a preview range. */
 const LOCAL_PAGE_BYTES = 1_048_575;
 
 /** A page's bytes as a binary string: its base64 decoded, or the raw bytes a binary-record session carried. */
@@ -69,8 +69,11 @@ function imageMime(bytes: string): string | null {
   return null;
 }
 
-const failureReason = (error: unknown): unknown =>
-  (error as { detail?: { data?: { reason?: unknown } } } | null)?.detail?.data?.reason;
+/** The PC no longer has the stored file, or not whole. */
+const storedFileGone = (error: unknown): boolean => {
+  const reason = (error as { detail?: { data?: { reason?: unknown } } } | null)?.detail?.data?.reason;
+  return reason === 'blobNotFound' || reason === 'blobCorrupt';
+};
 
 /** The PC answered the call with an error; any other failure (a lost link, no answer in time) says nothing of the PC. */
 const refusedByPc = (error: unknown): boolean =>
@@ -109,8 +112,7 @@ async function readStoredImage(host: PhoneProtocolHost, ref: string): Promise<st
       };
       page = binaryText(answer.bytesB64);
     } catch (error) {
-      const reason = failureReason(error);
-      if (reason === 'blobNotFound' || reason === 'blobCorrupt') return null;
+      if (storedFileGone(error)) return null;
       throw error;
     }
     bytes += page;
@@ -121,6 +123,26 @@ async function readStoredImage(host: PhoneProtocolHost, ref: string): Promise<st
   return mime ? `data:${mime};base64,${btoa(bytes)}` : null;
 }
 
+/** The `size` bytes of one file by `method`, several ranges at a time, in order; each range keeps the call alive. */
+function readRanges<T>(
+  host: PhoneProtocolHost,
+  size: number,
+  method: string,
+  file: Record<string, unknown>
+): Promise<T[]> {
+  return host.client().bulkReads.pages(
+    0,
+    size,
+    LOCAL_PAGE_BYTES,
+    async (offset, length) => {
+      const page = (await rpc(host, method, { ...file, offset, length })) as T;
+      host.transferProgress?.();
+      return page;
+    },
+    { signal: host.signal }
+  );
+}
+
 /** `readLocalFileAbs` (local-files.ts): the core checks the file as Node did and holds it open; its bytes come several ranges at a time
  *  from that one open file, joined in order, so the join is one version of it. */
 async function readLocalFile(host: PhoneProtocolHost, path: unknown): Promise<unknown> {
@@ -129,24 +151,28 @@ async function readLocalFile(host: PhoneProtocolHost, path: unknown): Promise<un
     paged: true,
   })) as { transferId: string; version: string; size: number };
   try {
+    const read = { transferId, version };
     const pages = file.size
-      ? await host.client().bulkReads.pages(
-          0,
-          file.size,
-          LOCAL_PAGE_BYTES,
-          async (offset, length) => {
-            const page = (await rpc(host, 'transfer/readRange', { transferId, version, offset, length })) as {
-              data: string | Uint8Array;
-            };
-            host.transferProgress?.();
-            return page;
-          },
-          { signal: host.signal }
-        )
+      ? await readRanges<{ data: string | Uint8Array }>(host, file.size, 'transfer/readRange', read)
       : [];
     return { ...file, data: joinPages(pages.map((page) => page.data)) };
   } finally {
     await rpc(host, 'transfer/endRead', { transferId }).catch(() => undefined);
+  }
+}
+
+/** The stored file `ref` of `size` bytes as base64, read several pages at a time (`blob/read`); null when the PC no longer has it. */
+async function readStoredFile(host: PhoneProtocolHost, ref: unknown, size: unknown): Promise<string | null> {
+  if (typeof ref !== 'string' || !ATTACHMENT_REF.test(ref)) return null;
+  if (!size) return '';
+  try {
+    const blob = { digest: `sha256:${ref}` };
+    const pages = await readRanges<{ bytesB64: string | Uint8Array }>(host, Number(size), 'blob/read', blob);
+    const joined = joinPages(pages.map((page) => page.bytesB64));
+    return typeof joined === 'string' ? joined : btoa(binaryText(joined));
+  } catch (error) {
+    if (storedFileGone(error)) return null;
+    throw error;
   }
 }
 
@@ -155,6 +181,7 @@ export const adapter: PhoneProtocolAdapter = {
   calls: {
     resolveLocalPaths: ([paths], host) => resolveLocalPaths(host, paths),
     readLocalFile: ([path], host) => readLocalFile(host, path),
+    readStoredFile: ([ref, size], host) => readStoredFile(host, ref, size),
     readAttachmentThumbnail: ([ref], host) => readAttachmentThumbnail(host, ref),
     // The conversation's attachment staged in the PC's temp folder, with a one-file grant of that conversation.
     attachmentOpen: ([sessionId, attachmentId], host) => rpc(host, 'transfer/grant/mint', { sessionId, attachmentId }),

@@ -17,6 +17,7 @@ use mixdog_core_api::domain::provider::WireCodec;
 use mixdog_core_api::domain::provider::WireDecoder;
 use mixdog_core_api::domain::provider::WireRequest;
 use mixdog_protocol::ProviderId;
+use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
@@ -48,6 +49,7 @@ use super::serving::env_location;
 use super::traits::ModelTraits;
 use crate::providers::anthropic::CapsLookup;
 use crate::providers::leak::request_tool_names;
+use crate::providers::media_part::MediaRoute;
 use crate::registry::keys::Environment;
 
 pub const GEMINI_ORIGIN: &str = "https://generativelanguage.googleapis.com";
@@ -244,7 +246,7 @@ impl GoogleCodec {
         self.traits.as_ref()
     }
 
-    fn dialect(&self) -> Dialect {
+    fn dialect(&self, request: &ModelRequest) -> Dialect {
         let base = Dialect {
             owner: self.replay_owner(),
             system_role: Some("system"),
@@ -252,6 +254,7 @@ impl GoogleCodec {
             family_gated: false,
             default_tool_mode: None,
             omit_ignored_sampling: false,
+            media: MediaRoute::of(self.media_wire(request), request),
         };
         match self.target {
             Target::Gemini { .. } => Dialect { omit_ignored_sampling: true, ..base },
@@ -407,6 +410,15 @@ impl WireCodec for GoogleCodec {
             Target::Vertex { .. } => WireBranch::VertexGemini,
         }
     }
+    /// As [`Self::image_branch`]: the open models and Claude on Vertex AI have no audio or video form.
+    fn media_wire(&self, request: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        use mixdog_core_api::domain::media_input::MediaWire;
+        match &self.target {
+            Target::Gemini { .. } | Target::Antigravity { .. } => MediaWire::Gemini,
+            Target::Vertex { .. } if self.maas_model(&request.model).is_some() || self.claude_model(&request.model).is_some() => MediaWire::None,
+            Target::Vertex { .. } => MediaWire::VertexGemini,
+        }
+    }
 
     fn encode(&self, request: &ModelRequest) -> Result<WireRequest, ProviderError> {
         if let Some(model) = self.maas_model(&request.model) {
@@ -459,7 +471,7 @@ impl GoogleCodec {
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub fn build_inner(&self, request: &ModelRequest) -> Result<Value, ProviderError> {
         self.model_id(&request.model)?;
-        let mut inner = build_request(request, &self.dialect(), self.traits.as_ref())?;
+        let mut inner = build_request(request, &self.dialect(request), self.traits.as_ref())?;
         if !matches!(self.target, Target::Antigravity { .. })
             && let Some(settings) = request.options.model_parameters.as_ref().and_then(|p| p.get("safetySettings")).filter(|v| !v.is_null())
         {
@@ -533,6 +545,34 @@ impl GoogleCodec {
         Ok(WireRequest { transport: TransportKind::Http1, method: "POST".into(), url, headers, body })
     }
 
+    /// Whether `countTokens`, which is free, answers for `model` here: the Gemini API at its own origin and Google's Gemini
+    /// models on Vertex AI. Antigravity has no such call.
+    pub fn counts(&self, model: &str) -> bool {
+        match &self.target {
+            Target::Gemini { origin } => origin == GEMINI_ORIGIN,
+            Target::Vertex { .. } => self.model_id(model).is_ok(),
+            Target::Antigravity { .. } => false,
+        }
+    }
+
+    /// The `countTokens` request of `request`. The Gemini API counts the system instruction and the tools only inside a
+    /// `generateContentRequest`; Vertex AI takes them beside the contents.
+    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
+    pub fn count_wire(&self, request: &ModelRequest) -> Result<WireRequest, ProviderError> {
+        let id = self.model_id(&request.model)?;
+        let inner = self.build_inner(request)?;
+        let mut wire = self.wire_at(request, &inner, None, false)?;
+        wire.url = wire.url.replacen(":streamGenerateContent?alt=sse", ":countTokens", 1);
+        let mut counted: Map<String, Value> =
+            ["contents", "systemInstruction", "tools"].into_iter().filter_map(|key| Some((key.to_owned(), inner.get(key)?.clone()))).collect();
+        if matches!(self.target, Target::Gemini { .. }) {
+            counted.insert("model".to_owned(), json!(format!("models/{id}")));
+            counted = Map::from_iter([("generateContentRequest".to_owned(), Value::Object(counted))]);
+        }
+        wire.body = serde_json::to_vec(&counted).expect("a JSON object with string keys always serializes");
+        Ok(wire)
+    }
+
     /// The decoder of an answer to `request`; `global`: the request was resent to Vertex's `global` location.
     pub fn decoder_at(&self, request: &ModelRequest, global: bool) -> Box<dyn WireDecoder> {
         if let Some(model) = self.maas_model(&request.model) {
@@ -542,7 +582,7 @@ impl GoogleCodec {
             // The location only prices the answer; a request that cannot be placed was never sent.
             let location = self.partner_location(request, &model, global).map(|(location, _)| location).unwrap_or_default();
             let known = crate::providers::anthropic::known_tool_names(request, "vertex-ai");
-            return Box::new(claude::decoder(&model, &location, known));
+            return Box::new(claude::decoder(&self.claude_caps, request, &model, &location, known));
         }
         Box::new(self.gemini_decoder(request))
     }

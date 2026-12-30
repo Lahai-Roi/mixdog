@@ -34,6 +34,9 @@ const LIST_SQL: &str = "SELECT summary, newest_file_no, EXISTS (SELECT 1 FROM wi
        AND (?2 IS NULL OR activity < ?2 OR (activity = ?2 AND id > ?3))
      ORDER BY activity DESC, id ASC LIMIT ?4";
 
+/// The ids of the sessions [`LIST_SQL`] lists, agent-only ones among them, in its order.
+const IDS_SQL: &str = "SELECT id FROM sessions WHERE deleted = 0 AND log_id <> '' ORDER BY activity DESC, id ASC";
+
 /// One listed session: its list row and the number of its newest log file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
@@ -52,28 +55,17 @@ fn decode_listed(summary: &str, newest_file_no: u32, withheld: bool) -> Result<L
     }
 }
 
-fn visit_listed_on(
-    c: &Connection,
-    agent_only: bool,
-    after: Option<&CatalogCursor>,
-    limit: Option<usize>,
-    mut visit: impl FnMut(Listed),
-) -> Result<(), DbError> {
+fn list_on(c: &Connection, agent_only: bool, after: Option<&CatalogCursor>, limit: Option<usize>) -> Result<Vec<Listed>, DbError> {
     let mut stmt = c.prepare_cached(LIST_SQL)?;
     let mut rows =
         stmt.query(params![agent_only, after.map(|a| a.activity), after.map(|a| a.id.as_str()), limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX))])?;
+    let mut listed = Vec::new();
     while let Some(r) = rows.next()? {
         let summary: String = r.get(0)?;
         let newest_file_no: u32 = r.get(1)?;
         let withheld: bool = r.get(2)?;
-        visit(decode_listed(&summary, newest_file_no, withheld)?);
+        listed.push(decode_listed(&summary, newest_file_no, withheld)?);
     }
-    Ok(())
-}
-
-fn list_on(c: &Connection, agent_only: bool, after: Option<&CatalogCursor>, limit: Option<usize>) -> Result<Vec<Listed>, DbError> {
-    let mut listed = Vec::new();
-    visit_listed_on(c, agent_only, after, limit, |row| listed.push(row))?;
     Ok(listed)
 }
 
@@ -201,9 +193,14 @@ impl SqliteStore {
         job.await.map_err(super::lane_lost)
     }
 
-    /// Every listed session's id (agent-only and missing-log sessions included), in catalog order:
-    /// served from the validated `CatalogView` (0 SQLite pages, fails closed on corrupt external writes).
+    /// Every listed session's id (agent-only and missing-log sessions included), in catalog order, behind the `Need::All`
+    /// completeness gate. It reads the ids alone: what else a row holds, readable or not, never takes its session off the list.
     pub async fn sweep_session_ids(&self) -> Result<Vec<String>, DbError> {
-        self.with_catalog(super::Need::All, |catalog| catalog.sweep_session_ids()).await
+        self.read(super::Need::All, |c| {
+            let mut stmt = c.prepare_cached(IDS_SQL)?;
+            let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })
+        .await
     }
 }

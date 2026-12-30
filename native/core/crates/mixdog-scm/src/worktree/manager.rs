@@ -1,4 +1,4 @@
-//! Managed worktrees: create, snapshot, list, remove, prune and merge. Every mutation runs
+//! Managed worktrees: create, snapshot, list, remove and merge. Every mutation runs
 //! under the repository's whole-repository write lock and revalidates only what it needs from
 //! git; refusals are the typed ones of [`crate::worktree::errors`].
 
@@ -9,7 +9,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mixdog_workspace::pathguard::canonical_path;
 use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -150,6 +149,12 @@ pub struct Worktrees {
     activity: Option<Arc<crate::worktree::activity::Activity>>,
     cleanups: Vec<Arc<dyn crate::worktree::removal::RootCleanup>>,
     sizes: Arc<crate::worktree::disk::SizeCache>,
+    freed: Arc<std::sync::atomic::AtomicU64>,
+    folder_users: std::sync::Mutex<Option<Arc<dyn crate::worktree::idle::FolderUsers>>>,
+    looked: crate::worktree::looked::Looked,
+    /// How many checkouts the idle limits had git and the files asked of.
+    #[cfg(test)]
+    pub(crate) looks: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -285,6 +290,11 @@ pub(crate) fn is_snapshot(record: &WorktreeRecord) -> bool {
     record.extra.get("kind").and_then(Value::as_str) == Some("snapshot")
 }
 
+/// The user asked to keep it: no automatic removal takes it.
+pub(crate) fn is_pinned(record: &WorktreeRecord) -> bool {
+    record.extra.get("pinned") == Some(&Value::Bool(true))
+}
+
 /// The snapshot `holder` made in transaction `tx`.
 fn is_snapshot_of(record: &WorktreeRecord, holder: &str, tx: &str) -> bool {
     is_snapshot(record)
@@ -301,19 +311,6 @@ fn request_owner(request: &CreateRequest) -> Owner {
 mod tests {
     use super::*;
 
-    struct Named(&'static str);
-
-    #[async_trait::async_trait]
-    impl crate::worktree::removal::RootCleanup for Named {
-        fn name(&self) -> &str {
-            self.0
-        }
-
-        async fn run(&self, _root: &Path, _entry_id: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn the_porcelain_list_names_branch_detached_and_prunable_rows() {
         let rows = parse_worktree_list(
@@ -322,16 +319,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].branch.as_deref(), Some("main"));
         assert!(rows[1].detached && rows[1].prunable);
-    }
-
-    #[test]
-    fn a_root_cleanup_given_twice_runs_once_and_another_still_joins_it() {
-        let scm = crate::engine::Scm::new(crate::testing::TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, std::env::temp_dir());
-        let same: Arc<dyn crate::worktree::removal::RootCleanup> = Arc::new(Named("same"));
-        let other: Arc<dyn crate::worktree::removal::RootCleanup> = Arc::new(Named("other"));
-        let worktrees = Worktrees::new(scm, std::env::temp_dir()).with_root_cleanup(same.clone()).with_root_cleanup(same.clone()).with_root_cleanup(other);
-        let names: Vec<&str> = worktrees.cleanups().iter().map(|cleanup| cleanup.name()).collect();
-        assert_eq!(names, ["same", "other"]);
     }
 }
 
@@ -356,13 +343,49 @@ impl Worktrees {
             activity: None,
             cleanups: Vec::new(),
             sizes: Arc::default(),
+            freed: Arc::default(),
+            folder_users: std::sync::Mutex::new(None),
+            looked: Default::default(),
+            #[cfg(test)]
+            looks: Default::default(),
             scm,
             data_dir,
         }
     }
 
+    pub(crate) fn looked(&self) -> &crate::worktree::looked::Looked {
+        &self.looked
+    }
+
     pub(crate) fn sizes(&self) -> &Arc<crate::worktree::disk::SizeCache> {
         &self.sizes
+    }
+
+    /// The bytes every deletion of this process freed so far.
+    pub fn freed_bytes(&self) -> u64 {
+        self.freed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn freed(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.freed
+    }
+
+    /// Who is asked for a checkout's folder before a cleanup takes it.
+    pub fn set_folder_users(&self, users: Arc<dyn crate::worktree::idle::FolderUsers>) {
+        *self.folder_users.lock().expect("folder users") = Some(users);
+    }
+
+    pub(crate) fn folder_users(&self) -> Option<Arc<dyn crate::worktree::idle::FolderUsers>> {
+        self.folder_users.lock().expect("folder users").clone()
+    }
+
+    /// Every id in use, lowercase, those of retired worktrees included: their folder and branch come back under it.
+    async fn taken_ids(&self, cancel: &CancellationToken) -> Result<HashSet<String>, ScmFailure> {
+        self.with_registry(cancel, |r| {
+            let retired = r.retired()?.into_iter().map(|entry| entry.record.id.to_lowercase());
+            Ok(r.read()?.into_keys().map(|id| id.to_lowercase()).chain(retired).collect())
+        })
+        .await
     }
 
     /// A host cleanup that runs when a folder is removed (desktop terminals, caches keyed by it).
@@ -491,7 +514,7 @@ impl Worktrees {
     /// Node's `canonicalPath` for each path (git reports `C:/…`, short names and links; callers
     /// compare and key by these).
     pub async fn canonical_paths(&self, paths: Vec<PathBuf>, cancel: &CancellationToken) -> Result<Vec<PathBuf>, ScmFailure> {
-        on_lane(self.scm.lane, cancel, move || paths.iter().map(|p| canonical_path(p)).collect()).await
+        on_lane(self.scm.lane, cancel, move || paths.iter().map(|p| mixdog_workspace::pathguard::canonical_path(p)).collect()).await
     }
 
     pub async fn list_git_worktrees(&self, cwd: &Path, cancel: &CancellationToken) -> Result<Vec<GitWorktree>, ScmFailure> {
@@ -560,7 +583,7 @@ impl Worktrees {
                 let key = format!("{prefix}{name}").to_lowercase();
                 branches.contains(&key) || branches.iter().any(|b| b.starts_with(&format!("{key}/")))
             };
-            let ids: HashSet<String> = self.all(cancel).await?.into_iter().map(|r| r.id.to_lowercase()).collect();
+            let ids = self.taken_ids(cancel).await?;
             let slug = names::unique_slug(&names::slug_from_hint(&request.name_hint), |candidate| {
                 ids.contains(&candidate.to_lowercase()) || taken(candidate) || root.join(candidate).exists()
             });
@@ -732,14 +755,16 @@ impl Worktrees {
             }
             // An earlier attempt of this session never finished (or its removal was interrupted): complete that first.
             let (removed, remaining) = if record.state == "deleting" {
-                let deletion = self.finish_deletion(&mut record, cancel).await?;
-                if deletion.removed {
-                    continue;
-                }
-                if deletion.incomplete && deletion.remaining.is_empty() && record.state == "ready" && Path::new(&record.path).join(".git").is_file() {
+                // An interrupted automatic removal whose checkout is still there leaves this session its worktree.
+                let settled = if Self::is_automatic(&record) { self.settle_automatic(&mut record, cancel).await? } else { None };
+                if record.state == "ready" {
                     return self.settled(record, request, cancel).await.map(Some);
                 }
-                (false, deletion.remaining)
+                let deletion = match settled {
+                    Some(deletion) => deletion,
+                    None => self.finish_deletion(&mut record, cancel).await?,
+                };
+                (deletion.removed, deletion.remaining)
             } else if let Settled::RollBack(carried) = self.settle_carried(&mut record, cancel).await? {
                 let rolled_back = self.rollback_record(&mut record, None, carried.as_deref(), cancel).await?;
                 // Someone worked in it until it was about to go: it is kept.
@@ -896,7 +921,7 @@ impl Worktrees {
         if let Some(found) = self.all(cancel).await?.into_iter().find(|r| r.repo_common_dir == common && is_snapshot_of(r, holder_id, tx_id)) {
             return Ok(found);
         }
-        let ids: HashSet<String> = self.all(cancel).await?.into_iter().map(|r| r.id.to_lowercase()).collect();
+        let ids = self.taken_ids(cancel).await?;
         let root = names::managed_root(&self.data_dir, &facts.common_dir);
         // The same size preflight as a branch worktree, before anything is made.
         let settings = self.current_settings().await;
@@ -972,14 +997,24 @@ impl Worktrees {
     pub(crate) async fn assert_removable(&self, record: &WorktreeRecord, consent: &RemovalConsent, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let path = PathBuf::from(&record.path);
         let mut holdings = self.holdings(record, cancel).await?;
+        // An include item this checkout has the last one of: replaced here, or changed or gone in the project.
+        let items = self.include_roots(record);
+        if !items.is_empty() {
+            let mut last = self.local(record, false, cancel).await?.work();
+            last.retain(|path| {
+                let named = holdings.dirty.contains(path) || holdings.ignored.contains(path);
+                !named && items.iter().any(|item| crate::worktree::measure::covered_by(item, path))
+            });
+            holdings.dirty.extend(last);
+        }
         // A merge, rebase, pick, revert or bisect may hold work that neither the files nor HEAD
         // show yet.
-        let operating = path.exists()
+        let operating = !self.is_gone(&path)
             && match self.scm.open(&path, cancel).await {
                 Ok(identity) => operation_in_progress(&identity.identity.git_dir).is_some(),
                 Err(_) => false,
             };
-        let unmerged = if operating { 0 } else { self.checkout_unmerged_count(record, cancel).await? };
+        let unmerged = if operating { 0 } else { self.checkout_unmerged(record, cancel).await?.1.len() as u64 };
         if !operating && unmerged == 0 && holdings.is_empty() {
             return Ok(());
         }
@@ -1018,7 +1053,7 @@ impl Worktrees {
         if key != path_key(&real_expected) || key == root || !key.starts_with(&format!("{root}/")) {
             return Err(unsafe_("outside-managed-root"));
         }
-        if crate::worktree::housekeeping::is_gone(path) {
+        if self.is_gone(path) {
             return Ok(());
         }
         self.assert_back_link(record, cancel).await
@@ -1114,32 +1149,6 @@ impl Worktrees {
             return self.remove_snapshot_for(&record.id, force, session_id, cancel).await;
         }
         self.remove(&record.id, force, session_id, cancel).await
-    }
-
-    /// Removes what no session keeps: clean, merged, unretained worktrees of the repository
-    /// (every repository with `None`). `dry_run` only names them.
-    pub async fn prune(
-        &self,
-        repo_common_dir: Option<&Path>,
-        retention: &dyn Retention,
-        dry_run: bool,
-        cancel: &CancellationToken,
-    ) -> Result<Value, ScmFailure> {
-        let rows = self.list(repo_common_dir, retention, cancel).await?;
-        let removable: Vec<Value> = rows.into_iter().filter(|row| row["removable"] == true).collect();
-        if dry_run {
-            return Ok(json!({ "dryRun": true, "wouldRemove": removable }));
-        }
-        let (mut removed, mut kept) = (Vec::new(), Vec::new());
-        for row in removable {
-            let id = row["id"].as_str().unwrap_or_default().to_owned();
-            match self.remove(&id, false, row["ownerSessionId"].as_str(), cancel).await {
-                Ok(_) => removed.push(json!(id)),
-                Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
-                Err(failure) => kept.push(json!({ "id": id, "code": failure.code() })),
-            }
-        }
-        Ok(json!({ "removed": removed, "kept": kept }))
     }
 
     /// Merges the worktree's branch into the project folder's branch; the target is remembered
@@ -1406,11 +1415,11 @@ mod creation_tests {
     }
 
     /// A save in the worktree after the look at it: while its changes go back to the project folder, or when its rollback has
-    /// already lifted the lock.
+    /// already begun.
     #[tokio::test]
     async fn a_save_in_the_worktree_before_its_rollback_deletes_it_keeps_it() {
         let cancel = CancellationToken::new();
-        for (file, before) in [("a.txt", "read-tree"), ("notes", "unlock")] {
+        for (file, before) in [("a.txt", "read-tree"), ("notes", "fsmonitor--daemon")] {
             let (dir, repo, _, _, record) = crashed_carry().await;
             let saved = Path::new(&record.path).join(file);
             let wt = restarted(&dir, move |args| {
@@ -1422,7 +1431,7 @@ mod creation_tests {
             assert_eq!(std::fs::read_to_string(Path::new(&record.path).join(file)).unwrap(), "later work", "{report:?}");
             assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked", "{report:?}");
             assert_eq!(wt.record(&cancel, &record.id).await.unwrap().unwrap().state, "ready");
-            assert!(git(&repo, &["worktree", "list", "--porcelain"]).contains("locked mixdog session=session"), "its lock is back");
+            assert!(git(&repo, &["worktree", "list", "--porcelain"]).contains("locked mixdog session=session"), "it stays locked");
         }
     }
 
@@ -1434,7 +1443,7 @@ mod creation_tests {
         let (dir, repo, _, request, record) = crashed_carry().await;
         let saved = Path::new(&record.path).join("notes");
         let wt = restarted(&dir, move |args| {
-            if args.iter().any(|arg| arg == "unlock") {
+            if args.iter().any(|arg| arg == "fsmonitor--daemon") {
                 std::fs::write(&saved, "later work").unwrap();
             }
         });

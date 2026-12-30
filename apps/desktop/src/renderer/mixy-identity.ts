@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { type AgentAvatarValue, normalizeAgentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
 import type { DesktopApi } from '../shared/contract';
 import { invalidateSidebarReferenceForMutation } from './sidebar-reference-cache';
+import { keepSidebarPart } from './stored-sidebar';
 
 export const MIXY_DEFAULT_NAME = 'Mixy';
 
@@ -17,7 +18,12 @@ type StatusApi = Partial<Pick<DesktopApi, 'invokeCapability'>> | undefined;
 
 const UNREAD: MixyStatus = { created: null, name: '', avatar: null };
 let status: MixyStatus = UNREAD;
+/** `status` is what a phone stored of it: shown, and still to be read. */
+let stored = false;
 let reading: Promise<void> | null = null;
+/** Asked to read again while a read runs: one read follows that one, however many asked. */
+let readAgain = false;
+let readingApi: StatusApi;
 /** Open 대표 에이전트 dialogs (one per Agents pane, mixy-first.tsx): while any
  *  is on screen the starter guide's welcome never shows on top of, or under,
  *  it. */
@@ -35,6 +41,7 @@ const subscribe = (listener: () => void) => {
 
 /** Adopt a host answer (getLeadStatus / setLeadCreated / saveLeadIdentity). */
 export function publishMixyStatus(value: unknown): void {
+  stored = false;
   const next = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
   const updated: MixyStatus = {
     created: typeof next.created === 'boolean' ? next.created : (status.created ?? next.created !== false),
@@ -50,21 +57,38 @@ export function publishMixyStatus(value: unknown): void {
   notify();
 }
 
+keepSidebarPart('mixy', {
+  read: () => (status.created === null || stored ? undefined : status),
+  show(value) {
+    if (status.created !== null || typeof (value as Partial<MixyStatus> | null)?.created !== 'boolean') return;
+    publishMixyStatus(value);
+    stored = true;
+  },
+  clear() {
+    const asked = status.created !== null || reading !== null || retryTimer !== null;
+    resetMixyStatus();
+    // Its readers ask once, as they mount: the next PC is asked for them.
+    if (asked) requestMixyStatus(readingApi);
+  },
+});
+
 /** Waits before each new read after a failed one (the last one repeats). A
  *  failed read once counted as created for the rest of the run: a profile
  *  without Mixy then showed it (its row, the desktop pet) until a restart. */
 const READ_RETRY_MS = Object.freeze([2_000, 5_000, 15_000, 30_000]);
 let failedReads = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
-/** Bumped by every reset: a read begun before it no longer answers, retries
- *  or ends the current one. */
+/** Bumped by every reset and by a read of another host: a read begun before it no longer
+ *  answers, retries or ends the current one. */
 let generation = 0;
 
-/** Tests: back to unread. */
+/** Back to unread. */
 export function resetMixyStatus(value: Partial<MixyStatus> | null = null): void {
   status = value ? { ...UNREAD, ...value } : UNREAD;
+  stored = false;
   generation += 1;
   reading = null;
+  readAgain = false;
   failedReads = 0;
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
@@ -72,32 +96,53 @@ export function resetMixyStatus(value: Partial<MixyStatus> | null = null): void 
 }
 
 export function readMixyStatus(api: StatusApi): void {
-  if (status.created !== null || reading || retryTimer || !api?.invokeCapability) return;
+  if ((status.created === null || stored) && !reading && !retryTimer) requestMixyStatus(api);
+}
+
+/** Another client may have made, renamed or removed Mixy: reads the status
+ *  again, keeping the last answer on screen. Nothing to do before a first read. */
+export function rereadMixyStatus(api: StatusApi): void {
+  if (status.created === null && !reading && !retryTimer) return;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+  if (reading && readingApi === api) readAgain = true;
+  else requestMixyStatus(api);
+}
+
+function requestMixyStatus(api: StatusApi): void {
+  if (!api?.invokeCapability) return;
+  generation += 1;
   const own = generation;
-  reading = Promise.resolve(api.invokeCapability({ capability: 'getLeadStatus', args: [] }))
-    .then(
-      (result) => {
-        if (own !== generation) return;
-        failedReads = 0;
-        publishMixyStatus(result?.value);
-      },
-      () => {
-        if (own !== generation) return;
-        const wait = READ_RETRY_MS[Math.min(failedReads, READ_RETRY_MS.length - 1)];
-        failedReads += 1;
-        const timer = setTimeout(() => {
-          if (retryTimer !== timer) return;
-          retryTimer = null;
-          readMixyStatus(api);
-        }, wait);
-        // Never what keeps a process (a test run) alive.
-        (timer as { unref?: () => void }).unref?.();
-        retryTimer = timer;
-      }
-    )
-    .finally(() => {
-      if (own === generation) reading = null;
-    });
+  readAgain = false;
+  readingApi = api;
+  /** Whether this read's outcome counts: an ask made meanwhile is answered by the read that follows instead. */
+  const settled = () => {
+    if (own !== generation) return false;
+    reading = null;
+    if (!readAgain) return true;
+    requestMixyStatus(api);
+    return false;
+  };
+  reading = Promise.resolve(api.invokeCapability({ capability: 'getLeadStatus', args: [] })).then(
+    (result) => {
+      if (!settled()) return;
+      failedReads = 0;
+      publishMixyStatus(result?.value);
+    },
+    () => {
+      if (!settled()) return;
+      const wait = READ_RETRY_MS[Math.min(failedReads, READ_RETRY_MS.length - 1)];
+      failedReads += 1;
+      const timer = setTimeout(() => {
+        if (retryTimer !== timer) return;
+        retryTimer = null;
+        requestMixyStatus(api);
+      }, wait);
+      // Never what keeps a process (a test run) alive.
+      (timer as { unref?: () => void }).unref?.();
+      retryTimer = timer;
+    }
+  );
 }
 
 /** Marks one dialog open; the returned release marks it closed (once). */

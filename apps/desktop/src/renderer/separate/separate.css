@@ -1,0 +1,48 @@
+/* The frame of a separate window over the app's shell sheets: its title bar row, its one sheet, and what stands there when the
+   content failed. */
+.separate-frame .topbar {
+  column-gap: 0;
+}
+.separate-frame .topbar[data-page-moves] {
+  -webkit-app-region: no-drag;
+}
+.separate-approval {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 60%;
+  overflow: auto;
+  padding: 12px;
+  border-top: 1px solid var(--mx-border-muted);
+}
+.separate-approval > .approval-prompt {
+  flex: 0 1 auto;
+}
+/* A short window takes from the card's body, down to three lines of it and its page's whole address; then the frame
+   scrolls. */
+.separate-approval > .approval-prompt > .approval-body {
+  flex: none;
+}
+.separate-approval > .approval-prompt > .approval-body[data-tall] {
+  min-height: max(calc(3 * var(--mx-line-ui)), var(--approval-where-end, 0px));
+  flex: 0 1 auto;
+}
+.separate-failure {
+  flex: 1;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 16px;
+  padding: 32px;
+  color: var(--mx-text);
+}
+.separate-failure h1 {
+  margin: 0;
+  font-size: var(--mx-font-page-title);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-page-title);
+}
+.separate-failure-actions {
+  display: flex;
+  gap: 8px;
+}

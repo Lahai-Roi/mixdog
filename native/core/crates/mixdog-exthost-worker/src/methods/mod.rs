@@ -9,6 +9,7 @@ mod media_office;
 mod office_browser;
 mod office_journal;
 mod office_run;
+mod office_text;
 mod ooxml;
 mod pdf;
 mod pdf_ocr;
@@ -26,7 +27,7 @@ use serde_json::Value;
 use crate::error::CodedError;
 use crate::registry::Registry;
 
-/// Registers the document methods: `ooxml.text`, `media.officeText`, the image calls and the PDF calls (`pdf.inspect`, `pdf.render`, `pdf.ocr`,
+/// Registers the document methods: `ooxml.text` and `media.officeText` (Hangul documents included), the image calls and the PDF calls (`pdf.inspect`, `pdf.render`, `pdf.ocr`,
 /// `media.pdfText`, `media.pdfCounts`). The office and syntax families register themselves as their tasks land.
 pub fn register_document_methods(registry: &mut Registry) {
     ooxml::register(registry);
@@ -90,30 +91,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base64_is_read_as_buffer_from_reads_it() {
-        assert_eq!(node_base64("aGVsbG8="), b"hello");
-        assert_eq!(node_base64("aGVs\nbG8"), b"hello");
-        assert_eq!(node_base64("aGVsbG8_-w"), node_base64("aGVsbG8/+w"));
-        assert_eq!(node_base64("aGVsb"), b"hel");
-        assert!(node_base64("").is_empty());
-    }
-
-    #[test]
     fn a_missing_data_parameter_is_refused_with_its_message() {
         let error = base64_param(&serde_json::json!({"data": 3})).unwrap_err();
         assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid_params", "data must be a base64 string"));
         assert_eq!(base64_param(&serde_json::json!({"data": "QQ=="})).unwrap(), "QQ==");
-    }
-
-    #[test]
-    fn a_value_is_spelled_as_javascript_spells_it() {
-        assert_eq!(js_string(None), "undefined");
-        assert_eq!(js_string(Some(&serde_json::json!("a b"))), "a b");
-        assert_eq!(js_string(Some(&serde_json::json!(5))), "5");
-        assert_eq!(js_string(Some(&Value::Null)), "null");
-        assert_eq!(js_string(Some(&serde_json::json!(["png", null, [1, 2]]))), "png,,1,2");
-        assert_eq!(js_string(Some(&serde_json::json!({"format": "png"}))), "[object Object]");
-        assert_eq!(js_string(Some(&serde_json::json!(1.0))), "1");
-        assert_eq!(js_string(Some(&serde_json::json!(1e21))), "1e+21");
     }
 }

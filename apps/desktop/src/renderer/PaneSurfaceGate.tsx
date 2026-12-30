@@ -15,11 +15,13 @@ import { useLocalCoreLink, useLocalCoreLinkFailure } from './local-core-link';
 import { ownScrollWrites } from './own-scroll-writes';
 import { noteScrollJumpEvent } from './transcript-scroll-jump-log';
 import { RemoteUnreachableCover, useRemoteUnreachable } from './RemoteLinkRetry';
+import { useStoredViewShown } from './RemoteConnectionBanner';
 import { DesktopBootFailure, DesktopLoadingSurface } from './RendererRecovery';
 import { t } from './i18n';
 import { isRemoteConnectionReady, subscribeRemoteConnectionState } from './remote-connection-state';
 import { connectionTimeline } from './remote-connection-timeline';
 import { isRemoteHostRenderer } from './remote-ui-projection';
+import { useCoverHeld } from './separate/cover';
 import { releaseStartupReads } from './startup-reads';
 
 const SURFACE_FONT_WAIT_MAX_MS = 300;
@@ -276,23 +278,28 @@ export function DesktopBootGate({
   children: ReactNode;
 }) {
   const remote = isRemoteHostRenderer();
-  const remoteLinkReady = useSyncExternalStore(
-    subscribeRemoteConnectionState,
-    isRemoteConnectionReady,
-    () => false
-  );
+  const remoteLinkReady = useSyncExternalStore(subscribeRemoteConnectionState, isRemoteConnectionReady, () => false);
   const coreLink = useLocalCoreLink();
   const linkFailure = useLocalCoreLinkFailure();
   const bootProgress = useBootProgress();
   const bootFailure = useBootFailure();
   const bootUpdating = useBootUpdating();
   const unreachable = useRemoteUnreachable();
+  // What this phone stored of its last view needs no connection to be looked at (remote-stored-view.ts).
+  const storedView = useStoredViewShown();
   // A window with a local core waits for its link to open; one whose first open failed keeps the cover, which says why.
-  const connectionReady = remote ? remoteLinkReady : coreLink === 'open' || coreLink === 'none';
+  const connectionReady = remote ? remoteLinkReady || storedView : coreLink === 'open' || coreLink === 'none';
   const barrierRef = useRef<ReturnType<typeof createBootSurfaceBarrier> | null>(null);
   barrierRef.current ||= createBootSurfaceBarrier();
   const barrier = barrierRef.current;
   const surfaces = useSyncExternalStore(barrier.subscribe, barrier.getSnapshot, barrier.getSnapshot);
+  // A start over a stored view waits for its conversation alone: the other surfaces (editors, usage, model controls) fill in
+  // once the PC is there, also when it is before the cover has left.
+  const startedStored = useRef(false);
+  startedStored.current ||= storedView;
+  const surfacesReady = startedStored.current
+    ? !surfaces.pendingKeys.some((id) => id.startsWith('conversation:'))
+    : surfaces.pending === 0;
   const windowShown = useStartupSurfaceReady(0);
   const [armed, setArmed] = useState(!enabled && !remote);
   const [timedOut, setTimedOut] = useState(false);
@@ -305,7 +312,7 @@ export function DesktopBootGate({
       // Surface barriers resolve after their first real paint. The opaque cover
       // can begin fading immediately; main's later two-visible-frame signal still
       // owns deferred prewarms, but does not serialize the visual handoff.
-      (armed && ready && surfaces.pending === 0));
+      (armed && ready && surfacesReady));
   // Generic surface switches wait for fonts plus three composed frames. Every
   // boot surface has already crossed the paint barrier above, and the cover
   // itself still fades out, so repeating that sequence only extends the splash.
@@ -370,7 +377,8 @@ export function DesktopBootGate({
   }, [barrier, revealed, timedOut]);
   useEffect(() => () => barrier.dispose(), [barrier]);
   useEffect(() => {
-    if (!handoffComplete) return undefined;
+    // Over a stored view the reads would only queue up before the PC's own first state.
+    if (!handoffComplete || storedView) return undefined;
     // A timed-out cover hands off a usable workspace whose transcript may never paint; one with no conversation
     // surface on the way (a restored file alone) has none to wait for.
     if (timedOut || !conversationPaintAwaited()) {
@@ -378,10 +386,14 @@ export function DesktopBootGate({
       return undefined;
     }
     return onFirstConversationPaint(releaseStartupReads);
-  }, [handoffComplete, timedOut]);
+  }, [handoffComplete, storedView, timedOut]);
   useEffect(() => {
-    if (remote && handoffComplete) connectionTimeline()?.coverHidden();
+    if (remote && handoffComplete) connectionTimeline()?.coverHidden(conversationPaintAwaited());
   }, [handoffComplete, remote]);
+  useEffect(
+    () => (remote ? onFirstConversationPaint(() => connectionTimeline()?.conversationPainted()) : undefined),
+    [remote]
+  );
 
   const gateRef = useRef<HTMLDivElement>(null);
   const [brandSettled, setBrandSettled] = useState(false);
@@ -477,6 +489,7 @@ export function PaneSurfaceGate({
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
   const revealed = useStableSurfaceReveal(ready, transitionKey, fallback ? undefined : contentRef);
+  useCoverHeld(!revealed);
   const onRevealedChangeRef = useRef(onRevealedChange);
   onRevealedChangeRef.current = onRevealedChange;
   useLayoutEffect(() => {
@@ -527,7 +540,9 @@ export function PaneSurfaceCover({
   const revealed = useStableSurfaceReveal(ready, transitionKey);
   const signalled = useSyncExternalStore(holdSignal.subscribe, holdSignal.get, holdSignal.get);
   const holding = useSurfaceHold(hold || signalled);
-  if ((revealed || (revealOnReady && ready)) && !holding) return null;
+  const covers = holding || !(revealed || (revealOnReady && ready));
+  useCoverHeld(covers);
+  if (!covers) return null;
   return (
     <div className="pane-surface-cover">
       {/* A pane-sized cover that stays mute is indistinguishable from a broken

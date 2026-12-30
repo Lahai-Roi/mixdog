@@ -225,14 +225,9 @@ impl AnthropicCodec {
     }
 
     /// The decoder of a request's stream, shared with the stream so a cut turn can be asked for its blocks.
-    /// `relays_updates`: the request was sent asking for progress updates ([`super::betas::sent_display_updates`]).
-    pub(super) fn decoder_with_partial(&self, request: &ModelRequest, relays_updates: bool) -> super::decoder::Shared {
-        let known = super::body::known_tool_names(request, self.flavor.provider_name());
-        self.decoder_with_partial_and_tools(request, relays_updates, known)
-    }
-
-    pub(super) fn decoder_with_partial_and_tools(&self, request: &ModelRequest, relays_updates: bool, known: HashSet<String>) -> super::decoder::Shared {
-        super::decoder::Shared::new(AnthropicDecoder::for_model(self.owner.clone(), &request.model).with_known_tools(known).relaying_updates(relays_updates))
+    /// `summarizes_thinking`: [`super::body::BuiltBodyMap::summarizes_thinking`].
+    pub(super) fn decoder_with_partial_and_tools(&self, request: &ModelRequest, summarizes_thinking: bool, known: HashSet<String>) -> super::decoder::Shared {
+        super::decoder::Shared::new(AnthropicDecoder::for_model(self.owner.clone(), &request.model).with_known_tools(known).sorting_notes(summarizes_thinking))
     }
 
     pub fn config(&self) -> &AnthropicConfig {
@@ -266,8 +261,9 @@ impl WireCodec for AnthropicCodec {
     }
 
     fn decoder(&self, request: &ModelRequest) -> Box<dyn WireDecoder> {
-        let relays_updates = self.relays_display_updates(request);
-        Box::new(self.decoder_with_partial(request, relays_updates))
+        let summarizes = super::body::summarizes_thinking(&self.body_config(&self.request_inputs(request), None, false), request);
+        let known = super::body::known_tool_names(request, self.flavor.provider_name());
+        Box::new(self.decoder_with_partial_and_tools(request, summarizes, known))
     }
 
     fn classify(&self, response: &ErrorResponse) -> ProviderError {
@@ -281,25 +277,34 @@ impl WireCodec for AnthropicCodec {
 }
 
 /// The Messages body of Claude on Vertex AI (`_sendClaude`, vertex-ai.mjs:449-466): the request as the API-key route
-/// builds it for the provider `vertex-ai` with beta headers off (no fast mode, no server-side fallback), and whether the
-/// body defers a tool (the one request feature whose beta Vertex takes under its own name). `model` is the Vertex model
-/// id, which the catalog is asked about.
+/// builds it for the provider `vertex-ai` with beta headers off (no fast mode, no server-side fallback), and the features it
+/// uses, of which the route names the betas Vertex takes. `model` is the Vertex model id, which the catalog is asked about.
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub(crate) fn vertex_body(
     caps: &super::caps::CapsLookup,
     request: &ModelRequest,
     model: &str,
-) -> Result<(serde_json::Map<String, Value>, bool), ProviderError> {
+) -> Result<(serde_json::Map<String, Value>, super::betas::BetaFeatures), ProviderError> {
     let mut sent = request.clone();
     model.clone_into(&mut sent.model);
     sent.options.fast = false;
-    let caps = caps(model);
-    let cfg = BodyConfig {
+    let built = build_body_map(&vertex_config(caps(model).as_ref(), &ProviderId::from("anthropic")), &sent)?;
+    Ok((built.map, built.betas))
+}
+
+/// Whether [`vertex_body`] asks for the thinking's summary.
+pub(crate) fn vertex_summarizes_thinking(caps: &super::caps::CapsLookup, request: &ModelRequest, model: &str) -> bool {
+    let sent = ModelRequest { model: model.to_owned(), messages: Vec::new(), tools: Vec::new(), options: request.options.clone() };
+    super::body::summarizes_thinking(&vertex_config(caps(model).as_ref(), &ProviderId::from("anthropic")), &sent)
+}
+
+fn vertex_config<'a>(caps: Option<&'a super::caps::ModelCaps>, owner: &'a ProviderId) -> BodyConfig<'a> {
+    BodyConfig {
         flavor: Flavor::ApiKey,
         provider_name: "vertex-ai",
         floors: "vertex-ai",
-        owner: &ProviderId::from("anthropic"),
-        caps: caps.as_ref(),
+        owner,
+        caps,
         cache: CacheStrategy::default(),
         max_output_tokens: None,
         first_party: first_party_route("vertex-ai", None),
@@ -310,9 +315,7 @@ pub(crate) fn vertex_body(
         custom_endpoint: false,
         message_slots: std::env::var("ANTHROPIC_MSG_SLOTS").ok(),
         compute_prefix: false,
-    };
-    let built = build_body_map(&cfg, &sent)?;
-    Ok((built.map, built.betas.tool_search))
+    }
 }
 
 fn set_beta_header(headers: &mut Vec<(String, String)>, betas: &[String]) {
@@ -320,6 +323,17 @@ fn set_beta_header(headers: &mut Vec<(String, String)>, betas: &[String]) {
     match headers.iter_mut().find(|h| h.0 == "anthropic-beta") {
         Some(header) => header.1 = betas.join(","),
         None => headers.push(("anthropic-beta".to_owned(), betas.join(","))),
+    }
+}
+
+/// Takes `beta` out of the request's beta header, and the header with the last one.
+pub(super) fn drop_beta(headers: &mut Vec<(String, String)>, beta: &str) {
+    let mut betas = header_beta_names(headers);
+    betas.retain(|name| name != beta);
+    if betas.is_empty() {
+        headers.retain(|h| h.0 != "anthropic-beta");
+    } else {
+        set_beta_header(headers, &betas);
     }
 }
 
@@ -349,6 +363,8 @@ pub(super) struct Plain {
     pub known_tools: HashSet<String>,
     /// `"fast"` when the body asks for fast-mode speed, else `""`.
     pub speed: &'static str,
+    /// [`super::body::BuiltBodyMap::summarizes_thinking`].
+    pub summarizes_thinking: bool,
 }
 
 impl Plain {
@@ -373,6 +389,7 @@ pub(super) struct PlainMap {
     pub prefix: Option<super::prefix_trace::Fingerprint>,
     pub known_tools: HashSet<String>,
     pub speed: &'static str,
+    pub summarizes_thinking: bool,
 }
 
 /// The per-request values a [`BodyConfig`] borrows.
@@ -410,11 +427,6 @@ impl AnthropicCodec {
     pub(super) fn cache_ttls(&self, request: &ModelRequest) -> String {
         let overrides = request.options.model_parameters.as_ref().and_then(|p| p.get("cacheStrategy"));
         format!("{:?}|{}", self.config.cache, overrides.map_or(String::new(), Value::to_string))
-    }
-
-    fn relays_display_updates(&self, request: &ModelRequest) -> bool {
-        let inputs = self.request_inputs(request);
-        super::body::relays_display_updates(&self.body_config(&inputs, None, false), request)
     }
 
     fn request_inputs(&self, request: &ModelRequest) -> RequestInputs {
@@ -463,6 +475,7 @@ impl AnthropicCodec {
             prefix: built.prefix,
             known_tools: built.known_tools,
             speed: built.speed,
+            summarizes_thinking: built.summarizes_thinking,
         })
     }
 
@@ -484,6 +497,7 @@ impl AnthropicCodec {
             body: None,
             known_tools: built.known_tools,
             speed: built.speed,
+            summarizes_thinking: built.summarizes_thinking,
         })
     }
 

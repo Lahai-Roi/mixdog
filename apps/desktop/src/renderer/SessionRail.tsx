@@ -11,6 +11,7 @@ import { contextSlice, goalSlice, todoSlice } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { showDesktopToast } from './notifications';
 import type { RouteSessionChoice } from './route-editor-panes';
+import { checkedOutBranch } from './checkout-branch';
 import { useSessionChangesSettled } from './session-changes-store';
 import { todoPresent, todoProgress } from './session-goal-presentation';
 import { SessionGoalHost } from './session-goal-submission';
@@ -20,6 +21,7 @@ import {
   SESSION_RAIL_DRAFT_FOLDS,
   type SessionRailCategory,
   useFoldedModelPickerRequest,
+  useHiddenSessionRailSections,
   useSessionRailFolds,
   useSessionRailOrder,
 } from './session-rail-folds';
@@ -34,7 +36,8 @@ import {
 import { AgentsSection, ShellsSection } from './session-rail-jobs';
 import { useSessionRailMotion } from './session-rail-motion';
 import { OutputsSection } from './session-rail-outputs';
-import { sessionRailDragging, useRailSlice } from './session-rail-parts';
+import { useRailSlice } from './session-rail-parts';
+import { useCoverHeld } from './separate/cover';
 import { useSessionGoal } from './SessionGoalIsland';
 import type { TurnReviewSegmentView } from './TurnReview';
 import { useStableCallback } from './use-stable-callback';
@@ -85,18 +88,7 @@ function SessionRailContent({
   const content = useRef<HTMLDivElement>(null);
   useSessionRailMotion(content, session, settling, promotion);
   return (
-    // A section let go between two sections is still a drop: the order it was dragged to stays.
-    // biome-ignore lint/a11y/noStaticElementInteractions: drag-and-drop drop target for rail section reordering
-    <div
-      ref={content}
-      className="session-rail-content"
-      onDragOver={(event) => {
-        if (sessionRailDragging()) event.preventDefault();
-      }}
-      onDrop={(event) => {
-        if (sessionRailDragging()) event.preventDefault();
-      }}
-    >
+    <div ref={content} className="session-rail-content">
       {children}
     </div>
   );
@@ -145,7 +137,11 @@ function SessionRailCategories(props: SessionRailProps & { onReady(session: stri
   const { sessionId, reviewSessionId, workspace, routeProject, agentMode } = props;
   const activeSessionId = reviewSessionId || sessionId;
   const folds = useSessionRailFolds(activeSessionId);
-  const jobs = useSessionJobs(activeSessionId, folds.isOpen('agents'));
+  const hidden = useHiddenSessionRailSections();
+  const isShown = (category: SessionRailCategory) => !hidden.includes(category);
+  // Info reads the jobs for its locked rows.
+  const jobsShown = isShown('info') || isShown('agents') || isShown('shells');
+  const jobs = useSessionJobs(jobsShown ? activeSessionId : '', isShown('agents') && folds.isOpen('agents'));
   const { snapshot } = jobs;
   const clearAgents = useStableCallback(() => clearFinishedAgents(activeSessionId, jobs.agentRows, jobs.shellKeys));
   const TurnReviewBar = useTurnReviewBar();
@@ -154,9 +150,9 @@ function SessionRailCategories(props: SessionRailProps & { onReady(session: stri
   const locked =
     props.reviewBusy || props.pendingInput || jobs.shellCount > 0 || jobs.agentRows.some((row) => !row.finished);
   const gitCwd = workspace?.cwd || routeProject;
-  const changesEnabled = !agentMode && Boolean(gitCwd) && props.reviewActive;
+  const changesEnabled = !agentMode && Boolean(gitCwd) && props.reviewActive && isShown('changes');
   const changesSettled = useSessionChangesSettled(gitCwd, activeSessionId, changesEnabled);
-  const laneSettled = !activeSessionId || Boolean(snapshot.sessionId);
+  const laneSettled = !activeSessionId || !jobsShown || Boolean(snapshot.sessionId);
   const settling = !laneSettled || (changesEnabled && (!TurnReviewBar || !changesSettled));
   const { onReady } = props;
   useLayoutEffect(() => {
@@ -188,11 +184,11 @@ function SessionRailCategories(props: SessionRailProps & { onReady(session: stri
   );
   // A group room shows no model and no context (each member runs its own), here as under the composer.
   const room = Boolean(roomIdOfSession(activeSessionId));
-  // The composer beside the panel is bare: the panel's Model row answers requestOpenModelPicker.
+  // The composer beside the panel has no model picker: the panel's Model row answers requestOpenModelPicker.
   const answersModelPicker = props.reviewActive && !room;
-  useFoldedModelPickerRequest(answersModelPicker, folds.isOpen('info'), () => folds.toggle('info'));
+  useFoldedModelPickerRequest(answersModelPicker && isShown('info'), folds.isOpen('info'), () => folds.toggle('info'));
   const order = useSessionRailOrder();
-  // Each category absent when it has nothing; drawn in the user's order, so focus follows what is seen.
+  // Each category absent when it has nothing or is hidden; drawn in the user's order, so focus follows what is seen.
   const sections: Record<SessionRailCategory, ReactNode> = {
     info: (
       <RailInfo
@@ -248,15 +244,19 @@ function SessionRailCategories(props: SessionRailProps & { onReady(session: stri
         renderSegment={renderChanges}
       />
     ),
-    git: !agentMode && <RailGit {...fold('git')} sessionId={activeSessionId} cwd={gitCwd} />,
+    git: !agentMode && (
+      <RailGit {...fold('git')} sessionId={activeSessionId} cwd={gitCwd} branch={checkedOutBranch(workspace)} />
+    ),
   };
-  return order.map((category) => <Fragment key={category}>{sections[category]}</Fragment>);
+  return order.filter(isShown).map((category) => <Fragment key={category}>{sections[category]}</Fragment>);
 }
 
 /** A draft's panel: its Info, folded and asking for the model picker as a session's does. */
 function DraftRailCategories({ draft, ...props }: SessionRailProps & { draft: DraftRailInfo }) {
   const folds = useSessionRailFolds(SESSION_RAIL_DRAFT_FOLDS);
-  useFoldedModelPickerRequest(props.reviewActive, folds.isOpen('info'), () => folds.toggle('info'));
+  const infoShown = !useHiddenSessionRailSections().includes('info');
+  useFoldedModelPickerRequest(props.reviewActive && infoShown, folds.isOpen('info'), () => folds.toggle('info'));
+  if (!infoShown) return null;
   return (
     <DraftInfoSection
       open={folds.isOpen('info')}
@@ -279,9 +279,11 @@ export default memo(function SessionRail(props: SessionRailProps) {
   const [ready, setReady] = useState('');
   if (ready && ready !== session) setReady('');
   const promotion = !draft && Boolean(props.draftPromotion);
+  const settling = !draft && !promotion && session !== ready;
+  useCoverHeld(settling);
   return (
     <SessionGoalHost submissionId={props.goalSubmissionId}>
-      <SessionRailContent session={session} settling={!draft && !promotion && session !== ready} promotion={promotion}>
+      <SessionRailContent session={session} settling={settling} promotion={promotion}>
         {draft ? (
           <DraftRailCategories {...props} draft={draft} />
         ) : (

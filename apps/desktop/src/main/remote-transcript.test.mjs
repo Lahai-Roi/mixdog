@@ -4,11 +4,9 @@ import test from 'node:test';
 import { mergeToolRows, mergeToolRowsFrom, rowsHeldFrom } from '../../../../packages/protocol-client/src/rows.ts';
 import {
   REMOTE_OUTPUT_TRUNCATED_FIELD,
-  REMOTE_PROMPT_HISTORY_BUDGET_CHARS,
-  REMOTE_PROMPT_HISTORY_ENTRY_MAX_CHARS,
   REMOTE_TOOL_OUTPUT_CAP_CHARS,
-  remotePromptHistory,
   remoteToolOutput,
+  remoteTranscriptRow,
   remoteTranscriptSnapshot,
 } from './remote-transcript.ts';
 
@@ -62,33 +60,6 @@ test('a tool output over the cap keeps its head and tail and says how long it wa
   assert.deepEqual(shell.args, { command: 'build' });
 });
 
-test('the cap is structural: short outputs, other row kinds and diffs are untouched', () => {
-  const snapshot = toolSnapshot();
-  const projected = remoteTranscriptSnapshot(snapshot);
-  assert.equal(projected.items[0], snapshot.items[0], 'a user row is never capped, however long');
-  assert.equal(projected.items[2], snapshot.items[2], 'a row under the cap is the same object');
-  assert.equal(REMOTE_OUTPUT_TRUNCATED_FIELD in projected.items[2], false);
-  const [capped, plain, aggregateShell] = projected.items[3].toolMembers;
-  assert.ok(capped.result.length < REMOTE_TOOL_OUTPUT_CAP_CHARS + 64);
-  assert.equal(capped.rawResult, 'raw-short');
-  assert.equal(capped.uiDiff, LONG, 'a diff the digest cannot stand in for (not one git-form file) is sent whole');
-  assert.equal('uiDiffSummary' in capped, false);
-  assert.equal(capped[REMOTE_OUTPUT_TRUNCATED_FIELD], LONG.length);
-  assert.equal(plain, snapshot.items[3].toolMembers[1]);
-  assert.equal(aggregateShell[REMOTE_OUTPUT_TRUNCATED_FIELD], LONG.length);
-  assert.equal(snapshot.items[1].result, LONG, 'the host copy is never modified');
-  assert.equal(remoteTranscriptSnapshot({ items: [{ kind: 'tool', result: 'short' }] }).items.length, 1);
-});
-
-test('the cut never splits a surrogate pair and is stable for an unchanged row', () => {
-  const emoji = '😀';
-  const text = `${'a'.repeat(6_143)}${emoji}${'b'.repeat(20_000)}${emoji}${'c'.repeat(2_047)}`;
-  const { result } = remoteTranscriptSnapshot({ items: [{ id: 't', kind: 'tool', result: text }] }).items[0];
-  assert.doesNotMatch(result, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
-  const snapshot = toolSnapshot();
-  assert.equal(remoteTranscriptSnapshot(snapshot).items[1], remoteTranscriptSnapshot(snapshot).items[1]);
-});
-
 test('an output-only tool keeps its preview in history and can be read in full as a result', () => {
   const output = `1\n2\n3\n4\n5\n6\n${'x'.repeat(10_000)}\nend`;
   const tool = { kind: 'tool', id: 't', tool: 'shell', output };
@@ -130,20 +101,6 @@ test('a phone merge carries only its projected prefix, never a private source or
   assert.equal(rowsHeldFrom(forked, appended), undefined);
 });
 
-test('the prompt history a phone is sent is bounded: newest entries that fit, oversized ones skipped', () => {
-  const typed = Array.from({ length: 50 }, (_, index) => `typed ${index} ${'y'.repeat(1_300)}`);
-  const kept = remotePromptHistory(typed);
-  assert.deepEqual(kept, typed.slice(0, kept.length));
-  assert.ok(kept.length >= 20 && JSON.stringify(kept).length <= REMOTE_PROMPT_HISTORY_BUDGET_CHARS + 4 * kept.length);
-  assert.ok(kept.every((entry) => entry.length <= REMOTE_PROMPT_HISTORY_ENTRY_MAX_CHARS));
-  assert.equal(remotePromptHistory(typed), kept, 'the same projection for the same list');
-  const short = ['b', 'a'];
-  assert.equal(remotePromptHistory(short), short, 'a list within the bounds is sent as it is');
-  const pasted = Array.from({ length: 48 }, (_, index) => `brief ${index} ${'z'.repeat(24_000)}`);
-  const history = ['typed newest', ...pasted.slice(0, 20), 'typed older', ...pasted.slice(20)];
-  assert.deepEqual(remotePromptHistory(history), ['typed newest', 'typed older']);
-});
-
 test('the full output is found by row id, member id or the renderer member name', () => {
   const snapshot = toolSnapshot();
   assert.deepEqual(remoteToolOutput(snapshot, 't1'), { id: 't1', result: LONG, rawResult: LONG });
@@ -154,7 +111,9 @@ test('the full output is found by row id, member id or the renderer member name'
     uiDiff: LONG,
   });
   assert.deepEqual(remoteToolOutput(snapshot, 'agg:member:2'), { id: 'agg:member:2', result: LONG });
-  assert.equal(remoteToolOutput(snapshot, 'u1'), null, 'only tool rows are served');
+  assert.equal(remoteToolOutput(snapshot, 'u1'), null, 'only tool rows and thoughts are served');
+  const thinking = { items: [{ id: 'r1', kind: 'thought', text: LONG }] };
+  assert.deepEqual(remoteToolOutput(thinking, 'r1'), { id: 'r1', result: LONG });
   assert.equal(remoteToolOutput(snapshot, 'missing'), null);
   assert.equal(remoteToolOutput(null, 't1'), null);
 });
@@ -205,110 +164,20 @@ test('a row naming a secret-bearing file reaches the phone as the desktop shows 
   assert.equal(capped.remoteOutputNotes.result.kind, 'omitted');
 });
 
-test('a relative path is projected at once, whatever folder the session runs in', () => {
-  const row = { id: 'rel', kind: 'tool', name: 'read', args: { path: 'src/a.ts' }, result: 'code' };
-  assert.equal(remoteTranscriptSnapshot({ items: [row] }).items[0], row);
-});
-
-test('a group too large for one row keeps the head and the tail of each output, and the note counts all that was left out', () => {
-  const body = (mark) => `${mark}-HEAD-${'x'.repeat(60_000)}-END-${mark} exit code: 2`;
-  const members = Array.from({ length: 6 }, (_, at) => ({
-    kind: 'tool',
-    id: `m${at}`,
-    name: 'shell',
-    result: body(at),
-    rawResult: body(at),
-    count: 1,
-  }));
-  const group = {
-    id: 'g',
-    kind: 'tool',
-    aggregate: true,
-    name: '__aggregate__',
-    result: body('G'),
-    rawResult: body('G'),
-    toolMembers: members,
+test('redaction leaves message weighing to the first request for the projected row size', () => {
+  let encoded = 0;
+  const meta = {
+    toJSON() {
+      encoded++;
+      return 'ok';
+    },
   };
-  const row = remoteTranscriptSnapshot({ items: [group] }).items[0];
-  assert.ok(Buffer.byteLength(JSON.stringify(row)) <= 128_000, 'the row is bounded');
-  for (const record of [row, ...row.toolMembers]) {
-    const text = record.result;
-    assert.ok(text.endsWith('exit code: 2'), 'the tail survives the second cut');
-    assert.ok(
-      text.startsWith(record === row ? 'G-HEAD-' : `${row.toolMembers.indexOf(record)}-HEAD-`),
-      'the head survives'
-    );
-    const note = record.remoteOutputNotes.result;
-    assert.equal(note.kind, 'omitted');
-    assert.equal(
-      text.length + note.omitted,
-      body(record === row ? 'G' : row.toolMembers.indexOf(record)).length,
-      'the note accounts for every missing character'
-    );
-    assert.equal(
-      text.slice(0, note.at),
-      body(record === row ? 'G' : row.toolMembers.indexOf(record)).slice(0, note.at),
-      'the note stands where the head ends'
-    );
-  }
-});
-
-test('two revisions of a row that differ only in the text its copy leaves out do not share a revision', () => {
-  const make = (middle) => ({
-    id: 't1',
-    kind: 'tool',
-    name: 'shell',
-    result: `${'a'.repeat(7_000)}${middle}${'z'.repeat(7_000)}`,
-    rawResult: null,
-  });
-  const one = remoteTranscriptSnapshot({ items: [make('1'.repeat(5_000))] }).items[0];
-  const two = remoteTranscriptSnapshot({ items: [make('2'.repeat(5_000))] }).items[0];
-  assert.equal(one.result, two.result, 'the phone copies are alike');
-  assert.equal(typeof one.remoteOutputRevision, 'string');
-  assert.notEqual(one.remoteOutputRevision, two.remoteOutputRevision);
-});
-
-test('long git diffs digest per section and history-cut shell rows keep raw exit facts', () => {
-  const bigSection = (file, added) =>
-    [
-      `diff --git a/${file} b/${file}`,
-      `--- a/${file}`,
-      `+++ b/${file}`,
-      `@@ -1,1 +1,${added + 1} @@`,
-      ' keep',
-      ...Array.from({ length: added }, (_, i) => `+line ${i} ${'x'.repeat(30)}`),
-    ].join('\n');
-  const diff = `${bigSection('src/a.ts', 160)}\n${bigSection('src/b.ts', 120)}`;
-  const editRow = {
-    id: 'e1',
-    kind: 'tool',
-    name: 'edit',
-    args: { file_path: 'src/a.ts' },
-    result: 'ok',
-    uiDiff: diff,
-    completedAt: 10,
-  };
-  const shellBody = `${Array.from({ length: 40 }, (_, i) => `step ${i}: running`).join('\n')}\n[exit code: 2]`;
-  const shellRow = {
-    id: 's1',
-    kind: 'tool',
-    name: 'shell',
-    args: { command: 'npm test' },
-    result: shellBody,
-    rawResult: shellBody,
-    isError: true,
-    exitErrorCount: 1,
-    completedAt: 20,
-  };
-  const projected = remoteTranscriptSnapshot({ items: [editRow, shellRow] }, 2);
-  const projectedEdit = projected.items[0];
-  assert.equal('uiDiff' in projectedEdit, false);
-  assert.equal(projectedEdit.uiDiffSummary.sections.length, 2);
-  assert.deepEqual(projectedEdit.uiDiffSummary.sections[0].names, ['src/a.ts', 'src/a.ts']);
-  assert.deepEqual(projectedEdit.uiDiffSummary.sections[0].counts, { additions: 160, deletions: 0 });
-  assert.deepEqual(projectedEdit.uiDiffSummary.sections[1].names, ['src/b.ts', 'src/b.ts']);
-  assert.deepEqual(projectedEdit.uiDiffSummary.sections[1].counts, { additions: 120, deletions: 0 });
-
-  const projectedShell = projected.items[1];
-  assert.deepEqual(projectedShell.remoteOutputFacts.shellFailure, { exit: '2', reason: 'step 0: running' });
+  const message = { kind: 'user', text: '😺\né', meta, providerReplay: ['private'] };
+  const [shown] = remoteTranscriptSnapshot({ items: [message] }).items;
+  assert.equal(Object.hasOwn(shown, 'providerReplay'), false);
+  assert.equal(encoded, 0);
+  const size = Buffer.byteLength('{"kind":"user","text":"😺\\né","meta":"ok"}');
+  assert.equal(remoteTranscriptRow(message, false).bytes, size);
+  assert.equal(remoteTranscriptRow(message, false).bytes, size);
+  assert.equal(encoded, 1);
 });

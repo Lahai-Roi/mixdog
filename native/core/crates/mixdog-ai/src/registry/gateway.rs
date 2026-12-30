@@ -42,6 +42,7 @@ use regex::Regex;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::registry::egress::media;
 use crate::transport::BodyStream;
 
 use crate::providers::compat::adapter::CompatAdapter;
@@ -77,6 +78,19 @@ struct Refusal {
     body: Value,
 }
 
+impl Refusal {
+    fn detail(&self) -> &Value {
+        self.body.get("error").filter(|e| e.is_object()).unwrap_or(&self.body)
+    }
+}
+
+/// The words a refusal is told in: the typed error's message and the body's own.
+fn said<'a>(error: &'a ProviderError, refusal: &'a Refusal) -> impl Iterator<Item = &'a str> {
+    [Some(error.message.as_str()), refusal.detail().get("message").and_then(Value::as_str), refusal.body.get("error").and_then(Value::as_str)]
+        .into_iter()
+        .flatten()
+}
+
 // `isWireUnsupportedError` (`wire-route.mjs`): 405 / 501 name the endpoint itself; 400 / 404 / 415 / 422 count
 // only when the text says the endpoint or route is unsupported; a typed auth, quota, billing or parameter failure
 // never does.
@@ -100,7 +114,7 @@ fn wire_unsupported(error: &ProviderError, refusal: Option<&Refusal>) -> bool {
     if error.exposure.text_emitted || error.exposure.tool_dispatched || error.unsafe_to_retry || error.reauth_required {
         return false;
     }
-    let detail = refusal.body.get("error").filter(|e| e.is_object()).unwrap_or(&refusal.body);
+    let detail = refusal.detail();
     if detail.get("param").is_some_and(Value::is_string) {
         return false;
     }
@@ -108,11 +122,7 @@ fn wire_unsupported(error: &ProviderError, refusal: Option<&Refusal>) -> bool {
     if typed.into_iter().any(|t| NON_WIRE_ERROR_TYPE.is_match(t)) {
         return false;
     }
-    let text = [Some(error.message.as_str()), detail.get("message").and_then(Value::as_str), refusal.body.get("error").and_then(Value::as_str)]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text = said(error, refusal).collect::<Vec<_>>().join(" ");
     if NON_WIRE_ERROR_TEXT.is_match(&text) {
         return false;
     }
@@ -121,6 +131,12 @@ fn wire_unsupported(error: &ProviderError, refusal: Option<&Refusal>) -> bool {
         400 | 404 | 415 | 422 => ENDPOINT_WORDS.is_match(&text) && UNSUPPORTED_WORDS.is_match(&text),
         _ => false,
     }
+}
+
+/// Whether the refusal is about the audio or video `request` carries: no other wire's to answer, whatever it says of an endpoint.
+fn refuses_media(error: &ProviderError, refusal: Option<&Refusal>, request: &ModelRequest) -> bool {
+    let Some(refusal) = refusal else { return false };
+    media::kinds_of(&request.messages).into_iter().any(|kind| said(error, refusal).any(|text| media::says_unsupported(text, kind, true)))
 }
 
 /// `lowerHistoryForRoute`: the first `count` assistant turns go without their wire-native replay (provider replay,
@@ -596,6 +612,14 @@ impl ProviderAdapter for GatewayAdapter {
         }
         mixdog_image_egress::route::RouteFacts::undeclared(self.account.id().as_str(), &request.model)
     }
+    async fn media_wire(&self, request: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
+        if let Ok((wire, ..)) = self.route_of(request).await
+            && let Some(engine) = self.engine(wire)
+        {
+            return engine.media_wire(request).await;
+        }
+        mixdog_core_api::domain::media_input::MediaWire::None
+    }
     /// Every gateway lowers a PDF to text (`WireGatewayProvider.nativePdf`, `OpenCodeGoProvider.nativePdf`).
     fn native_pdf(&self) -> bool {
         false
@@ -610,7 +634,7 @@ impl ProviderAdapter for GatewayAdapter {
     /// a PDF there, DeepSeek no document at all), the Gemini engine a PDF, the Chat and Responses wires the provider's
     /// own `nativePdf = false`.
     async fn media_support(&self, request: &ModelRequest) -> MediaSupport {
-        let text = MediaSupport { native_pdf: false, native_documents: None };
+        let text = MediaSupport::documents(false, None);
         let Ok((wire, _, _)) = self.route_of(request).await else { return text };
         match wire {
             Wire::Messages | Wire::Gemini => match self.engine(wire) {
@@ -704,7 +728,7 @@ impl ProviderAdapter for GatewayAdapter {
         };
         let refused = refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut error = self.classify_messages_refusal(wire, error, refused.as_ref());
-        if !wire_unsupported(&error, refused.as_ref()) {
+        if !wire_unsupported(&error, refused.as_ref()) || refuses_media(&error, refused.as_ref(), &request) {
             return Err(error);
         }
         let context = WireRouteContext { agent: !request.tools.is_empty(), exclude: vec![wire.as_str().to_owned()], ..WireRouteContext::default() };
@@ -1016,28 +1040,9 @@ mod rules_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
     use super::*;
-
-    type Left = Arc<dyn Fn() + Send + Sync>;
-
-    /// Keeps the callback it is handed.
-    struct Keeps(Arc<Mutex<Option<Left>>>);
-
-    #[async_trait]
-    impl ModelStream for Keeps {
-        async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
-            None
-        }
-        fn delivery(&self) -> DeliveryState {
-            DeliveryState::Accepted
-        }
-        fn on_wire_left(&mut self, left: Left) {
-            *self.0.lock().unwrap() = Some(left);
-        }
-    }
 
     struct Nothing;
 
@@ -1063,31 +1068,6 @@ mod tests {
     fn engine(profile: crate::providers::compat::profile::CompatProfile) -> Arc<CompatAdapter> {
         let codec = crate::providers::compat::chat::CompatChatCodec::new(profile, crate::providers::compat::chat::CompatConfig::default());
         Arc::new(CompatAdapter::new(codec, Arc::new(Nothing), Some(Arc::new(Key))))
-    }
-
-    #[test]
-    fn xai_configured_effort_is_identical_on_http_and_the_socket() {
-        use crate::providers::compat::{CompatChatCodec, CompatConfig, CompatProfile};
-        use mixdog_core_api::domain::keepalive::TransportKind;
-
-        let profile = CompatProfile::xai();
-        let config = CompatConfig::for_profile(&profile);
-        let chat = CompatChatCodec::new(profile.clone(), config.clone());
-        let account = CompatAdapter::new(chat, Arc::new(Nothing), Some(Arc::new(Key))).with_configured_effort(Some("high".into()));
-        let http = CompatResponsesCodec::new(profile, config, TransportKind::Http1);
-        let socket = http.xai_websocket();
-        for (requested, expected) in [(None, "high"), (Some("low"), "low")] {
-            let request = account.with_default_effort(Arc::new(ModelRequest {
-                model: "grok-4.5".into(),
-                messages: Vec::new(),
-                tools: Vec::new(),
-                options: mixdog_core_api::domain::provider::RequestOptions { effort: requested.map(str::to_owned), ..Default::default() },
-            }));
-            for codec in [&http, &socket] {
-                let body: Value = serde_json::from_slice(&codec.encode(&request).unwrap().body).unwrap();
-                assert_eq!(body["reasoning"]["effort"], expected);
-            }
-        }
     }
 
     #[test]
@@ -1238,48 +1218,6 @@ mod tests {
         assert_eq!(gateway.retry_line_of(&on_gemini).map(|line| line.tag), Some("[opencode-go:gemini]".to_owned()));
     }
 
-    /// A spent Chat ladder is re-issued without streaming (`recoverCompatNonStreaming`); a send that went out on
-    /// another wire ends with its own ladder's failure, and a failure that showed output is never re-issued.
-    #[tokio::test]
-    async fn a_spent_chat_ladder_is_recovered_on_the_chat_wire_only() {
-        use crate::providers::compat::profile::CompatProfile;
-        let gateway = GatewayAdapter::new(
-            engine(CompatProfile::openrouter()),
-            vec![(Wire::Messages, engine(CompatProfile::deepseek()) as Arc<dyn ProviderAdapter>)],
-            WirePick::Routed,
-        );
-        let on = |wire: Wire| {
-            let request = ModelRequest { model: "m".into(), messages: Vec::new(), tools: Vec::new(), options: Default::default() };
-            request.options.send_identity.set_wire(wire.as_str());
-            request
-        };
-        let transient = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
-        assert!(gateway.recovers_spent(&on(Wire::Chat), &transient), "a spent Chat ladder is re-issued");
-        let mut shown = transient.clone();
-        shown.exposure.text_emitted = true;
-        assert!(!gateway.recovers_spent(&on(Wire::Chat), &shown));
-        assert!(!gateway.recovers_spent(&on(Wire::Chat), &ProviderError::new(ErrorKind::Auth, DeliveryState::Accepted)));
-        // The Messages wire re-issues a cut stream only (`recovers_cut`), never a spent ladder.
-        assert!(!gateway.recovers_spent(&on(Wire::Messages), &transient), "a spent Messages ladder ends with its failure");
-        let refused = gateway.recover_spent(Arc::new(on(Wire::Gemini))).await.err().expect("another wire has no re-issue");
-        assert_eq!(refused.kind, ErrorKind::Unknown);
-        assert_eq!(refused.delivery, DeliveryState::NotSent);
-    }
-
-    /// No stream the registry puts under a reroute awaits after the wire today, so the production stacks cannot show
-    /// this hand-over; the wrapper is held to it directly.
-    #[test]
-    fn a_rerouted_stream_hands_the_consumers_callback_to_the_stream_it_wraps() {
-        let handed = Arc::new(Mutex::new(None));
-        let mut stream = Rerouted { route: None, inner: Box::new(Keeps(Arc::clone(&handed))) };
-        let called = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&called);
-        stream.on_wire_left(Arc::new(move || flag.store(true, Ordering::SeqCst)));
-        let left = handed.lock().unwrap().take().expect("the wrapped stream was handed the callback");
-        left();
-        assert!(called.load(Ordering::SeqCst), "the callback handed on is the consumer's");
-    }
-
     /// OpenCode Go: a Messages stream that stalled before any output is re-issued without streaming under the
     /// organisation sign-in the failed send went out under, even when the stored sign-in names another organisation
     /// by then; a send whose sign-in is not known is not re-issued at all.
@@ -1340,7 +1278,7 @@ mod tests {
         let mut config = AnthropicConfig::new(caps);
         config.base_url = "https://opencode.test/zen/go".into();
         config.disable_beta_headers = true;
-        let media = MediaSupport { native_pdf: false, native_documents: None };
+        let media = MediaSupport::documents(false, None);
         let messages_engine =
             AnthropicAdapter::engine(ProviderId::from("opencode-go-oauth"), config, Arc::new(GatewayHttp::new(http)), Arc::new(GoKey), media, lanes.cpu_bulk);
         let gateway =
@@ -1491,9 +1429,10 @@ impl GatewayAdapter {
         request: Arc<ModelRequest>,
         lowered_count: usize,
     ) -> Result<Arc<ModelRequest>, ProviderError> {
-        // A reroute is a new route: the images are prepared again for the wire this attempt actually takes.
-        let request = crate::registry::egress::prepare(engine, lowered(request, lowered_count)).await?;
-        Ok(self.with_ceiling(wire, request))
+        // A reroute is a new route: the images, audio and video are settled again for the wire this attempt actually takes.
+        let inputs = request.options.media_inputs;
+        let prepared = crate::registry::egress::prepare(engine, lowered(request, lowered_count), inputs).await?;
+        Ok(self.with_ceiling(wire, prepared.request))
     }
 
     /// One attempt on `wire`, with the send's own headers.

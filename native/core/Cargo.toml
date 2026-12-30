@@ -76,6 +76,7 @@ members = [
     "crates/mixdog-ssh",
     "crates/mixdog-connections",
     "crates/mixdog-exthost-worker",
+    "crates/mixdog-hwp",
     "crates/mixdog-highlight",
     "crates/mixdog-imaging",
     "crates/mixdog-image-egress",
@@ -128,6 +129,7 @@ exclude = [
     "vendor/rtc-ice",
     "vendor/rtc-sctp",
     "vendor/rtc-turn",
+    "vendor/tokio",
     "vendor/webrtc",
 ]
 
@@ -135,7 +137,7 @@ exclude = [
 # == root package.json version; scripts/check-release-version.mjs enforces it.
 # Only the version-bearing binaries (mixdog-cli, mixdog-entry) inherit this; library crates pin
 # `version = "0.0.0"` so a version-only release commit does not re-key and recompile the workspace.
-version = "1.5.9"
+version = "1.5.10"
 edition = "2024"
 publish = false
 
@@ -245,6 +247,11 @@ debug-assertions = false
 [profile.dev.package.mixdog-xlsx-formula]
 opt-level = 3
 
+# Walks every character of what it is given (token estimates, JSON, locale order), over the whole conversation at each
+# compaction: a small crate everything builds on and few edits touch.
+[profile.dev.package.mixdog-js]
+opt-level = 3
+
 # Pixel loops (Lanczos3 resampling, AVIF 10-bit YCbCr conversion) run over 12-16.7 MP canvases in tests; unoptimised, they time out at 120 s on 4-core CI runners.
 [profile.dev.package.mixdog-imaging]
 opt-level = 3
@@ -332,6 +339,7 @@ mixdog-xlsx-formula = { path = "crates/mixdog-xlsx-formula" }
 mixdog-pdf = { path = "crates/mixdog-pdf" }
 mixdog-exthost-worker = { path = "crates/mixdog-exthost-worker" }
 mixdog-highlight = { path = "crates/mixdog-highlight" }
+mixdog-hwp = { path = "crates/mixdog-hwp" }
 mixdog-imaging = { path = "crates/mixdog-imaging" }
 mixdog-image-egress = { path = "crates/mixdog-image-egress" }
 mixdog-image-vault = { path = "crates/mixdog-image-vault" }
@@ -407,6 +415,7 @@ ttf-parser = "=0.25.1"
 tiny-skia = "=0.11.4"
 rustybuzz = "=0.20.1"
 unicode-script = "0.5"
+unicode-width = "0.2.3" # terminal columns of a character
 unicode-bidi = "0.3"
 rayon = "1" # not in Codex; WP-GRAPH-GIT parallel graph parse (same major as mixdog-graph)
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -468,6 +477,8 @@ zstd = "0.13"
 zlib-rs = "0.6" # already in the tree as flate2's backend; strategies flate2 does not expose
 zip = { version = "9", default-features = false, features = ["deflate"] } # WP-SVC-MISC: tidy engine archives
 oem_cp = { version = "2", default-features = false, features = ["alloc"] } # CP437 entry names of ZIPs without the UTF-8 flag, as zip 2 decoded them
+# The Hangul document engine (.hwp/.hwpx), used by mixdog-hwp alone. Default features off: PDF import, web fonts and the wasm API.
+rhwp = { version = "=0.9.3", default-features = false }
 zeroize = "1" # s2b-scaffold: mixdog-ssh (1.9.1 already in the lock and the workspace-hack)
 # WP-WEBRTC: sans-I/O WebRTC stack and its async layer (same release, pinned together), libvpx
 # VP8 encoder (prebuilt static libvpx, checksum-verified at build), pure-Rust JPEG decoder.
@@ -514,3 +525,6 @@ rtc-ice = { path = "vendor/rtc-ice" }
 # rtc-sctp 0.21.1 whose association reports its counters and congestion state, with a 400 ms RTO floor and fair queueing
 # across streams (native/core/vendor/rtc-sctp/MIXDOG.md).
 rtc-sctp = { path = "vendor/rtc-sctp" }
+# tokio 1.54.1 whose blocking pool leaves a task queued when the OS has no resources for another thread, and always keeps one
+# idle thread to run it (native/core/vendor/tokio/MIXDOG.md).
+tokio = { path = "vendor/tokio" }

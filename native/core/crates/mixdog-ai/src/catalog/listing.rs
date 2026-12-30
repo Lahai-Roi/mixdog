@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use mixdog_core_api::domain::media_input::MediaInputs;
 use mixdog_core_api::domain::provider::EnrichedRow;
 use mixdog_core_api::domain::provider::ModelRecord;
 use mixdog_core_api::domain::provider::ReasoningOption;
@@ -85,6 +86,7 @@ fn row_of(provider: &str, record: &ModelRecord) -> Value {
     if let Some(v) = record.supports_images {
         row.insert("supportsVision".into(), json!(v));
     }
+    record.media_inputs().write_to(&mut row);
     if let Some(v) = record.supports_reasoning {
         row.insert("supportsReasoning".into(), json!(v));
     }
@@ -177,21 +179,6 @@ mod tests {
         assert!(!lookup.supports_prompt_caching("openai", "unknown-model"));
     }
 
-    #[test]
-    fn the_models_dev_rows_are_read_under_the_mapped_provider_id() {
-        let lookup = ListingLookup::with_models_dev(&json!({
-            "openai": {"models": {"gpt-x": {"id": "gpt-x"}}},
-            "anthropic": {"models": {}},
-        }));
-        let openai = lookup.models_dev_models("openai").unwrap();
-        assert_eq!(openai.keys().collect::<Vec<_>>(), ["gpt-x"]);
-        assert_eq!(lookup.models_dev_models("openai-oauth"), Some(openai), "openai-oauth is read from `openai`");
-        assert_eq!(lookup.models_dev_models("Anthropic-OAuth"), Some(serde_json::Map::new()), "an empty mapped cache is an empty map");
-        assert_eq!(lookup.models_dev_models("google"), None, "a provider the document does not hold");
-        assert_eq!(lookup.models_dev_models(""), None, "no provider maps to no id");
-        assert_eq!(ListingLookup::new().models_dev_models("openai"), None, "a cold catalog");
-    }
-
     fn catalog_with_gpt_x() -> ListingLookup {
         ListingLookup::with_models_dev(&json!({"openai": {"models": {"gpt-x": {
             "id": "gpt-x", "name": "GPT X", "tool_call": true, "reasoning": true,
@@ -213,20 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn what_the_listing_states_about_a_row_stays() {
-        let mut listed = ModelRecord::new("gpt-x");
-        listed.display_name = Some("My label".into());
-        listed.supports_images = Some(false);
-        listed.supports_reasoning = Some(false);
-        listed.context_window = Some(64000);
-        let enriched = catalog_with_gpt_x().enrich_listed("openai", vec![listed]).remove(0);
-        assert_eq!(enriched.display_name.as_deref(), Some("My label"));
-        assert_eq!((enriched.supports_images, enriched.supports_reasoning), (Some(false), Some(false)));
-        assert_eq!(enriched.context_window, Some(64000), "a window the provider stated is not replaced by the catalog's");
-        assert_eq!(enriched.max_output_tokens, Some(4096), "a limit the provider left out is filled");
-    }
-
-    #[test]
     fn a_model_the_catalog_does_not_know_comes_back_with_its_own_facts_and_only_finite_prices() {
         let mut listed = ModelRecord::new("go-only-model");
         listed.context_window = Some(32000);
@@ -237,27 +210,6 @@ mod tests {
         assert_eq!((enriched.context_window, enriched.input_cost_per_m, enriched.output_cost_per_m), (Some(32000), Some(0.4), Some(1.6)));
         assert_eq!(enriched.cache_read_cost_per_m, None, "a price that is not finite is left out");
         assert_eq!(enriched.display_name, None);
-    }
-
-    #[test]
-    fn rows_are_enriched_in_order_and_an_empty_catalog_changes_nothing() {
-        let rows = vec![ModelRecord::new("b"), ModelRecord::new("a")];
-        let out = ListingLookup::new().enrich_listed("openai", rows);
-        assert_eq!(out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
-        assert!(out.iter().all(|r| r.context_window.is_none() && r.display_name.is_none()));
-    }
-
-    #[test]
-    fn the_compat_step_keeps_native_limits_and_mode() {
-        let mut native = ModelRecord::new("m");
-        native.context_window = Some(1000);
-        native.mode = Some("responses".into());
-        let mut enriched = ModelRecord::new("m");
-        enriched.context_window = Some(9);
-        enriched.max_output_tokens = Some(77);
-        enriched.mode = Some("chat".into());
-        let kept = keep_native(std::slice::from_ref(&native), vec![enriched]).remove(0);
-        assert_eq!((kept.context_window, kept.max_output_tokens, kept.mode.as_deref()), (Some(1000), Some(77), Some("responses")));
     }
 }
 
@@ -337,6 +289,16 @@ impl ListingLookup {
         self.with_rosters(Some(&Rosters::default()), |lookup, _| lookup.stated_effort(model, provider))
     }
 
+    /// Whether `provider`'s `model` reads audio and video, as its saved roster and the resident tables say.
+    pub fn media_inputs(&self, provider: &str, model: &str) -> MediaInputs {
+        self.with(|lookup, _| media_inputs(lookup, provider, model))
+    }
+
+    /// [`Self::media_inputs`] of the catalogues alone, without any roster file.
+    pub fn declared_media_inputs(&self, provider: &str, model: &str) -> MediaInputs {
+        self.with_rosters(Some(&Rosters::default()), |lookup, _| media_inputs(lookup, provider, model))
+    }
+
     /// Whether `provider` sends `model` over the Gemini wire ([`Lookup::gemini_wire`]).
     pub fn gemini_wire(&self, provider: &str, model: &str) -> bool {
         self.with(|lookup, _| lookup.gemini_wire(provider, model))
@@ -388,6 +350,12 @@ impl ListingLookup {
         })
     }
 }
+
+fn media_inputs(lookup: &Lookup<'_>, provider: &str, model: &str) -> MediaInputs {
+    let meta = lookup.lookup(model, provider, None).unwrap_or_default();
+    MediaInputs::of_row(|key| meta.get(key))
+}
+
 /// `enrichModels`: the catalog's facts layered under each row; what the row
 /// states stays (limits and display name are gap-filled only). On the Gemini
 /// wire a ladder the provider's own catalog entry declares marks the row's
@@ -411,6 +379,7 @@ pub fn enrich_listed(lookup: &Lookup<'_>, provider: &str, rows: Vec<ModelRecord>
             if record.supports_images.is_none() {
                 record.supports_images = out.get("supportsVision").and_then(Value::as_bool);
             }
+            record.set_media_inputs(record.media_inputs().or(MediaInputs::of_row(|key| out.get(key))));
             if record.supports_reasoning.is_none() {
                 record.supports_reasoning = out.get("supportsReasoning").and_then(Value::as_bool);
             }

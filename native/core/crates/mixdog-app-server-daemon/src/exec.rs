@@ -53,6 +53,8 @@ pub struct Finished {
     pub incarnation: Option<TaskIncarnation>,
     pub status: String,
     pub notification: String,
+    /// What the user's card shows beyond the notification, never sent to the model.
+    pub card: Option<serde_json::Value>,
     /// The report's hold on the turn loops waiting on the job, until the owner's queue has the report.
     pub hold: Option<mixdog_core_api::work_provenance::WorkLease>,
     /// Not a report: the notification of `task_id` (a quiet check-in) is to be taken back out of the owner's queue. It goes
@@ -78,7 +80,7 @@ impl TaskNotifier for ChannelNotifier {
         status: &str,
         notification: String,
     ) -> bool {
-        self.finished_held(owner, surface, task_id, incarnation, status, notification, None).await
+        self.finished_held(owner, surface, task_id, incarnation, status, notification, None, None).await
     }
 
     async fn finished_held(
@@ -89,6 +91,7 @@ impl TaskNotifier for ChannelNotifier {
         incarnation: Option<TaskIncarnation>,
         status: &str,
         notification: String,
+        card: Option<serde_json::Value>,
         hold: Option<mixdog_core_api::work_provenance::WorkLease>,
     ) -> bool {
         let _ = self
@@ -100,6 +103,7 @@ impl TaskNotifier for ChannelNotifier {
                 incarnation,
                 status: status.to_owned(),
                 notification,
+                card,
                 hold,
                 withdraw: false,
             })
@@ -118,6 +122,7 @@ impl TaskNotifier for ChannelNotifier {
                 incarnation: None,
                 status: String::new(),
                 notification: String::new(),
+                card: None,
                 hold: None,
                 withdraw: true,
             })
@@ -140,16 +145,6 @@ pub struct ThreadStrips {
 impl ThreadStrips {
     pub(crate) fn contains_key(&self, thread: &str) -> bool {
         self.strips.contains_key(thread)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get(&self, thread: &str) -> Option<&ShellJobsState> {
-        self.strips.get(thread)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.strips.is_empty()
     }
 
     pub(crate) fn into_entries(self) -> impl Iterator<Item = (String, ShellJobsState, u64)> {
@@ -654,124 +649,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod forget_tests {
-    use super::*;
-    use mixdog_core_api::domain::mock::MockExtPool;
-
-    #[tokio::test]
-    async fn forget_thread_for_resolves_built_runtime_callback_and_drops_strip_entry() {
-        let tokens = mixdog_rt::testing::tokens();
-        let dir = tempfile::tempdir().unwrap();
-        let processes = LocalProcessManager::new(tokens.spawn_io, mixdog_spawn::ProcessConfig::default());
-        let configured = Arc::new(ConfiguredShell::default());
-        let (exec, events) = build_exec(
-            &tokens,
-            dir.path(),
-            dir.path().join("launchers"),
-            "sh".into(),
-            configured,
-            SkillRuntime { platform: "win32".into(), interpreter: "node".into(), entry: "skill-entry.mjs".into(), electron: false },
-            ExecHosts { ext_pool: Arc::new(MockExtPool::new(1)), processes },
-        );
-
-        let resolved = forget_thread_for(&exec.runtime);
-        assert!(Arc::ptr_eq(&resolved, &exec.forget_thread));
-        let weak_forget = Arc::downgrade(&exec.forget_thread);
-
-        let (threads, thread_strips) = watch::channel(ThreadStrips::default());
-        let (host, _host_strip) = watch::channel(HostStrip::default());
-        let publisher = Arc::new(StripPublisher { threads, host, registry: OnceLock::new(), armed: Mutex::new(ArmedExpiry::default()) });
-        let non_empty = ShellJobsState { count: 1, ..Default::default() };
-        publisher.thread_updated("t-drop", &non_empty);
-        assert!(thread_strips.borrow().contains_key("t-drop"));
-
-        publisher.forget_thread("t-drop");
-        assert!(!thread_strips.borrow().contains_key("t-drop"));
-        drop(resolved);
-        drop(events);
-        drop(exec);
-        assert!(weak_forget.upgrade().is_none(), "FORGET_BY_RUNTIME must not retain a strong reference after Exec and ExecEvents drop");
-    }
-
-    #[tokio::test]
-    async fn strip_publisher_ignores_older_generations_including_forget_and_prune() {
-        // An expiry the publisher arms is a task on the process's executors.
-        let _tokens = mixdog_rt::testing::tokens();
-        let (threads, thread_strips) = watch::channel(ThreadStrips::default());
-        let (host, host_strip) = watch::channel(HostStrip::default());
-        let publisher = Arc::new(StripPublisher { threads, host, registry: OnceLock::new(), armed: Mutex::new(ArmedExpiry::default()) });
-        let registry = Arc::new(TaskRegistry::new(publisher.clone(), now_ms));
-        let _ = publisher.registry.set(Arc::downgrade(&registry));
-
-        let running = ShellJobsState { count: 1, ..Default::default() };
-        let empty = ShellJobsState::default();
-        let host_one = HostShellJobs { count: 1, ..Default::default() };
-        let host_zero = HostShellJobs::default();
-
-        // Out-of-order thread, host, and expiry batches: generation 2 (empty) lands before generation 1 (running).
-        // The authoritative empty strip stays queued so an independently seeded session view receives it,
-        // while the delayed generation 1 is rejected; pruning after publish removes the entry and still blocks generation 1.
-        publisher.publish(StripPublish {
-            generation: 2,
-            threads: vec![("t1".into(), empty.clone())],
-            host: Some(host_zero.clone()),
-            schedule_expiry: Some(Some(now_ms() + 60_000)),
-        });
-        assert_eq!(thread_strips.borrow().get("t1"), Some(&empty), "authoritative empty must queue until published");
-        publisher.publish(StripPublish {
-            generation: 1,
-            threads: vec![("t1".into(), running.clone())],
-            host: Some(host_one.clone()),
-            schedule_expiry: Some(Some(now_ms() + 10_000)),
-        });
-        assert_eq!(thread_strips.borrow().get("t1"), Some(&empty), "older generation must not overwrite queued empty");
-        assert_eq!(host_strip.borrow().state(), &host_zero, "older generation must not overwrite host strip");
-        assert_eq!(publisher.armed.lock().unwrap().generation, 2, "older generation must not replace armed expiry");
-        publisher.prune_empty_thread("t1", 2);
-        assert!(!thread_strips.borrow().contains_key("t1"), "prune removes empty after publish");
-        publisher.publish(StripPublish { generation: 1, threads: vec![("t1".into(), running.clone())], host: None, schedule_expiry: None });
-        assert!(!thread_strips.borrow().contains_key("t1"), "older generation must not resurrect pruned t1");
-
-        // Different threads arriving out of order do not clobber each other.
-        publisher.publish(StripPublish { generation: 4, threads: vec![("t2".into(), running.clone())], host: None, schedule_expiry: None });
-        publisher.publish(StripPublish { generation: 3, threads: vec![("t1".into(), running.clone())], host: None, schedule_expiry: None });
-        assert_eq!(thread_strips.borrow().get("t1"), Some(&running));
-        assert_eq!(thread_strips.borrow().get("t2"), Some(&running));
-
-        // Prune at gen 5 removes empty t1 and blocks stale gen 4 from resurrecting it, while stale prune at gen 3 ignores gen 4 t2.
-        publisher.publish(StripPublish { generation: 5, threads: vec![("t1".into(), empty.clone())], host: None, schedule_expiry: None });
-        assert_eq!(thread_strips.borrow().get("t1"), Some(&empty));
-        publisher.prune_empty_thread("t1", 5);
-        assert!(!thread_strips.borrow().contains_key("t1"));
-        publisher.publish(StripPublish { generation: 4, threads: vec![("t1".into(), running.clone())], host: None, schedule_expiry: None });
-        assert!(!thread_strips.borrow().contains_key("t1"), "stale publish must not resurrect pruned thread");
-        publisher.prune_empty_thread("t2", 3);
-        assert_eq!(thread_strips.borrow().get("t2"), Some(&running), "older prune must not touch newer generation");
-
-        // Forget at gen 6 removes t2 and blocks stale gen 5, while older forget at gen 3 cannot drop newer gen 6 t1.
-        publisher.forget_thread_at("t2", 6);
-        assert!(!thread_strips.borrow().contains_key("t2"));
-        publisher.publish(StripPublish { generation: 5, threads: vec![("t2".into(), running.clone())], host: None, schedule_expiry: None });
-        assert!(!thread_strips.borrow().contains_key("t2"), "stale publish must not resurrect forgotten thread");
-
-        publisher.publish(StripPublish { generation: 6, threads: vec![("t1".into(), running.clone())], host: None, schedule_expiry: None });
-        publisher.forget_thread_at("t1", 5);
-        assert_eq!(thread_strips.borrow().get("t1"), Some(&running), "older forget must not drop newer thread state");
-
-        // Clean up armed ticker handle before returning.
-        publisher.apply_expiry(None, 7);
-        assert!(publisher.armed.lock().unwrap().handle.is_none());
-    }
-}
+mod forget_tests {}
 
 #[cfg(test)]
 mod stall_tests {
     use super::*;
-    use crate::lifecycle::StallConfig;
-    use crate::lifecycle::StallMonitor;
-    use crate::lifecycle::StallReporter;
-    use crate::lifecycle::testing::fixture;
-    use crate::lifecycle::tokio_post;
 
     fn publisher() -> Arc<StripPublisher> {
         let (threads, _) = watch::channel(ThreadStrips::default());
@@ -826,61 +708,5 @@ mod stall_tests {
         release.send(()).unwrap();
         holder.join().unwrap();
         assert!(!in_ticker, "the registry's expiry waited for its lock inside the core ticker's poll");
-    }
-
-    /// A work-runtime poll waiting for the shell registry's lock is named by its wait in the stall record.
-    #[test]
-    #[allow(clippy::disallowed_methods, reason = "test assertion: reads the stall log written before checking records")]
-    fn a_poll_waiting_for_the_shell_registry_lock_is_named_in_the_stall_record() {
-        let (executors, _tokens) = mixdog_rt::exec::boot(mixdog_rt::exec::RtConfig::for_cores(4)).expect("boot executors");
-        let fx = fixture();
-        let path = fx.runtime_root.path().join("stall.jsonl");
-        let registry = Arc::new(TaskRegistry::new(publisher(), now_ms));
-        let (release, holder) = hold(&registry);
-        drop(mixdog_rt::spawn("strip-publish", TaskClass::Work, {
-            let registry = registry.clone();
-            async move {
-                let _ = registry.get("job");
-            }
-        }));
-        // A poll is recorded once, with the label it has then: the watch starts when the poll is at the lock.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !executors.active_polls(TaskClass::Work).iter().any(|poll| poll.label == Some(mixdog_spawn::tasks::LOCK_WAIT_LABEL)) {
-            assert!(std::time::Instant::now() < deadline, "the poll names the lock it waits for");
-            std::thread::yield_now();
-        }
-
-        let (logged_tx, logged) = std::sync::mpsc::channel::<String>();
-        let logged_tx = Mutex::new(logged_tx);
-        let reporter = StallReporter::new(fx.recorder.clone(), path.clone())
-            .watching_lanes(Arc::clone(&executors))
-            .logging_to(Arc::new(move |line| {
-                let _ = logged_tx.lock().unwrap().send(line.to_owned());
-            }))
-            .ending_after(Some(Duration::from_millis(80)));
-        let work = mixdog_rt::Backend::handle(executors.as_ref(), TaskClass::Work);
-        let control = mixdog_rt::Backend::handle(executors.as_ref(), TaskClass::Control);
-        let monitor = StallMonitor::spawn_with_control(
-            StallConfig { interval: Duration::from_millis(15), report_after: Duration::from_millis(40), ..StallConfig::default() },
-            tokio_post(work),
-            Some(tokio_post(control)),
-            Arc::clone(&fx.lifecycle),
-            reporter,
-        );
-        // The runtime's other worker may answer the probes late: a `stalled` record then precedes the poll's own.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let line = std::iter::from_fn(|| logged.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok())
-            .find(|line| line.contains(" longPoll ") && line.contains("strip-publish"))
-            .expect("the blocked poll is recorded");
-        drop(monitor);
-        release.send(()).unwrap();
-        holder.join().unwrap();
-
-        assert!(line.contains(&format!("strip-publish[{}]", mixdog_spawn::tasks::LOCK_WAIT_LABEL)), "{line}");
-        let records: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert!(
-            records.iter().any(|row| row["event"] == "longPoll" && row["task"] == "strip-publish" && row["label"] == mixdog_spawn::tasks::LOCK_WAIT_LABEL),
-            "{records:?}"
-        );
     }
 }

@@ -2,6 +2,7 @@ import { type Dispatch, type SetStateAction, useContext, useEffect } from 'react
 import { SteerContext } from './steer-actions';
 import { restoreDraftHandoff } from './composer-attachment-restore';
 import { scheduleComposerAutoFocus } from './use-composer-focus';
+import { reselectComposerSkill } from './composer-skill';
 import { leavePromptHistory } from './use-composer-history';
 import { parkComposerRecovery } from './use-composer-submission';
 import type { ComposerAttachment } from './composer-support';
@@ -64,6 +65,7 @@ export function useComposerSteerHandoff({
           )
         )
           return false;
+        reselectComposerSkill(activeIdentityScope.current, value.skill);
         if (replace) leavePromptHistory(historyNavigation, attachmentsRef.current);
         if (notice) showNotice(notice);
         scheduleComposerAutoFocus(textarea, true);

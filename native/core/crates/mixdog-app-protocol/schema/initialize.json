@@ -314,12 +314,22 @@
     "RemoteCapabilities": {
       "description": "The features Node's relay announced to a phone in its challenge, each true when this core serves it. Node offered every flag but `nativePush` always; `nativePush` only while the relay could deliver a native push (`relayNativePlatforms().length > 0`).",
       "properties": {
+        "activityRailLayout": {
+          "default": false,
+          "description": "`desktop.activityRailLayout` is written: every item of the activity rail moves. A core without it stores the pins alone, even where its config still holds a layout.",
+          "type": "boolean"
+        },
         "browserDrive": {
           "description": "The remote browser pane may send the `viewport` control.",
           "type": "boolean"
         },
         "browserFit": {
           "description": "A take-over's fit is honored and frames are marked.",
+          "type": "boolean"
+        },
+        "browserInputOrder": {
+          "default": false,
+          "description": "Input to a page is applied one at a time in the order it arrives, and its `order` (`browser/command`) is kept, so a phone sends it without waiting for each answer.",
           "type": "boolean"
         },
         "browserSessionTabs": {
@@ -373,6 +383,11 @@
           "description": "Terminal resizes follow the size-owner claim.",
           "type": "boolean"
         },
+        "terminalNumbers": {
+          "default": false,
+          "description": "A session terminal's tab may have any 32-bit number (`session-terminal:<id>:<n>`). A core without it takes one of three digits and gives a terminal asked for under another id one of its own.",
+          "type": "boolean"
+        },
         "usageRequests": {
           "description": "The usage ledger's request list.",
           "type": "boolean"
@@ -423,8 +438,10 @@
             }
           ],
           "default": {
+            "activityRailLayout": false,
             "browserDrive": false,
             "browserFit": false,
+            "browserInputOrder": false,
             "browserSessionTabs": false,
             "browserWebrtc": 0,
             "fileDownloads": false,
@@ -437,6 +454,7 @@
             "routeEffortAuto": false,
             "secretInput": false,
             "termSizeOwner": false,
+            "terminalNumbers": false,
             "usageRequests": false,
             "visualize": false
           },

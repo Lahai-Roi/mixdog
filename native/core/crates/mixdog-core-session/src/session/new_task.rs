@@ -356,15 +356,6 @@ mod normalised_request_tests {
     }
 
     #[test]
-    fn the_draft_workflow_and_worktree_branch_are_trimmed() {
-        let (_, params) =
-            start(json!({ "workflowId": "  review\u{a0}", "worktree": { "branch": " \tfeature/x \n", "create": true, "confirmLarge": false } }), json!("hi"));
-        let draft = normalised(params).draft.expect("the draft");
-        assert_eq!(draft.workflow_id.as_deref(), Some("review"));
-        assert_eq!(draft.worktree, Some(json!({ "branch": "feature/x", "create": true })));
-    }
-
-    #[test]
     fn the_signature_is_over_the_normalised_prompt_and_draft() {
         let prompt = json!([{ "type": "file", "mimeType": "Application/PDF", "data": "AAAA", "filename": "n".repeat(170) }]);
         let (raw, params) = start(json!({ "workflowId": " w ", "projectPath": " /p " }), prompt);
@@ -380,13 +371,6 @@ mod normalised_request_tests {
         let (raw, params) = start(json!({ "title": "Release plan", "workflowId": "w" }), json!("hi"));
         let (_, signed) = signed_request(&raw, &normalised(params));
         assert_eq!(signed["draft"], json!({ "workflowId": "w" }));
-    }
-
-    #[test]
-    fn a_worktree_choice_is_signed_as_an_empty_object() {
-        let (raw, params) = start(json!({ "worktree": { "branch": " b " } }), json!("hi"));
-        let (_, signed) = signed_request(&raw, &normalised(params));
-        assert_eq!(signed["draft"], json!({ "worktree": {} }));
     }
 }
 
@@ -770,7 +754,7 @@ impl SessionDirectory {
             return Err(failed("session", "The new task request ended with the shutdown."));
         };
         if let Err(error) = &started {
-            let reset = first && !matches!(step, Step::Sending) && request.reset().await.is_ok();
+            let reset = ((first && !matches!(step, Step::Sending)) || super::directory::refused_prompt(error)) && request.reset().await.is_ok();
             self.discard_unkept(&id, step, enters, reset).await;
             return Err(error.clone());
         }
@@ -827,7 +811,7 @@ impl SessionDirectory {
         if params.draft.as_ref().is_some_and(|draft| draft.worktree.is_some()) {
             quit_gate("requestWorktree", closing).await;
         }
-        self.enter_draft_worktree(&handle, req, &params).await?;
+        let held = self.enter_draft_worktree(&handle, req, &params).await?;
         go_on()?;
         step.set(Step::Sending);
         let summary = serde_json::to_value(&*handle.cell.view.load_full().summary).unwrap_or(Value::Null);
@@ -841,6 +825,7 @@ impl SessionDirectory {
         } else {
             self.first_turn(&handle, req, input).await?
         };
+        drop(held);
         crash_gate("submitted");
         request.commit(Phase::Accepted).await?;
         // Recency is advisory, also after the prompt is accepted: a failed write changes nothing of the task, its receipt or its

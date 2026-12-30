@@ -16,7 +16,15 @@ import {
   type SidePanelPosition,
 } from './side-panel-preferences';
 import { getLinkPreview, setLinkPreview } from './link-preview-preference';
-import { COMPOSER_STYLES, getComposerStyle, setComposerStyle, type ComposerStyle } from './composer-style-preference';
+import {
+  applyPreset,
+  getComposerLayout,
+  PRESET_IDS,
+  type PresetId,
+  presetOf,
+  setComposerLayout,
+} from './composer-layout';
+import { isMobileRemoteSurface } from './mobile-surface';
 import { getQuestionConfirm, setQuestionConfirm } from './question-confirm-preference';
 import { getTimeFormat, setTimeFormat, type TimeFormat } from './time-format-preference';
 import { CHAT_TEXT_SCALES, getChatTextSize, setChatTextSize, type ChatTextSize } from './chat-text-size-preference';
@@ -27,13 +35,14 @@ import {
   normalizeFontSettings,
   setFontSettings,
   storedFontFamily,
-  UI_SCALE_RANGE,
+  UI_SIZE_RANGE,
 } from './appearance/font-settings';
 import {
   setToolActivityExpansion,
   storedToolActivityExpansion,
   type ToolActivityExpansion,
 } from './tool-activity-expansion';
+import { isReplyStyle, type ReplyStyle } from '../shared/reply-style';
 import { getNextMessageSuggestion, setNextMessageSuggestion } from './next-message-suggestion-preference';
 import { getStartupView, setStartupView, type StartupView } from './startup-view-preference';
 import { getSessionTabMode, setSessionTabMode, type SessionTabMode } from './session-tab-mode';
@@ -61,6 +70,14 @@ const APPLIES_TO: Readonly<Record<string, string>> = {
   terminalScrollback: 'terminal scrollback: open terminals in every window at once, and new ones',
 };
 
+/** The conversation's layout on this device, named by the preset it is. */
+const composerLayout = () => getComposerLayout('conversation', isMobileRemoteSurface());
+const readComposerStyle = () => presetOf(composerLayout(), 'conversation', isMobileRemoteSurface()) ?? 'custom';
+const writeComposerStyle = (style: PresetId): boolean => {
+  const phone = isMobileRemoteSurface();
+  return setComposerLayout(applyPreset(composerLayout(), style, 'conversation', phone), 'conversation', phone);
+};
+
 async function readDesktopAppearance(api: DesktopApi) {
   const [skinMod, userThemeMod, presetsMod] = await Promise.all([
     import('./desktop-skin'),
@@ -71,7 +88,8 @@ async function readDesktopAppearance(api: DesktopApi) {
     markdownDefaultView: (await api.readMarkdownDefaultView?.()) ?? null,
     linkPreview: getLinkPreview(),
     toolActivityExpansion: storedToolActivityExpansion(),
-    composerStyle: getComposerStyle(),
+    replyStyle: (await api.readReplyStyle?.()) ?? null,
+    composerStyle: readComposerStyle(),
     questionAnswerConfirm: getQuestionConfirm(),
     theme: getDesktopThemePreference(),
     themes: desktopThemeOptions(),
@@ -83,7 +101,7 @@ async function readDesktopAppearance(api: DesktopApi) {
     chatTextSize: getChatTextSize(),
     uiFont: getFontSettings().ui,
     codeFont: getFontSettings().mono,
-    uiScale: getFontSettings().uiScale,
+    uiSize: getFontSettings().uiSize,
     codeSize: getFontSettings().codeSize,
     codeLigatures: getFontSettings().ligatures,
     skinOuterTransparency: skinMod.getSkinOuterTransparency(),
@@ -120,8 +138,12 @@ function assertAppearanceInput(
     !TOOL_ACTIVITY_EXPANSIONS.includes(String(input.toolActivityExpansion))
   )
     throw new Error('toolActivityExpansion must be collapsed, commands or all');
-  if (input.composerStyle !== undefined && !COMPOSER_STYLES.includes(input.composerStyle as ComposerStyle))
-    throw new Error(`composerStyle must be ${COMPOSER_STYLES.join(', ')}`);
+  if (input.replyStyle !== undefined) {
+    if (!isReplyStyle(input.replyStyle)) throw new Error('replyStyle must be concise or full');
+    hostMethod(api, 'writeReplyStyle');
+  }
+  if (input.composerStyle !== undefined && !PRESET_IDS.includes(String(input.composerStyle) as PresetId))
+    throw new Error(`composerStyle must be ${PRESET_IDS.join(', ')}`);
   if (input.questionAnswerConfirm !== undefined && typeof input.questionAnswerConfirm !== 'boolean')
     throw new Error('questionAnswerConfirm must be true or false');
   if (input.theme !== undefined && !before.themes.some((entry) => entry.value === input.theme))
@@ -153,9 +175,9 @@ function assertAppearanceInput(
     throw new Error('timeFormat must be system, 12h or 24h');
   if (input.chatTextSize !== undefined && !Object.hasOwn(CHAT_TEXT_SCALES, String(input.chatTextSize)))
     throw new Error(`chatTextSize must be one of ${Object.keys(CHAT_TEXT_SCALES).join(', ')}`);
-  if (input.uiScale !== undefined && normalizeFontSettings({ uiScale: input.uiScale }).uiScale !== input.uiScale)
+  if (input.uiSize !== undefined && normalizeFontSettings({ uiSize: input.uiSize }).uiSize !== input.uiSize)
     throw new Error(
-      `uiScale must be a multiple of ${UI_SCALE_RANGE.step} from ${UI_SCALE_RANGE.min} to ${UI_SCALE_RANGE.max}`
+      `uiSize must be a multiple of ${UI_SIZE_RANGE.step} px from ${UI_SIZE_RANGE.min} to ${UI_SIZE_RANGE.max}`
     );
   if (input.codeSize !== undefined && normalizeFontSettings({ codeSize: input.codeSize }).codeSize !== input.codeSize)
     throw new Error(`codeSize must be a whole number from ${CODE_SIZE_RANGE.min} to ${CODE_SIZE_RANGE.max}`);
@@ -201,8 +223,12 @@ export function desktopSetupPreferences(
         if (storedToolActivityExpansion() !== input.toolActivityExpansion)
           throw new Error('Tool activity expansion was not persisted');
       }
+      if (input.replyStyle !== undefined) {
+        const saved = await hostMethod(api, 'writeReplyStyle')(input.replyStyle as ReplyStyle);
+        if (saved !== input.replyStyle) throw new Error('Reply style was not persisted');
+      }
       if (input.composerStyle !== undefined) {
-        if (!setComposerStyle(input.composerStyle as ComposerStyle) || getComposerStyle() !== input.composerStyle)
+        if (!writeComposerStyle(String(input.composerStyle) as PresetId) || readComposerStyle() !== input.composerStyle)
           throw new Error('Composer style was not persisted');
       }
       if (input.questionAnswerConfirm !== undefined) {
@@ -223,7 +249,7 @@ export function desktopSetupPreferences(
         if (getFontSettings()[key] !== family) throw new Error('Desktop font was not persisted');
       }
       const fontPatch: Partial<ReturnType<typeof getFontSettings>> = {};
-      if (input.uiScale !== undefined) fontPatch.uiScale = input.uiScale as number;
+      if (input.uiSize !== undefined) fontPatch.uiSize = input.uiSize as number;
       if (input.codeSize !== undefined) fontPatch.codeSize = input.codeSize as number;
       if (input.codeLigatures !== undefined) fontPatch.ligatures = input.codeLigatures as boolean;
       if (Object.keys(fontPatch).length) {

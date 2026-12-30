@@ -106,20 +106,6 @@ test('a Blue model shows one Daybreak Blue switch, with no Auto reasoning switch
   assert.deepEqual(changes, [['daybreak', 'off']]);
 });
 
-test('switching Blue on writes the route parameter even without the Auto row', async (t) => {
-  const changes = [];
-  await renderEditor(t, {
-    modelParameterOptions: [DAYBREAK],
-    modelParameters: {},
-    onChangeModelParameter: (id, value) => changes.push([id, value]),
-  });
-  await act(async () => document.querySelector('.model-trigger').click());
-  const toggle = daybreakSwitch();
-  assert.equal(toggle.checked, false);
-  await act(async () => toggle.click());
-  assert.deepEqual(changes, [['daybreak', 'on']]);
-});
-
 test('the agent-role editor saves Blue on that route only', async (t) => {
   const host = document.createElement('main');
   document.body.append(host);
@@ -145,7 +131,7 @@ test('the agent-role editor saves Blue on that route only', async (t) => {
       })
     )
   );
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.mx-pick-room button').click());
   await act(async () => daybreakSwitch().click());
   assert.equal(selections.length, 1);
   assert.equal(selections[0].model, 'gpt-6-sol');

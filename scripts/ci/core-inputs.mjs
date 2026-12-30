@@ -16,9 +16,8 @@ export const CORE_INPUTS = [
   /^native\/core\//,
   // The libraries the core builds from these trees; mixdog-testkit native_mirrors reads their manifests and build scripts.
   /^native\/(mixdog-spawn|mixdog-patch|mixdog-graph|mixdog-secure-desktop)\//,
-  // mixdog-tools desktop/computer_recovery.rs reads the helper's sources; computer_gnome_extension.rs looks for
-  // native/gnome-extension above the executable, which in a test run is the checkout's.
-  /^native\/mixdog-computer\/src\//,
+  // mixdog-tools desktop/computer_gnome_extension.rs looks for native/gnome-extension above the executable, which in a test
+  // run is the checkout's.
   /^native\/gnome-extension\//,
   // core-real's tree-helper unit tests run with native/.config/nextest-standalone.toml; core-lint formats with native/rustfmt.toml.
   /^native\/\.config\//,
@@ -41,11 +40,9 @@ export const CORE_INPUTS = [
   /^packages\//,
   /^bin\//,
   /^package(-lock)?\.json$/,
-  // mixdog-cli build.rs (the Windows icon), mixdog-relay tests/tool_coturn.rs and tests/pages.rs.
+  // mixdog-cli build.rs (the Windows icon), mixdog-relay tests/tool_coturn.rs.
   /^apps\/desktop\/build\/mixdog\.ico$/,
   /^apps\/relay\/deploy\/coturn\//,
-  /^apps\/mobile\/src\/index\.html$/,
-  /^apps\/desktop\/src\/renderer\/remote-pairing-screen\.ts$/,
   // mixdog-app-server-daemon compose_connections_language.rs embeds the catalogs; mixdog-imaging tests/features.rs reads the
   // generated image types; mixdog-browser-engine approval/{classify,payment}.rs embed the approval classification corpus.
   /^apps\/desktop\/src\/shared\/native-ui-catalogs\.json$/,
@@ -67,15 +64,16 @@ const NODE_RUNTIME_TESTS = ['mixdog-entry', 'mixdog-office', 'mixdog-tui'];
 export const INPUT_READERS = [
   { inputs: /^packages\/protocol\//, tests: ['mixdog-app-protocol', ...NODE_RUNTIME_TESTS] },
   { inputs: /^packages\/protocol-client\//, tests: NODE_RUNTIME_TESTS },
+  { inputs: /^packages\/protocol-client\/test\/rows\//, tests: ['mixdog-view-model'] },
   {
     inputs: /^packages\/protocol-client\/conformance\//,
     tests: ['mixdog-app-server-client', 'mixdog-connections', 'mixdog-protocol', 'mixdog-session-view'],
   },
-  { inputs: /^packages\/protocol-client\/src\/actions\//, tests: ['mixdog-session-view'] },
   // The launcher the daemon-lifecycle test imports, with the modules it imports.
   { inputs: /^packages\/protocol-client\/src\//, tests: ['mixdog-daemon-lifecycle'] },
   { inputs: /^bin\//, tests: NODE_RUNTIME_TESTS },
   { inputs: /^package\.json$/, tests: ['mixdog-app-server-daemon', 'mixdog-cli', ...NODE_RUNTIME_TESTS] },
+  { inputs: /^package-lock\.json$/, tests: NODE_RUNTIME_TESTS },
   {
     inputs: /^src\//,
     tests: [
@@ -85,7 +83,6 @@ export const INPUT_READERS = [
       'mixdog-core-agents',
       'mixdog-core-config',
       'mixdog-core-domains',
-      'mixdog-core-replays',
       'mixdog-skill-scripts',
       ...NODE_RUNTIME_TESTS,
     ],
@@ -98,10 +95,8 @@ export const INPUT_READERS = [
       /^src\/runtime\/(agent\/orchestrator\/tools\/graph-manifest|effort-judge\/model-manifest|memory\/data\/runtime-manifest|shared\/secret-search)\.json$/,
     product: ['mixdog-services'],
   },
-  { inputs: /^src\/defaults\/skills\//, tests: ['mixdog-mcp'] },
-  { inputs: /^src\/defaults\/agents\.json$/, product: ['mixdog-core-config'], tests: ['mixdog-agent'] },
+  { inputs: /^src\/defaults\/agents\.json$/, product: ['mixdog-core-config'] },
   { inputs: /^src\/rules\/agent\//, product: ['mixdog-agent', 'mixdog-core-config', 'mixdog-tools'] },
-  { inputs: /^native\/mixdog-computer\/src\//, tests: ['mixdog-tools'] },
   { inputs: /^apps\/desktop\/src\/shared\/native-ui-catalogs\.json$/, product: ['mixdog-app-server-daemon'] },
   { inputs: /^apps\/desktop\/src\/shared\/image-types\.generated\.ts$/, tests: ['mixdog-imaging'] },
   {
@@ -109,11 +104,7 @@ export const INPUT_READERS = [
     tests: ['mixdog-browser-engine'],
   },
   { inputs: /^apps\/desktop\/build\/mixdog\.ico$/, product: ['mixdog-cli'] },
-  {
-    inputs:
-      /^apps\/(relay\/deploy\/coturn\/|mobile\/src\/index\.html$|desktop\/src\/renderer\/remote-pairing-screen\.ts$)/,
-    tests: ['mixdog-relay'],
-  },
+  { inputs: /^apps\/relay\/deploy\/coturn\//, tests: ['mixdog-relay'] },
 ];
 
 /** The crates INPUT_READERS names for a path, or null when no entry does. */
@@ -191,17 +182,9 @@ export const REVIEWED = {
     reads: ['src/runtime/shared/google-oauth-client.generated.json'],
     why: 'the gitignored OAuth client file it embeds, watched through its nearest existing folder',
   },
-  'native/core/crates/mixdog-relay/tests/pages.rs': {
-    reads: ['apps/mobile/src/index.html', 'apps/desktop/src/renderer/remote-pairing-screen.ts'],
-    why: 'repo_file() of the two pages that carry the pairing CSS',
-  },
   'native/core/crates/mixdog-skill-scripts/tests/launch.rs': {
     reads: ['src/'],
     why: 'repo_file() of the shipped skill scripts',
-  },
-  'native/core/crates/mixdog-core-replays/tests/workflow/context.rs': {
-    reads: ['src/'],
-    why: 'the shipped workflow packs under src',
   },
   'native/core/crates/mixdog-daemon-lifecycle/src/discovery/tests.rs': {
     reads: ['packages/protocol-client/src/launch/ensure-core.mjs'],

@@ -3,6 +3,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { parseEncodedImageDimensions } from '../apps/desktop/src/main/capture-image-worker.ts';
+import {
+  DRAWN_PICTURES,
+  drawnName,
+  RELEASE_PLACES,
+  readBanner,
+} from '../apps/desktop/src/renderer/settings/changelog.ts';
+import { settingsCategoriesForSurface } from '../apps/desktop/src/renderer/settings/settings-items.ts';
+
 /** Non-English UI languages (the keys of CATALOGS in the desktop i18n.ts). */
 export const LOCALES = ['de', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'vi', 'zh-CN', 'zh-TW'];
 
@@ -145,6 +154,121 @@ function checkSection(label, englishBody, localeBody, problems) {
   }
 }
 
+export const PICTURES_DIR = 'changelog/pictures';
+const PICTURE_SIZE = '1024 x 768';
+const PICTURE_NAME = /^[a-z0-9][a-z0-9.-]*\.(?:png|jpg|webp)$/;
+const BANNER_ITEMS_MAX = 4;
+/** Widths in the banner's narrow panel: a Hangul, Han or kana character takes two. */
+const BANNER_WIDTHS = { title: 40, text: 100 };
+const WIDE = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const widthOf = (text) => [...text].length + (text.match(WIDE)?.length ?? 0);
+/** What an item's `open` can name: the pages Settings lists on the PC, a panel, a window. */
+const PLACES = [...settingsCategoriesForSurface(false).map(({ value }) => `settings:${value}`), ...RELEASE_PLACES];
+
+/** The banner's own rules, alike in every language. */
+function checkBannerWords(label, { notes, items, unread }, problems) {
+  for (const { item, line } of unread) {
+    const empty = item && /^(picture|alt|open):$/.exec(line)?.[1];
+    if (empty) problems.push(`${label}: banner item ${item}: ${empty} is empty`);
+    // An empty sentence is named below, with a missing one.
+    else if (!item || line !== 'text:') {
+      problems.push(`${label}: banner line not understood: ${JSON.stringify(line)}`);
+    }
+  }
+  if (/^<!--/m.test(notes)) {
+    problems.push(`${label}: a comment the app does not read; a version has one block "<!-- release banner" ... "-->"`);
+  }
+  items.forEach((item, index) => {
+    const at = `${label}: banner item ${index + 1}`;
+    for (const [field, most] of Object.entries(BANNER_WIDTHS)) {
+      const width = widthOf(item[field]);
+      if (!width) problems.push(`${at}: no ${field}`);
+      if (width > most) problems.push(`${at}: ${field} is ${width} wide, at most ${most}`);
+    }
+    for (const [field, value] of Object.entries(item)) {
+      const end = /--!?>/.exec(value)?.[0];
+      if (end) problems.push(`${at}: ${field} has "${end}", which ends the comment there on GitHub`);
+    }
+    if (item.picture && !item.alt) problems.push(`${at}: the picture has no alt text`);
+    if (item.alt && !item.picture) problems.push(`${at}: alt text without a picture`);
+  });
+}
+
+/** The size a .webp names in its first chunk, which is one of three kinds. */
+function webpSize(bytes) {
+  if (bytes.length < 30 || bytes.toString('latin1', 8, 12) !== 'WEBP') return null;
+  const kind = bytes.toString('latin1', 12, 16);
+  if (kind === 'VP8X') return { width: bytes.readUIntLE(24, 3) + 1, height: bytes.readUIntLE(27, 3) + 1 };
+  if (kind === 'VP8L') {
+    const bits = bytes.readUInt32LE(21);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+  }
+  return { width: bytes.readUInt16LE(26) & 0x3fff, height: bytes.readUInt16LE(28) & 0x3fff };
+}
+
+function sizeOf(bytes) {
+  const size = parseEncodedImageDimensions(bytes) ?? webpSize(bytes);
+  return size ? `${size.width} x ${size.height}` : 'unknown';
+}
+
+/** Problems of the banners in CHANGELOG.md; `readPicture` gives the bytes of a file of changelog/pictures/, if it is there. */
+export function checkBanners(englishText, { includeUnreleased = false, readPicture }) {
+  const problems = [];
+  for (const { key, body } of selectSections(splitChangelog(englishText).sections, includeUnreleased)) {
+    const banner = readBanner(body);
+    checkBannerWords(key, banner, problems);
+    const { items, notes } = banner;
+    if (notes !== body && !items.length) problems.push(`${key}: a banner without an item`);
+    if (notes !== body && !notes.trim()) problems.push(`${key}: a banner but no notes`);
+    if (items.length > BANNER_ITEMS_MAX) {
+      problems.push(`${key}: ${items.length} banner items, at most ${BANNER_ITEMS_MAX}`);
+    }
+    items.forEach(({ picture, open }, index) => {
+      const at = `${key}: banner item ${index + 1}`;
+      const drawn = drawnName(picture);
+      if (drawn !== null) {
+        if (!DRAWN_PICTURES.includes(drawn)) {
+          const known = DRAWN_PICTURES.map((name) => `drawn:${name}`).join(', ');
+          problems.push(`${at}: the app draws no picture ${JSON.stringify(picture)}, expected one of ${known}`);
+        }
+      } else if (picture && !PICTURE_NAME.test(picture)) {
+        problems.push(`${at}: picture ${JSON.stringify(picture)} is not a file name (lower case, .png, .jpg or .webp)`);
+      } else if (picture) {
+        const bytes = readPicture(picture);
+        const size = bytes && sizeOf(bytes);
+        if (!bytes) problems.push(`${at}: ${PICTURES_DIR}/${picture} does not exist`);
+        else if (size !== PICTURE_SIZE) {
+          problems.push(`${at}: ${PICTURES_DIR}/${picture} must be ${PICTURE_SIZE}, its size is ${size}`);
+        }
+      }
+      if (open && !PLACES.includes(open)) {
+        problems.push(`${at}: unknown shortcut ${JSON.stringify(open)}, expected one of ${PLACES.join(', ')}`);
+      }
+    });
+  }
+  return problems;
+}
+
+function checkBannerTranslation(label, english, locale, problems) {
+  checkBannerWords(label, locale, problems);
+  if (english.items.length !== locale.items.length) {
+    problems.push(`${label}: ${locale.items.length} banner items, English has ${english.items.length}`);
+    return;
+  }
+  english.items.forEach((item, index) => {
+    const at = `${label}: banner item ${index + 1}`;
+    const words = locale.items[index];
+    for (const field of ['picture', 'open']) {
+      if (words[field] !== item[field])
+        problems.push(`${at}: ${field} differs from English (${item[field] ?? 'none'})`);
+    }
+    // A title may be a name that stays as it is.
+    for (const field of ['text', 'alt']) {
+      if (item[field] && words[field] === item[field]) problems.push(`${at}: ${field} is not translated`);
+    }
+  });
+}
+
 /** Problems found in one locale file's text against the English changelog text. */
 export function checkLocaleText(englishText, localeText, { includeUnreleased = false } = {}) {
   const problems = [];
@@ -164,19 +288,30 @@ export function checkLocaleText(englishText, localeText, { includeUnreleased = f
   }
   for (const section of englishSections) {
     const match = localeSections.find((candidate) => candidate.key === section.key);
-    if (match) checkSection(section.key, section.body, match.body, problems);
+    if (!match) continue;
+    const banners = [section, match].map(({ body }) => readBanner(body));
+    checkSection(section.key, banners[0].notes, banners[1].notes, problems);
+    checkBannerTranslation(section.key, ...banners, problems);
   }
   return problems;
 }
 
-/** Problems for every locale file under `<root>/changelog/`, prefixed with the file. */
+/** Problems of CHANGELOG.md's banners and of every locale file under `<root>/changelog/`, prefixed with the file. */
 export function checkChangelogLocales({
   root = join(dirname(fileURLToPath(import.meta.url)), '..'),
   includeUnreleased = false,
   locales = LOCALES,
 } = {}) {
   const englishText = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
-  return locales.flatMap((language) => {
+  const readPicture = (file) => {
+    try {
+      return readFileSync(join(root, PICTURES_DIR, file));
+    } catch {
+      return undefined;
+    }
+  };
+  const banners = checkBanners(englishText, { includeUnreleased, readPicture });
+  const translations = locales.flatMap((language) => {
     const file = `changelog/${language}.md`;
     let text;
     try {
@@ -186,6 +321,7 @@ export function checkChangelogLocales({
     }
     return checkLocaleText(englishText, text, { includeUnreleased }).map((problem) => `${file}: ${problem}`);
   });
+  return [...banners.map((problem) => `CHANGELOG.md: ${problem}`), ...translations];
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

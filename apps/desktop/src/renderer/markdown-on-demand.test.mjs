@@ -127,6 +127,11 @@ test('a previewable file link opens the regular way when the panel cannot be loa
   const { MarkdownOpenFileContext, MarkdownProjectContext, MarkdownSessionContext } = await import(
     './MarkdownLink.tsx'
   );
+  const { setLinkOpenPlace } = await import('./link-open-place-preference.ts');
+  setLinkOpenPlace('inside');
+  t.after(() => {
+    if (typeof globalThis.window !== 'undefined') setLinkOpenPlace('');
+  });
   const project = 'C:/Project/conversation';
   window.mixdogDesktop = {
     openLocalFileLink: async () => 'editor',

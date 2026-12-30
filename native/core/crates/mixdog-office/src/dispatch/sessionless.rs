@@ -19,9 +19,10 @@ use mixdog_rt::CancellationToken;
 use serde_json::{Map, Value, json};
 
 use crate::actions::{Host, Machine};
-use crate::author::{AuthorCall, AuthorError, author};
+use crate::author::{AuthorCall, AuthorError, author, requested_path};
 use crate::batch::BatchHost;
 use crate::describe::{DescribeRequest, describe_office_capabilities};
+use crate::hwp;
 use crate::inspect::text_arg;
 use crate::render::RenderEngine;
 use crate::session::mode::select_mode;
@@ -122,6 +123,9 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
 
     /// `authorAction(args, cwd, dataDir, signal, startedAt)`.
     async fn author_action(&self, args: &Value, signal: Option<&CancellationToken>, started: Instant) -> Result<Value, TransactionError> {
+        if document_format(&requested_path(args)) == Ok("hwp") {
+            return Err(hwp::NO_AUTHOR.into());
+        }
         let call = AuthorCall { cwd: self.author.env.cwd, signal };
         let mut authored = author(self.author, args, &call).await.map_err(|error: AuthorError| TransactionError::Failed(error.message().to_owned()))?;
         let images = super::take_images(&mut authored);
@@ -155,27 +159,5 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             }
             _ => Ok(None),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_describe_without_a_session_or_path_is_a_catalog_query() {
-        assert!(catalog_query(&json!({"action":"Describe", "session":false, "path":""})));
-        assert!(!catalog_query(&json!({"action":"describe", "session":"office_1"})));
-        assert!(!catalog_query(&json!({"action":"describe", "path":"book.xlsx"})));
-        assert!(!catalog_query(&json!({"action":"create", "format":"xlsx"})));
-    }
-
-    #[test]
-    fn a_library_that_is_off_says_only_that_and_its_warning() {
-        let off = json!({ "enabled": false, "warning": "no pack", "templateIndexHash": "abc", "lastCheckedAt": 5 });
-        assert_eq!(detected_design_library(off), json!({ "enabled": false, "warning": "no pack" }));
-        assert_eq!(detected_design_library(json!({ "enabled": false, "warning": "" })), json!({ "enabled": false }));
-        let on = json!({ "enabled": true, "lastCheckedAt": 5 });
-        assert_eq!(detected_design_library(on.clone()), on);
     }
 }

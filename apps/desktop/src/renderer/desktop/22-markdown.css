@@ -114,9 +114,6 @@
 :root .markdown-code > pre {
   background: transparent;
 }
-.tool-state.exited {
-  color: var(--mx-warning);
-}
 
 /* Chat interaction audit additions. */
 .conversation {
@@ -256,7 +253,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 .pane-dock-dot.is-finished {
   background: var(--mx-success);
 }
-/* In the phone ⋯ menu the dot ends the Terminal row. */
+/* In the phone ⋯ menu the dot follows the Terminal row's name. */
 .dock-scm-context-menu .pane-dock-dot {
   position: static;
   flex: none;
@@ -497,14 +494,16 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
    table rows, quotes, rules and inline code fade whole with their first word.
    Once its fade ended a phrase is unwrapped, unless a press or the selection
    stands in its reply. On a fast screen --mx-fade-ease holds each value of
-   ease-out for a step of the stream clock (stream-clock.ts). */
+   the curve for a step of the stream clock (stream-clock.ts). */
 [data-stream-fade],
 [data-stream-fade-box="box"] {
-  animation: markdown-stream-fade var(--mx-fade-ms, 280ms) var(--mx-fade-ease, ease-out) backwards;
+  animation: markdown-stream-fade var(--mx-fade-ms, 400ms) var(--mx-fade-ease, cubic-bezier(0.37, 0.55, 0.86, 0.88))
+    backwards;
   animation-delay: var(--mx-fade-delay, 0ms);
 }
 [data-stream-fade-box="marker"]::marker {
-  animation: markdown-stream-fade-marker var(--mx-fade-ms, 280ms) var(--mx-fade-ease, ease-out) backwards;
+  animation: markdown-stream-fade-marker var(--mx-fade-ms, 400ms)
+    var(--mx-fade-ease, cubic-bezier(0.37, 0.55, 0.86, 0.88)) backwards;
   animation-delay: var(--mx-fade-delay, 0ms);
 }
 @keyframes markdown-stream-fade {
@@ -687,7 +686,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
    the table's own; `.markdown-table table` further down sets the table's width. */
 .markdown table {
   /* Separate with no spacing reads the same as collapse (cells only draw a
-     bottom hairline) and lets the header's outer cells take a corner radius. */
+     bottom hairline). */
   border-collapse: separate;
   border-spacing: 0;
   /* A table is a data block, not prose: it keeps its own 14/22 line, which
@@ -701,12 +700,12 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 }
 .markdown th,
 .markdown td {
-  padding: var(--markdown-cell-pad-block) 12px;
+  padding: var(--markdown-cell-pad-block) 8px;
   /* No width floor: cells wrap to the column first. A per-cell floor times
      many columns would send a table that could wrap into a sideways scroll. */
   min-width: 0;
-  border-bottom: var(--mx-hairline) solid var(--mx-border);
-  text-align: left;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  text-align: start;
   vertical-align: top;
   /* Cells wrap between words (keep-all holds Hangul words together). Not
      `anywhere`: auto layout sizes a column's floor by its min-content, and
@@ -718,6 +717,17 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
   /* Fixed-width digits: a table is where numbers stack, and proportional
      figures made the columns of counts and sizes wobble row to row. */
   font-variant-numeric: tabular-nums;
+}
+/* The kinds of the app's own tables (ui/table.css), marked by markdown-ast: a column of nothing but figures ends on
+   one edge with its head, a count of the rows is quiet. */
+.markdown :is(th, td)[data-kind="figure"] {
+  text-align: end;
+}
+.markdown table:not([data-wide]) td[data-kind="figure"] {
+  white-space: nowrap;
+}
+.markdown td[data-kind="rank"] {
+  color: var(--mx-text-muted);
 }
 /* Chinese and Japanese have no spaces: under keep-all a whole run is one
    unbreakable word, so a cell holding Han or Kana (marked by
@@ -754,6 +764,21 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
     padding-inline: 12px;
   }
 }
+/* The table's own edge is wider than the gap between two columns. */
+.markdown table:not([data-wide]) tr > :first-child {
+  padding-inline-start: 16px;
+}
+.markdown table:not([data-wide]) tr > :last-child {
+  padding-inline-end: 16px;
+}
+@container (max-width: 639px) {
+  .markdown table:not([data-wide]) tr > :first-child {
+    padding-inline-start: 12px;
+  }
+  .markdown table:not([data-wide]) tr > :last-child {
+    padding-inline-end: 12px;
+  }
+}
 /* A path or URL is one unbreakable word: as a column floor it would push the
    table past the pane, so only these tokens may break anywhere. */
 .markdown :is(th, td) a {
@@ -778,9 +803,10 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
   overflow-wrap: anywhere;
 }
 .markdown th {
-  color: var(--mx-text);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-medium);
-  background: var(--mx-surface-plate);
+  vertical-align: bottom;
 }
 .markdown tbody tr:last-child td {
   border-bottom: 0;
@@ -791,7 +817,6 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 .message,
 .message-body,
 .markdown,
-.tool-card,
 .code-diff,
 .diff-file {
   min-width: 0;
@@ -905,12 +930,6 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
   color: var(--mx-md-code);
   font-weight: inherit;
 }
-/* Default light look: linked inline code in a table heading sits on two washes and falls short (4.29:1), so the
-   heading's links take the value the theme guard fits for them. A colour theme is fitted by that guard and a skin
-   brings its own inks. */
-:root[data-mixdog-theme="light"]:not([data-mixdog-user-theme]):not([data-mixdog-skin]) .markdown th {
-  --mx-md-code: #0a5bc7;
-}
 /* A file mention that was not found (or not yet) is a span, so it stays
    plain text: an underline would promise a click that does nothing. Neither
    ink nor underline changes geometry, so verifying a mention cannot reflow
@@ -1013,8 +1032,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 .markdown-table-frame {
   max-width: 100%;
   margin: 18px 0;
-  /* Grok-web table container: rounded card with a hairline ring and a tinted
-     header band instead of a naked full-bleed grid. */
+  /* A rounded card with a hairline ring. */
   border-radius: var(--mx-radius-lg);
   box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
 }
@@ -1049,8 +1067,8 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
   background: transparent;
 }
 /* A table wider than its frame scrolls inside it (MarkdownTable marks it).
-   The scroller rounds with the frame so a scrolled header band stays inside
-   its corners; only a table that scrolls pays that radius's main-thread hit
+   The scroller rounds with the frame so a scrolled line stays inside its
+   corners; only a table that scrolls pays that radius's main-thread hit
    test. */
 .markdown-table[data-overflowing] {
   overflow-x: auto;
@@ -1103,13 +1121,6 @@ html[data-mixdog-mobile-tabs] .markdown-table[data-overflowing]:is([data-fade-st
 .markdown-table:focus-visible {
   outline: none;
 }
-/* The header band's outer cells round themselves into the frame's corners. */
-.markdown-table tr:first-child > th:first-child {
-  border-top-left-radius: var(--mx-radius-lg);
-}
-.markdown-table tr:first-child > th:last-child {
-  border-top-right-radius: var(--mx-radius-lg);
-}
 .markdown-table table {
   /* Fill the pane and WRAP. `max-content` sized every column to its longest
      unbroken line, so a single prose cell pushed the whole table into
@@ -1148,7 +1159,6 @@ html[data-mixdog-mobile-tabs] .markdown-table[data-overflowing]:is([data-fade-st
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tool-state,
 .tool-header > svg {
   flex: 0 0 auto;
 }
@@ -1208,35 +1218,17 @@ html[data-mixdog-mobile-tabs] .markdown-table[data-overflowing]:is([data-fade-st
   width: 24px;
   height: 24px;
 }
-/* The review bar's inline diff box: same fill, hairline ring and corner.
-   .approval-detail is the call itself (the command, path or URL). */
-.approval-detail {
-  display: block;
-  max-height: min(24vh, 160px);
-  overflow: auto;
-  margin: 0;
-  padding: 6px 8px;
-  border-radius: var(--mx-radius-md);
-  color: var(--mx-text);
-  background: var(--mx-bg-layer-1);
-  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border);
-  font-family: var(--mx-font-mono);
-  font-size: var(--mx-font-code);
-  line-height: var(--mx-line-meta);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 /* Composer cluster: animated status text, compact message navigation, context,
    count-aware tools, and a dedicated critical tool-error surface. */
 [data-component="text-shimmer"] {
   /* Slow sweep (2000ms read rushed). Applies to the status verb and running
-     tool-title glow alike. The sweep steps at 24 fps on the running mark's
-     shared 1/24 s grid (14-live-activity.css): a cycle is a whole number of
-     frames, one pose each. A smooth sweep alone kept the compositor and GPU
-     drawing at the display's refresh rate for as long as a label ran. */
-  --text-shimmer-frames: 96;
-  --text-shimmer-duration: calc(var(--text-shimmer-frames) * 1s / 24);
+     tool-title glow alike. The sweep steps 60 times a second on the running
+     mark's shared 1/60 s grid (14-live-activity.css): a cycle is a whole
+     number of frames, one pose each. A smooth sweep alone kept the compositor
+     and GPU drawing at a faster display's refresh rate for as long as a label
+     ran. */
+  --text-shimmer-frames: 240;
+  --text-shimmer-duration: calc(var(--text-shimmer-frames) * 1s / 60);
   /* The ink the band rests on. A label that already sits at full ink (the
      Agents dock session name) lowers it one tier instead of down to faint. */
   --text-shimmer-base: var(--mx-text-faint);
@@ -1323,13 +1315,12 @@ html[data-mixdog-mobile-tabs] .markdown-table[data-overflowing]:is([data-fade-st
 .live-activity [data-component="text-shimmer"],
 .utility-dock .agent-session-heading h2 [data-component="text-shimmer"] {
   /* Band and rest lengths use terminal cells (CJK counted as 2).
-     Advance at 100ms (2.4 frames of 1/24 s) per cell; cap long titles at a
-     3.2s (76.8-frame) cycle; round the cycle to whole frames (2200ms -> 53
-     frames = 2208.33ms). */
+     Advance at 100ms (6 frames of 1/60 s) per cell; cap long titles at a
+     3.2s (192-frame) cycle. */
   --text-shimmer-comet: 4;
   --text-shimmer-rest: 3;
   --text-shimmer-frames: round(
-    min(calc((var(--text-shimmer-cells, 12) + var(--text-shimmer-comet) + var(--text-shimmer-rest)) * 2.4), 76.8)
+    min(calc((var(--text-shimmer-cells, 12) + var(--text-shimmer-comet) + var(--text-shimmer-rest)) * 6), 192)
   );
 }
 /* A heading breathes longer between passes than the status verb. */
@@ -1436,57 +1427,6 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
   font-weight: var(--mx-weight-regular);
   font-variant-numeric: tabular-nums;
 }
-[data-component="tool-status-title"],
-[data-component="tool-count-summary"],
-[data-component="tool-count-label"] {
-  display: inline-flex;
-  align-items: baseline;
-  white-space: nowrap;
-}
-/* Failed tools stay visually quiet (TUI parity): no red band or card
-   tint — only a failure that arrives on a retained live card blinks. Restored
-   history mounts already failed and must not replay the signal. */
-.tool-card.failed .tool-icon,
-.tool-state.failed {
-  color: var(--mx-danger);
-}
-.tool-state.warning {
-  color: var(--mx-warning);
-}
-.tool-card.failed.failure-arrived .tool-icon svg {
-  animation: tool-failed-blink 700ms ease-in-out 2;
-}
-@keyframes tool-failed-blink {
-  50% {
-    opacity: var(--mx-op-ghost);
-  }
-}
-/* Successful tool work is the transcript baseline, not an alert. Keep settled
-   child rows neutral under the ListTree activity group; rare failures and
-   warnings retain their semantic colors below. */
-.tool-card .tool-icon {
-  transition: color 150ms ease;
-}
-.tool-card.settled .tool-icon {
-  color: var(--mx-icon-muted);
-}
-.tool-card:not(.settled) .tool-icon {
-  color: var(--mx-text-muted);
-}
-/* Re-assert outcome colors AFTER settled green (equal specificity — source
-   order decides). Warning means the invocation returned but its work failed
-   or only part of a mutation committed; red is total invocation failure. */
-.tool-card.failed .tool-icon {
-  color: var(--mx-danger);
-}
-.tool-card.warning .tool-icon {
-  color: var(--mx-warning);
-}
-@media (prefers-reduced-motion: reduce) {
-  .tool-card.failed.failure-arrived .tool-icon svg {
-    animation: none;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   /* The active rule carries [data-active="true"]; matching its specificity
      lets source order restore the plain ink under reduced motion. */
@@ -1498,10 +1438,7 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
   }
   .live-activity-status,
   .turn-status,
-  .turn-status::before,
-  .turn-status-icon,
-  .compaction-divider,
-  .compaction-icon {
+  .turn-status-icon {
     animation: none;
   }
 }
@@ -1509,16 +1446,15 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
 :root[data-mixdog-motion="paused"] .session-row-spinner,
 :root[data-mixdog-motion="paused"] .workspace-tab-status,
 :root[data-mixdog-motion="paused"] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"],
-:root[data-mixdog-motion="paused"] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"]::before,
-:root[data-mixdog-motion="paused"] .tool-card:not(.settled) .tool-icon {
+:root[data-mixdog-motion="paused"] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"]::before {
   animation-play-state: paused !important;
 }
-/* A sweep nobody can see holds still, on the same signals as the running
-   mark (14-live-activity.css): a transcript row outside the virtualizer's
-   visible range, a parked conversation, a retained pane surface, a dock pane
-   that is not the open dock's active view, a covered phone conversation. Its cadence is unchanged. :root
-   outranks the phone's single-mask sweep rule, which restates the animation
-   shorthand (and with it a running play state). */
+/* A sweep nobody can see does not run, on the same signals and for the same
+   reason as the running mark (14-live-activity.css): a transcript row outside
+   the virtualizer's visible range, a parked conversation, a retained pane
+   surface, a dock pane that is not the open dock's active view, a covered
+   phone conversation. :root outranks the phone's single-mask sweep rule,
+   which restates the animation. */
 :root
   :is(
     .transcript-virtual-row[data-offscreen="true"],
@@ -1539,7 +1475,7 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
   )
   [data-component="text-shimmer"]
   [data-slot="text-shimmer-glint"]::before {
-  animation-play-state: paused;
+  animation: none;
 }
 
 /* Finished composer and command surfaces. These rules intentionally stay
@@ -1631,12 +1567,18 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
   display: none;
 }
 /* The island's goal-time step (useIslandFit): the figures stay, closer. */
-.composer-island:is([data-fit~="goal-time"]:where(:not([data-measuring])), [data-measuring~="goal-time"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="goal-time"]:where(:not([data-measuring])),
+    [data-measuring~="goal-time"]
+  )
   .session-goal-trigger {
   gap: 5px;
   padding-inline: 8px;
 }
-.composer-island:is([data-fit~="goal-time"]:where(:not([data-measuring])), [data-measuring~="goal-time"])
+:is(.composer-island, .composer-zone):is(
+    [data-fit~="goal-time"]:where(:not([data-measuring])),
+    [data-measuring~="goal-time"]
+  )
   .session-goal-trigger-time {
   display: none;
 }

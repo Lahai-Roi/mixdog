@@ -32,6 +32,7 @@
 //! | `mixdog-scm` `service.rs` `github/status` | a phone cannot refresh | Node's phone call took no arguments |
 //! | `mixdog-tools` `orch/status.rs` `tools/toolsStatus` | snapshot for `Local` only (a window is `Local`, or `Ssh` and refused as before) | a remote origin gets the plain readout |
 
+mod activity_rail;
 pub mod agent_routes;
 mod agent_store;
 pub mod bundle;
@@ -109,6 +110,7 @@ pub use desktop::ActivityRailPins;
 pub use desktop::ComputerBackendChoice;
 pub use desktop::DesktopSettings;
 pub use desktop::SessionRetention;
+pub use desktop::bot_idle_precompute;
 pub use desktop::browser_cookie_auto_import;
 pub use desktop::computer_backend;
 pub use desktop::desktop_settings;
@@ -150,23 +152,14 @@ pub const PUBLISHED_SUBTREES: &[&str] = &[
     "quotaAutoResume",
 ];
 
-/// The keys of the `agent` subtree that carry the environment and header values of MCP servers and plugins. No client is
-/// shown them here: `mcp/getMcpServerConfig` answers one server's config to the editor.
-const HIDDEN_AGENT_KEYS: &[&str] = &["mcpServers", "mcpProjectOverrides", "pluginMcp"];
+/// What clients read of [`AGENT_SECTION`]: the settings [`PUBLISHED_SUBTREES`] names for it and the worktree settings, whose
+/// change reloads their view. The section also holds MCP server credentials, so a key is told to clients only once it is here.
+const PUBLISHED_AGENT_KEYS: [&str; 4] = ["autoClear", "compaction", "orchestrationMode", "worktree"];
 
-/// `value`, stored at `path`, as clients are shown it; `None` when they are not.
-fn shown_to_clients(path: &str, value: &Value) -> Option<Value> {
-    match parts_of(path)[..] {
-        [AGENT_SECTION] => {
-            let mut agent = value.clone();
-            if let Some(agent) = agent.as_object_mut() {
-                agent.retain(|key, _| !HIDDEN_AGENT_KEYS.contains(&key.as_str()));
-            }
-            Some(agent)
-        }
-        [AGENT_SECTION, key, ..] if HIDDEN_AGENT_KEYS.contains(&key) => None,
-        _ => Some(value.clone()),
-    }
+/// `value` of the top-level `subtree` as clients are told it.
+fn client_view(subtree: &str, value: &Value) -> Value {
+    let Some(agent) = value.as_object().filter(|_| subtree == AGENT_SECTION) else { return value.clone() };
+    Value::Object(agent.iter().filter(|(key, _)| PUBLISHED_AGENT_KEYS.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect())
 }
 
 #[derive(Debug)]
@@ -669,6 +662,12 @@ impl Config {
         self.shared.changed.send_replace(generation);
     }
 
+    /// What the user keeps outside the document changed (a bot's identity, a routine, a skill's file): every client is told as of
+    /// a setting saved, and reads again what it shows.
+    pub fn announce_kept_elsewhere(&self) {
+        self.shared.settings_changed("agent");
+    }
+
     /// Binds the app feed: from now on the settings-changed scopes Node's desktop service announced are published as
     /// `ui/settings/changed` (see [`Shared::install_announced`]), and [`Config::announce`] reaches every client. A second
     /// binding is ignored.
@@ -812,9 +811,12 @@ impl Config {
         get_in(&self.shared.doc.load(), &parts_of(path)).cloned()
     }
 
-    /// [`Config::get`] for an answer to a client.
+    /// [`Config::get`] for an answer to a client: what [`client_view`] tells of it.
     fn get_shown(&self, path: &str) -> Option<Value> {
-        shown_to_clients(path, get_in(&self.shared.doc.load(), &parts_of(path))?)
+        let parts = parts_of(path);
+        let (top, rest) = parts.split_first()?;
+        let shown = client_view(top, self.shared.doc.load().get(*top)?);
+        rest.iter().try_fold(&shown, |at, key| at.get(*key)).cloned()
     }
 
     pub fn desktop_settings(&self) -> DesktopSettings {
@@ -823,6 +825,10 @@ impl Config {
 
     pub fn bot_handoff_limit(&self) -> i64 {
         desktop::bot_handoff_limit(&self.shared.doc.load())
+    }
+
+    pub fn bot_idle_precompute(&self) -> bool {
+        bot_idle_precompute(&self.shared.doc.load())
     }
 
     pub fn session_retention(&self) -> Option<SessionRetention> {
@@ -921,7 +927,7 @@ impl Config {
                     }
                     Ok(())
                 },
-                |doc| subtrees.iter().filter_map(|name| Some(((*name).to_owned(), shown_to_clients(name, doc.get(*name)?)?))).collect(),
+                |doc| subtrees.iter().filter_map(|name| Some(((*name).to_owned(), client_view(name, doc.get(*name)?)))).collect(),
             )
         })
         .await?
@@ -1115,7 +1121,9 @@ impl Shared {
         let fresh = warnings.into_iter().filter(|w| !raised.contains(&w.path)).collect();
         *raised = now;
         let changed: Vec<&'static str> = PUBLISHED_SUBTREES.iter().copied().filter(|name| current.get(*name) != next.get(*name)).collect();
-        for name in &changed {
+        // A change of what clients are not told is no change of theirs.
+        let told = |doc: &Doc, name: &str| doc.get(name).map(|value| client_view(name, value));
+        for name in changed.iter().filter(|name| told(current, name) != told(&next, name)) {
             self.publish(name, next.get(*name));
         }
         self.doc.store(Arc::new(next));
@@ -1131,7 +1139,7 @@ impl Shared {
     }
 
     fn publish(&self, subtree: &str, value: Option<&Value>) {
-        let change = value.and_then(|value| shown_to_clients(subtree, value)).map_or(SectionChange::Removed, |shown| change_of(&shown));
+        let change = value.map_or(SectionChange::Removed, |value| change_of(&client_view(subtree, value)));
         self.publisher.publish(SectionName::Config, Some(subtree.to_owned()), change);
     }
 
@@ -1186,7 +1194,11 @@ impl Shared {
             }));
         }
         if matches!(key.kind, schema::Kind::Pins) {
-            return write_pins(doc, &edit.value, edit.mode, path);
+            let pins = schema::normalize_pins(&edit.value).expect("accepted by the key schema");
+            return activity_rail::write_pins(doc, &pins, edit.mode, path);
+        }
+        if matches!(key.kind, schema::Kind::RailLayout) {
+            return activity_rail::write_layout(doc, &edit.value);
         }
         if matches!(key.kind, schema::Kind::MarkdownView) {
             if edit.mode != ConfigWriteMode::InitializeIfMissing || get_in(doc, &parts).is_none() {
@@ -1213,6 +1225,9 @@ impl Shared {
             return Ok(());
         }
         if edit.mode == ConfigWriteMode::InitializeIfMissing && get_in(doc, &parts).is_some() {
+            return Ok(());
+        }
+        if matches!(key.kind, schema::Kind::Highest) && get_in(doc, &parts).and_then(schema::version) >= schema::version(&edit.value) {
             return Ok(());
         }
         // A control that is already on predates its install marker: keep that fact before the
@@ -1244,21 +1259,4 @@ fn epoch_ms() -> i64 {
         Ok(since) => since.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),
     }
-}
-/// `desktop.activityRailPins`: the revision is assigned inside the write transaction; the default list is never stored, the
-/// revision alone keeps ordering.
-fn write_pins(doc: &mut Doc, value: &Value, mode: ConfigWriteMode, path: &str) -> Result<(), ConfigError> {
-    let pins = schema::normalize_pins(value).expect("accepted by the key schema");
-    let previous = desktop::activity_rail_pins(get_in(doc, &["desktop", "activityRailPins"]));
-    if mode == ConfigWriteMode::InitializeIfMissing && previous.is_some() {
-        return Ok(());
-    }
-    let revision = previous.map_or(0, |p| p.revision) + 1;
-    if revision > (1 << 53) - 1 {
-        return Err(ConfigError::InvalidParams { path: path.to_owned(), expected: "Activity rail pin revision is exhausted.".into() });
-    }
-    let is_default = pins == schema::DEFAULT_ACTIVITY_RAIL_PINS;
-    let stored = if is_default { serde_json::json!({ "revision": revision }) } else { serde_json::json!({ "pins": pins, "revision": revision }) };
-    set_in(doc, &["desktop", "activityRailPins"], stored);
-    Ok(())
 }

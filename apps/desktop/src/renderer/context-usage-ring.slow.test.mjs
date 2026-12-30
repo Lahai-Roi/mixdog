@@ -5,7 +5,7 @@ import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
+import { launchPuppeteerBrowser } from './test-support/browser-launch.mjs';
 import { ContextUsageRing } from './context-usage-ring.tsx';
 
 const SCALE = 8;

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { SideFileProblemsState } from './pane-side-dock-hooks';
 import { PaneDockSurfaceSlot } from './pane-side-dock-surface-slot';
+import { separateSelf } from './separate/self';
 import { SideFileEditorSlot } from './side-file-editor-portals';
 import { SideFileProblems } from './side-file-problems';
 import { SideFileStatusRow, sideFileHasFooter } from './side-file-status-row';
@@ -20,6 +21,7 @@ export function PaneDockFileSurface({
   renderFileProblems,
   onActivateFile,
   onCloseFileTab,
+  onCloseFileTabs,
   onKeepFile,
   onCloseFile,
   onClose,
@@ -45,6 +47,7 @@ export function PaneDockFileSurface({
   renderFileProblems?(file: PaneSideDockFile): ReactNode;
   onActivateFile?(fileKey: string): void;
   onCloseFileTab?(fileKey: string): void;
+  onCloseFileTabs?(fileKeys: readonly string[], show?: string): void;
   onKeepFile?(fileKey: string): void;
   onCloseFile?(): void;
   onClose(): void;
@@ -59,7 +62,8 @@ export function PaneDockFileSurface({
     setFileProblemsHeight,
     toggleFileProblems,
   } = problems;
-  const singleTab = useSessionTabMode() === 'single';
+  // Nor has a conversation in a window of its own a main tab for a file.
+  const singleTab = useSessionTabMode() === 'single' || separateSelf() !== null;
   const activeFileId = activeFile ? sideFileKey(activeFile) : null;
   const fileChrome = activeFileId ? (fileChromes[activeFileId] ?? null) : null;
   // One editor per file tab, so unsaved edits survive a tab switch; only the
@@ -93,6 +97,7 @@ export function PaneDockFileSurface({
         isDirty={(fileKey) => fileChromes[fileKey]?.dirty === true}
         onSelect={(fileKey) => onActivateFile?.(fileKey)}
         onCloseTab={(fileKey) => (onCloseFileTab ? onCloseFileTab(fileKey) : (onCloseFile ?? onClose)())}
+        onCloseTabs={(fileKeys, show) => onCloseFileTabs?.(fileKeys, show)}
         onKeep={(fileKey) => onKeepFile?.(fileKey)}
         onClose={onCloseFile ?? onClose}
         onOpenInMain={

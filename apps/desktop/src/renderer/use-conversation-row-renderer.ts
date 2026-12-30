@@ -25,7 +25,6 @@ import {
   agentTypingLead,
   chatRoutineOf,
   chatRoutineTriggerOf,
-  handoffLinesAt,
   isLegacyRoutineResult,
   isRoomTypingItem,
   roomPassIsQuiet,
@@ -63,6 +62,7 @@ import { desktopToolActivityTerminalRuns } from './transcript-tool-core';
 const LazyConnectorChatCard = lazyComponent(() =>
   import('./connector-card').then((module) => module.ConnectorChatCard)
 );
+import { announceStartedTasks, rememberStartedTasks } from './transcript-tool-model';
 import { HeightSeat } from './transcript-height-motion';
 import { paintsNothing } from './transcript-list-row-nodes';
 import { connectorCardIds } from './connector-card-ids';
@@ -72,7 +72,8 @@ import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contr
 import type { ConversationProps } from './conversation-pane-props';
 import { type TurnCardsSeat, transcriptRowNode } from './conversation-support';
 import type { Snapshot, TranscriptItem } from './desktop-types';
-import { type TranscriptRowModel, transcriptDayDividerAt } from './transcript-rows';
+import { groupSteps, isUnsaid, lastTurnEnd, type TranscriptRowModel, transcriptDayDividerAt } from './transcript-rows';
+import { handoffsShownAt, repliesWith, silentEndsOf, wholeIndex, wholeRows } from './turn-fold';
 import { showsResponseFooter } from './transcript-row';
 import type { SessionWork } from './session-work';
 import type { TurnEndWork } from './transcript-status';
@@ -86,6 +87,7 @@ import {
   sameTurnLoop,
   type TurnLoop,
   turnLoopOf,
+  waitingAtShownEnds,
 } from './turn-loop';
 import {
   LazyToolVisualizeCards as ToolVisualizeCards,
@@ -93,7 +95,6 @@ import {
   type TurnPreviewContext,
 } from './trailing-turn-key';
 import { turnCardsRevealed, turnOf, turnRowsRevealOf } from './conversation-turn-index';
-import { carriedLast } from './list-carry';
 import { runningTurnKeyOf } from './turn-preview-model';
 import {
   useVisualizeCardBridgeVersion,
@@ -104,8 +105,7 @@ import {
 import { useConversationRetry } from './use-conversation-retry';
 
 const NO_TOOL_ITEMS: readonly TranscriptItem[] = [];
-/** Where a transcript's last turn's end is, carried on from the list a frame made it from. */
-const lastTurnEnd = carriedLast<TranscriptItem>((item) => item?.kind === 'turndone');
+const NO_ROWS: readonly TranscriptRowModel[] = [];
 const NO_MEMBERS: string[] = [];
 
 type TranscriptRowNodeOptions = Parameters<typeof transcriptRowNode>[1];
@@ -374,10 +374,9 @@ function turnCards(
   return { cards, visualized, revealed, carries, previewContext };
 }
 
-/** The hand-off lines `rows[index]` paints (agent-chat-place.ts
- *  handoffLinesAt), as one block; null when it paints none. */
+/** The hand-off lines `rows[index]` paints (turn-fold.ts handoffsShown), as one block; null when it paints none. */
 function handoffBlock(rows: readonly TranscriptRowModel[], index: number): ReactNode {
-  const handoffs = handoffLinesAt(rows, index);
+  const handoffs = handoffsShownAt(rows, index);
   return handoffs.length ? createElement(AgentHandoffBlock, { handoffs }) : null;
 }
 
@@ -401,7 +400,7 @@ function toolRoundAside(
   const { asked, waiting } = splitAskUser(items, cardKey !== undefined, cardKey);
   if (asked.length || waiting) return undefined;
   const withLines = (node: ReactNode): ReactNode => withHandoffLines(handoffLines, node);
-  const terminalRuns = desktopToolActivityTerminalRuns(items).length;
+  const terminalRuns = desktopToolActivityTerminalRuns(items, disclosureScope).length;
   if (connectorCards) {
     // A round that connected an account and ran a command keeps both; the command's line, there before the card, is
     // not part of what arrives.
@@ -517,23 +516,10 @@ function chatRowBody({
   return plain();
 }
 
-/** A turn's replies up to `rows[index]` as their bubbles show them (chatShownRow): a greeting without its suggestions
- *  comment. */
-function shownReplies(rows: readonly TranscriptRowModel[], index: number): string {
-  const turnKey = rows[index]?.turnKey;
-  const parts: string[] = [];
-  for (let at = 0; at <= index; at += 1) {
-    const row = rows[at] as TranscriptRowModel;
-    if (row._tag === 'AssistantPart' && row.turnKey === turnKey && row.item.kind === 'assistant') {
-      parts.push(greetingSuggestions(row.item.text).text);
-    }
-  }
-  return parts.filter(Boolean).join('\n\n');
-}
-
 /** What a bot bubble's Copy response writes, as the coding transcript's response footer does: a reply that ends its
- *  turn, the turn's replies (their markdown source as stored, less what the bubbles leave out); a room member's words or
- *  an old routine result bubble, its own. Empty for any other bubble. */
+ *  turn, the turn's replies that stand with it (their markdown source as stored, less what the bubbles leave out: a
+ *  greeting's suggestions comment, chatShownRow); a room member's words or an old routine result bubble, its own. Empty
+ *  for any other bubble. */
 function chatCopyText(rows: readonly TranscriptRowModel[], index: number, card: boolean): string {
   const row = rows[index];
   if (card || row?._tag !== 'AssistantPart') return '';
@@ -541,7 +527,11 @@ function chatCopyText(rows: readonly TranscriptRowModel[], index: number, card: 
   if (item.kind === 'assistant') {
     if (!showsResponseFooter(item, row.completion)) return '';
     if (row.copyText === undefined) return greetingSuggestions(item.text).text;
-    return greetingSuggestions(row.copyText).marked ? shownReplies(rows, index) : row.copyText;
+    if (!greetingSuggestions(row.copyText).marked) return row.copyText;
+    return repliesWith(rows, index)
+      .map((reply) => greetingSuggestions(reply.text).text)
+      .filter(Boolean)
+      .join('\n\n');
   }
   if ((item.kind === 'notice' && item.room?.kind === 'speech') || isLegacyRoutineResult(item))
     return String(item.text || '').trim();
@@ -562,6 +552,7 @@ export function useConversationRowRenderer({
   settledTurnKeys,
   liveItems = settledItems,
   turnSettled = false,
+  rows: shownRows = NO_ROWS,
   optimisticActivityStartedAt,
   submit,
   resumeTurn,
@@ -591,6 +582,8 @@ export function useConversationRowRenderer({
   liveItems?: TranscriptItem[];
   /** The last turn's end is shown and no other turn has begun: the core tells the session idle after it. */
   turnSettled?: boolean;
+  /** The rows shown: a turn that left none among them has what still runs behind it named at the end before. */
+  rows?: readonly TranscriptRowModel[];
   optimisticActivityStartedAt: number;
   submit: (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<unknown>;
   resumeTurn: (turnKey: string) => Promise<boolean | undefined>;
@@ -599,6 +592,10 @@ export function useConversationRowRenderer({
 }) {
   const { retryTurn } = useConversationRetry(settledItems, settledTurnKeys, submit, resumeTurn);
   const visualizeCardVersion = useVisualizeCardBridgeVersion();
+  // Before the rows render, whichever of them the list mounts: a `task` call's row names its task as the call that started
+  // it did.
+  useMemo(() => rememberStartedTasks(disclosureScope, settledItems), [disclosureScope, settledItems]);
+  useLayoutEffect(announceStartedTasks);
   const latestCompletion = liveItems[lastTurnEnd(liveItems)];
   const snapshotBusy = Boolean(snapshot.busy);
   const snapshotSessionId = String(snapshot.sessionId || '').trim();
@@ -634,11 +631,9 @@ export function useConversationRowRenderer({
       Boolean(snapshot.commandBusy) ||
       Boolean(snapshot.spinner) ||
       Boolean(snapshot.commandStatus) ||
-      Boolean(snapshot.thinking) ||
       optimisticActivityStartedAt > 0);
   const liveCommandBusy = liveActive && Boolean(snapshot.commandBusy);
   const liveCommandStatus = liveActive ? snapshot.commandStatus : undefined;
-  const liveThinking = liveActive ? snapshot.thinking : undefined;
   const liveHasApproval = liveActive && Boolean(snapshot.toolApproval);
   const liveEffort = liveActive
     ? `${snapshot.turnEffort ?? ''}|${snapshot.effort ?? ''}|${effortAutoKey(snapshot.effortAuto)}|${snapshot.provider ?? ''}|${snapshot.model ?? ''}`
@@ -680,15 +675,17 @@ export function useConversationRowRenderer({
   const liveLoop = liveLoopRef.current;
   // `read`: the loops as read last, compared first by the list they were read from; `shown`: the value that says the same.
   const turnLoopRef = useRef<{ shown: TurnLoop; read: TurnLoop } | null>(null);
+  const silentEnds = silentEndsOf(shownRows);
   const turnLoop = useMemo(() => {
     const live = turnLoopOf(liveItems, liveLoop);
-    const read = settledItems === liveItems ? live : joinedTurnLoop(turnLoopOf(settledItems, liveLoop), live);
+    const loops = settledItems === liveItems ? live : joinedTurnLoop(turnLoopOf(settledItems, liveLoop), live);
+    const read = waitingAtShownEnds(loops, silentEnds);
     const held = turnLoopRef.current;
     const shown = held && sameTurnLoop(held.read, read) ? held.shown : read;
     turnLoopRef.current = { shown, read };
     return shown;
-  }, [settledItems, liveItems, liveLoop]);
-  const latestEnd = turnRuns ? undefined : latestCompletion;
+  }, [settledItems, liveItems, liveLoop, silentEnds]);
+  const latestEnd = turnRuns ? undefined : (silentEnds.get(String(latestCompletion?.id)) ?? latestCompletion);
   const turnEndWork = useMemo<TurnEndWork | null>(
     () => (sessionWork ? { ...sessionWork, latest: latestEnd } : null),
     [sessionWork, latestEnd]
@@ -701,7 +698,6 @@ export function useConversationRowRenderer({
     snapshot,
     settledItems,
     settledTurnKeys,
-    liveItems,
     retryTurn,
     onOpenSettings,
     label,
@@ -713,7 +709,6 @@ export function useConversationRowRenderer({
     snapshot,
     settledItems,
     settledTurnKeys,
-    liveItems,
     retryTurn,
     onOpenSettings,
     label,
@@ -729,8 +724,6 @@ export function useConversationRowRenderer({
     latestRef.current.onOpenSettings(section);
   }, []);
 
-  // Per list of rows: the key of its last row that paints, but the working band and a turn's gap.
-  const tails = new WeakMap<readonly TranscriptRowModel[], string | undefined>();
   // Agent mode: a turn's visualize opens leave one card, a tile per tab, under
   // its last row, once the turn ends (transcript-visualize-card.tsx), above the turn's
   // changed-files line when the row has one.
@@ -741,17 +734,37 @@ export function useConversationRowRenderer({
         snapshot: currentSnapshot,
         settledItems: currentSettledItems,
         settledTurnKeys: currentSettledTurnKeys,
-        liveItems: currentLiveItems,
         label: currentLabel,
         roomTyping: currentRoomTyping,
         asking: currentAsking,
       } = latestRef.current;
-      // Only the last row that paints reveals its text paced (conversation-support.tsx); worked out below, once per list.
-      let tailKey: string | undefined;
+      // What a row shows of its turn is read from all the turn's rows, folded or not.
+      const whole = wholeRows(rows);
+      const own = wholeIndex(rows, index);
+      const connectorIdsOf = (target: TranscriptRowModel): string[] =>
+        target._tag === 'ToolActivity' && !target.cardless && !readOnly ? connectorCardIds(target.items) : [];
+      /** Whether a coding transcript's row, but the working band and a turn's gap, paints anything: a report a hand-off
+       *  line shows does not, nor a round of waiting questions that are not the card's. */
+      const paints = (target: TranscriptRowModel, at: number): boolean => {
+        if (target._tag === 'Thinking' || target._tag === 'BandRest' || target._tag === 'TurnGap') return false;
+        if (taskReportHidden(whole, wholeIndex(rows, at), waiting)) return false;
+        if (target._tag !== 'ToolActivity' || handoffsShownAt(rows, at).length > 0) return true;
+        const shows = (step: TranscriptItem): boolean => {
+          if (isUnsaid(step)) return false;
+          const { rest, asked, waiting: asks } = splitAskUser([step], cardKey !== undefined, cardKey);
+          return asks || rest.length > 0 || asked.length > 0;
+        };
+        return groupSteps(target).some(shows) || connectorIdsOf(target).length > 0;
+      };
+      // Only the last row that paints reveals its text paced (conversation-support.tsx); a chat's words arrive whole.
+      const tail =
+        agentMode ||
+        ((row._tag === 'AssistantPart' || row._tag === 'BandRest') &&
+          rows.findLast(paints)?.key === (row._tag === 'BandRest' ? row.under : row.key));
       const rowNode = (targetRow: TranscriptRowModel, seat?: TurnCardsSeat, dayDividerAt?: number): ReactNode => {
         const options: TranscriptRowNodeOptions = {
           dayDividerAt,
-          tail: (targetRow._tag === 'BandRest' ? targetRow.under : targetRow.key) === tailKey,
+          tail,
           turnCards: seat,
           quietTools: agentMode,
           disclosureScope,
@@ -761,26 +774,21 @@ export function useConversationRowRenderer({
           retryDisabled,
           settledItems: currentSettledItems,
           settledTurnKeys: currentSettledTurnKeys,
-          liveItems: currentLiveItems,
           snapshot: currentSnapshot,
           liveOutput,
           onRetryTurn: stableRetryTurn,
           onOpenSettings: stableOnOpenSettings,
           questionCard,
+          cardKey,
         };
         return targetRow._tag === 'Thinking'
           ? createElement(LiveThinkingRow, { row: targetRow, options, feed: spinnerFeed })
           : transcriptRowNode(targetRow, options);
       };
-      const renderRow = (
-        targetRow: TranscriptRowModel,
-        targetIndex: number,
-        targetRows: readonly TranscriptRowModel[],
-        /** The turn's visualize cards: placed above its changed-files line. */
-        seat: TurnCardsSeat
-      ): ReactNode => {
+      /** `seat`: the turn's visualize cards, placed above its changed-files line. */
+      const renderRow = (seat: TurnCardsSeat): ReactNode => {
         // A `setup connect_connector` call leaves its connect card under the round.
-        const connectorIds = targetRow._tag === 'ToolActivity' && !readOnly ? connectorCardIds(targetRow.items) : [];
+        const connectorIds = connectorIdsOf(row);
         const connectorCards = connectorIds.length
           ? connectorIds.map((id) => createElement(LazyConnectorChatCard, { key: id, id }))
           : null;
@@ -788,24 +796,24 @@ export function useConversationRowRenderer({
           // A task report a hand-off line already shows paints nothing; the
           // turn's hand-off lines sit under its reply (or its working row while
           // it runs), as in a chat.
-          if (taskReportHidden(targetRows, targetIndex, waiting)) return null;
+          if (taskReportHidden(whole, own, waiting)) return null;
           // A chat dates its own bubbles (agentChatPlace); the coding transcript marks where the date changes, decided
           // again on every draw so a message stamped after its row appeared is filed under its settled time.
-          const dayDivider = transcriptDayDividerAt(targetRows, targetIndex, {
+          const dayDivider = transcriptDayDividerAt(rows, index, {
             historyStart,
-            hidden: (back) => taskReportHidden(targetRows, back, waiting),
+            hidden: (back) => taskReportHidden(whole, wholeIndex(rows, back), waiting),
             loop: latestRef.current.turnLoop,
           });
-          const node = rowNode(targetRow, seat, dayDivider);
-          const block = handoffBlock(targetRows, targetIndex);
+          const node = rowNode(row, seat, dayDivider);
+          const block = handoffBlock(rows, index);
           // A round's connect card coming in place eases the row open to it; a round that paints nothing stays blank.
           const connectorSeat =
-            targetRow._tag === 'ToolActivity' && !readOnly && (connectorIds.length > 0 || !paintsNothing(node))
+            row._tag === 'ToolActivity' && !readOnly && (connectorIds.length > 0 || !paintsNothing(node))
               ? createElement(HeightSeat, { motionKey: connectorIds.length }, connectorCards)
               : null;
           return connectorSeat || block ? createElement(Fragment, null, node, block, connectorSeat) : node;
         }
-        return agentChatRow(targetRow, targetIndex, targetRows, seat, {
+        return agentChatRow(row, index, rows, seat, {
           rowNode,
           label: currentLabel,
           homeAgent,
@@ -820,20 +828,8 @@ export function useConversationRowRenderer({
           waiting,
         });
       };
-      if (tails.has(rows)) tailKey = tails.get(rows);
-      else {
-        for (let at = rows.length - 1; at >= 0; at -= 1) {
-          const candidate = rows[at];
-          if (candidate._tag === 'Thinking' || candidate._tag === 'BandRest' || candidate._tag === 'TurnGap') continue;
-          // A call a quiet chat leaves out or a report a hand-off line shows paints nothing: no row comes after the text.
-          if (paintsNothing(renderRow(candidate, at, rows, { cards: null, placed: false }))) continue;
-          tailKey = candidate.key;
-          break;
-        }
-        tails.set(rows, tailKey);
-      }
       if (row._tag === 'BandRest') return rowNode(row);
-      const { cards, visualized, revealed, carries, previewContext } = turnCards(rows, index, row, {
+      const { cards, visualized, revealed, carries, previewContext } = turnCards(whole, own, row, {
         settledItems: currentSettledItems,
         settledTurnKeys: currentSettledTurnKeys,
         disclosureScope,
@@ -841,9 +837,9 @@ export function useConversationRowRenderer({
         cardProps: agentMode ? { compact: true, frame: asideRow } : null,
       });
       const seat: TurnCardsSeat = { cards, placed: false, visualized, revealed, carries, previewContext };
-      const waitEnded = taskWaitEndedAt(rows, index);
-      const waitPrompt = taskWaitPromptAt(rows, index);
-      const renderedNode = renderRow(row, index, rows, seat);
+      const waitEnded = taskWaitEndedAt(whole, own);
+      const waitPrompt = taskWaitPromptAt(whole, own);
+      const renderedNode = renderRow(seat);
       const isTaskWaitRow =
         row._tag === 'AssistantPart' &&
         row.item.kind === 'notice' &&
@@ -896,7 +892,6 @@ export function useConversationRowRenderer({
       liveEffort,
       liveHasApproval,
       liveOutput,
-      liveThinking,
       loopSettledKey,
       optimisticActivityStartedAt,
       questionCard,

@@ -46,27 +46,6 @@
 .usage-table tbody tr:last-child td {
   border-bottom: 0;
 }
-.usage-provider-cell {
-  min-width: 0;
-}
-.usage-provider-cell b,
-.usage-provider-cell span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.usage-provider-cell b {
-  color: var(--mx-text);
-  font-size: var(--mx-font-ui);
-  font-weight: var(--mx-weight-semibold);
-  line-height: var(--mx-line-minor);
-}
-.usage-provider-cell span {
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
-  line-height: var(--mx-line-meta);
-}
 /* A small tag, not a pill: the plan (OAuth / API) and a window in progress. */
 .usage-plan {
   display: inline-flex;
@@ -108,14 +87,6 @@
   border-radius: var(--mx-radius-pill);
   background: var(--mx-bg-layer-2);
   animation: usage-skeleton-breathe 1.4s ease-in-out infinite;
-}
-.usage-provider-cell .usage-skeleton {
-  display: block;
-}
-.usage-provider-cell .usage-skeleton + .usage-skeleton {
-  margin-top: 6px;
-  height: 8px;
-  opacity: var(--mx-op-dim);
 }
 @keyframes usage-skeleton-breathe {
   0%,
@@ -222,13 +193,16 @@
   min-width: 0;
 }
 .stats-period-select .mx-select-trigger {
-  height: var(--mx-control-sm);
+  height: auto;
+  min-height: var(--mx-control-sm);
   padding: 0 6px 0 10px;
   font-size: var(--mx-font-meta);
 }
-/* Between the stepper's arrows the dropdown names the served period: no plate,
-   only the hover wash, like the arrows beside it. */
+/* Between the stepper's arrows the dropdown shows the served period, never cut:
+   it grows with the period's lines. No plate, only the hover wash, like the
+   arrows beside it. */
 .stats-period[data-merged] .stats-period-select .mx-select-trigger {
+  padding-block: 4px;
   box-shadow: none;
   background: transparent;
   font-variant-numeric: tabular-nums;
@@ -237,10 +211,8 @@
   background: var(--mx-hover);
 }
 .stats-period[data-merged] .stats-period-select .mx-select-value {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: var(--mx-line-meta);
+  text-align: center;
 }
 /* The editor hangs off the period dropdown instead of pushing the cards down a row. */
 .stats-custom-range {
@@ -382,26 +354,6 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
 .stats-table td:not(:first-child) {
   text-align: right;
 }
-.stats-sort {
-  padding: 0;
-  border: 0;
-  color: inherit;
-  background: none;
-  font: inherit;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-}
-.stats-sort:hover {
-  color: var(--mx-text);
-}
-.stats-sort[data-active="true"] {
-  color: var(--mx-text);
-  font-weight: var(--mx-weight-semibold);
-}
-.stats-sort[data-active="true"]::after {
-  content: " ↓";
-}
 .stats-table td:not(:first-child) {
   color: var(--mx-text);
 }
@@ -535,13 +487,6 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
   border-radius: var(--mx-radius-pill);
   background: var(--stats-provider-color);
 }
-.stats-provider-share small {
-  flex: none;
-  color: var(--mx-text-faint);
-  font-size: var(--mx-font-meta);
-  font-variant-numeric: tabular-nums;
-  line-height: var(--mx-line-meta);
-}
 .stats-provider[data-open="true"] .stats-provider-toggle b {
   color: var(--mx-text);
 }
@@ -578,18 +523,31 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
   background: var(--mx-bg-layer-1);
   box-shadow: var(--mx-card-outline);
 }
+/* The token mix, and beside it what the cost was for once the host tells. */
+.stats-mixes {
+  display: grid;
+  gap: 12px;
+}
+.stats-mixes > .stats-mix {
+  min-width: 0;
+}
+@media (min-width: 900.02px) {
+  .stats-mixes:has(> .stats-mix + .stats-mix) {
+    grid-template-columns: 3fr 5fr;
+  }
+}
 .stats-mix header,
 .stats-trend header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
 }
 .stats-mix header {
   min-height: 1lh;
 }
-.stats-mix h4,
-.stats-trend h4 {
+.stats-mix h4 {
   margin: 0;
   color: var(--mx-text);
   font-size: var(--mx-font-ui);
@@ -606,7 +564,6 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
 /* The period controls own grouping; the chart only switches its metric. Its
    peak and metric switch close the row at its end. */
 .stats-trend header {
-  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   column-gap: 10px;
@@ -636,6 +593,9 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
 }
 .stats-mix li > i[data-part="cache"] {
   background: var(--stats-cache);
+}
+.stats-mix i[data-part="rest"] {
+  background: var(--mx-chart-grey);
 }
 .stats-mix-bar > i[data-part="empty"] {
   background: transparent;
@@ -667,12 +627,15 @@ html[data-mixdog-mobile-tabs] .stats-custom-range > button {
   font-weight: var(--mx-weight-medium, 500);
   font-variant-numeric: tabular-nums;
 }
+.stats-trend {
+  --stats-bars-height: calc(72px + var(--mx-line-meta) + 4px);
+}
 .stats-trend-bars {
   position: relative;
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  height: 72px;
+  height: var(--stats-bars-height);
 }
 .stats-trend-bar {
   display: flex;
@@ -796,7 +759,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 /* Same footprint as the bars, so switching between an empty and a busy
    period does not move the table below. */
 .stats-trend-empty {
-  height: 72px;
+  height: var(--stats-bars-height);
   border: var(--mx-hairline) dashed var(--mx-border);
   border-radius: var(--mx-radius-md);
   color: var(--mx-text-faint);
@@ -808,9 +771,6 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 .stats-trend-bars[data-single="true"] > .stats-trend-bar {
   flex: 0 1 24px;
-}
-.stats-trend footer[data-single="true"] {
-  justify-content: center;
 }
 /* An idle day keeps its slot in the calendar as a hairline rather than
    disappearing and pulling the surrounding days together. */
@@ -864,12 +824,12 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   margin: 0;
   padding: 0;
   list-style: none;
-  /* The provider list arrives asynchronously. Reserve two lines instead of
-     moving the table when the list first appears or wraps on a narrow shell. */
   font-size: var(--mx-font-meta);
   line-height: var(--mx-line-meta);
-  height: calc(2lh + 4px);
-  overflow-y: auto;
+}
+/* The provider list arrives with the figures: its first line is held for it. */
+.stats-surface[data-loading="true"] .stats-trend-legend {
+  min-height: 1lh;
 }
 .stats-trend-legend li {
   display: flex;
@@ -888,12 +848,31 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   background: var(--stats-provider-color);
 }
 .stats-trend footer {
-  display: flex;
+  position: relative;
   min-height: 1lh;
-  justify-content: space-between;
   color: var(--mx-text-faint);
-  font-size: var(--mx-font-micro);
+  font-size: var(--mx-font-meta);
   font-variant-numeric: tabular-nums;
+}
+.stats-trend footer > span,
+.quota-chart-axis > span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+/* A label without room beside its neighbours (useAxisLabels). */
+:is(.stats-trend footer, .quota-chart-axis) > [data-crowded] {
+  visibility: hidden;
+}
+/* A label stands centred under its bar; the last one ends on the chart's edge. */
+.stats-trend footer > span {
+  left: var(--axis-at);
+}
+.stats-trend footer > span:last-child:not(:only-child) {
+  right: 0;
+  left: auto;
+  transform: none;
 }
 .stats-error {
   margin: 0;
@@ -906,11 +885,9 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 .stats-surface > .usage-table-shell {
   flex: 0 0 auto;
-  min-height: 140px;
 }
-/* In the usage dialog the surface and its table claim the full body height
-   from the first frame: rows arriving (or none at all) never resize the table
-   and shift the layout; more rows than fit scroll the body. */
+/* The usage dialog's surface claims the full body height. A table card holds
+   its own rows; while it waits for them, or has none, it takes what is left. */
 .command-surface[data-surface="stats"] .mixdog-settings__body > .pane-surface-gate > .pane-surface-gate-content,
 .command-surface[data-surface="stats"] .command-surface-content {
   display: flex;
@@ -918,14 +895,14 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   flex: 1 0 auto;
   min-height: 0;
 }
-.command-surface[data-surface="stats"] .stats-surface,
-.command-surface[data-surface="stats"] .stats-surface > .usage-table-shell:not(.quota-history) {
+.command-surface[data-surface="stats"] .stats-surface {
   flex: 1 0 auto;
 }
-/* The history card holds only its own rows; the loading floor above left a
-   blank band under a single in-progress window. */
-.stats-surface > .usage-table-shell.quota-history {
-  min-height: 0;
+.stats-surface[data-loading="true"] > .usage-table-shell,
+.request-log[aria-busy="true"] > .usage-table-shell,
+.stats-surface > .usage-table-shell:has(.usage-empty) {
+  flex: 1 0 auto;
+  min-height: 140px;
 }
 /* Request log: the status and model filters close the chip row. */
 .request-log-filters {
@@ -952,7 +929,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   width: 92px;
 }
 .request-log-table .request-log-col-cost {
-  width: 76px;
+  width: 104px;
 }
 /* "Substituted" fits whole beside the table card's end padding. */
 .request-log-table .request-log-col-status {
@@ -1225,6 +1202,10 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   .stats-period[data-merged] .stats-period-select {
     flex: 0 1 auto;
   }
+  .stats-period[data-merged] .stats-period-select .mx-select-value {
+    white-space: normal;
+    text-wrap: balance;
+  }
 }
 .quota-empty {
   border: var(--mx-hairline) dashed var(--mx-border);
@@ -1251,7 +1232,11 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   height: 172px;
 }
 .quota-chart {
-  padding: 18px 4px 0 40px;
+  padding: 0 4px 0 40px;
+}
+/* Room for the peak labels over the limit line. */
+.quota-chart:has(.quota-chart-peak) {
+  padding-top: 18px;
 }
 .quota-chart-skeleton {
   display: block;
@@ -1352,8 +1337,19 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   stroke-width: 7;
   stroke-linecap: round;
 }
+/* The dot's own target, over the slots: its moment is the tooltip. */
+.quota-chart-dot-target {
+  position: absolute;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  transform: translate(-50%, -50%);
+}
 .quota-chart-y,
-.quota-chart-marker,
 .quota-chart-peak {
   position: absolute;
   color: var(--mx-text-faint);
@@ -1365,15 +1361,8 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 .quota-chart-y {
   left: -6px;
+  font-size: var(--mx-font-meta);
   transform: translate(-100%, -50%);
-}
-.quota-chart-marker {
-  color: var(--quota-line);
-  font-weight: var(--mx-weight-semibold);
-  transform: translate(0, calc(-100% - 6px));
-}
-.quota-chart-marker[data-side="end"] {
-  transform: translate(-100%, calc(-100% - 6px));
 }
 .quota-chart-peak {
   color: var(--mx-text-muted);
@@ -1416,15 +1405,9 @@ button.quota-chart-slot[aria-expanded="true"] {
   height: 1lh;
   margin-inline: 40px 4px;
   color: var(--mx-text-faint);
-  font-size: var(--mx-font-micro);
+  font-size: var(--mx-font-meta);
   font-variant-numeric: tabular-nums;
   line-height: var(--mx-line-meta);
-}
-.quota-chart-axis span {
-  position: absolute;
-  top: 0;
-  transform: translateX(-50%);
-  white-space: nowrap;
 }
 .quota-chart-axis .quota-chart-axis-now {
   color: var(--mx-text-muted);
@@ -1493,6 +1476,13 @@ button.quota-chart-slot[aria-expanded="true"] {
 }
 .quota-history-open:hover {
   text-decoration: underline;
+}
+.stats-conversation-deleted {
+  color: var(--mx-text-muted);
+}
+/* "Name · Fast" reads as one: a word space before the dot, not the gap of a badge. */
+.mx-table-name > .usage-model-fast {
+  margin-inline-start: -4px;
 }
 
 /* Narrow shells — the web build on a phone, or a split window. Ten columns
@@ -1582,6 +1572,13 @@ button.quota-chart-slot[aria-expanded="true"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
+  .stats-trend {
+    --stats-bars-height: 72px;
+  }
+  .quota-chart-dot-target {
+    width: var(--mx-touch, 44px);
+    height: var(--mx-touch, 44px);
+  }
   /* TOK/S (the fourth column in the token and subscription tables) stays;
      the other optional columns fold away. */
   .stats-table th.stats-optional:not(:nth-child(4)),
@@ -1649,7 +1646,7 @@ button.quota-chart-slot[aria-expanded="true"] {
     padding-inline: 3px;
     font-size: var(--mx-font-micro);
   }
-  /* A two-word header ("Est. value") wraps rather than widening its column. */
+  /* A two-word header ("API value") wraps rather than widening its column. */
   .stats-table th:not(:first-child) {
     letter-spacing: 0;
     white-space: normal;
@@ -2069,19 +2066,6 @@ button.quota-chart-slot[aria-expanded="true"] {
 }
 .dock-file-row.explorer-cut {
   opacity: var(--mx-op-dim);
-}
-/* Multi-item drag badge: rendered off-screen, used only as the drag image. */
-.explorer-drag-badge {
-  position: fixed;
-  top: -100px;
-  left: -100px;
-  padding: 2px 8px;
-  border-radius: var(--mx-radius-sm);
-  border: var(--mx-hairline) solid var(--mx-border-muted);
-  background: var(--mx-workspace-sheet);
-  color: var(--mx-text);
-  font-size: var(--mx-font-minor);
-  white-space: nowrap;
 }
 /* The drop zone (drag-feedback.css), held over the row's fill, radius and focus ring. */
 .dock-file-row.mx-drop-zone,

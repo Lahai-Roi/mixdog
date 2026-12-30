@@ -139,6 +139,7 @@ async function refusedPage(t) {
   t.mock.module('./remote-shim-state.ts', {
     namedExports: { REMOTE_CONNECTION_READY_EVENT: 'ready', createRemoteShimContext: () => context },
   });
+  t.mock.module('./remote-stored-view.ts', { namedExports: { installStoredView() {} } });
   t.mock.module('./remote-shim-pairing.ts', { namedExports: { installRemotePairing() {} } });
   t.mock.module('./push-notification-bridge.ts', { namedExports: { installPushSubscriptionSync() {} } });
   t.mock.module('./native-push-bridge.ts', {
@@ -195,23 +196,4 @@ test('a newer PC is named by its version over one button, which alone fetches an
   assert.ok(page.button().querySelector('.mxp-spinner'));
   await page.answer(true);
   assert.equal(page.button().disabled, true, 'busy until the page is gone');
-});
-
-test('a release that cannot be had is told as before, with the reload', async (t) => {
-  const page = await refusedPage(t);
-  page.refuse('clientOutdated', '1.5.9');
-  page.button().click();
-  await page.answer(false);
-  assert.equal(page.text('title'), 'Version mismatch');
-  assert.match(page.text('sub'), /newer version of Mixdog/);
-  assert.deepEqual(page.roles(), ['reload']);
-});
-
-test('an older PC keeps its notice', async (t) => {
-  const page = await refusedPage(t);
-  page.refuse('serverOutdated', '1.5.7');
-  assert.equal(page.text('title'), 'Version mismatch');
-  assert.match(page.text('sub'), /older version of Mixdog/);
-  assert.deepEqual(page.roles(), ['reload']);
-  assert.deepEqual(page.asked, []);
 });

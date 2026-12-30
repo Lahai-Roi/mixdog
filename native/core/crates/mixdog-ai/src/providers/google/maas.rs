@@ -95,12 +95,14 @@ pub fn vertex_model(model: &str) -> Result<VertexModel, ProviderError> {
 }
 
 /// The Chat Completions engine of one location base (`VertexMaasRoute._engine`): the shared OpenAI-compatible
-/// transport with no profile of its own (`vertex-ai` has none) on `<base>/endpoints/openapi`.
+/// transport with no profile of its own (`vertex-ai` has none) on `<base>/endpoints/openapi`. No
+/// model's reasoning goes back: Vertex AI documents `reasoning_content` in answers alone, for none of them in a request.
 fn engine(base: &str) -> CompatChatCodec {
     CompatChatCodec::new(
         CompatProfile::plain("vertex-ai", "", CredentialKind::Keyless),
         CompatConfig { base_url: Some(format!("{base}/endpoints/openapi")), ..CompatConfig::default() },
     )
+    .without_media()
 }
 
 /// The request as the engine sends it: the model is `publisher/model`.
@@ -110,19 +112,25 @@ fn engine_request(request: &ModelRequest, model: &VertexModel) -> ModelRequest {
     sent
 }
 
-/// `MAAS_CHAT_PROFILE.applyParams`: gpt-oss takes `reasoning_effort` low/medium/high, set where the profile hook runs,
-/// before the stream fields (openai-compat-chat-send.mjs:127, :145-146).
+/// `MAAS_CHAT_PROFILE.applyParams`, before the stream fields (openai-compat-chat-send.mjs:127, :145-146). Each open model has
+/// its own documented control: gpt-oss `reasoning_effort` low/medium/high; Gemma 4 thinks only when its template is told to;
+/// GLM 5.2 thinks unless told not to.
 fn apply_effort(body: &mut serde_json::Map<String, Value>, request: &ModelRequest, model: &VertexModel) {
-    if !starts_with_ignore_case(&model.qualified(), "openai/gpt-oss-") {
-        return;
-    }
     let effort = mixdog_js::js_trim(request.options.effort.as_deref().unwrap_or_default()).to_lowercase();
-    if !matches!(effort.as_str(), "low" | "medium" | "high") {
+    let off = matches!(effort.as_str(), "none" | "off");
+    let is = |prefix: &str| starts_with_ignore_case(&model.qualified(), prefix);
+    let (key, value) = if is("openai/gpt-oss-") && matches!(effort.as_str(), "low" | "medium" | "high") {
+        ("reasoning_effort", Value::from(effort))
+    } else if is("google/gemma-4-") && !off {
+        ("chat_template_kwargs", serde_json::json!({ "enable_thinking": true }))
+    } else if is("zai-org/glm-5.2-") && off {
+        ("chat_template_kwargs", serde_json::json!({ "enable_thinking": false }))
+    } else {
         return;
-    }
+    };
     let stream = body.shift_remove("stream");
     let options = body.shift_remove("stream_options");
-    body.insert("reasoning_effort".into(), effort.into());
+    body.insert(key.into(), value);
     body.extend(stream.map(|v| ("stream".to_owned(), v)));
     body.extend(options.map(|v| ("stream_options".to_owned(), v)));
 }
@@ -206,5 +214,46 @@ impl WireDecoder for MaasDecoder {
 
     fn exposure(&self) -> Exposure {
         self.inner.exposure()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mixdog_core_api::domain::provider::Content;
+    use mixdog_core_api::domain::provider::Message;
+    use mixdog_core_api::domain::provider::RequestOptions;
+    use mixdog_core_api::domain::provider::Role;
+    use serde_json::json;
+
+    use super::*;
+
+    fn body(model: &str, effort: Option<&str>, history: Vec<Message>) -> Value {
+        let mut messages = vec![Message::new(Role::User, Content::Text("go".into()))];
+        messages.extend(history);
+        let options = RequestOptions { effort: effort.map(str::to_owned), ..RequestOptions::default() };
+        let request = ModelRequest { model: model.into(), messages, tools: Vec::new(), options };
+        serde_json::from_slice(&wire(&request, &vertex_model(model).unwrap(), "https://v.invalid").unwrap().body).unwrap()
+    }
+
+    #[test]
+    fn each_open_model_is_asked_for_thinking_its_own_way() {
+        let thinks = |model: &str, effort| body(model, effort, Vec::new())["chat_template_kwargs"]["enable_thinking"].clone();
+        let gemma = "google/gemma-4-26b-a4b-it-maas";
+        assert_eq!([thinks(gemma, None), thinks(gemma, Some("high")), thinks(gemma, Some("none"))], [json!(true), json!(true), Value::Null]);
+        let glm = "zai-org/glm-5.2-maas";
+        assert_eq!([thinks(glm, None), thinks(glm, Some("none"))], [Value::Null, json!(false)]);
+        assert_eq!(body("openai/gpt-oss-120b-maas", Some("high"), Vec::new())["reasoning_effort"], "high");
+        let deepseek = body("deepseek-ai/deepseek-v3.2-maas", Some("high"), Vec::new());
+        assert!(deepseek.get("reasoning_effort").is_none() && deepseek.get("chat_template_kwargs").is_none());
+    }
+
+    /// Neither what the model itself gave nor what another one did before a switch.
+    #[test]
+    fn no_open_model_is_sent_reasoning_back() {
+        let mut turn = Message::new(Role::Assistant, Content::Text("done".into()));
+        turn.push_replay(mixdog_core_api::domain::provider::ProviderReplay { owner: "vertex-ai".into(), items: json!({ "reasoningContent": "Look first." }) });
+        for model in ["moonshotai/kimi-k2-thinking-maas", "meta/llama-4-scout-17b-16e-instruct-maas", "qwen/qwen3-coder-480b-a35b-instruct-maas"] {
+            assert_eq!(body(model, None, vec![turn.clone()])["messages"][1], json!({ "role": "assistant", "content": "done" }), "{model}");
+        }
     }
 }

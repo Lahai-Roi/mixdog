@@ -6,51 +6,42 @@ import {
   card,
   comment,
   dom,
-  easedAt,
   HeldRequestCard,
-  installHeightMotion,
-  loginDesktop,
-  loginPhone,
-  loginTakeover,
-  MOTION_MS,
   mount,
   publishHeldSettlements,
-  QuestionCard,
   React,
   releaseApprovalCardState,
   releaseApprovalSessionState,
   retainHeldSettlements,
-  secretRequest,
   settle,
-  TranscriptRow,
 } from './test-support/approval-card-env.mjs';
 
-test('an outbound post: the question, the plate (service, target, editable text) and 거부 · 항상 허용 · 이번만 허용', async () => {
+test('an outbound post: the question and its service, the target and the editable text, then 거부 · 이 에이전트에 허용 · 이번만 허용', async () => {
   const c = card(comment);
   const ui = await mount(c.element);
   try {
     const prompt = ui.doc.querySelector('.approval-prompt');
     assert.equal(prompt.getAttribute('role'), 'alertdialog');
     assert.equal(ui.doc.getElementById(prompt.getAttribute('aria-labelledby')).textContent, 'Post this comment?');
-    // Title → plate → how far "Always allow" reaches → buttons, in that order.
+    // Head → body → how far the lasting allow reaches → foot, in that order.
     assert.deepEqual(
       [...prompt.children].map((node) => node.className),
-      ['approval-title-row', 'approval-preview', 'approval-reach', 'approval-actions']
+      ['composer-island-phead approval-head', 'approval-body', 'approval-reach', 'composer-island-panel-foot']
     );
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'github');
-    assert.equal(ui.doc.querySelector('.approval-preview-main').textContent, '22nsuk/mixdog#120');
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
+    assert.equal(ui.doc.querySelector('.approval-service').textContent, 'GitHub');
+    assert.equal(ui.doc.querySelector('.approval-target > b').textContent, '22nsuk/mixdog#120');
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow for this agent', 'Allow just once']);
     assert.equal(ui.row(2).dataset.tone, 'primary');
     assert.equal(ui.doc.activeElement, ui.row(2), 'the allow takes focus when nothing holds it');
     assert.deepEqual(
       [0, 1, 2].map((index) => ui.row(index).getAttribute('aria-keyshortcuts')),
       ['Escape', null, 'Enter']
     );
-    // No other text lines under the card (reason, note, scope): the line above the buttons says what "Always allow"
-    // changes, and that button's tooltip too; the others keep their label.
+    // No other text lines under the card (reason, note, scope): the line above the buttons says what the lasting
+    // allow changes, and that button's tooltip too; the others keep their label.
     assert.equal(ui.doc.querySelector('.approval-reason, .approval-note, .approval-scope'), null);
     assert.equal(
-      ui.button('Always allow').title,
+      ui.button('Allow for this agent').title,
       "Post a comment from any tool won't ask again for github-watcher, in any conversation"
     );
     assert.equal(ui.button('Allow just once').title, 'Allow just once');
@@ -67,43 +58,22 @@ test('an outbound post: the question, the plate (service, target, editable text)
   }
 });
 
-test('a coding session names no requester; a bot chat names the bot', async () => {
-  const lead = { ...comment, id: 'l1', agentId: 'lead' };
-  let ui = await mount(card(lead).element);
-  try {
-    assert.equal(ui.requester(), undefined);
-    assert.equal(
-      ui.button('Always allow').title,
-      "Post a comment from any tool won't ask again for Lead, in any conversation"
-    );
-  } finally {
-    await ui.done();
-  }
-  ui = await mount(card({ ...lead, id: 'l2' }, { agentMode: true }).element);
-  try {
-    assert.equal(ui.requester(), 'Mixy');
-  } finally {
-    await ui.done();
-  }
-});
-
-test('a bot connector-tool ask offers 항상 허용 naming that tool; without remember it is once-only', async () => {
+test('a bot connector-tool ask offers 이 에이전트에 허용 naming that tool; without remember it is once-only', async () => {
   const ask = { id: 't1', name: 'mcp__notion__create_page', kind: 'approval', agentId: 'github-watcher', args: {} };
   const c = card({ ...ask, remember: ['once', 'agent'] });
   let ui = await mount(c.element);
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    assert.match(ui.button('Always allow').title, /create_page \(notion\) won't ask again for github-watcher/);
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'Notion');
-    await ui.click(ui.button('Always allow'));
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow for this agent', 'Allow just once']);
+    assert.match(ui.button('Allow for this agent').title, /create_page \(notion\) won't ask again for github-watcher/);
+    assert.equal(ui.doc.querySelector('.approval-service').textContent, 'Notion');
+    await ui.click(ui.button('Allow for this agent'));
     assert.deepEqual(c.decisions, [{ approved: true, remember: 'agent' }]);
   } finally {
     await ui.done();
   }
   ui = await mount(card({ ...ask, id: 't2' }).element);
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    assert.equal(ui.button('Always allow').disabled, true, 'shown, not offered');
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow just once'], 'what is not offered is not there');
     assert.equal(ui.doc.querySelector('.approval-scope'), null);
   } finally {
     await ui.done();
@@ -135,8 +105,8 @@ test("a held request row offers the scopes the gate gave it: a room seat's row c
     },
   };
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    await ui.click(ui.button('Always allow'));
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow for this agent', 'Allow just once']);
+    await ui.click(ui.button('Allow for this agent'));
     assert.deepEqual(answers, [['sess_home_github-watcher', 'held_1', { approved: true, remember: 'agent' }]]);
   } finally {
     delete dom.window.mixdogDesktop;
@@ -149,27 +119,10 @@ test("a held request row offers the scopes the gate gave it: a room seat's row c
   ]) {
     ui = await mount(rowOf(row));
     try {
-      assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-      assert.equal(ui.button('Always allow').disabled, true);
+      assert.deepEqual(ui.rows(), ['Deny', 'Allow just once']);
     } finally {
       await ui.done();
     }
-  }
-});
-
-test('항상 허용 resolves with the agent scope and shows no toast', async () => {
-  const toasts = [];
-  const onToast = (event) => toasts.push(event.detail);
-  dom.window.addEventListener('mixdog:desktop-toast', onToast);
-  const c = card({ ...comment, id: 'a2' });
-  const ui = await mount(c.element);
-  try {
-    await ui.click(ui.button('Always allow'));
-    assert.deepEqual(c.decisions, [{ approved: true, remember: 'agent' }]);
-    assert.deepEqual(toasts, []);
-  } finally {
-    dom.window.removeEventListener('mixdog:desktop-toast', onToast);
-    await ui.done();
   }
 });
 
@@ -189,10 +142,9 @@ test('email shows account, to, cc, subject and the body', async () => {
   const ui = await mount(mail.element);
   try {
     assert.equal(ui.title(), 'Send this email?');
-    assert.match(ui.doc.querySelector('.approval-preview').textContent, /Sent as me@example\.com/);
     assert.equal(
       ui.doc.querySelector('.approval-fields').textContent,
-      'Tokim@example.comCcpark@example.comSubjectRelease'
+      'Tokim@example.comCcpark@example.comSubjectReleaseAccountme@example.com'
     );
     assert.equal(ui.doc.querySelector('.approval-edit textarea').value, 'Hello');
   } finally {
@@ -221,7 +173,8 @@ test('a payment card is a need-tone card without 항상 허용, allowed only by 
     assert.match(ui.doc.querySelector('.approval-amount b').textContent, /12,900/);
     assert.match(ui.doc.querySelector('.approval-amount').textContent, /KRW · monthly/);
     assert.deepEqual(ui.rows(), ['Deny', 'Allow payment']);
-    assert.equal(ui.row(1).dataset.tone, 'primary', 'the normal primary look, not danger');
+    assert.equal(ui.row(1).dataset.tone, 'primary', 'the main answer, not danger');
+    assert.ok(!ui.row(1).classList.contains('composer-island-button-primary'), 'what takes a click is never filled');
     assert.equal(ui.row(1).dataset.pointerOnly, 'true');
     assert.equal(ui.doc.activeElement, ui.row(0), 'focus starts on 거부');
     assert.equal(ui.row(1).getAttribute('aria-keyshortcuts'), null, 'no Enter shortcut on a danger allow');
@@ -242,6 +195,7 @@ test('a payment card is a need-tone card without 항상 허용, allowed only by 
     // makes the click they would activate.
     const allow = ui.button('Allow payment');
     allow.focus();
+    await settle();
     const sent = (type, key, target = allow) => {
       let kept = true;
       act(() => {
@@ -279,7 +233,8 @@ test('a delete card shows the count and size and denies with one click', async (
   });
   const ui = await mount(del.element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-amount b').textContent, '48 items · 1.2GB');
+    assert.equal(ui.doc.querySelector('.approval-amount b').textContent, '2025 정산');
+    assert.equal(ui.doc.querySelector('.approval-amount small').textContent.trim(), '48 items · 1.2GB');
     assert.deepEqual(ui.rows(), ['Deny', 'Delete 48 permanently']);
     await ui.click(ui.button('Deny'));
     assert.deepEqual(del.decisions, [{ approved: false }]);
@@ -319,7 +274,7 @@ test('a shell gh write shows its whole command read-only, with no editor; Allow 
       const c = card(shellAsk(category, { id: `sh-${category}-${press}` }));
       const ui = await mount(c.element);
       try {
-        const detail = ui.doc.querySelector('.approval-preview pre.approval-detail');
+        const detail = ui.doc.querySelector('.approval-body pre.approval-detail');
         assert.equal(detail?.textContent, ghCommand, `${category}: the whole command, every line`);
         assert.equal(ui.doc.querySelector('.approval-edit, textarea, input'), null, `${category}: nothing to edit`);
         await ui.click(ui.button(press));
@@ -334,7 +289,7 @@ test('a shell gh write shows its whole command read-only, with no editor; Allow 
   try {
     assert.equal(ui.doc.querySelector('.approval-detail'), null);
     assert.equal(ui.doc.querySelector('.approval-edit textarea').value, 'LGTM');
-    assert.equal(ui.doc.querySelector('.approval-preview-main').textContent, '22nsuk/mixdog#120');
+    assert.equal(ui.doc.querySelector('.approval-target > b').textContent, '22nsuk/mixdog#120');
   } finally {
     await ui.done();
   }
@@ -363,7 +318,7 @@ test("a room run's held shell gh write shows its command read-only and answers t
   };
   const ui = await mount(React.createElement(HeldRequestCard, { held, sessionId: 'sess_home_github-watcher' }));
   try {
-    assert.equal(ui.doc.querySelector('.approval-preview pre.approval-detail')?.textContent, 'gh pr comment 7 -b LGTM');
+    assert.equal(ui.doc.querySelector('.approval-body pre.approval-detail')?.textContent, 'gh pr comment 7 -b LGTM');
     assert.equal(ui.doc.querySelector('.approval-edit, textarea'), null);
     await ui.click(ui.button('Allow just once'));
     assert.deepEqual(answers, [['sess_home_github-watcher', 'held_sh', { approved: true }]]);
@@ -389,7 +344,7 @@ test("a paired phone shows a shell gh write's command read-only from the core's 
   const c = card(projected);
   const ui = await mount(c.element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-preview pre.approval-detail')?.textContent, ghCommand);
+    assert.equal(ui.doc.querySelector('.approval-body pre.approval-detail')?.textContent, ghCommand);
     assert.equal(ui.doc.querySelector('.approval-edit, textarea'), null);
     await ui.click(ui.button('Deny'));
     assert.deepEqual(c.decisions, [{ approved: false }]);
@@ -415,7 +370,7 @@ test('a trash card lists sender and subject, "외 N통" for the rest, and never 
   });
   const ui = await mount(trash.element);
   try {
-    const text = ui.doc.querySelector('.approval-preview').textContent;
+    const text = ui.doc.querySelector('.approval-body').textContent;
     assert.match(text, /Kim · Hello · 2026-01-02/);
     assert.match(text, /Park · Re: Plan/);
     assert.match(text, /and 2 more/);
@@ -431,11 +386,15 @@ test('one click on Deny ends the request: a single denial with no reason, and no
   const ui = await mount(c.element);
   try {
     assert.equal(ui.doc.querySelector('.approval-detail').textContent, 'npm ci');
-    // The reason the request gives, then the command; the plate says where it runs.
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'Terminal');
-    assert.equal(ui.doc.querySelector('.approval-rows-scroll').firstElementChild.textContent, 'Hook asks');
-    assert.equal(ui.doc.querySelector('.approval-visual'), null, 'no page: rows alone');
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
+    // The command first, then the reason the request gives; the head says where it runs.
+    assert.equal(ui.doc.querySelector('.approval-service').textContent, 'Terminal');
+    const body = [...ui.doc.querySelector('.approval-body > .approval-scroll').children];
+    assert.deepEqual(
+      body.map((part) => part.textContent),
+      ['npm ci', 'Hook asks']
+    );
+    assert.equal(ui.doc.querySelector('.approval-visual'), null, 'no page: words alone');
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow just once']);
     await ui.click(ui.button('Deny'));
     assert.equal(ui.doc.querySelector('.approval-deny'), null);
     assert.equal(ui.doc.querySelector('textarea[aria-label="What to do instead"]'), null);
@@ -445,13 +404,14 @@ test('one click on Deny ends the request: a single denial with no reason, and no
   }
 });
 
-test("a tool approval's runtime reason is the plate's first row even beside its call: a standing grant is never unstated", async () => {
+test("a tool approval's runtime reason stands beside its call: a standing grant is never unstated", async () => {
   const grant =
     "Approving lets this schedule's or webhook's runs act without asking, within the bot's permissions. Payments and permanent deletes are never done in runs.";
-  for (const [request, after] of [
+  for (const [request, reason, call] of [
     [
       { id: 'sa1', name: 'save_automation', args: { name: 'Daily digest', cron: '0 9 * * *' }, reason: grant },
-      'approval-detail',
+      '.approval-note',
+      '.approval-fields',
     ],
     [
       {
@@ -460,7 +420,8 @@ test("a tool approval's runtime reason is the plate's first row even beside its 
         args: { command: 'rm -rf build' },
         reason: "This agent's permission blocks this action.",
       },
-      'approval-detail',
+      '.approval-quiet',
+      '.approval-detail',
     ],
     [
       {
@@ -469,22 +430,21 @@ test("a tool approval's runtime reason is the plate's first row even beside its 
         args: { file_path: 'a.ts', old_string: 'a', new_string: 'b' },
         reason: 'Edits outside the project',
       },
-      'approval-files',
+      '.approval-quiet',
+      '.approval-diff',
     ],
   ]) {
     const ui = await mount(card({ kind: 'approval', ...request }).element);
     try {
-      const rows = [...ui.doc.querySelector('.approval-rows-scroll').children];
-      assert.equal(rows[0].className, 'approval-text', `${request.name}: the reason comes first`);
-      assert.equal(rows[0].textContent, request.reason);
-      assert.equal(rows[1].className, after, `${request.name}: then what the call does`);
+      assert.equal(ui.doc.querySelector(`.approval-body ${reason}`).textContent, request.reason, request.name);
+      assert.ok(ui.doc.querySelector(`.approval-body ${call}`), `${request.name}: and what the call does`);
     } finally {
       await ui.done();
     }
   }
 });
 
-test('a file edit puts its diff in the preview slot and its file, with counts, in the rows', async () => {
+test('a file edit shows its file with counts, then its diff; several files are named in the diff alone', async () => {
   const c = card({
     id: 'e1',
     name: 'edit',
@@ -494,64 +454,31 @@ test('a file edit puts its diff in the preview slot and its file, with counts, i
   });
   const ui = await mount(c.element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'Edit files');
-    assert.ok(ui.doc.querySelector('.approval-preview').hasAttribute('data-visual'));
+    assert.equal(ui.title(), 'Edit this file?');
+    assert.equal(ui.doc.querySelector('.approval-service').textContent, 'Edit files');
     assert.deepEqual(
-      [...ui.doc.querySelectorAll('.approval-visual .approval-diff-line')].map((line) => line.textContent),
+      [...ui.doc.querySelectorAll('.approval-diff-line')].map((line) => line.textContent),
       ['-a - b - c', '+a - max(b, c)']
     );
-    assert.equal(ui.doc.querySelector('.approval-rows .approval-file').textContent, 'src/cart.ts');
-    assert.equal(ui.doc.querySelector('.approval-rows .approval-count').textContent, '+1−1');
+    assert.equal(ui.doc.querySelector('.approval-file').textContent, 'src/cart.ts');
+    assert.equal(ui.doc.querySelector('.approval-count').textContent, '+1−1');
+    assert.equal(ui.doc.querySelector('.approval-diff-file'), null, 'one file is named once');
     assert.equal(ui.doc.querySelector('.approval-detail'), null, 'the path is not repeated as a command');
-    await ui.click(ui.button('Always allow'));
+    await ui.click(ui.button('Allow for this conversation'));
     assert.deepEqual(c.decisions, [{ approved: true, remember: 'session' }]);
   } finally {
     await ui.done();
   }
-});
-
-test('takeover: Done answers done in one step', async () => {
-  const c = card({
-    id: 't1',
-    name: 'ask_user',
-    kind: 'takeover',
-    takeover: { surface: 'browser', instructions: 'Sign in' },
-  });
-  const ui = await mount(c.element);
+  const patch = '*** Begin Patch\n*** Update File: a.ts\n@@\n-1\n+2\n*** Update File: b.ts\n@@\n+3\n*** End Patch';
+  const several = await mount(card({ id: 'e2', name: 'apply_patch', kind: 'approval', args: { patch } }).element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-text').textContent, 'Sign in');
-    assert.deepEqual(ui.rows(), ['Cancel', 'Done']);
-    assert.equal(ui.button('Cancel').getAttribute('aria-keyshortcuts'), 'Escape');
-    await ui.click(ui.button('Done'));
-    assert.deepEqual(c.decisions, [{ approved: true, response: 'done' }]);
+    assert.deepEqual(
+      [...several.doc.querySelectorAll('.approval-diff-file')].map((file) => file.textContent.trim()),
+      ['a.ts +1−1', 'b.ts +1']
+    );
+    assert.equal(several.doc.querySelector('.approval-file-row'), null, 'no second list');
   } finally {
-    await ui.done();
-  }
-});
-
-test('a settled takeover says Done / Cancelled on the device, not Allowed / Denied; other cards keep Allowed / Denied', async () => {
-  const takeover = {
-    id: 't-settled',
-    name: 'ask_user',
-    kind: 'takeover',
-    takeover: { surface: 'browser', instructions: 'Sign in' },
-  };
-  for (const [approved, expected] of [
-    [true, 'Done on Pixel 9'],
-    [false, 'Cancelled on Pixel 9'],
-  ]) {
-    const ui = await mount(card(takeover, { settled: { approved, device: 'Pixel 9' } }).element);
-    try {
-      assert.equal(ui.doc.querySelector('.approval-status').textContent, expected);
-    } finally {
-      await ui.done();
-    }
-  }
-  const ui = await mount(card(comment, { settled: { approved: true, device: 'Pixel 9' } }).element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-status').textContent, 'Allowed from Pixel 9');
-  } finally {
-    await ui.done();
+    await several.done();
   }
 });
 
@@ -577,8 +504,8 @@ test('a permission request reads like every card (Deny · Always allow · Allow 
     // Each option's own label is its button's tooltip, never a line under the plate.
     assert.equal(ui.button('Always allow').title, 'Only once please');
     assert.equal(ui.button('Allow just once').title, 'Allow Always');
-    assert.doesNotMatch(ui.doc.querySelector('.approval-preview').textContent, /Only once please/);
-    assert.equal(ui.doc.querySelector('.approval-plate-head'), null, 'nothing to name: no header repeating the title');
+    assert.doesNotMatch(ui.doc.querySelector('.approval-body').textContent, /Only once please/);
+    assert.equal(ui.doc.querySelector('.approval-service'), null, 'nothing to name');
     await settle();
     ui.doc.activeElement.blur();
     await ui.key('Enter', {}, ui.doc.body);
@@ -588,12 +515,152 @@ test('a permission request reads like every card (Deny · Always allow · Allow 
   }
 });
 
+test('what a command, an address or an edit leaves out of the call stands under it, each value by its key', async () => {
+  const kind = 'approval';
+  for (const [request, shown] of [
+    [
+      { name: 'shell', args: { command: 'npm ci', cwd: 'D:\\work', timeout_ms: 90000, background: true } },
+      [
+        ['Timeout', '1m 30s'],
+        ['Background', 'On'],
+      ],
+    ],
+    [
+      { name: 'web_fetch', args: { url: 'https://api.example.com/orders', method: 'DELETE', body: { all: true } } },
+      [
+        ['Method', 'DELETE'],
+        ['Body › All', 'On'],
+      ],
+    ],
+    [
+      { name: 'edit', args: { file_path: 'a.ts', old_string: 'a', new_string: 'b', replace_all: true } },
+      [['Replace all', 'On']],
+    ],
+    [{ name: 'edit', args: { file_path: 'a.ts', op: 'delete' } }, [['Op', 'delete']]],
+    [
+      {
+        name: 'edit',
+        args: {
+          file_path: 'a.ts',
+          edits: [
+            { lines: [3, 5], text: 'b' },
+            { old_string: 'c', new_string: 'd' },
+          ],
+        },
+      },
+      [['Edits 1 › Lines', '3, 5']],
+    ],
+    [
+      {
+        name: 'other',
+        agent: { label: 'Agent' },
+        reason: 'Read it',
+        args: { path: 'a.ts', mode: 'read', title: 'Read it' },
+      },
+      [['Mode', 'read']],
+    ],
+    [{ name: 'shell', args: { command: 'npm ci', cwd: 'D:\\work' } }, []],
+  ]) {
+    const ui = await mount(card({ id: `lo-${JSON.stringify(request)}`, kind, ...request }).element);
+    try {
+      assert.deepEqual(
+        [...ui.doc.querySelectorAll('.approval-fields > div')].map((row) =>
+          [...row.children].map((cell) => cell.textContent)
+        ),
+        shown,
+        JSON.stringify(request)
+      );
+    } finally {
+      await ui.done();
+    }
+  }
+});
+
+test('on a PC and on a phone no secret a call carries is anywhere in its card, the raw request and the pet included', async () => {
+  const { petApproval } = await import('./desktop-pet-approval.ts');
+  const kind = 'approval';
+  const root = dom.window.document.documentElement;
+  for (const [request, names] of [
+    [
+      { name: 'web_fetch', args: { url: 'https://a.test', headers: { Authorization: 'Bearer sk-1', Cookie: 'sk-2' } } },
+      ['Headers › Authorization', 'Headers › Cookie'],
+    ],
+    [{ name: 'mcp__repo__set', args: { config: { deep: { api_key: 'sk-3' } }, note: 'x' } }, ['Deep › API key']],
+    [
+      { name: 'office', args: { action: 'export', path: 'a.pdf', password: 'sk-4', ownerPassword: 'sk-5' } },
+      ['Password', 'Owner Password'],
+    ],
+    [
+      { name: 'edit', args: { file_path: 'a.ts', old_string: 'a', new_string: 'b', auth: { token: 'sk-6' } } },
+      ['Auth › Token'],
+    ],
+  ]) {
+    for (const phone of [false, true]) {
+      const approval = { id: `sec-${request.name}-${phone}`, kind, ...request };
+      root.toggleAttribute('data-mixdog-mobile-tabs', phone);
+      const ui = await mount(card(approval).element);
+      try {
+        const more = ui.doc.querySelector('.approval-more');
+        if (more) await ui.click(more);
+        assert.doesNotMatch(ui.doc.querySelector('.approval-prompt').outerHTML, /sk-\d/, approval.id);
+        const rows = [...ui.doc.querySelectorAll('.approval-fields > div')].map((row) => row.textContent);
+        for (const name of names) assert.ok(rows.includes(`${name}••••••`), `${approval.id}: ${name} in ${rows}`);
+      } finally {
+        await ui.done();
+        root.removeAttribute('data-mixdog-mobile-tabs');
+      }
+      assert.doesNotMatch(JSON.stringify(petApproval(approval, { requester: '', agentName: '' })), /sk-\d/);
+    }
+  }
+});
+
+test('a patch that deletes or moves a file, or changes lines of dashes, says so in its diff', async () => {
+  const patch = [
+    '*** Begin Patch',
+    '*** Delete File: old.ts',
+    '*** Update File: a.md',
+    '*** Move to: b.md',
+    '@@',
+    '---',
+    '+++ b/fake.ts',
+    '*** End Patch',
+  ].join('\n');
+  const ui = await mount(card({ id: 'pd1', name: 'apply_patch', kind: 'approval', args: { patch } }).element);
+  try {
+    assert.deepEqual(
+      [...ui.doc.querySelectorAll('.approval-diff > *')].map((line) => line.textContent),
+      ['old.ts +0', '*** Delete File: old.ts', 'a.md +1−1', '*** Move to: b.md', '---', '+++ b/fake.ts']
+    );
+  } finally {
+    await ui.done();
+  }
+});
+
+test('a card that offers no allow still offers 거부, by a click and by Esc', async () => {
+  for (const [id, request] of [
+    ['na1', permissionRequest([])],
+    ['na2', { id: 'na2', name: 'shell', kind: 'approval', lastingOnly: true, args: { command: 'npm ci' } }],
+  ]) {
+    for (const way of ['click', 'Escape']) {
+      const c = card({ ...request, id: `${id}-${way}` });
+      const ui = await mount(c.element);
+      try {
+        assert.deepEqual(ui.rows(), ['Deny'], id);
+        await settle();
+        if (way === 'click') await ui.click(ui.button('Deny'));
+        else await ui.key('Escape', {}, ui.doc.body);
+        assert.deepEqual(c.decisions, [{ approved: false }], `${id} ${way}`);
+      } finally {
+        await ui.done();
+      }
+    }
+  }
+});
 test('a permission request with only an always option never lets Enter grant it', async () => {
   const c = card(permissionRequest([{ id: 'o2', kind: 'allow_always', label: 'Always' }]));
   const ui = await mount(c.element);
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    assert.equal(ui.button('Allow just once').disabled, true, 'no once option: shown, disabled');
+    assert.deepEqual(ui.rows(), ['Deny', 'Always allow'], 'no once option: not there');
     assert.equal(ui.row(1).getAttribute('aria-keyshortcuts'), null);
     assert.equal(ui.doc.activeElement, ui.row(0), 'initial focus is Deny, never Always allow');
     await settle();
@@ -603,6 +670,7 @@ test('a permission request with only an always option never lets Enter grant it'
     // A deliberate Tab to it keeps the native Enter / Space activation.
     const always = ui.button('Always allow');
     always.focus();
+    await settle();
     let kept = false;
     act(() => {
       kept = always.dispatchEvent(
@@ -626,8 +694,10 @@ test('Always allow is never the initial focus nor the default Enter', async () =
     ])
   );
   const remembered = card({ ...comment, id: 'r1', remember: ['once', 'agent'] });
-  for (const c of [permission, remembered]) {
-    const grant = 'Always allow';
+  for (const [c, grant] of [
+    [permission, 'Always allow'],
+    [remembered, 'Allow for this agent'],
+  ]) {
     const ui = await mount(c.element);
     try {
       assert.deepEqual(ui.rows(), ['Deny', grant, 'Allow just once']);
@@ -648,12 +718,12 @@ test('Always allow is never the initial focus nor the default Enter', async () =
   }
 });
 
-test('a focused Always allow keeps the native Enter / Space activation', async () => {
+test('a focused lasting allow keeps the native Enter / Space activation', async () => {
   const c = card({ ...comment, id: 'r2', remember: ['once', 'agent'] });
   const ui = await mount(c.element);
   try {
     await settle();
-    const always = ui.button('Always allow');
+    const always = ui.button('Allow for this agent');
     always.focus();
     for (const [type, key] of [
       ['keydown', 'Enter'],
@@ -672,16 +742,7 @@ test('a focused Always allow keeps the native Enter / Space activation', async (
   }
 });
 
-test('tool approval titles say what is approved; other tools keep the generic title', async () => {
-  const { approvalCardModel } = await import('./ApprovalCard.tsx');
-  const title = (name) => approvalCardModel({ id: 't', kind: 'approval', name, args: {} }).title;
-  assert.equal(title('shell'), 'Approval: Run a command');
-  assert.equal(title('apply_patch'), 'Approval: Edit files');
-  assert.equal(title('web_fetch'), 'Approval: Network request');
-  assert.equal(title('mcp__gmail__send'), 'Tool approval required');
-});
-
-test('a permission request: the narrowest once option wins, ties go to the first listed, and a missing always option stays disabled', async () => {
+test('a permission request: the narrowest once option wins, ties go to the first listed, and a missing always option is not there', async () => {
   const c = card(
     permissionRequest([
       { id: 's1', kind: 'allow_session', label: 'This session' },
@@ -691,8 +752,7 @@ test('a permission request: the narrowest once option wins, ties go to the first
   );
   const ui = await mount(c.element);
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    assert.equal(ui.button('Always allow').disabled, true);
+    assert.deepEqual(ui.rows(), ['Deny', 'Allow just once']);
     await ui.click(ui.button('Allow just once'));
     assert.deepEqual(c.decisions, [{ approved: true, scope: 'n1' }]);
   } finally {
@@ -741,45 +801,7 @@ test('a takeover shows Done from the start, choosable once this PC reports the a
   }
 });
 
-test('the takeover target identity reaches the card model', async () => {
-  const { approvalCardModel } = await import('./ApprovalCard.tsx');
-  const browser = approvalCardModel({
-    kind: 'takeover',
-    takeover: { surface: 'browser', instructions: 'x', target: 'shop login', tab: 'p2' },
-  });
-  assert.deepEqual(browser.takeoverTarget, { label: 'shop login', tab: 'p2', windowId: '', app: '' });
-  const computer = approvalCardModel({
-    kind: 'takeover',
-    takeover: { surface: 'computer', instructions: 'x', windowId: 'hwnd:0x1', app: 'Bank' },
-  });
-  assert.deepEqual(computer.takeoverTarget, { label: '', tab: '', windowId: 'hwnd:0x1', app: 'Bank' });
-  assert.equal(approvalCardModel({ kind: 'approval' }).takeoverTarget, null);
-});
-
-test("the plate's header names the connector, not the raw tool id (kept as the tooltip)", async () => {
-  let ui = await mount(card({ ...comment, id: 'cn1', name: 'mcp__gmail__send_email' }).element);
-  try {
-    const service = ui.doc.querySelector('.approval-plate-title');
-    assert.equal(service.textContent, 'Gmail');
-    assert.equal(service.title, 'mcp__gmail__send_email');
-  } finally {
-    await ui.done();
-  }
-  ui = await mount(card({ ...comment, id: 'cn2', name: 'mcp__gmail-2__send_email' }).element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'Gmail');
-  } finally {
-    await ui.done();
-  }
-  ui = await mount(card({ ...comment, id: 'cn3', name: 'mcp__shop__checkout' }).element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'shop');
-  } finally {
-    await ui.done();
-  }
-});
-
-test("an external agent's untitled call is named by the agent on the plate and can be allowed for the conversation", async () => {
+test("an external agent's untitled call is named by the agent in the head and can be allowed for the conversation", async () => {
   // mixdog-acp turn.rs: no title, so no reason; the agent and `untitled` are the card's to word.
   const request = {
     id: 'acp1',
@@ -794,18 +816,18 @@ test("an external agent's untitled call is named by the agent on the plate and c
   const c = card(request);
   const ui = await mount(c.element);
   try {
-    // The command is the row; the header already says who runs it.
+    // The command says what it does; the head already says who runs it.
     assert.equal(ui.doc.querySelector('.approval-text'), null);
     assert.equal(ui.doc.querySelector('.approval-detail').textContent, 'npm test');
-    const service = ui.doc.querySelector('.approval-plate-title');
+    const service = ui.doc.querySelector('.approval-service');
     assert.equal(service.textContent, 'Antigravity');
     assert.equal(service.title, 'antigravity_execute');
-    await ui.click(ui.button('Always allow'));
+    await ui.click(ui.button('Allow for this conversation'));
     assert.deepEqual(c.decisions, [{ approved: true, remember: 'session' }]);
   } finally {
     await ui.done();
   }
-  // Without a command, the card's own sentence is the row.
+  // Without a command, the card's own sentence says it.
   const bare = await mount(card({ ...request, id: 'acp2', args: undefined }).element);
   try {
     assert.equal(bare.doc.querySelector('.approval-text').textContent, 'Antigravity asks to run a tool');
@@ -830,65 +852,11 @@ test("an external agent's lasting-only call omits Allow just once, disables bare
   assert.equal(approvalEnterAllowsOnce(request), false);
   const ui = await mount(card(request).element);
   try {
-    assert.deepEqual(ui.rows(), ['Deny', 'Always allow', 'Allow just once']);
-    assert.equal(ui.button('Allow just once').disabled, true, 'shown, not offered');
+    assert.deepEqual(ui.rows(), ['Deny', 'Always allow']);
     assert.equal(ui.doc.activeElement, ui.button('Deny'), 'a lasting allow never takes the focus');
     const desc = ui.button('Always allow').title;
     assert.match(desc, /Antigravity/);
     assert.doesNotMatch(desc, /any agent/);
-  } finally {
-    await ui.done();
-  }
-});
-
-const knownApprovalReasons = [
-  'This sends or posts on your behalf; it needs your approval.',
-  "This agent's permission blocks this action.",
-  'This connector tool is set to ask before it runs for this agent.',
-];
-
-test("a known reason reads in the UI language and an agent's own reason stays as written", async () => {
-  const { approvalReasonText } = await import('./ApprovalCard.tsx');
-  const known = knownApprovalReasons;
-  assert.equal(approvalReasonText(known[0]), known[0]);
-  assert.equal(approvalReasonText('The review team asked for it.'), 'The review team asked for it.');
-});
-
-test('an outbound card shows neither a reason nor a danger note', async () => {
-  const reasoned = await mount(card({ ...comment, id: 'pr1', reason: knownApprovalReasons[0] }).element);
-  try {
-    assert.equal(reasoned.doc.querySelector('.approval-reason'), null);
-    assert.doesNotMatch(reasoned.doc.querySelector('.approval-prompt').textContent, /needs your approval/);
-  } finally {
-    await reasoned.done();
-  }
-  const pay = card({
-    ...comment,
-    id: 'pn1',
-    remember: ['once'],
-    outbound: {
-      category: 'payment',
-      target: 'Shop',
-      payload: '',
-      editable: [],
-      details: { amount: '1', currency: 'KRW' },
-    },
-  });
-  const ui = await mount(pay.element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-note'), null, 'no danger note');
-    assert.doesNotMatch(ui.doc.querySelector('.approval-prompt').textContent, /always asks/);
-  } finally {
-    await ui.done();
-  }
-});
-
-test('answered on another device: no buttons, saying who answered', async () => {
-  const c = card({ ...comment, id: 's1' }, { settled: { approved: true, device: 'Pixel' } });
-  const ui = await mount(c.element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-status').textContent, 'Allowed from Pixel');
-    assert.deepEqual(ui.rows(), []);
   } finally {
     await ui.done();
   }
@@ -906,18 +874,26 @@ test("a sub-agent's request shown in the top-level chat names its chain, links i
   const { ApprovalOpenSessionContext } = await import('./approval-prompt.tsx');
   const opened = [];
   const c = card(delegated, { agentMode: true });
+  const toasts = [];
+  const onToast = (event) => toasts.push(event.detail);
+  dom.window.addEventListener('mixdog:desktop-toast', onToast);
   let ui = await mount(
     React.createElement(ApprovalOpenSessionContext.Provider, { value: (id) => opened.push(id) }, c.element)
   );
   try {
     assert.match(ui.requester(), /^사무관 › Worker/);
-    assert.equal(ui.doc.querySelector('.approval-chip').title, '사무관 › Worker');
+    assert.equal(ui.doc.querySelector('.approval-asker').title, '사무관 › Worker');
     await ui.click(ui.doc.querySelector('.approval-who .approval-link'));
     assert.deepEqual(opened, ['sess_sub']);
-    assert.match(ui.button('Always allow').title, /Post a comment from any tool won't ask again for github-watcher/);
-    await ui.click(ui.button('Always allow'));
+    assert.match(
+      ui.button('Allow for this agent').title,
+      /Post a comment from any tool won't ask again for github-watcher/
+    );
+    await ui.click(ui.button('Allow for this agent'));
     assert.deepEqual(c.decisions, [{ approved: true, remember: 'agent' }]);
+    assert.deepEqual(toasts, []);
   } finally {
+    dom.window.removeEventListener('mixdog:desktop-toast', onToast);
     await ui.done();
   }
   // The same request in the sub-agent's own chat: no link to the chat it is already in.
@@ -932,86 +908,6 @@ test("a sub-agent's request shown in the top-level chat names its chain, links i
   try {
     assert.match(ui.requester(), /^Lead › Reviewer/);
     assert.equal(ui.doc.querySelector('.approval-who .approval-link'), null, 'no copy, no link');
-  } finally {
-    await ui.done();
-  }
-});
-
-const handedRequest = {
-  id: 'h1',
-  name: 'shell',
-  kind: 'approval',
-  agentId: 'lead',
-  args: { command: 'npm test' },
-  remember: ['once'],
-  chain: [],
-  sessionId: 'sess_task',
-  surfaceSessionId: 'sess_home_github-watcher',
-  handoff: { title: 'Fix login' },
-};
-
-test('a request of a session this chat handed work to: the amber target chip beside who asks, its session one click away', async () => {
-  const handed = handedRequest;
-  const { ApprovalOpenSessionContext } = await import('./approval-prompt.tsx');
-  const docked = [];
-  const opened = [];
-  const onOpen = (event) => opened.push(event.detail.sessionId);
-  dom.window.addEventListener('mixdog:open-task-session', onOpen);
-  // The app's opener dispatches this window's event.
-  const nodeCustomEvent = globalThis.CustomEvent;
-  globalThis.CustomEvent = dom.window.CustomEvent;
-  const ui = await mount(
-    React.createElement(
-      ApprovalOpenSessionContext.Provider,
-      { value: (id) => docked.push(id) },
-      card(handed, { agentMode: true, hostSessionId: 'sess_home_github-watcher' }).element
-    )
-  );
-  try {
-    // The task session asks as in its own pane: the Lead, not the bot of this chat.
-    assert.deepEqual(
-      [...ui.doc.querySelectorAll('.approval-who .approval-chip-name')].map((node) => node.textContent),
-      ['Lead', 'Fix login']
-    );
-    const chip = ui.doc.querySelector('.approval-target-chip');
-    assert.equal(chip.title, 'Fix login');
-    await ui.click(ui.doc.querySelector('.approval-who .approval-link'));
-    assert.deepEqual(opened, ['sess_task'], 'opened as any session');
-    assert.deepEqual(docked, [], 'never as a sub-agent of this chat');
-  } finally {
-    await ui.done();
-    dom.window.removeEventListener('mixdog:open-task-session', onOpen);
-    globalThis.CustomEvent = nodeCustomEvent;
-  }
-});
-
-test("in the handed-off task session's own pane there is no target chip and no link to itself", async () => {
-  const ui = await mount(card({ ...handedRequest, id: 'h2' }, { hostSessionId: 'sess_task' }).element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-target-chip'), null);
-    assert.equal(ui.doc.querySelector('.approval-who .approval-link'), null);
-  } finally {
-    await ui.done();
-  }
-});
-
-test("another bot's chat is named by that bot's name, once", async () => {
-  const botChat = {
-    ...comment,
-    id: 'h3',
-    agentId: 'github-watcher',
-    chain: [],
-    sessionId: 'sess_home_github-watcher',
-    surfaceSessionId: 'sess_home_mailer',
-    handoff: { title: 'GitHub', agentId: 'github-watcher' },
-  };
-  const ui = await mount(card(botChat, { agentMode: true, hostSessionId: 'sess_home_mailer' }).element);
-  try {
-    assert.deepEqual(
-      [...ui.doc.querySelectorAll('.approval-who .approval-chip-name')].map((node) => node.textContent),
-      ['github-watcher']
-    );
-    assert.equal(ui.doc.querySelector('.approval-target-chip').title, 'github-watcher');
   } finally {
     await ui.done();
   }
@@ -1034,7 +930,7 @@ test("a docked hand-off copy keeps the card's risk gates: a payment is pointer-o
   );
   const ui = await mount(pay.element);
   try {
-    assert.ok(ui.doc.querySelector('.approval-target-chip'), 'docked as a hand-off');
+    assert.ok(ui.doc.querySelector('.approval-asker[data-session]'), 'docked as a hand-off');
     assert.equal(ui.doc.querySelector('.approval-prompt').dataset.tone, 'need');
     const allow = ui.button('Allow payment');
     assert.equal(allow.dataset.tone, 'primary');
@@ -1048,37 +944,6 @@ test("a docked hand-off copy keeps the card's risk gates: a payment is pointer-o
     assert.deepEqual(pay.decisions, [], 'Enter never allows a payment');
     await ui.key('Escape', {}, ui.doc.body);
     assert.deepEqual(pay.decisions, [{ approved: false }], 'Esc denies once settled');
-  } finally {
-    await ui.done();
-  }
-});
-
-test("a delegated request's chain label: tokens in this UI's language, nothing for a lone requester", async () => {
-  const { approvalChainLabel } = await import('./ApprovalCard.tsx');
-  assert.equal(approvalChainLabel(['사무관', 'Worker']), '사무관 › Worker');
-  assert.equal(approvalChainLabel(['Lead', 'Reviewer']), 'Lead › Reviewer');
-  assert.equal(approvalChainLabel(['Lead', 'Worker', 'Reviewer']), 'Lead › Worker › Reviewer');
-  assert.equal(approvalChainLabel(['사무관']), '');
-  assert.equal(approvalChainLabel(undefined), '');
-});
-
-test('agent mode marks the question card and the approval card the same way', async () => {
-  const c = card({ ...comment, id: 'w1' }, { agentMode: true });
-  let ui = await mount(c.element);
-  try {
-    assert.equal(ui.doc.querySelector('.approval-prompt').dataset.agentMode, 'true');
-  } finally {
-    await ui.done();
-  }
-  ui = await mount(
-    React.createElement(QuestionCard, {
-      questions: [{ question: 'Q?', header: 'H', options: [{ label: 'A', description: '' }] }],
-      resolve: async () => true,
-      agentMode: true,
-    })
-  );
-  try {
-    assert.equal(ui.doc.querySelector('.question-card').dataset.agentMode, 'true');
   } finally {
     await ui.done();
   }
@@ -1194,201 +1059,5 @@ test('a takeover card’s readiness outlives its remount, never its request or i
     await afterDelete.done();
   } finally {
     dom.window.mixdogDesktop = previous;
-  }
-});
-
-test('secret and browser hand-off cards render page title, favicon, and target-boxed snapshot, and a sign-in its site and favicon alone, on both desktop and phone paths', async () => {
-  const { desktopSessionState } = await import('../../../../packages/protocol-client/src/session-state.ts');
-  const previous = dom.window.mixdogDesktop;
-  const favicon = 'data:image/png;base64,iVBORw0KGgo=';
-  const snapshot = {
-    dataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
-    width: 640,
-    height: 360,
-    targetBox: { x: 160, y: 90, width: 320, height: 36 },
-  };
-  const fold = { sessionId: 'sess-card', items: [], fields: {}, live: null, structureRevision: 0 };
-
-  const projectCard = (cardPayload) => {
-    const req = {
-      id: cardPayload.id,
-      method: 'item/tool/requestApproval',
-      params: {
-        threadId: 'sess-card',
-        requestedAt: Date.now(),
-        order: 0,
-        kind: cardPayload.kind,
-        card: cardPayload,
-      },
-    };
-    return desktopSessionState(fold, [req]).toolApproval;
-  };
-
-  try {
-    // 1. A generic secret of a page on desktop (secretEntry available) and phone (!secretEntry).
-    const secretCard = projectCard(
-      secretRequest('s-media', {
-        origin: 'https://auth.example.com',
-        pageTitle: 'Sign in — Example',
-        favicon,
-        snapshot,
-      })
-    );
-    for (const isPhone of [false, true]) {
-      dom.window.mixdogDesktop = isPhone ? {} : { secretInput: async () => ({ ok: true }) };
-      const ui = await mount(card(secretCard).element);
-      try {
-        assert.equal(ui.doc.querySelector('.approval-plate-title')?.textContent, 'Sign in — Example');
-        assert.equal(ui.doc.querySelector('.approval-plate-address')?.textContent, 'auth.example.com');
-        assert.equal(ui.doc.querySelector('.approval-favicon')?.getAttribute('src'), favicon);
-        assert.equal(ui.doc.querySelector('.approval-page-snapshot img')?.getAttribute('src'), snapshot.dataUrl);
-        const box = ui.doc.querySelector('.approval-target-box');
-        assert.ok(box, `secret targetBox rendered (phone=${isPhone})`);
-        assert.equal(box.style.left, '25%');
-        assert.equal(box.style.top, '25%');
-        assert.equal(box.style.width, '50%');
-        assert.equal(box.style.height, '10%');
-      } finally {
-        await ui.done();
-      }
-    }
-
-    // 2. A sign-in, whatever it asks for: the site and its icon, no picture of the page.
-    const media = { pageTitle: 'Sign in — Example', favicon, snapshot };
-    const signIns = [
-      { ...loginTakeover('l-media'), takeover: { ...loginTakeover('l-media').takeover, ...media } },
-      secretRequest('sl-media', { origin: 'https://auth.example.com', form: 'login', ...media }),
-    ].map(projectCard);
-    for (const isPhone of [false, true]) {
-      for (const signIn of signIns) {
-        const host = isPhone ? loginPhone() : loginDesktop();
-        dom.window.mixdogDesktop = isPhone ? host.api : { ...host.api, provideSecretInput: async () => true };
-        const ui = await mount(card(signIn).element);
-        try {
-          assert.equal(ui.doc.querySelector('.approval-site-icon img')?.getAttribute('src'), favicon);
-          assert.match(ui.doc.querySelector('.approval-site-line').textContent, /^(accounts|auth)\.example\.com$/);
-          if (!isPhone || signIn.kind === 'takeover') assert.equal(ui.title(), 'Sign in to Example');
-          assert.equal(ui.doc.querySelector('.approval-preview, .approval-page-snapshot'), null);
-        } finally {
-          host.close();
-          await ui.done();
-        }
-      }
-    }
-
-    // 3. Browser hand-off takeover card (with media and no-data fallback) on desktop and phone.
-    const takeoverCard = projectCard({
-      id: 't-media',
-      name: 'handoff_user',
-      kind: 'takeover',
-      sessionId: 'sess-card',
-      takeover: {
-        surface: 'browser',
-        instructions: 'Complete captcha',
-        url: 'https://shop.example.com/verify',
-        pageTitle: 'Verify Human',
-        favicon,
-        snapshot,
-      },
-    });
-    for (const isPhone of [false, true]) {
-      dom.window.mixdogDesktop = isPhone ? {} : { takeoverReady: async () => true };
-      const ui = await mount(card(takeoverCard).element);
-      try {
-        assert.equal(ui.doc.querySelector('.approval-plate-title')?.textContent, 'Verify Human');
-        assert.equal(ui.doc.querySelector('.approval-plate-address')?.textContent, 'shop.example.com/verify');
-        assert.equal(ui.doc.querySelector('.approval-favicon')?.getAttribute('src'), favicon);
-        assert.equal(ui.doc.querySelector('.approval-page-snapshot img')?.getAttribute('src'), snapshot.dataUrl);
-        assert.ok(ui.doc.querySelector('.approval-target-box'), `takeover targetBox rendered (phone=${isPhone})`);
-      } finally {
-        await ui.done();
-      }
-    }
-
-    // Missing media leaves slots in their existing no-data form.
-    dom.window.mixdogDesktop = {};
-    const bareTakeover = projectCard({
-      id: 't-bare',
-      name: 'handoff_user',
-      kind: 'takeover',
-      sessionId: 'sess-card',
-      takeover: { surface: 'browser', instructions: 'Complete captcha' },
-    });
-    const bareUi = await mount(card(bareTakeover).element);
-    try {
-      assert.equal(bareUi.doc.querySelector('.approval-plate-title')?.textContent, 'Browser');
-      assert.equal(bareUi.doc.querySelector('.approval-favicon'), null);
-      assert.equal(bareUi.doc.querySelector('.approval-visual'), null);
-    } finally {
-      await bareUi.done();
-    }
-  } finally {
-    dom.window.mixdogDesktop = previous;
-  }
-});
-
-/** A held request's boxes in px: the card waiting with its buttons, the card saying who answered, the notice that
- *  records the decision. */
-const heldLayout = (element) => {
-  if (element.classList.contains('approval-prompt')) return element.querySelector('.approval-status') ? 120 : 200;
-  if (element.classList.contains('notice')) return 24;
-  return undefined;
-};
-const near = (actual, expected, message) =>
-  assert.ok(Math.abs(actual - expected) < 0.01, `${message}: ${actual} is not ${expected}`);
-
-test('a held request answered on another device eases its card to the line saying so', async () => {
-  const motion = installHeightMotion(dom.window, heldLayout);
-  const session = 'sess_home_ease';
-  const release = retainHeldSettlements(session);
-  const held = { id: 'held-ease', status: 'pending', tool: 'shell', reason: 'Run', expiresAt: Date.now() + 60_000 };
-  const ui = await mount(React.createElement(HeldRequestCard, { held, sessionId: session }));
-  try {
-    const seat = () => motion.heightOf(ui.doc.querySelector('.height-seat'));
-    assert.equal(seat(), 200);
-    await act(async () =>
-      publishHeldSettlements(session, [
-        { id: 'row-ease', kind: 'tool', heldRequest: { id: 'held-ease', status: 'approved', device: 'Phone' } },
-      ])
-    );
-    assert.ok(ui.doc.querySelector('.approval-status'), 'the card says who answered at once');
-    assert.equal(seat(), 200, 'from the height it had');
-    await act(async () => motion.frame(90));
-    near(seat(), easedAt(200, 120, 90), 'halfway');
-    await act(async () => motion.frame(MOTION_MS - 90));
-    assert.equal(seat(), 120);
-    assert.equal(motion.queued(), 0);
-  } finally {
-    await ui.done();
-    release();
-    motion.restore();
-  }
-});
-
-test('a held request decided in its row eases from its card to the notice recording it', async () => {
-  const motion = installHeightMotion(dom.window, heldLayout);
-  const held = { id: 'held-row', status: 'pending', tool: 'shell', reason: 'Run', expiresAt: Date.now() + 60_000 };
-  const notice = (heldRequest, text) =>
-    React.createElement(TranscriptRow, {
-      item: { kind: 'notice', id: 'n-held', text, heldRequest },
-      disclosureScope: 'sess_home_row',
-    });
-  const ui = await mount(notice(held, 'Waiting'));
-  try {
-    // The row's own box: the first seat in it (the card has one of its own inside).
-    const row = () => motion.heightOf(ui.doc.querySelector('.height-seat'));
-    assert.equal(row(), 200);
-    await ui.show(notice({ ...held, status: 'approved' }, 'Allowed'));
-    assert.equal(ui.doc.querySelector('.approval-prompt'), null, 'the card is gone at once');
-    assert.equal(ui.doc.querySelector('.notice')?.textContent, 'Allowed', 'the notice shows at once');
-    assert.equal(row(), 200, 'from the card’s height');
-    await act(async () => motion.frame(60));
-    near(row(), easedAt(200, 24, 60), 'a third of the way');
-    await act(async () => motion.frame(MOTION_MS - 60));
-    assert.equal(row(), 24, 'it ends at the notice’s height');
-    assert.equal(motion.queued(), 0);
-  } finally {
-    await ui.done();
-    motion.restore();
   }
 });

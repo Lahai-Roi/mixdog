@@ -17,16 +17,20 @@ import {
   type ToolOutputSection,
 } from './transcript-tool-sections';
 import {
+  COMMAND_TOOLS,
   desktopToolActivityCategory,
   desktopToolActivityModeledName,
   desktopToolActivityRowVerb,
+  desktopToolActivitySurface,
   desktopToolActivityUnitLabel,
   desktopToolDisplayIdentity,
   carriedOutputFacts,
+  flattenedToolActivityItems,
   reportedGeneration,
   toolCallOutcome,
   toolItemDone,
   uiDiffDigest,
+  type StartedTaskKind,
   type ToolCallOutcome,
 } from './transcript-tool-core';
 import {
@@ -35,7 +39,11 @@ import {
   isGitShellCommand,
   outputFactsOf as sharedOutputFactsOf,
   shellExitHead,
+  shellExitHeadTaken,
   shellFailureOutput,
+  shellRunEnd,
+  shortTaskId,
+  toolActivityDropNoOutput,
   type DeferredText,
   type ToolOutputFacts,
   type ToolOutputFactsFormatters,
@@ -50,6 +58,7 @@ import {
   toolActivityFieldLabel,
   toolActivityFieldValue,
   toolActivityFirstText,
+  toolActivityPathName,
   toolActivityRedactInlineSecrets,
   shortMachineId,
   toolActivityRepresentedKeys,
@@ -60,7 +69,7 @@ import {
 } from './transcript-tool-format';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { isExternalMcpToolName, parseMcpToolName } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
+import { isExternalMcpToolName, parseMcpToolName, titleCaseMcpServer } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
 import { callArgs } from './visualize-card-bridge';
 import { remoteOutputNotice } from './remote-output-notes';
 import {
@@ -68,11 +77,14 @@ import {
   localizeToolHeaderFailure,
   toolActivityBackgroundFailureHint,
   toolActivityBackgroundTask,
+  toolActivityCancelReceipt,
   toolActivityCleanOutput,
   toolActivityIsCompleted,
   toolActivityOutputText,
   toolActivityResultValue,
   toolActivityLocalizeTaskList,
+  toolActivityNoteTime,
+  toolActivityRunEndLabel,
   toolActivityShellFailureLabel,
   toolActivityStripInstructions,
   toolActivityStructuredRows,
@@ -83,7 +95,7 @@ import {
 import { formatToolSurface } from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { resultTerminalStatus, stripLeadingStatusMarkerFromText } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import { agentCallTag, namedTask, resultTerminalStatus, stripLeadingStatusMarkerFromText } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { readRowsForDisplay } from '../../../../packages/protocol-client/src/rows/read-row-numbers.mjs';
 
@@ -114,8 +126,6 @@ const ROUTINE_RESULT_TOOLS = new Set([
 interface DesktopToolActivityItemPresentation {
   category: string;
   title: string;
-  /** Set when a bridge call ran the presented tool (`call_tool`). */
-  via?: 'call_tool';
   /** The short verb the call's own row opens with. */
   verb: string;
   subject: string;
@@ -141,15 +151,17 @@ interface DesktopToolActivityItemPresentation {
   /** The part of the closed-row outcome that may ellipsize (an error's first line). */
   outcomeReason: string;
   metaText: string;
+  /** The background task the call left running or reports, for the details alone. */
+  taskId: string;
+  /** A finished command's own card: its closed row tells its state and time beside its command. */
+  metaOnRow: boolean;
   outputLanguage: string;
-  previewText: string;
   beforeText: string;
   afterText: string;
   replacementLanguage: string;
   structuredKind: ToolActivityStructuredKind;
   structuredRows: ToolActivityStructuredRow[];
   hasDetails: boolean;
-  hideSubjectWhenOpen: boolean;
   /** File/folder the call targeted (`file_path`, `path`…), so the header
    *  subject can open it like a chat file link. */
   targetPath: string;
@@ -159,9 +171,6 @@ interface DesktopToolActivityItemPresentation {
   /** The subject names the target itself, so it may open it. A search
    *  pattern beside a search folder is not a link to that folder. */
   subjectIsTarget: boolean;
-  /** How the row sets its subject: a file or a count of them reads as a
-   *  name, a command or pattern as code, anything else as plain words. */
-  subjectKind: 'target' | 'code' | 'text';
   /** A read, grep or code-graph result as per-file sections of numbered rows. */
   sections: ToolOutputSection[];
   /** A glob, find or list result as file rows, with the lines that are not. */
@@ -181,19 +190,6 @@ interface DesktopToolActivityItemPresentation {
 /** Tools whose output is a task/background envelope carrying the runtime's
  *  instructions to the model; every other tool's output is the user's content. */
 const TASK_ENVELOPE_TOOLS = /^(?:task|agent)$/;
-
-const AGENT_TITLE_VERBS: Record<string, () => string> = {
-  // The list's title: the row verb already says "Agent".
-  'Agent status': () => t('List'),
-  Spawn: () => t('Spawn'),
-  Send: () => t('Send'),
-  Cancel: () => t('Cancel'),
-  Close: () => t('Close'),
-  Cleanup: () => t('Cleanup'),
-  Read: () => t('Read'),
-  Status: () => t('Status'),
-  Response: () => t('Response'),
-};
 
 /** A patch's target count ("2 Files") reads in the active language. */
 function localizePatchTarget(target: string): string {
@@ -259,8 +255,88 @@ export function toolOutputFacts(wireItem: TranscriptItem, nowMs = Date.now()): T
 
 type PresentationBackgroundTask = ReturnType<typeof toolActivityBackgroundTask>;
 
+const COMMAND_CALL_TOOLS = /^(?:shell|bash|bash_session|shell_command|job_wait|git)$/;
+
+/** What a call left running in the background, as that call gave it. */
+export interface StartedTask {
+  kind: StartedTaskKind;
+  /** The call's own subject: its command or what that does (`described`), its query, its agent's tag. */
+  label: string;
+  described?: boolean;
+  /** The whole command; '' for any other call. A completion names what the app ran, which may be the file it wrote the
+   *  call's script to, and only its start. */
+  command: string;
+}
+
+const STARTED_TASKS_MAX = 5_000;
+/** By conversation and task: the id a model reads, or an agent's tag. */
+const startedTasks = new Map<string, StartedTask>();
+/** The rows already read, by the conversation they were read for: a transcript is read again at every change of its list. */
+const startsRead = new WeakMap<object, string>();
+const startListeners = new Set<() => void>();
+let startsUnannounced = false;
+
+function startedBy(item: TranscriptItem): { ids: string[]; task: StartedTask } | null {
+  const result = typeof item.result === 'string' ? item.result : '';
+  const id = result.startsWith('background task\n')
+    ? /^task_id: (\S+)$/m.exec(result)?.[1]
+    : /^agent task: (\S+)/.exec(result)?.[1];
+  if (!id) return null;
+  const { normalizedName, args } = desktopToolActivitySurface(item.name, item.args);
+  if (normalizedName === 'task' || args.type === 'result') return null;
+  if (desktopToolActivityCategory(item.name, item.args) === 'Agent') {
+    const target = /^target: (\S+)/m.exec(result)?.[1] ?? '';
+    const tag = toolActivityFirstText(args, 'tag') || (target === '-' ? '' : target);
+    return { ids: tag ? [id, tag] : [id], task: { kind: 'agent', label: tag, command: '' } };
+  }
+  const command = COMMAND_CALL_TOOLS.test(normalizedName) ? toolActivityCommand(args) : '';
+  const label = presentationSubject(normalizedName, args, item, '', '');
+  const described = command !== '' && toolActivityFirstText(args, 'description') !== '';
+  return { ids: [id], task: { kind: command ? 'command' : 'tool', label, command, described } };
+}
+
+/** Remembers every task the calls of `items` started. */
+export function rememberStartedTasks(sessionId: string, items: readonly TranscriptItem[]): void {
+  for (const row of items) {
+    if (startsRead.get(row) === sessionId) continue;
+    startsRead.set(row, sessionId);
+    for (const item of flattenedToolActivityItems([row])) {
+      const started = startedBy(item);
+      if (!started) continue;
+      for (const id of started.ids) {
+        const key = `${sessionId}\0${shortTaskId(id)}`;
+        const held = startedTasks.get(key);
+        if (held?.label === started.task.label && held.command === started.task.command) continue;
+        startedTasks.set(key, started.task);
+        startsUnannounced = true;
+      }
+    }
+  }
+  while (startedTasks.size > STARTED_TASKS_MAX) startedTasks.delete(startedTasks.keys().next().value ?? '');
+}
+
+export function subscribeStartedTasks(listener: () => void): () => void {
+  startListeners.add(listener);
+  return () => startListeners.delete(listener);
+}
+
+/** Tells the rows drawn before their task was known; called once the rows that brought it are committed. */
+export function announceStartedTasks(): void {
+  if (!startsUnannounced) return;
+  startsUnannounced = false;
+  for (const listener of startListeners) listener();
+}
+
+/** The remembered task a completion reports or a `task` call names; undefined when unknown. */
+export function startedTask(sessionId: string, item: TranscriptItem): StartedTask | undefined {
+  const taskId = asRecord(item.args)?.task_id;
+  return typeof taskId === 'string' ? startedTasks.get(`${sessionId}\0${shortTaskId(taskId.trim())}`) : undefined;
+}
+
 function toolActivityFailureOutcome(input: {
   state: ToolCallOutcome['state'];
+  tone: string;
+  command: string;
   backgroundTask: PresentationBackgroundTask;
   foregroundShellFailure: boolean;
   rawResult: string;
@@ -268,9 +344,11 @@ function toolActivityFailureOutcome(input: {
   resultLabel: string;
   /** The whole output's exit code and reason (`ToolOutputFacts.shellFailure`). */
   shellFailure: ToolOutputFacts['shellFailure'];
-}): { resultLabel: string; outputText: string; reason: string } {
+}): { resultLabel: string; outputText: string; outputNote: string; reason: string; headTaken: boolean } {
   const { state, backgroundTask, foregroundShellFailure, rawResult } = input;
   let { outputText, resultLabel } = input;
+  let headTaken = false;
+  let outputNote = '';
   let reason = '';
   if (state === 'unknown') {
     resultLabel = t('Interrupted');
@@ -285,16 +363,21 @@ function toolActivityFailureOutcome(input: {
     reason = backgroundTask.reason;
   } else if (backgroundTask?.running) resultLabel = '';
   if (foregroundShellFailure) {
-    outputText = shellFailureOutput(rawResult, outputText);
-    ({ label: resultLabel, reason } = toolActivityShellFailureLabel(input.shellFailure, resultLabel));
+    outputText = shellFailureOutput(rawResult, outputText, false);
+    ({ label: resultLabel, reason } = toolActivityShellFailureLabel(input.shellFailure));
   }
-  return { resultLabel, outputText, reason };
-}
-
-/** The shared agent title opens with an English action word ("Spawn (r)"). */
-function localizeAgentTitle(title: string): string {
-  const match = /^(Agent status|Spawn|Send|Cancel|Close|Cleanup|Read|Status|Response)\b([\s\S]*)$/.exec(title);
-  return match ? `${AGENT_TITLE_VERBS[match[1]]()}${match[2]}` : title;
+  const runEnd = input.command && input.tone !== 'neutral' && !backgroundTask ? shellRunEnd(outputText) : null;
+  if (runEnd) {
+    outputText = runEnd.output;
+    headTaken = true;
+    reason = '';
+    if (state !== 'stopped') {
+      resultLabel = toolActivityRunEndLabel(runEnd);
+      outputNote = resultLabel;
+    }
+    if (runEnd.unconfirmed) outputNote = t('The stop request was sent, but the command has not ended yet.');
+  }
+  return { resultLabel, outputText, outputNote, reason, headTaken };
 }
 
 const LITERAL_OUTPUT_CATEGORIES = new Set(['Read', 'Search', 'Git', 'Shell', 'Patch', 'Task']);
@@ -375,15 +458,34 @@ function rowSubject(normalizedName: string, subject: string): string {
   return normalizedName === 'git' ? subject.replace(/^git\s+/, '') : subject;
 }
 
+/** The files the runtime keeps what a command prints and a tool's whole result in: their names say nothing. */
+const COMMAND_LOG = /[\\/]jobs[\\/]task-[^\\/]+\.(?:stdout|stderr)\.log$/;
+const RESULT_FILE = /[\\/]tool-results[\\/][^\\/]+[\\/][^\\/]+\.(?:txt|json)$/;
+
 /** `src/app/a.ts:3-9` reads as `a.ts:3-9` on the row; the panel names the path. */
 function fileHeaderSubject(subject: string, targetPath: string): string {
   if (!targetPath || !subject.startsWith(targetPath)) return subject;
-  const base =
-    targetPath
-      .replace(/[\\/]+$/, '')
-      .split(/[\\/]/)
-      .pop() || targetPath;
-  return `${base}${subject.slice(targetPath.length)}`;
+  if (COMMAND_LOG.test(targetPath)) return t('Command output');
+  if (RESULT_FILE.test(targetPath)) return t('Tool result');
+  return `${toolActivityPathName(targetPath)}${subject.slice(targetPath.length)}`;
+}
+
+/** A tool as its own rows name it, a whole server by its name. */
+function loadedToolName(name: string): string {
+  const server = /^mcp__(.+?)(?:__|$)/.exec(name)?.[1];
+  return server ? titleCaseMcpServer(server) : desktopToolActivityRowVerb(name, {});
+}
+
+function loadToolSubject(args: Record<string, unknown>): string {
+  const names = [args.names, args.select].flat().filter((name): name is string => typeof name === 'string');
+  return [
+    ...new Set(
+      names
+        .flatMap((name) => name.split(/[\s,]+/))
+        .filter(Boolean)
+        .map(loadedToolName)
+    ),
+  ].join(', ');
 }
 
 /** The file a change's diff names, as the session diff lists it. */
@@ -418,13 +520,12 @@ function presentationCall(wireItem: TranscriptItem, item: TranscriptItem, nowMs:
   return { name, originalName, normalizedName, args, model, facts };
 }
 
-/** The row subject: an agent call's title, a visualize call's tab, else the
+/** The row subject: a visualize call's tab, else the
  *  tool's own subject; inline secrets are redacted. */
 function presentationSubject(
   normalizedName: string,
   args: Record<string, unknown>,
   item: TranscriptItem,
-  agentTitle: string,
   summary: string,
   visualizeTabTitle: string
 ): string {
@@ -432,10 +533,13 @@ function presentationSubject(
   // A bridge tool's action rides beside its nested `input`, which `args` is.
   const { action } = callArgs(item);
   const mcp = isExternalMcpToolName(item.name) ? parseMcpToolName(item.name) : null;
-  if (agentTitle) text = localizeAgentTitle(agentTitle);
-  else if (normalizedName === 'visualize') {
+  if (normalizedName === 'visualize') {
     text = visualizeRowSubject(action, args, visualizeTabTitle) || summary;
-  } else if (mcp) text = mcpToolSubject(String(mcp.tool || ''), summary);
+  } else if (normalizedName === 'load_tool') text = loadToolSubject(args) || summary;
+  else if (mcp) text = mcpToolSubject(String(mcp.tool || ''), summary);
+  // A command is written before what it does: while more of the input may follow, the row does not say the command.
+  else if (item.inputStreaming === true && COMMAND_CALL_TOOLS.test(normalizedName))
+    text = toolActivitySubject(normalizedName, { description: args.description }, '');
   else text = toolActivitySubject(normalizedName, action && !args.action ? { ...args, action } : args, summary);
   const subject = toolActivityRedactInlineSecrets(text, args);
   // A command is the user's own text; every other subject may carry machine
@@ -446,14 +550,14 @@ function presentationSubject(
   );
 }
 
-/** The new text of an `edit` by lines (`edits: [{lines|before|after, text}]`), which names lines instead of old text. */
-function lineEditText(args: Record<string, unknown>): string {
+/** One side of an `edit`'s `edits`, by the names it goes by: `{old_string, new_string}` items carry both, an edit by lines
+ *  (`{lines|before|after, text}`) only its new text. */
+function listedEditText(args: Record<string, unknown>, ...keys: string[]): string {
   if (!Array.isArray(args.edits)) return '';
   return args.edits
-    .map((edit) => (edit && typeof edit === 'object' ? (edit as Record<string, unknown>).text : undefined))
-    .filter((text): text is string => typeof text === 'string' && text.trim() !== '')
-    .join('\n')
-    .trim();
+    .map((edit) => toolActivityFirstText(asRecord(edit) ?? {}, ...keys))
+    .filter(Boolean)
+    .join('\n');
 }
 
 /** The texts an edit or write shows when the call carries no diff. A written
@@ -467,12 +571,14 @@ function presentationEditTexts(
   targetPath: string
 ) {
   const previewText = !diffPatch && originalName === 'write' && typeof args.content === 'string' ? args.content : '';
-  const beforeText =
-    !diffPatch && normalizedName === 'edit' ? toolActivityFirstText(args, 'old_string', 'oldString', 'old_str') : '';
-  const afterText =
-    !diffPatch && normalizedName === 'edit'
-      ? toolActivityFirstText(args, 'new_string', 'newString', 'new_str') || lineEditText(args)
-      : '';
+  const edit = !diffPatch && normalizedName === 'edit';
+  const beforeText = edit
+    ? toolActivityFirstText(args, 'old_string', 'oldString', 'old_str') || listedEditText(args, 'old_string', 'old_str')
+    : '';
+  const afterText = edit
+    ? toolActivityFirstText(args, 'new_string', 'newString', 'new_str') ||
+      listedEditText(args, 'new_string', 'new_str', 'text')
+    : '';
   const replacementLanguage = beforeText || afterText ? toolActivityCodeLanguage(targetPath) : '';
   return { previewText, beforeText, afterText, replacementLanguage };
 }
@@ -498,7 +604,8 @@ function presentationRawOutput(
     restoredNotice && String(args.status ?? '').toLowerCase() === 'check-in'
       ? execCheckInElapsed(String(item.rawResult ?? ''), rawOutputText)
       : null;
-  return { rawOutput, rawOutputText, backgroundTask, restoredNotice, checkIn };
+  const cancelReceipt = normalizedName === 'task' ? toolActivityCancelReceipt(rawOutputText) : null;
+  return { rawOutput, rawOutputText, backgroundTask, restoredNotice, checkIn, cancelReceipt };
 }
 
 /** A silent shell's check-in (mixdog-tools `check_in_notification`): its envelope's summary names the silence; its
@@ -526,7 +633,7 @@ function presentationTone(
   const call = toolCallOutcome(item);
   let tone: string = call.tone;
   const reportedFailure =
-    /fail|error|timeout|denied/i.test(String(model.terminalStatus || '')) || Boolean(backgroundTask?.failed);
+    model.terminalStatus === 'failed' || model.terminalStatus === 'denied' || Boolean(backgroundTask?.failed);
   if (tone === 'neutral' && reportedFailure) tone = 'error';
   // A foreground command that failed reads "실패 · <why>" and keeps its output.
   // (A non-zero exit is a "warning" tone: the call itself did not fail.)
@@ -536,7 +643,7 @@ function presentationTone(
     call.state !== 'unknown' &&
     !model.pending &&
     !backgroundTask &&
-    /^(?:shell|bash|bash_session|shell_command|job_wait)$/.test(normalizedName);
+    COMMAND_TOOLS.test(normalizedName);
   // A failed command looks like every other failure to the reader; "warning"
   // stays the internal tone (a non-zero exit is not a failed call).
   if (foregroundShellFailure) tone = 'error';
@@ -551,11 +658,16 @@ function presentationOutputBody(input: {
   backgroundTask: PresentationBackgroundTask;
   restoredNotice: boolean;
   checkIn: string | null;
+  cancelReceipt: string | null;
 }): { outputText: string; outputNote: string } {
-  const { normalizedName, backgroundTask, restoredNotice, checkIn } = input;
+  const { normalizedName, backgroundTask, restoredNotice, checkIn, cancelReceipt } = input;
+  if (cancelReceipt !== null) return { outputText: cancelReceipt, outputNote: '' };
   if (checkIn !== null) {
     return checkIn
-      ? { outputText: t('Running without output · {{elapsed}}', { elapsed: checkIn }), outputNote: '' }
+      ? {
+          outputText: t('Running without output · {{elapsed}}', { elapsed: toolActivityNoteTime(checkIn) }),
+          outputNote: '',
+        }
       : { outputText: '', outputNote: t('Running in the background · a notice appears when it completes') };
   }
   const extracted = extractToolOutputBody({
@@ -722,7 +834,7 @@ function presentationOutcome(input: {
   /** What the label reads of the shown output; blank when none is shown. */
   shown: ShownOutputFacts;
   shellFailure: ToolOutputFacts['shellFailure'];
-}): { resultLabel: string; outputText: string; reason: string; patchSummary: RegExpExecArray | null } {
+}): ReturnType<typeof toolActivityFailureOutcome> & { patchSummary: RegExpExecArray | null } {
   const { model, normalizedName, args, category, subject, command, tone, state, shown } = input;
   const { foregroundShellFailure, backgroundTask, restoredNotice, structuredRows, rawResult, outputText } = input;
   const base = presentationBaseResultLabel({ model, tone, normalizedName, args, shown, structuredRows });
@@ -731,7 +843,7 @@ function presentationOutcome(input: {
     backgroundTask,
     foregroundShellFailure,
     command,
-    label: base.label,
+    label: toolActivityDropNoOutput(base.label),
     outputText,
     line: shown.line,
   });
@@ -747,6 +859,8 @@ function presentationOutcome(input: {
   });
   const failure = toolActivityFailureOutcome({
     state,
+    tone,
+    command,
     backgroundTask,
     foregroundShellFailure,
     rawResult: typeof rawResult === 'string' ? rawResult : '',
@@ -767,26 +881,28 @@ const NO_SHOWN_OUTPUT: ShownOutputFacts = { errorSummary: '', line: '', staged: 
 function presentationCommandOutput(input: {
   normalizedName: string;
   command: string;
-  tone: string;
   outputText: string;
+  /** The app's head is off `outputText` already. */
+  headTaken: boolean;
   outputNote: string;
   diffPatch: string;
   /** The call's result before any trimming, which a patch is read from. */
   rawOutput: unknown;
 }): { outputText: string; outputNote: string; diffPatch: string } {
-  const { normalizedName, command, tone, diffPatch, rawOutput } = input;
+  const { normalizedName, command, diffPatch, rawOutput } = input;
   let { outputText, outputNote } = input;
   // A clean exit is the default; only a failing code is worth a line, as a
   // quiet note. A difference or conflict the shell reported is no failure.
   if (command && normalizedName !== 'git') {
-    const exit = shellExitHead(outputText);
+    const exit = input.headTaken ? null : shellExitHead(outputText);
     if (exit) {
       outputText = outputText.slice(exit.text.length);
       if (exit.code !== 0 && !exit.reported) outputNote = t('Exit code {{code}}', { code: exit.code });
     }
-    // A clean run that printed nothing shows its command alone; the shell's
-    // "(no output)" placeholder is not something the command said.
-    if (tone === 'neutral' && /^\((?:no|no new) output\)$/.test(outputText.trim())) outputText = '';
+    // A run that printed nothing shows its command alone; the shell's
+    // "(no output)" placeholder is not something the command said. The shell
+    // writes it with no line end, which a printed line has.
+    if (!String(rawOutput ?? '').endsWith('\n')) outputText = toolActivityDropNoOutput(outputText);
   }
   // `git diff` output is a patch: it renders as the diff card, not as text;
   // the commit headers `git show` prints around it stay text.
@@ -809,9 +925,18 @@ function presentationSectionCopyText(
   return outputText;
 }
 
-/** The arguments the row does not already represent, as labelled fields. */
-function presentationFields(args: Record<string, unknown>, normalizedName: string, category: string) {
+/** The arguments neither the row nor `targets` already represents, as labelled fields. */
+function presentationFields(
+  args: Record<string, unknown>,
+  normalizedName: string,
+  category: string,
+  targets: readonly string[]
+) {
   const represented = toolActivityRepresentedKeys(normalizedName);
+  for (const [key, value] of Object.entries(args)) {
+    if (Array.isArray(value) && value.length > 1 && value.every((entry) => targets.includes(entry)))
+      represented.add(key);
+  }
   if (category === 'MCP') {
     ['query', 'q', 'text', 'prompt', 'path', 'uri', 'name', 'id', 'action'].forEach((key) => {
       represented.add(key);
@@ -957,52 +1082,53 @@ function describeResultLabel(describe: { missing: string[]; blocked: string[] })
   ].join(' · ');
 }
 
-function presentationSubjectKind(
-  normalizedName: string,
-  subject: string,
-  targetPath: string,
-  targets: readonly string[]
-): 'target' | 'code' | 'text' {
-  // A file, or a bare count of targets ("4 files"), names what was touched.
-  if ((targetPath && subject.startsWith(targetPath)) || (targets.length > 0 && !subject.includes(' · '))) {
-    return 'target';
-  }
-  return CODE_SUBJECT_TOOLS.test(normalizedName) ? 'code' : 'text';
-}
-
 export function desktopToolActivityItemPresentation(
   row: TranscriptItem,
   nowMs = Date.now(),
-  /** `visualizeTabTitle`: the title of the tab a visualize call acts on. */
-  options: { visualizeTabTitle?: string } = {}
+  /** `visualizeTabTitle`: the title of the tab a visualize call acts on. `startedTask`: the task a completion reports or
+   *  a `task` call names, as the call that started it gave it. */
+  options: { visualizeTabTitle?: string; startedTask?: StartedTask } = {}
 ): DesktopToolActivityItemPresentation {
   const wireItem = reportedGeneration(row);
   // A bridged call presents as the tool it runs; the transcript keeps the wire call.
   const identity = desktopToolDisplayIdentity(wireItem.name, wireItem.args);
-  const item: TranscriptItem = identity.via ? { ...wireItem, name: identity.name, args: identity.args } : wireItem;
-  const { name, originalName, normalizedName, args, model, facts } = presentationCall(wireItem, item, nowMs);
+  const wired: TranscriptItem = identity.via ? { ...wireItem, name: identity.name, args: identity.args } : wireItem;
+  // Read as its stored row will be, so the call stands as tall while its card is live as once it is stored.
+  const item = shellExitHeadTaken(wired) ? { ...wired, result: wired.rawResult } : wired;
+  const call = presentationCall(wireItem, item, nowMs);
+  const { name, originalName, normalizedName, model, facts } = call;
+  const { rawOutput, rawOutputText, backgroundTask, restoredNotice, checkIn, cancelReceipt } = presentationRawOutput(
+    item,
+    model.displayedResultBodyText,
+    normalizedName,
+    call.args
+  );
+  const completion = Boolean(backgroundTask?.completion) && COMMAND_CALL_TOOLS.test(normalizedName);
+  // Its envelope alone names the command, and says its error already.
+  const { startedTask: started } = options;
+  const args = completion
+    ? {
+        ...call.args,
+        ...(started?.described ? { description: started.label } : {}),
+        command: toolActivityCommand(call.args) || started?.command || backgroundTask?.command,
+        error: undefined,
+      }
+    : call.args;
+  const taskCall = normalizedName === 'task';
+  const named = taskCall && args.action !== 'list' ? namedTask(started, item.result) : null;
   const describe = model.pending ? null : facts.described;
   const structured = toolActivityStructuredRows(normalizedName, args, toolActivityResultValue(item));
-  const title = desktopToolActivityUnitLabel(name, item.args, Boolean(facts.described));
+  const title = desktopToolActivityUnitLabel(name, item.args, named?.kind, item.result);
   const subject = describe?.described.length
     ? describe.described.join(', ')
-    : presentationSubject(
-        normalizedName,
-        args,
-        item,
-        facts.agentTitle,
-        oneLine(model.summaryText),
-        options.visualizeTabTitle ?? ''
-      );
+    : named?.label ||
+      presentationSubject(normalizedName, args, item, oneLine(model.summaryText), options.visualizeTabTitle ?? '');
   const targets = toolActivityTargets(normalizedName, args).map((target) =>
     toolActivityRedactInlineSecrets(target, args)
   );
   // A batch of commands lists them as targets; its output keeps the per-command
   // sections the tool already wrote.
-  const command =
-    /^(?:shell|bash|bash_session|shell_command|job_wait|git)$/.test(normalizedName) && !targets.length
-      ? toolActivityCommand(args)
-      : '';
+  const command = COMMAND_CALL_TOOLS.test(normalizedName) && !targets.length ? toolActivityCommand(args) : '';
   const category = desktopToolActivityCategory(name, item.args);
   const targetPath = toolActivityFirstText(args, 'file_path', 'filePath', 'path', 'file', 'target');
   const callDiffPatch = presentationDiffPatch(item, args, normalizedName, targetPath);
@@ -1012,26 +1138,29 @@ export function desktopToolActivityItemPresentation(
   const callDiffPresence = callDiffPatch || (callDigest ? 'digest' : '');
   const editTexts = presentationEditTexts(originalName, normalizedName, args, callDiffPresence, targetPath);
   const { previewText, beforeText, afterText } = editTexts;
-  const { rawOutput, rawOutputText, backgroundTask, restoredNotice, checkIn } = presentationRawOutput(
-    item,
-    model.displayedResultBodyText,
-    normalizedName,
-    args
-  );
   const { tone, state, foregroundShellFailure } = presentationTone(item, model, normalizedName, backgroundTask);
   // A report that did not go through keeps its error as the output and its text as an argument.
   const reportText = tone === 'neutral' ? sessionReportText(normalizedName, args) : null;
-  const fields = reportText === null ? presentationFields(args, normalizedName, category) : [];
+  const shownArgs = category === 'Agent' ? { ...args, tag: agentCallTag(args, item.result) } : args;
+  const fields = reportText === null ? presentationFields(shownArgs, normalizedName, category, targets) : [];
   const body = presentationOutputBody({
     normalizedName,
     outputText: rawOutputText,
     backgroundTask,
     restoredNotice,
     checkIn,
+    cancelReceipt,
   });
+  const metaOnRow = completion && Boolean(command);
+  // The row says so itself, without the id.
+  const missingTask = taskCall && /^Error: task not found: \S+$/.test(rawOutputText.trim());
   const bodyText = suppressRoutineOutput({
     normalizedName,
-    outputText: body.outputText,
+    // A failure with no output names its command instead, which stands on the row.
+    outputText:
+      missingTask || (metaOnRow && backgroundTask?.silent && body.outputText === backgroundTask.command)
+        ? ''
+        : body.outputText,
     tone,
     structuredKind: structured.kind,
     diffPatch: callDiffPresence,
@@ -1065,10 +1194,11 @@ export function desktopToolActivityItemPresentation(
     diffPatch,
   } = presentationCommandOutput({
     normalizedName,
-    command,
-    tone,
+    // A completion's output is the program's alone: no marker of the shell opens it.
+    command: metaOnRow ? '' : command,
     outputText: callOutputText,
-    outputNote: body.outputNote,
+    headTaken: outcome.headTaken,
+    outputNote: outcome.outputNote || body.outputNote,
     diffPatch: callDiffPatch,
     rawOutput,
   });
@@ -1078,12 +1208,18 @@ export function desktopToolActivityItemPresentation(
   const sections = presentationSections(normalizedName, outputText, previewText, targets, targetPath);
   const listing = presentationListing(normalizedName, args, outputText);
   const sectionCopyText = presentationSectionCopyText(normalizedName, outputText, previewText, sections);
-  const subjectKind = presentationSubjectKind(normalizedName, subject, targetPath, targets);
+  const described = Boolean(named ? started?.described : command && toolActivityFirstText(args, 'description'));
+  const code = named
+    ? named.kind === 'command'
+    : CODE_SUBJECT_TOOLS.test(normalizedName) ||
+      (normalizedName === 'terminal' && toolActivityFirstText(args, 'command') !== '');
+  const subjectIsTarget = (described || !code) && Boolean(targetPath) && subject.startsWith(targetPath);
   const promptText = normalizedName === 'agent' && !model.isAgentResponse ? toolActivityFirstText(args, 'prompt') : '';
-  // A finished background task with nothing to read keeps no disclosure: its
-  // command is already the subject, its status and id ride on the closed row.
-  const commandIsDetail = Boolean(command) && !(backgroundTask && !outputText.trim() && !outputNote);
-  const outputNotice = remoteOutputNotice(wireItem);
+  // A finished background task with nothing to read keeps no disclosure where its
+  // command is the subject: its status and id ride on the closed row.
+  const commandIsDetail =
+    Boolean(command) && (described || command.includes('\n') || !(backgroundTask && !outputText.trim() && !outputNote));
+  const outputNotice = remoteOutputNotice(item === wired ? wireItem : { ...wireItem, result: undefined });
   // A phone's copy of a long edit holds the diff's digest, not its text; the
   // counts, verb and path read from the digest are what the text would give.
   const digest = diffPatch ? null : callDigest;
@@ -1097,15 +1233,7 @@ export function desktopToolActivityItemPresentation(
     if (diffPatch) diffCounts = patchLineCounts(diffPatch);
     else diffCounts = digest?.counts ?? (gitPatchCounts ? facts.patchCounts : null);
   }
-  const callVerb =
-    model.pending && category === 'Patch' && item.inputStreaming === true
-      ? t('Preparing edits')
-      : desktopToolActivityRowVerb(
-          name,
-          item.args,
-          Boolean(facts.described),
-          model.pending && item.inputReadyAt != null
-        );
+  const callVerb = desktopToolActivityRowVerb(name, item.args, named?.kind, item.result);
   // A result that arrived after its call was closed is shown as its own item that names the call.
   const lateResult = typeof asRecord(wireItem.args)?.resultOf === 'string';
   const hasDetails = Boolean(
@@ -1123,16 +1251,26 @@ export function desktopToolActivityItemPresentation(
       afterText ||
       structured.rows.length
   );
-  const headerTarget = patchSummary ? localizePatchTarget(patchSummary[1]) : fileHeaderSubject(subject, targetPath);
+  // The words of an agent row stand alone; only a failure or a cancellation is told beside them.
+  const agentWordsAlone = normalizedName === 'agent' && tone === 'neutral' && model.terminalStatus !== 'cancelled';
+  const headerTarget = patchSummary
+    ? localizePatchTarget(patchSummary[1])
+    : fileHeaderSubject(subject, subjectIsTarget ? targetPath : '');
   const headerSubject = importedCount ? `×${importedCount}` : rowSubject(normalizedName, headerTarget);
+  // The row of a completion and of a cancel says how it ended; a line of the text it says it with is no second outcome.
+  const saidOnRow = cancelReceipt !== null || (metaOnRow && tone === 'neutral');
+  let resultLabel = saidOnRow || reportText !== null ? '' : outcome.resultLabel;
+  if (missingTask) resultLabel = t('Not found');
+  // "task already completed: <id>": the row names no task by its id.
+  else if (taskCall && args.task_id) resultLabel = resultLabel.replace(`: ${shortMachineId(String(args.task_id))}`, '');
+  if (describe) resultLabel = describeResultLabel(describe);
   return {
     category,
     title,
-    ...(identity.via ? { via: identity.via } : {}),
     verb: lateResult ? t('Result of {{call}}', { call: callVerb }) : callVerb,
     subject,
     targets,
-    resultLabel: describe ? describeResultLabel(describe) : reportText === null ? outcome.resultLabel : '',
+    resultLabel,
     pending: model.pending,
     tone,
     command,
@@ -1145,21 +1283,20 @@ export function desktopToolActivityItemPresentation(
     outputNote,
     outputNotice,
     outcomeReason: outcome.reason,
-    metaText: backgroundTask ? backgroundTask.meta : '',
+    metaText: agentWordsAlone ? '' : (backgroundTask?.state ?? ''),
+    taskId: agentWordsAlone || taskCall ? '' : (backgroundTask?.id ?? ''),
+    metaOnRow,
     outputLanguage,
-    previewText,
     beforeText,
     afterText,
     replacementLanguage: editTexts.replacementLanguage,
     structuredKind: structured.kind,
     structuredRows: structured.rows,
     hasDetails,
-    hideSubjectWhenOpen: Boolean(command),
     targetPath,
     ...(normalizedName === 'read' && Number(args.offset) > 0 ? { targetLine: Math.floor(Number(args.offset)) } : {}),
     headerSubject,
-    subjectIsTarget: Boolean(targetPath) && subject.startsWith(targetPath),
-    subjectKind: patchSummary ? 'target' : subjectKind,
+    subjectIsTarget,
     sections,
     entries: listing.entries,
     entryNotes: listing.notes,

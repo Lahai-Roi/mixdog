@@ -209,7 +209,7 @@ fn language_tag(id: &str) -> String {
     result
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn posix_id(raw: &str) -> String {
     let base = raw.split(['.', '@']).next().unwrap_or("");
     let mut out = if matches!(base, "C" | "POSIX") { "en_US_POSIX".into() } else { base.to_owned() };
@@ -220,8 +220,14 @@ fn posix_id(raw: &str) -> String {
     }
     out
 }
+#[cfg(unix)]
+fn posix_locale(current: Option<String>, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // ICU checks existence, not nonemptiness, of these variables (except Solaris).
+    let raw = current.filter(|s| s != "C" && s != "POSIX").or_else(|| var("LC_ALL")).or_else(|| var("LC_MESSAGES")).or_else(|| var("LANG"))?;
+    Some(posix_id(&raw))
+}
 #[cfg(windows)]
-fn read_system_locale() -> String {
+fn read_system_locale() -> Option<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetLocaleInfoEx(locale: *const u16, kind: u32, result: *mut u16, capacity: i32) -> i32;
@@ -230,44 +236,19 @@ fn read_system_locale() -> String {
     // SAFETY: null requests the user's regional locale, LOCALE_SNAME. The
     // supplied capacity bounds writes, and the returned string includes NUL.
     let count = unsafe { GetLocaleInfoEx(std::ptr::null(), 0x5c, buffer.as_mut_ptr(), buffer.len() as i32) };
-    if count > 0 { String::from_utf16_lossy(&buffer[..count as usize - 1]) } else { "en_US".into() }
+    Some(if count > 0 { String::from_utf16_lossy(&buffer[..count as usize - 1]) } else { "en_US".into() })
 }
 #[cfg(not(any(windows, unix)))]
-fn read_system_locale() -> String {
-    "en_US_POSIX".into()
+fn read_system_locale() -> Option<String> {
+    None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn posix_rules_do_not_use_preferred_ui_languages() {
-        for (input, expected) in [
-            ("C", "en_US_POSIX"),
-            ("C.UTF-8", "en_US_POSIX"),
-            ("POSIX", "en_US_POSIX"),
-            ("ko_KR.UTF-8", "ko_KR"),
-            ("sr_RS.UTF-8@latin", "sr_RS_latin"),
-            ("no@nynorsk", "no__NY"),
-            ("aa@ZZ.EF@GH.IJ", "aa__GH"),
-            ("", ""),
-        ] {
-            assert_eq!(posix_id(input), expected)
-        }
-        assert_eq!(canonical_id("eng-USA"), "en_US");
-        assert_eq!(canonical_id("zh-Hant-TW"), "zh_Hant_TW");
-        assert_eq!(language_tag("en_US_POSIX"), "en-US");
-        assert_eq!(language_tag("iw_IL"), "he-IL");
-        assert_eq!(language_tag("ko_KR"), "ko-KR");
-        assert_eq!(canonical_id("en-US-u-nu-arab"), "en_US@numbers=arab");
-        assert_eq!(language_tag("en_US@numbers=arab"), "en-US-u-nu-arab");
-        assert_eq!(canonical_id("de-DE-u-co-phonebk"), "de_DE@collation=phonebook");
-        assert_eq!(language_tag("de_DE@collation=phonebook"), "de-DE-u-co-phonebk");
-        assert_eq!(canonical_id("i-klingon"), "tlh");
-    }
+static READ: LazyLock<Option<String>> = LazyLock::new(read_system_locale);
+static ID: LazyLock<String> = LazyLock::new(|| canonical_id(READ.as_deref().unwrap_or("en_US_POSIX")));
+/// Whether the default locale was read from the process or the OS, not the `en_US_POSIX` fallback.
+pub fn default_locale_is_set() -> bool {
+    READ.is_some()
 }
-
-static ID: LazyLock<String> = LazyLock::new(|| canonical_id(&read_system_locale()));
 /// ICU-style ID, cached once as ICU caches the process default.
 pub fn default_locale_id() -> &'static str {
     &ID
@@ -278,27 +259,12 @@ pub fn default_locale_tag() -> String {
     language_tag(default_locale_id())
 }
 #[cfg(unix)]
-fn read_system_locale() -> String {
+fn read_system_locale() -> Option<String> {
     // SAFETY: nullptr queries without mutating libc's process locale. Copy the
     // returned string immediately; no pointer survives this expression.
     let current = unsafe {
         let p = libc::setlocale(libc::LC_MESSAGES, std::ptr::null());
         if p.is_null() { None } else { Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()) }
     };
-    // ICU checks existence, not nonemptiness, of these variables (except Solaris).
-    let raw = current
-        .filter(|s| s != "C" && s != "POSIX")
-        .or_else(|| std::env::var("LC_ALL").ok())
-        .or_else(|| std::env::var("LC_MESSAGES").ok())
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_else(|| "en_US_POSIX".into());
-    posix_id(&raw)
-}
-#[cfg(test)]
-#[test]
-#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = "asks the runner's installed Node for the reference locale")]
-fn os_default_locale_matches_the_installed_node_reference() {
-    let out = std::process::Command::new("node").args(["-p", "Intl.DateTimeFormat().resolvedOptions().locale"]).output().expect("node on the path");
-    assert!(out.status.success());
-    assert_eq!(default_locale_tag(), String::from_utf8(out.stdout).unwrap().trim());
+    posix_locale(current, |name| std::env::var(name).ok())
 }

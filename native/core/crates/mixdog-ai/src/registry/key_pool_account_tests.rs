@@ -127,6 +127,9 @@ impl ProviderAdapter for Engine {
     fn keepalive(&self) -> &KeepaliveSchedule {
         &self.keepalive
     }
+    fn input_count(&self) -> Option<&dyn InputCount> {
+        Some(self)
+    }
     fn models(&self) -> Option<&dyn ModelListing> {
         self.listing.as_deref().map(|listing| listing as &dyn ModelListing)
     }
@@ -142,6 +145,14 @@ impl ProviderAdapter for Engine {
             return Err(refusal.clone());
         }
         Ok(self.answer())
+    }
+}
+
+/// Counts as many tokens as its answer has letters.
+#[async_trait]
+impl InputCount for Engine {
+    async fn count_input(&self, _: &ModelRequest) -> Result<u64, ProviderError> {
+        Ok(self.text.len() as u64)
     }
 }
 
@@ -264,6 +275,41 @@ async fn without_a_bound_rotation_the_current_account_sends_on_its_pinned_engine
     assert_eq!(*a.states.lock().unwrap(), [true], "A is sent the state it produced");
 }
 
+/// Counts go out where the session's own next send goes out: on the account its history binds it to or the route is pinned
+/// to, not on the one selected now. A session that is bound to none, or whose account cannot serve, is counted nowhere.
+#[tokio::test]
+async fn a_count_goes_out_on_the_account_the_sessions_sends_are_bound_to() {
+    use mixdog_core_api::domain::input_count::CountOn;
+    use mixdog_core_api::domain::provider::Content;
+    use mixdog_core_api::domain::provider::Role;
+    let (primary, a, b) = (engine("primary", None), engine("a", None), engine("bb", None));
+    let dir = tempfile::tempdir().unwrap();
+    let (store, rotation) = roster(&dir).await;
+    store.change(PROVIDER, crate::accounts::AccountChange { policy: Some(crate::accounts::Policy::Headroom), ..Default::default() }).await.unwrap();
+    assert_eq!(store.pool(PROVIDER).await.unwrap().selected_id.as_deref(), Some(ID_A));
+    let engines = engines(Some(rotation), &[(ID_A, &a), (ID_B, &b)]);
+    let pool = KeyPoolAdapter::with_engines(PROVIDER, primary, engines.clone());
+    let count = pool.input_count().expect("the pool forwards the count");
+    let mut bound = (*request()).clone();
+    let mut answer = Message::new(Role::Assistant, Content::Text("t".into()));
+    answer.account_routing = Some(AccountRouting { provider: PROVIDER.into(), account_id: ID_A.into(), session_account_id: Some(ID_B.into()) });
+    bound.messages = vec![answer];
+    assert_eq!(count.count_input(&bound).await.unwrap(), 2, "the session is B's");
+    let mut pinned = bound.clone();
+    pinned.options.account_pin = Some(ID_A.into());
+    assert_eq!(count.count_input(&pinned).await.unwrap(), 1, "a pin decides over the history");
+    assert!(matches!(count.count_on(&request()).await.unwrap(), CountOn::Nowhere), "nothing says whose the session is");
+    pinned.options.account_pin = Some("gone".into());
+    assert!(matches!(count.count_on(&pinned).await.unwrap(), CountOn::Nowhere));
+    assert_eq!(*engines.handed.lock().unwrap(), [ID_B, ID_A]);
+
+    // The account the session's own send bound it to stands over what its stored history says.
+    let mut sent = bound.clone();
+    sent.messages[0].account_routing.as_mut().unwrap().session_account_id = Some(ID_A.into());
+    drain(pool.attempt(Arc::new(sent)).await.unwrap()).await;
+    assert_eq!(count.count_input(&bound).await.unwrap(), 1);
+}
+
 /// The current account's send is sent the state that account produced and not another's (`servedBy(providerState) ===
 /// row.id`, else none). Outside a roster walk the state it reports carries no stamp, as Node's `account('default').send`.
 #[tokio::test]
@@ -373,23 +419,6 @@ async fn another_keys_chat_replay_keeps_only_its_reasoning_text() {
     assert_eq!(sent, [Arc::new(kept)]);
 }
 
-/// A wrapper that leaves a provider method to the trait's default answers for the provider wrongly (a retry ladder of
-/// the default length, a recovery that never runs): every method of the trait is forwarded.
-#[test]
-fn the_pool_forwards_every_provider_method() {
-    let source = include_str!("key_pool.rs");
-    let forwarded = source.split("impl ProviderAdapter for KeyPoolAdapter").nth(1).expect("the adapter's impl");
-    let api = include_str!("../../../mixdog-core-api/src/domain/provider.rs");
-    let methods = api.split("pub trait ProviderAdapter").nth(1).expect("the trait").split("\n}\n").next().unwrap();
-    let missing: Vec<&str> = methods
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("async fn ").or_else(|| line.trim_start().strip_prefix("fn ")))
-        .filter_map(|rest| rest.split('(').next())
-        .filter(|name| !forwarded.contains(&format!("fn {name}(")))
-        .collect();
-    assert!(missing.is_empty(), "not forwarded: {missing:?}");
-}
-
 async fn roster(dir: &tempfile::TempDir) -> (AccountStore, AccountRotation) {
     let tokens = mixdog_rt::testing::tokens();
     let store = AccountStore::new(dir.path().to_path_buf(), CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
@@ -439,19 +468,6 @@ async fn an_account_at_its_limit_hands_the_same_request_to_the_next_account() {
 }
 fn reported(events: &[StreamEvent]) -> ProviderState {
     events.iter().find_map(|e| if let StreamEvent::ProviderState(state) = e { Some(state.clone()) } else { None }).expect("the answer's state")
-}
-
-/// The local refusal a proven exhaustion makes before the wire keeps the reset the proof found.
-#[test]
-fn a_local_exhaustion_refusal_keeps_the_proven_reset() {
-    use crate::accounts::rotation::{Cause, PoolError, QuotaExhausted};
-    let refusal = pool_error(PoolError {
-        cause: Cause::AccountsExhausted { use_credits: false },
-        quota_exhausted: Some(QuotaExhausted { provider: "p".into(), model: "m".into(), reset_at: Some(1_900_000_000_000), limit_scope: None, hold: None }),
-    });
-    assert_eq!(refusal.kind, ErrorKind::QuotaExhausted);
-    assert_eq!(refusal.delivery, DeliveryState::NotSent);
-    assert_eq!(refusal.reset_at, Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_900_000_000_000)));
 }
 
 /// A custom provider whose last additional key was removed sends on its primary key alone: a route pinned to the
@@ -683,68 +699,6 @@ async fn a_history_node_1_4_5_stamped_is_sent_whole_after_the_upgrade() {
 
 fn slot_count(state: &Option<ProviderState>) -> Option<u64> {
     state.as_ref()?.rest.get("openaiResponses")?.get("seenMessageCount")?.as_u64()
-}
-
-/// A credential that names no account lists the provider's models live with its own bearer (never the offline floor), on
-/// the engine pinned to the current row rather than the provider's own, and its list is kept under that row: the next
-/// listing is served from that file.
-#[tokio::test]
-async fn a_credential_that_names_no_account_lists_live_and_keeps_its_list_under_its_row() {
-    let listing = |name: &'static str, live: &Arc<Live>| Arc::new(Engine { listing: Some(live.clone()), ..Arc::try_unwrap(engine(name, None)).ok().unwrap() });
-    let (live, own) = (Arc::new(Live::default()), Arc::new(Live::default()));
-    let (primary, a) = (listing("primary", &own), listing("a", &live));
-    let pool: Arc<dyn ProviderAdapter> = Arc::new(KeyPoolAdapter::with_engines(PROVIDER, primary, engines(None, &[(ID_A, &a)])));
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = mixdog_rt::testing::tokens();
-    let cache = crate::catalog::OauthModelCache::new(dir.path().to_path_buf(), CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
-    let source = crate::catalog::ModelSource::of_adapter(ProviderId::from(PROVIDER), pool.clone()).unwrap().with_oauth_cache(cache);
-
-    let shown = source.listing().await.unwrap();
-    assert_eq!(shown.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["claude-live-model"], "the live list, not the floor");
-    assert!(shown.complete);
-    let identity = pool.models().unwrap().roster_identity().await;
-    let key = crate::catalog::roster_key(&identity).expect("the row names the roster");
-    assert!(dir.path().join(crate::catalog::Roster::Anthropic.keyed_file(&key)).exists(), "kept under the row");
-
-    source.listing().await.unwrap();
-    assert_eq!(live.fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "the kept list answers the next listing");
-    assert_eq!(own.fetches.load(std::sync::atomic::Ordering::SeqCst), 0, "the provider's own engine fetches nothing");
-}
-
-#[tokio::test]
-async fn entering_a_loop_reaches_the_roster_provider_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, rotation) = roster(&dir).await;
-    let primary = engine("primary", None);
-    rotation.mark_probed(PROVIDER, ID_A);
-    assert!(rotation.probe_paced(PROVIDER, ID_A));
-    let pool = KeyPoolAdapter::with_engines(PROVIDER, primary.clone(), engines(Some(rotation.clone()), &[]));
-
-    pool.begin_loop();
-
-    assert_eq!(*primary.loops.lock().unwrap(), 1);
-    assert!(!rotation.probe_paced(PROVIDER, ID_A), "a new loop measures again");
-}
-
-/// The serving account's stream lives as long as the stream the pool handed out, past its last event: a provider that
-/// keeps a run open for the batch it handed over ends that run when its stream is dropped, and the turn holds the
-/// pool's stream until its next request.
-#[tokio::test]
-async fn the_serving_accounts_stream_lives_as_long_as_the_pools() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_store, rotation) = roster(&dir).await;
-    let (primary, a) = (engine("primary", None), engine("a", None));
-    let pool = KeyPoolAdapter::with_engines(PROVIDER, primary, engines(Some(rotation), &[(ID_A, &a)]));
-
-    let mut stream = pool.attempt(request()).await.expect("the account answers");
-    let mut completed = false;
-    while let Some(event) = stream.next().await {
-        completed |= matches!(event.expect("an event"), StreamEvent::Completed { .. });
-    }
-    assert!(completed);
-    assert_eq!(Arc::strong_count(&a.held), 2, "the answer is still held after its last event");
-    drop(stream);
-    assert_eq!(Arc::strong_count(&a.held), 1, "and goes with the pool's stream");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use mixdog_rt::LaneToken;
@@ -113,6 +114,8 @@ pub struct SkillCatalog {
     settings: Arc<dyn SkillSettingsSource>,
     changes: watch::Receiver<u64>,
     cache: ArcSwap<Option<Cached>>,
+    /// The list last collected, kept while a change since makes the next read collect again ([`Self::last_builtin_at`]).
+    last: ArcSwapOption<Vec<Arc<Skill>>>,
     /// What the watcher watches, re-registered with every collection (set once at composition).
     watching: OnceLock<(Arc<SkillsWatch>, SkillWatchTargets)>,
     /// Held by the collection a miss runs: a read that misses meanwhile waits for it and takes what it collected.
@@ -141,6 +144,40 @@ mod tests {
         let plain = Path::new("/app/runtime.asarx/demo");
         assert_eq!(skill_execution_dir(plain, SkillSource::Builtin), plain.to_string_lossy());
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_in_a_folder_of_another_name_or_with_a_broken_document_is_not_collected_but_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global");
+        let documents: [(&str, &[u8]); 4] = [
+            ("folder-name", b"---\nname: other-name\ndescription: Misfiled.\n---\n"),
+            ("good", b"---\nname: good\ndescription: Fine.\n---\n"),
+            ("latin", b"---\nname: latin\ndescription: caf\xE9\n---\n"),
+            ("no-frontmatter", b"just text, no frontmatter\n"),
+        ];
+        for (folder, document) in documents {
+            mixdog_testkit::create_dir_all(global.join(folder));
+            mixdog_testkit::write(global.join(folder).join("SKILL.md"), document);
+        }
+        let (data_dir, roots) = (dir.path().join("data"), [SkillRoot { dir: global, source: SkillSource::Global, plugin: None }]);
+        let (skills, invalid) = mixdog_rt::testing::tokens()
+            .maintenance_io
+            .submit(&CancellationToken::new(), move |lane| collect_skills(lane, &data_dir, &roots))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["good"]);
+        let told: Vec<(&str, &str)> =
+            invalid.iter().map(|s| (s.file_path.parent().unwrap().file_name().unwrap().to_str().unwrap(), s.reason.as_str())).collect();
+        assert_eq!(
+            told,
+            [
+                ("folder-name", "The skill is named \"other-name\", and its folder must have that name."),
+                ("latin", "stream did not contain valid UTF-8"),
+                ("no-frontmatter", "SKILL.md must start with YAML frontmatter."),
+            ]
+        );
+    }
 }
 
 /// `MIXDOG_DISABLE_SKILLS`:`1`, `true`, `on` or `yes`.
@@ -161,6 +198,7 @@ impl SkillCatalog {
             settings,
             changes: watch.subscribe(),
             cache: ArcSwap::from_pointee(None),
+            last: ArcSwapOption::empty(),
             watching: OnceLock::new(),
             collecting: tokio::sync::Mutex::new(()),
         })
@@ -242,6 +280,7 @@ impl SkillCatalog {
             })
             .await?;
         let installed = Installed { skills: Arc::new(skills.into_iter().map(Arc::new).collect()), invalid: Arc::new(invalid) };
+        self.last.store(Some(Arc::clone(&installed.skills)));
         if watch_complete {
             let _ = self.cache.compare_and_swap(&before, Arc::new(Some(Cached { generation, installed: installed.clone() })));
         }
@@ -255,6 +294,21 @@ impl SkillCatalog {
             return Some(Vec::new());
         }
         self.fresh().map(|installed| self.in_use(&installed.skills))
+    }
+
+    /// The names of the built-in skills a load the model makes at `cwd` may deliver, from the list last collected under the current
+    /// settings, without a wait: one left to the user too, which loads once the user invoked it in the conversation. Unlike
+    /// [`cached`](Self::cached) it still answers after a change or where a root could not be watched: a skill call's card cannot
+    /// wait for the next collection. `None` until the first one.
+    pub fn last_builtin_at(&self, cwd: &Path) -> Option<Vec<String>> {
+        if skills_disabled_by_env() {
+            return Some(Vec::new());
+        }
+        let every = self.last.load_full()?;
+        let settings = self.settings.current();
+        let in_use = settings.gate.in_use_where(&every, |s| settings.scopes.skill_allowed_for_cwd(s, cwd));
+        let loads = |s: &&&Arc<Skill>| s.source == SkillSource::Builtin && settings.gate.refusal(s).is_none() && settings.scopes.skill_allowed_for_cwd(s, cwd);
+        Some(in_use.iter().filter(loads).map(|s| s.name.clone()).collect())
     }
 
     /// Runs `job` on the maintenance lane, waiting for room when the lane is full. A job the

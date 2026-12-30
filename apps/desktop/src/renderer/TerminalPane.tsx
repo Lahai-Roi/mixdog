@@ -16,11 +16,13 @@ import { TerminalImeGuard } from './terminal-ime-guard';
 import { attachTerminalClipboardKeys } from './terminal-clipboard-keys';
 import { blinkTerminalCursor } from './terminal-cursor-blink';
 import { copyTextToClipboard } from './text-format';
+import { redrawCanvasForLift } from './drag-lift';
 import { TerminalWritePump } from './terminal-write-pump';
 import { trackReplay, viewPaintsAtOnce } from './terminal-replay-state';
 import { createTerminalConnectGate, type TerminalConnectMode } from './terminal-connect-gate';
 import { attachTerminalOutput, detachTerminalOutput } from './terminal-output-subscription';
 import { applyTerminalActivity, StableTerminalFitScheduler } from './terminal-fit';
+import { followTerminalEnd } from './terminal-follow-end';
 import {
   droppedLocalPaths,
   localPathDropState,
@@ -53,6 +55,7 @@ import {
 } from './connection-link-store';
 import { t } from './i18n';
 import { isMobileRemoteSurface, useMobileRemoteSurface } from './mobile-surface';
+import { isStoredViewShown } from './remote-connection-state';
 import { TerminalKeyBar } from './TerminalKeyBar';
 import {
   applyTerminalModifiers,
@@ -80,6 +83,17 @@ import {
   terminalViewStateChanged,
   writeTerminalViewState,
 } from './terminal-view-state';
+import {
+  placeTerminalCarry,
+  readTerminalCarry,
+  setTerminalCarry,
+  takeTerminalCarry,
+  type TerminalCarry,
+  waitingTerminalCarry,
+} from './terminal-carry';
+import { followConptyResize } from './terminal-conpty-resize';
+import { type TerminalScreenState, trackTerminalScreen } from './terminal-snapshot';
+import type { createTerminalApi } from './core-direct/api-terminal';
 import { ScmContextMenu, pointerMenuPoint, type ScmContextMenuState } from './ScmContextMenu';
 
 const IS_LINUX =
@@ -139,6 +153,11 @@ type TerminalView = {
   ptyDisposed: boolean;
   /** xterm measured its cells with the configured face: it was loaded when xterm opened. */
   fontAtOpen: boolean;
+  screen: TerminalScreenState;
+  /** What another window handed over, until its screen is written here. */
+  carry: TerminalCarry | null;
+  /** Puts a carried scroll position and selection back once the first fit has moved the lines. */
+  settleCarry: ReturnType<typeof placeTerminalCarry>;
 };
 const terminalViews = new Map<string, TerminalView>();
 /** The ensure/attach calls in flight, by the tab's opener or else its id, each with the terminal it will have answered (null for none): an
@@ -175,9 +194,12 @@ function measurePaneGrid(view: TerminalView, container: HTMLElement): { cols: nu
 
 function fitTerminalView(view: TerminalView, restore?: TerminalViewState | null): void {
   const current = restore ?? currentTerminalViewState(view);
+  const settleCarry = view.settleCarry?.();
+  view.settleCarry = null;
   if (view.followSize) view.term.resize(view.followSize.cols, view.followSize.rows);
   else view.fit.fit();
-  if (current.atBottom) view.term.scrollToBottom();
+  if (settleCarry) settleCarry();
+  else if (current.atBottom) view.term.scrollToBottom();
   else view.term.scrollToLine(Math.min(current.scrollY, view.term.buffer.active.baseY));
 }
 
@@ -240,6 +262,7 @@ function flushUnboundHandedOffPtys(key: string, view: TerminalView): void {
   }
 }
 
+type AttachedTerminal = Awaited<ReturnType<NonNullable<typeof window.mixdogDesktop.termEnsure>>> & { carried?: true };
 type AbortableTerminalDesktop = {
   termEnsure?: (
     id: string | null,
@@ -247,8 +270,8 @@ type AbortableTerminalDesktop = {
     shell?: string | null,
     ask?: TerminalEnsureAsk | null,
     signal?: AbortSignal
-  ) => ReturnType<NonNullable<typeof window.mixdogDesktop.termEnsure>>;
-  termAttach?: (id: string, signal?: AbortSignal) => ReturnType<NonNullable<typeof window.mixdogDesktop.termAttach>>;
+  ) => Promise<AttachedTerminal>;
+  termAttach?: (id: string, signal?: AbortSignal) => Promise<AttachedTerminal | null>;
   termAcknowledge?: (id: string, charCount: number, gen?: number) => void;
   subscribeTabTermData?: (
     id: string,
@@ -258,6 +281,10 @@ type AbortableTerminalDesktop = {
   terminalFeedGeneration?: (id: string) => number | null;
   terminalSessionGeneration?: (session: unknown) => number | null;
 };
+
+type MovingTerminalDesktop = Partial<
+  Pick<ReturnType<typeof createTerminalApi>, 'handOverTerminal' | 'keepTerminal' | 'carryTerminal'>
+>;
 
 function callTermEnsure(
   id: string | null,
@@ -311,10 +338,24 @@ function subscribeViewTermData(view: TerminalView) {
     });
 }
 
+/** The attached screen is written: a carried one stands in the view where the other window's did. */
+function placeCarry(view: TerminalView, carried?: true): void {
+  const { carry } = view;
+  view.carry = null;
+  if (!carry || !carried) return;
+  void view.writer.writeReplay('', () => {
+    view.settleCarry = placeTerminalCarry(view.term, carry);
+  });
+}
+
 /** Releases xterm, addons, write pump and DOM without terminating the backend PTY when `keepPtyAlive` is true. */
 function releaseTerminalView(key: string, view: TerminalView, keepPtyAlive: boolean): void {
   if (terminalViews.get(key) === view) terminalViews.delete(key);
-  if (keepPtyAlive) view.abortController.abort();
+  if (keepPtyAlive) {
+    view.abortController.abort();
+    // Released before it was attached: the next view of the terminal takes it.
+    if (view.carry) setTerminalCarry(key, view.carry);
+  }
   const owned = new Set<string>(view.handedOffPtyIds);
   view.handedOffPtyIds.clear();
   if (view.id) owned.add(view.id);
@@ -371,8 +412,16 @@ function tryEnableWebglRenderer(view: TerminalView): void {
     });
     view.term.loadAddon(addon);
     view.webgl = addon;
-    view.webglContext =
-      view.term.element.querySelector<HTMLCanvasElement>('canvas:not(.xterm-link-layer)')?.getContext('webgl2') ?? null;
+    const canvas = view.term.element.querySelector<HTMLCanvasElement>('canvas:not(.xterm-link-layer)');
+    view.webglContext = canvas?.getContext('webgl2') ?? null;
+    if (canvas)
+      redrawCanvasForLift(canvas, (drawn) => {
+        const rendered = view.term.onRender(() => {
+          rendered.dispose();
+          drawn();
+        });
+        view.term.refresh(0, view.term.rows - 1);
+      });
     view.webglContextLoss = contextLossDisposable;
   } catch {
     contextLossDisposable?.dispose();
@@ -444,7 +493,11 @@ function terminalView(key: string): TerminalView {
   term.loadAddon(fit);
   const search = new SearchAddon();
   term.loadAddon(search);
-  const writer = new TerminalWritePump((data, complete) => term.write(data, complete), acknowledgeTerminalOutput);
+  const screen = trackTerminalScreen(term);
+  const writer = new TerminalWritePump((data, complete) => {
+    screen.wrote(data);
+    term.write(data, complete);
+  }, acknowledgeTerminalOutput);
   // Relay-served browsers pay a full round trip per echoed keystroke; the
   // predictor paints validated keystrokes immediately. Electron's local PTY
   // needs none of it.
@@ -492,8 +545,15 @@ function terminalView(key: string): TerminalView {
     abortController: new AbortController(),
     ptyDisposed: false,
     fontAtOpen: false,
+    screen,
+    carry: takeTerminalCarry(key) ?? null,
+    settleCarry: null,
   };
   terminalViews.set(key, created);
+  if (created.carry) {
+    const { position, replay, cols, rows } = created.carry;
+    (window.mixdogDesktop as MovingTerminalDesktop).carryTerminal?.(key, { position, replay, cols, rows });
+  }
   watchTerminalSizeOwner();
   return created;
 }
@@ -564,17 +624,19 @@ export function prewarmTerminal(terminalId: string): Promise<boolean> {
       const attachedGen = getTerminalSessionGeneration(attached);
       if (attachedGen !== undefined) view.feedGen = attachedGen;
       view.handedOffPtyIds.delete(attached.id);
+      followConptyResize(view.term, attached.conptyBuild);
       applyEnsuredSizeOwner(view, attached.sizeOwner);
       // The replay is parsed at the grids the PTY wrote it at, and xterm left at its grid for the output after it, an empty replay
       // too; a core that does not name them leaves the saved grid's guess.
       const grids = terminalReplayGrids(attached.replayGrids, attached.replay.length);
       if (!attached.replay) clearTerminalViewState(terminalId);
       if (attached.replay || grids) {
-        view.warmRestore = attached.replay ? readTerminalViewState(terminalId) : null;
+        view.warmRestore = attached.replay && !attached.carried ? readTerminalViewState(terminalId) : null;
         if (!grids && view.warmRestore) view.term.resize(view.warmRestore.cols, view.warmRestore.rows);
         view.localEcho?.reset();
         replayWrite = trackReplay(view, attached.replay, undefined, grids);
       }
+      placeCarry(view, attached.carried);
       attachTerminalOutput(view, subscribeViewTermData(view), acknowledgeTerminalOutput);
       view.warmed = true;
     } finally {
@@ -594,8 +656,37 @@ export function prewarmTerminal(terminalId: string): Promise<boolean> {
   return view.warming;
 }
 
+/** What another window needs to show the terminal as this one does, read while its output is held; null when this window does not show it. */
+export async function collectTerminalCarry(id: string): Promise<TerminalCarry | null> {
+  const view = terminalViews.get(id);
+  if (!view?.id) return view?.carry ?? waitingTerminalCarry(id) ?? null;
+  let carry: TerminalCarry | null = null;
+  // Queued behind all output up to `position`, and ahead of what follows it.
+  const reading = await (window.mixdogDesktop as MovingTerminalDesktop).handOverTerminal?.(view.id, (position) => ({
+    read: view.writer.writeReplay('', () => {
+      carry = readTerminalCarry(view.term, view.screen, position);
+    }),
+  }));
+  await reading?.read;
+  return carry;
+}
+
+/** A terminal collected for another window stays here: its output goes on. False when this window does not show it. */
+export function keepTerminal(id: string): boolean {
+  const view = terminalViews.get(id);
+  if (!view?.id) return false;
+  (window.mixdogDesktop as MovingTerminalDesktop).keepTerminal?.(view.id);
+  return true;
+}
+
 /** Tabs asked to clear before their pane showed their screen. */
 const pendingClears = new Set<string>();
+
+/** xterm's own clear keeps a view the user had scrolled up from following the output after it. */
+function clearToEnd(term: Terminal): void {
+  term.scrollToBottom();
+  term.clear();
+}
 
 /** "Clear": empties this window's screen and scrollback of `id`, after any
  *  replay still being written; the shell and its process are untouched. */
@@ -606,7 +697,7 @@ export function clearTerminal(id: string): void {
     return;
   }
   void (view.replayPending ?? Promise.resolve()).then(() => {
-    if (terminalViews.get(id) === view) view.term.clear();
+    if (terminalViews.get(id) === view) clearToEnd(view.term);
   });
 }
 
@@ -850,8 +941,9 @@ export default function TerminalPane({
       },
       emitResize: ({ cols, rows }) => {
         // A followed grid is the phone's: never send it back as our own.
-        if (view.id && !view.followSize)
-          window.mixdogDesktop.termResize?.(view.id, cols, rows, isMobileRemoteSurface());
+        if (!view.id || view.followSize) return false;
+        window.mixdogDesktop.termResize?.(view.id, cols, rows, isMobileRemoteSurface());
+        return true;
       },
       onSettled: () => {
         if (viewStateReady) writeTerminalViewState(key, view);
@@ -874,6 +966,7 @@ export default function TerminalPane({
     else {
       view.fontAtOpen = terminalFontLoaded();
       term.open(container);
+      followTerminalEnd(term);
     }
     if (activeRef.current || view.warmed) tryEnableWebglRenderer(view);
     view.warmed = false;
@@ -891,6 +984,9 @@ export default function TerminalPane({
       }
     }, 1_500);
     scrollDisposable = term.onScroll(schedulePersist);
+    // Typing goes on into a terminal that comes from another window while it is attached here.
+    const typedEarly: string[] = [];
+    let earlyInput = view.carry ? term.onData((data) => typedEarly.push(data)) : null;
     const stopCursorBlink = blinkTerminalCursor(term, container);
     const runEnsure = async (mode: TerminalConnectMode): Promise<void> => {
       const opener = terminalOpener(key);
@@ -927,7 +1023,11 @@ export default function TerminalPane({
           } else {
             ensured = await callTermAttach(view.id || terminalId || key, view.abortController.signal);
             // Not running: the open's ensure starts it.
-            if (!ensured) return;
+            if (!ensured) {
+              if (overStoredView && !attachOnlyRef.current && !disposed)
+                term.write(`${t('Check the connection, then try again.')}\r\n`);
+              return;
+            }
           }
         } else ensured = await ensureNow();
         reportBootSurfaceStage('terminal', key, 'data', ensured ? 'pty-ready' : 'shell-only');
@@ -980,7 +1080,10 @@ export default function TerminalPane({
       }
       if (disposed || !ensured) return;
       // An answer without `sizeOwner` means nobody owns the size: a follower that missed the release stops following.
-      if (!alreadyAttached) applyEnsuredSizeOwner(view, ensured.sizeOwner);
+      if (!alreadyAttached) {
+        followConptyResize(term, ensured.conptyBuild);
+        applyEnsuredSizeOwner(view, ensured.sizeOwner);
+      }
       if (isNewPty || ensured.spawned === true) fitScheduler.invalidateResize();
       // A warm-up's replay still being written (opened mid-replay) finishes
       // before this pane fits and reports ready, with its saved viewport.
@@ -998,7 +1101,8 @@ export default function TerminalPane({
         clearTerminalViewState(key);
       }
       if (isNewPty && (ensured.replay || grids)) {
-        pendingRestore = ensured.replay && ensured.spawned !== true ? readTerminalViewState(key) : null;
+        pendingRestore =
+          ensured.replay && ensured.spawned !== true && !ensured.carried ? readTerminalViewState(key) : null;
         if (!grids && pendingRestore) term.resize(pendingRestore.cols, pendingRestore.rows);
         view.localEcho?.reset();
         replayWrite = trackReplay(view, ensured.replay, undefined, grids);
@@ -1017,6 +1121,7 @@ export default function TerminalPane({
           grids
         );
       }
+      placeCarry(view, ensured.carried);
       // A retry after a failed attempt must not stack a second subscription
       // or key handler onto the same view.
       attachTerminalOutput(view, subscribeViewTermData(view), acknowledgeTerminalOutput);
@@ -1036,6 +1141,9 @@ export default function TerminalPane({
         const out = imeGuard ? imeGuard.filter(data) : data;
         if (out !== '') sendToPty(out);
       });
+      earlyInput?.dispose();
+      earlyInput = null;
+      for (const data of typedEarly.splice(0)) sendToPty(data);
       if (replayWrite) await replayWrite;
       if (disposed) return;
       if (terminalReplaced(key)) {
@@ -1045,7 +1153,7 @@ export default function TerminalPane({
         refit();
         return runEnsure(mode);
       }
-      if (pendingClears.delete(key)) term.clear();
+      if (pendingClears.delete(key)) clearToEnd(term);
       // A command a chat code block sent to this terminal is entered once the
       // PTY is attached, including one sent before the pane existed.
       stopCommands ??= onTerminalCommandRequested(key, (input) => {
@@ -1085,7 +1193,9 @@ export default function TerminalPane({
     // The PTY host can be down (worker exit, ensure timeout, spawn failure).
     // Surface it once, reveal the pane, and keep retrying: TerminalHost
     // lazily respawns its worker on the next ensure().
-    const connectGate = createTerminalConnectGate(attachOnlyRef.current, (mode) => {
+    // Over a phone's stored view a pane starts no shell, then or once the PC is there: it only joins a running one.
+    const overStoredView = isStoredViewShown();
+    const connectGate = createTerminalConnectGate(attachOnlyRef.current || overStoredView, (mode) => {
       if (disposed || connectionLinkView()?.terminalsAvailable === false) return Promise.resolve();
       return runEnsure(mode).catch((error: unknown) => {
         if (disposed) return;
@@ -1141,7 +1251,7 @@ export default function TerminalPane({
       onRemoteReconnected();
     };
     openRef.current = () => {
-      if (!disposed) connectGate.open();
+      if (!disposed && !isStoredViewShown()) connectGate.open();
     };
     window.addEventListener('mixdog:remote-reconnected', onRemoteReconnected);
     window.addEventListener(CONNECTION_REATTACHED_EVENT, onConnectionReattached);
@@ -1184,6 +1294,7 @@ export default function TerminalPane({
       dataDisposable?.dispose();
       imeDetach?.();
       scrollDisposable?.dispose();
+      earlyInput?.dispose();
       stopCursorBlink();
       // Release xterm, addons, write pump and DOM when no pane shows this
       // terminal; the PTY stays running and replays on the next open.

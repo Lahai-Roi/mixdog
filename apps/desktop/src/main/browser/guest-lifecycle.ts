@@ -27,6 +27,13 @@ interface BrowserGuestLifecycleHost {
   urlPolicy: BrowserUrlPolicy;
   /** A background page mid-command must not be reclaimed as idle. */
   isBackgroundBusy(sessionId: string, name: string): boolean;
+  /** Whether a window on this PC shows the page. */
+  isShown?(guest: WebContents): boolean;
+  /** The window of its own a page of the session stands in, if any (part-views). */
+  apart?(sessionId: string, tabId?: string): { whole: boolean; raise(): void } | null;
+  /** Where the session's panel stands, when that is not the main window (part-views). */
+  home?(sessionId: string): { window: BrowserWindow; raise(): void; whenUp(tell: () => void): void } | null;
+  wholeWindow?(sessionId: string): BrowserWindow | null;
   /** Whether work is still running against the session's visible page. */
   isPageBusy?(sessionId: string): boolean;
   /** `selected`: a person's gesture opened it, and it is now their selected tab. */
@@ -88,6 +95,9 @@ export function offscreenWindowOptions(nativeView = false): Electron.BrowserWind
       // These page owners are never shown. Offscreen rendering gives Chromium
       // a live compositor without activating a native window.
       offscreen,
+      // The pane's window goes fullscreen for the page (page-fullscreen); Electron would show this one as the page
+      // leaves it.
+      disableHtmlFullscreenWindowResize: true,
       // Pages are throttled by default; page-power lifts it while a panel
       // displays the page or an agent command drives it.
       backgroundThrottling: true,

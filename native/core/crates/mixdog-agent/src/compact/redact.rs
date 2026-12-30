@@ -379,25 +379,6 @@ pub(super) fn redact_arguments(arguments: &JsonValue) -> Option<JsonValue> {
     }
 }
 
-/// Redacts tool-call arguments on `message`, borrowing unchanged messages without cloning.
-pub(super) fn redact_message_tool_calls_cow(message: &AgentMessage) -> Cow<'_, AgentMessage> {
-    let calls = &message.message.tool_calls;
-    if calls.is_empty() {
-        return Cow::Borrowed(message);
-    }
-    let mut owned: Option<AgentMessage> = None;
-    for (idx, call) in calls.iter().enumerate() {
-        if let Some(redacted) = redact_arguments(&call.arguments) {
-            let msg = owned.get_or_insert_with(|| message.clone());
-            msg.message.tool_calls[idx].arguments = redacted;
-        }
-    }
-    match owned {
-        Some(msg) => Cow::Owned(msg),
-        None => Cow::Borrowed(message),
-    }
-}
-
 /// Messages kept verbatim through compaction with the secrets of their tool
 /// calls redacted; structure, order and pairing are untouched.
 pub fn redact_tool_call_secrets(messages: &[AgentMessage]) -> Vec<AgentMessage> {

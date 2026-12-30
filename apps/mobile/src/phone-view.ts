@@ -1,11 +1,9 @@
 // What the phone has open on the core: the threads its panes show, plus the app feed. A thread is subscribed with `thread/resume` and dropped with `thread/unsubscribe`.
-import {
-  isFeedGone,
-  type ClientErrorDetail,
-  type ClientEvent,
-  type ProtocolClient,
-  type SessionFold,
-  type StoreChange,
+import type {
+  ClientEvent,
+  ProtocolClient,
+  SessionFold,
+  StoreChange,
 } from '../../../packages/protocol-client/src/index.ts';
 import { armCallWatch } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
 import { remoteConnectionInterruptedError } from '../../desktop/src/renderer/remote-connection-state.ts';
@@ -45,18 +43,31 @@ function newGate() {
   };
 }
 
-const detailOf = (error: unknown): ClientErrorDetail | null =>
-  ((error as { detail?: ClientErrorDetail } | null)?.detail ?? error ?? null) as ClientErrorDetail | null;
+/** The refusals by which the core says "not now": the state it names ends by itself, or the next question starts whole. What is
+ *  refused for load (-32001) the library has waited out already. */
+const NOT_NOW: ReadonlySet<string> = new Set([
+  'threadClosing',
+  'catalogRebuilding',
+  'coreMigrating',
+  'serverShuttingDown',
+  'cursorInvalidated',
+  'cancelled',
+]);
 
-function threadGone(error: unknown): boolean {
-  const detail = detailOf(error);
-  return detail?.kind === 'rpc' && (detail.reason === 'threadNotFound' || detail.data?.reason === 'threadNotFound');
+/** The reason the core gave for a refusal ('' when it gave none); undefined for any other failure. */
+function refusal(error: unknown): string | undefined {
+  const detail = ((error as { detail?: unknown } | null)?.detail ?? error) as {
+    kind?: string;
+    reason?: string;
+    data?: { reason?: string };
+  } | null;
+  return detail?.kind === 'rpc' ? (detail.reason ?? detail.data?.reason ?? '') : undefined;
 }
 
 /** The core's final refusal of a thread, deleted or not: it fails that thread's own read, not the sync of the rest. */
 function threadRefused(error: unknown): boolean {
-  const detail = detailOf(error);
-  return threadGone(error) || (detail !== null && isFeedGone(detail));
+  const reason = refusal(error);
+  return Boolean(reason) && !NOT_NOW.has(reason ?? '');
 }
 
 export type ViewClient = Pick<
@@ -193,6 +204,8 @@ export function createViewManager(
     error(error: unknown): void;
     /** The connection is alive but cannot sync: replace it. */
     recycle(): void;
+    /** The core answered that it does not have this thread: it was deleted while the phone was away. */
+    gone(threadId: string): void;
     /** A sync overdue is probed like any call. */
     probe(): void;
     /** Nothing arrived since a call was sent and no probe is out (the silent-call probe's condition). */
@@ -204,6 +217,10 @@ export function createViewManager(
   let restored = [...options.restored];
   // Threads the core answered `threadNotFound` for (deleted on the PC): no sync asks for them again until the page names one anew.
   const gone = new Set<string>();
+  const noteGone = (id: string): void => {
+    gone.add(id);
+    options.gone(id);
+  };
   let appOpen = false;
   let refresh = false;
   // The library's re-attachment of what was open on the connection that is up: owed by every sync until each restore was answered,
@@ -240,7 +257,7 @@ export function createViewManager(
         if (change.state === 'lost') {
           if (change.feedId === APP_FEED) appOpen = false;
           else open.delete(change.feedId);
-          if (change.feedId !== APP_FEED && threadGone(change.error)) gone.add(change.feedId);
+          if (change.feedId !== APP_FEED && refusal(change.error) === 'threadNotFound') noteGone(change.feedId);
           else if (change.feedId === APP_FEED || !threadRefused(change.error)) refused ??= change.error;
         }
         if (pending.size === 0) finish();
@@ -293,8 +310,8 @@ export function createViewManager(
           (error: unknown) => {
             if (!threadRefused(error)) throw error;
             // A thread deleted on the PC is gone, not a failed sync: the rest is delivered.
-            if (threadGone(error)) {
-              gone.add(id);
+            if (refusal(error) === 'threadNotFound') {
+              noteGone(id);
               open.delete(id);
               restored = restored.filter((kept) => kept !== id);
               return;

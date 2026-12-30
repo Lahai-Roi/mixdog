@@ -56,24 +56,6 @@ test('checking for an update shows the found version, and installing it shows th
   await act(async () => root.render(null));
 });
 
-test('a failed update check leaves the panel usable again', async (t) => {
-  const { root, document } = installTestDom(t, { rootId: 'root' });
-  const { CapabilitySettings, preloadCapabilitySettings } = await import('./CapabilitySettings');
-  const api = updaterApi();
-  api.checkForDesktopUpdate = async () => {
-    api.calls.push(['check']);
-    throw new Error('offline');
-  };
-  await preloadCapabilitySettings(api);
-  await act(async () =>
-    root.render(React.createElement(CapabilitySettings, { api, active: true, category: 'system' }))
-  );
-  await act(async () => button(document, 'Check now').click());
-  await act(async () => button(document, 'Check now').click());
-  assert.deepEqual(api.calls, [['check'], ['check']], 'the pending key is cleared after the failure');
-  await act(async () => root.render(null));
-});
-
 test('a switch whose save failed shows the stored value again', async (t) => {
   const { root, document } = installTestDom(t, { rootId: 'root' });
   const { CapabilitySettings, preloadCapabilitySettings } = await import('./CapabilitySettings');

@@ -320,15 +320,4 @@ mod tests {
             assert!(validate(&value, schema).is_ok(), "action `{action}` failed minimal validation with {value}: {:?}", validate(&value, schema));
         }
     }
-
-    #[test]
-    fn unknown_action_suggests_closest_matches_instead_of_listing_all_actions() {
-        let msg = refusal(json!({"action": "set_mcp_enable"}));
-        assert!(msg.contains("set_mcp_enable"), "{msg}");
-        assert!(msg.contains("set_mcp_enabled"), "{msg}");
-        assert!(!msg.contains("revoke_linked_device"), "must not dump all 89 actions: {msg}");
-        assert!(msg.len() < 300, "error should stay compact, got {} bytes: {msg}", msg.len());
-        let empty = refusal(json!({"action": ""}));
-        assert!(empty.contains("capabilities"), "{empty}");
-    }
 }

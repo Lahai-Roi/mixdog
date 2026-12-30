@@ -343,6 +343,10 @@ impl SessionActor {
             self.replied(op, tx, Err(undo_pending()));
             return None;
         }
+        if self.compaction_refused() {
+            self.replied(op, tx, Err(CoreError::ThreadClosing { thread_id: self.id.clone() }));
+            return None;
+        }
         if self.ui_busy() {
             self.replied(op, tx, Ok(super::super::turn_ops::compact_in_turn()));
             return None;
@@ -373,9 +377,8 @@ impl SessionActor {
         let (compaction, thread, jobs) = (self.deps.compaction.clone(), self.id.clone(), self.jobs_tx.clone());
         // The compaction is the busy session's running work, which a confirmed stop's abort cancels (Node's forced `shutdown` aborts every
         // busy session, not only its turn): its cancel is the token the core's lifecycle holds.
-        let token = mixdog_rt::CancellationToken::new();
-        let core_abort = self.hold_core().run(&token);
-        let cancel = mixdog_agent::cancel::Cancel::from_token(&token);
+        let cancel = mixdog_agent::cancel::Cancel::new();
+        let core_abort = self.abort_with_core(&cancel);
         *self.cell.compaction_cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cancel.clone());
         tokio::spawn(async move {
             let _core_abort = core_abort;
@@ -500,13 +503,50 @@ impl SessionActor {
 
     /// A turn settled: shortly before the cache of the thread's last request expires, its summary is written in the
     /// background on that still-warm cache and held, never applied while the thread sits idle; the auto-clear at the next
-    /// send swaps it in. Each arm and each turn start replaces the one before.
-    pub(super) fn arm_idle_prep(&mut self) {
+    /// send swaps it in. Each arm and each turn start replaces the one before. A bot's home thread gets one for a person's
+    /// message ([`Self::person_typed`]), however many turns its schedules, rooms or completions run after it. That thread,
+    /// which an armed summary keeps loaded, is armed only once the meter finds its context worth one: the sender returned is
+    /// told when the turn's end is saved, since the meter reads the saved header.
+    pub(super) fn arm_idle_prep(&mut self) -> Option<oneshot::Sender<Result<(), RunError>>> {
         self.disarm_idle_prep();
-        if self.idle_prep_config().is_none() {
+        let bot_home = self.is_bot_home();
+        if bot_home && !self.rest_owed.load(SeqCst) {
+            return None;
+        }
+        let config = self.idle_prep_config()?;
+        let at = self.deps.compaction.idle_prep_at(&self.id, &self.acked.header)?;
+        if !bot_home {
+            self.time_idle_prep(at);
+            return None;
+        }
+        let (saved, landed) = oneshot::channel();
+        self.meter_idle_prep(config, Some(landed), JobDone::IdlePrepWorth);
+        Some(saved)
+    }
+
+    /// A person's message was accepted: the rest after it may have a summary written ahead.
+    pub(super) fn person_typed(&self) {
+        self.rest_owed.store(true, SeqCst);
+        self.deps.turn_starts.person_typed(&self.id);
+    }
+
+    /// A bot's own chat, which its schedules, heartbeats and rooms run turns in between a person's messages.
+    pub(super) fn is_bot_home(&self) -> bool {
+        mixdog_core_base::rooms::ids::agent_id_of_home_session(self.id.as_str()).is_some()
+    }
+
+    /// The meter answered at a bot's turn end: a context worth a summary has its timer armed, any other nothing.
+    pub(super) fn idle_prep_worth(&mut self, generation: u64, worth: bool) {
+        if generation != self.idle_prep.load(SeqCst) {
             return;
         }
-        let Some(at) = self.deps.compaction.idle_prep_at(&self.id, &self.acked.header) else { return };
+        self.idle_prep_timer = None;
+        if worth && let Some(at) = self.deps.compaction.idle_prep_at(&self.id, &self.acked.header) {
+            self.time_idle_prep(at);
+        }
+    }
+
+    fn time_idle_prep(&mut self, at: f64) {
         let delay = Duration::from_millis((at - self.deps.clock.now_ms() as f64).max(0.0) as u64);
         let (jobs, generation, due) = (self.jobs_tx.clone(), self.idle_prep.load(SeqCst), self.deps.clock.sleep(delay));
         self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
@@ -514,6 +554,30 @@ impl SessionActor {
             let _ = jobs.send(JobDone::IdlePrepDue(generation));
         })));
         self.idle_prep_armed = true;
+    }
+
+    /// Reads the context meter, once `after` is told or dropped, for whether the context is worth an idle summary
+    /// (`minContextPercent` of the trigger, as the auto-clear decides), answered as `done(generation, worth)`.
+    fn meter_idle_prep(
+        &mut self,
+        config: super::super::idle_auto_clear::IdleConfig,
+        after: Option<oneshot::Receiver<Result<(), RunError>>>,
+        done: fn(u64, bool) -> JobDone,
+    ) {
+        let (jobs, gauge, thread, generation) = (self.jobs_tx.clone(), self.deps.context_status.clone(), self.id.clone(), self.idle_prep.load(SeqCst));
+        self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
+            use super::super::idle_auto_clear::{context_status_of, idle_prep_worth};
+            if let Some(after) = after {
+                let _ = after.await;
+            }
+            let status = gauge.context_status(Some(thread), None).await.unwrap_or(Value::Null);
+            let _ = jobs.send(done(generation, idle_prep_worth(&config, &context_status_of(&status))));
+        })));
+    }
+
+    /// The idle summary is still to start: its timer, a meter read or the host's build of it runs.
+    pub(super) fn idle_prep_pending(&self) -> bool {
+        self.idle_prep_timer.as_ref().is_some_and(|task| !task.0.is_finished())
     }
 
     /// A turn starts, the history is rewound or compacted (or the thread is armed anew): the idle summary's timer, a meter
@@ -530,8 +594,7 @@ impl SessionActor {
         generation != self.idle_prep.load(SeqCst) || self.turn_held() || self.compactions > 0 || self.idle_clearing
     }
 
-    /// The idle summary's time came: the context meter decides whether the context is worth one (`minContextPercent` of the
-    /// trigger, as the auto-clear decides).
+    /// The idle summary's time came: the context meter decides whether the context is worth one.
     pub(super) fn idle_prep_due(&mut self, generation: u64) {
         // A stale wake must not detach the timer a later arm holds.
         if generation != self.idle_prep.load(SeqCst) {
@@ -542,12 +605,7 @@ impl SessionActor {
             return;
         }
         let Some(config) = self.idle_prep_config() else { return };
-        let (jobs, gauge, thread) = (self.jobs_tx.clone(), self.deps.context_status.clone(), self.id.clone());
-        tokio::spawn(async move {
-            use super::super::idle_auto_clear::{context_status_of, idle_prep_worth};
-            let status = gauge.context_status(Some(thread), None).await.unwrap_or(Value::Null);
-            let _ = jobs.send(JobDone::IdlePrepChecked(generation, idle_prep_worth(&config, &context_status_of(&status))));
-        });
+        self.meter_idle_prep(config, None, JobDone::IdlePrepChecked);
     }
 
     /// Still idle and worth it: the host starts the summary, tracked so a turn start stops it, and asking right before its
@@ -556,9 +614,16 @@ impl SessionActor {
         if !worth || self.idle_prep_blocked(generation) {
             return;
         }
-        let (compaction, thread, live) = (self.deps.compaction.clone(), self.id.clone(), self.idle_prep.clone());
+        let (compaction, thread, live, owed) = (self.deps.compaction.clone(), self.id.clone(), self.idle_prep.clone(), self.rest_owed.clone());
         self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
-            compaction.prepare_idle(&thread, &move || live.load(SeqCst) == generation).await;
+            let still_idle = move || {
+                let idle = live.load(SeqCst) == generation;
+                if idle {
+                    owed.store(false, SeqCst);
+                }
+                idle
+            };
+            compaction.prepare_idle(&thread, &still_idle).await;
         })));
     }
 
@@ -647,6 +712,11 @@ impl SessionActor {
         std::mem::take(&mut self.compact_scheduled) | self.cell.pending_compact.swap(false, SeqCst)
     }
 
+    /// No compaction starts any more: the session is closed, or the core stops.
+    pub(super) fn compaction_refused(&self) -> bool {
+        self.core_stops() || self.cell.closed.load(SeqCst)
+    }
+
     pub(super) fn run_scheduled_compaction(&mut self, goal_active: bool) {
         let (tx, rx) = oneshot::channel();
         self.after_compaction = Some(AfterCompaction { waiting: Vec::new(), goal_active });
@@ -701,6 +771,7 @@ impl SessionActor {
         self.deleting
             || self.tombstoned
             || self.cell.closed.load(SeqCst)
+            || self.core_stops()
             || self.run.is_some()
             || self.starting
             || self.deferred_start.is_some()
@@ -1380,27 +1451,19 @@ mod tests {
         let route_off = json!({ "enabled": false, "idleMs": 60_000, "minContextPercent": 15 });
         let route_on = json!({ "enabled": true, "idleMs": 60_000, "minContextPercent": 15 });
 
-        let forced_on = idle_config_for_header(
-            &header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": true } })),
-            Some(&route_off),
-        )
-        .expect("idleAutoClear: true enables despite global autoClear.enabled = false");
+        let forced_on = idle_config_for_header(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": true } })), Some(&route_off))
+            .expect("idleAutoClear: true enables despite global autoClear.enabled = false");
         assert!(forced_on.enabled);
         assert_eq!(forced_on.idle_ms, 60_000.0);
         assert_eq!(forced_on.min_context_percent, Some(15.0));
 
-        assert_eq!(
-            idle_config_for_header(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": false } })), Some(&route_on)),
-            None
-        );
+        assert_eq!(idle_config_for_header(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": false } })), Some(&route_on)), None);
 
         let untouched_off = idle_config_for_header(&header(json!({ "harnessPresetId": "freedog" })), Some(&route_off)).expect("config present");
         assert!(!untouched_off.enabled);
-        let mixdog_untouched = idle_config_for_header(
-            &header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": { "idleAutoClear": true } })),
-            Some(&route_off),
-        )
-        .expect("mixdog ignores knobs");
+        let mixdog_untouched =
+            idle_config_for_header(&header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": { "idleAutoClear": true } })), Some(&route_off))
+                .expect("mixdog ignores knobs");
         assert!(!mixdog_untouched.enabled);
     }
 }

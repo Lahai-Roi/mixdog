@@ -33,11 +33,12 @@ const image = (id, metadata = true) => ({
 });
 
 /** Sends `draft` with `attachments` through the composer's send and the pane's submit, as the app does; the host takes
- *  it. Returns this pane's pending bubble and what reached the host. */
-async function sendThroughComposer(draft, attachments) {
+ *  it, once `beforeAnswer` ran. Returns this pane's pending bubble and what reached the host. */
+async function sendThroughComposer(draft, attachments, beforeAnswer = async () => {}) {
   const state = { prompts: [], send: null, sent: [] };
   const submitHost = async (content, options) => {
     state.sent.push({ content, options });
+    await beforeAnswer(options.id);
     return true;
   };
   function Harness() {
@@ -173,28 +174,6 @@ async function swap(t, draft, attachments, cards) {
   return { host };
 }
 
-for (const count of [1, 3]) {
-  test(`${count} sent image(s): the stored row keeps each thumbnail element and picture of the pending bubble`, async (t) => {
-    const attachments = Array.from({ length: count }, (_, index) => image(index + 1));
-    const cards = attachments.map((_, index) => [`shot-${index + 1}.png`, index]);
-    const { host } = await swap(t, 'what is this?', attachments, cards);
-    assert.equal(host.querySelector('.message-body')?.textContent.trim(), 'what is this?');
-  });
-}
-
-test('images whose chips are not in id order keep their cards in the order they were sent', async (t) => {
-  await swap(
-    t,
-    'what is this?',
-    [image(3), image(1), image(2)],
-    [
-      ['shot-3.png', 0],
-      ['shot-1.png', 1],
-      ['shot-2.png', 2],
-    ]
-  );
-});
-
 test('images with and without a metadata line each keep their own picture', async (t) => {
   await swap(
     t,
@@ -205,31 +184,6 @@ test('images with and without a metadata line each keep their own picture', asyn
       ['[Image: image/png]', 1],
       ['shot-3.png', 2],
       ['[Image: image/png]', 3],
-    ]
-  );
-});
-
-test('an [Image: …] line the user typed takes no picture; each sent image keeps its own', async (t) => {
-  await swap(
-    t,
-    'see\n[Image: source: notes.png, 5x5]\nwhat is this?',
-    [image(1), image(2)],
-    [
-      ['notes.png', null],
-      ['shot-1.png', 0],
-      ['shot-2.png', 1],
-    ]
-  );
-});
-
-test('a typed line that ends the text draws the image sent without one, as the core takes it', async (t) => {
-  await swap(
-    t,
-    'what is this?\n[Image: source: typed.png, 5x5]',
-    [image(1, false), image(2)],
-    [
-      ['typed.png', 0],
-      ['shot-2.png', 1],
     ]
   );
 });

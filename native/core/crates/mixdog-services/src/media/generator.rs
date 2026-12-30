@@ -101,6 +101,8 @@ impl StudioGenerator {
             resets_at: None,
             refusal: None,
             wait: None,
+            definite: false,
+            free_bytes: None,
         })
     }
 
@@ -131,11 +133,20 @@ fn lane_failure(error: LaneError) -> MediaFailure {
 }
 
 fn fetch_failure(error: FetchError) -> MediaFailure {
-    MediaFailure { message: error.message, code: error.code, usage: None, resets_at: None, refusal: None, wait: None }
+    MediaFailure { message: error.message, code: error.code, usage: None, resets_at: None, refusal: None, wait: None, definite: false, free_bytes: None }
 }
 
 fn adapter_failure(error: AdapterError) -> MediaFailure {
-    MediaFailure { message: error.message, code: error.code, usage: error.usage, resets_at: error.resets_at, refusal: error.refusal, wait: error.wait }
+    MediaFailure {
+        message: error.message,
+        code: error.code,
+        usage: error.usage,
+        resets_at: error.resets_at,
+        refusal: error.refusal,
+        wait: error.wait,
+        definite: false,
+        free_bytes: None,
+    }
 }
 
 /// The run to follow: the one the job already has, else the one `start` starts now, kept with the job before it is followed.

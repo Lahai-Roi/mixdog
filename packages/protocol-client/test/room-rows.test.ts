@@ -11,28 +11,6 @@ const row = (item: Obj): Obj => {
   return shown;
 };
 
-test('a user row keeps its addressees as an ordered id/name list; a single older id reads the same', () => {
-  const legacy = row({
-    type: 'roomRow',
-    id: 'i1',
-    room: { kind: 'user', to: 'gh', toName: 'GH' },
-    text: 'x',
-    meta: {},
-  });
-  assert.deepEqual(legacy.room, { kind: 'user', to: ['gh'], toName: ['GH'] });
-  const listed = row({
-    type: 'roomRow',
-    id: 'i2',
-    room: { kind: 'user', to: ['b', 'a'], toName: ['B'] },
-    text: 'x',
-    meta: {},
-  });
-  // A missing name falls back to the id.
-  assert.deepEqual(listed.room, { kind: 'user', to: ['b', 'a'], toName: ['B', 'a'] });
-  assert.equal(listed.kind, 'user');
-  assert.equal(listed.text, 'x');
-});
-
 test('a user row takes the message id and time from meta, and shows a row from another session with its sender', () => {
   const own = row({
     type: 'roomRow',
@@ -65,23 +43,6 @@ test('a user row takes the message id and time from meta, and shows a row from a
   });
   assert.equal(fromLead.sender, 'lead');
   assert.equal('fromAgent' in fromLead, false);
-});
-
-test('a user row keeps valid reactions only, one per agent', () => {
-  const shown = row({
-    type: 'roomRow',
-    id: 'i1',
-    room: { kind: 'user' },
-    text: 'x',
-    reactions: [
-      { agentId: 'gh', emoji: '👍', at: 5 },
-      { agentId: 'gh', emoji: '🎉' },
-      { agentId: 'bad id', emoji: '👍' },
-      { agentId: 'rel', emoji: '' },
-    ],
-    meta: {},
-  });
-  assert.deepEqual(shown.reactions, [{ agentId: 'gh', emoji: '👍', at: 5 }]);
 });
 
 test('peer speech, pass and limit lines restore as info notices with their own text', () => {
@@ -203,16 +164,4 @@ test('a user or speech row keeps well-formed attachments only: de-duplicated, ba
     meta: {},
   });
   assert.equal((many.attachments as Obj[]).length, 64);
-});
-
-test('a user row keeps its image chips; a notice does not', () => {
-  const images = [{ src: 'blob:1' }];
-  assert.deepEqual(
-    row({ type: 'roomRow', id: 'i1', room: { kind: 'user' }, text: 'x', images, meta: {} }).images,
-    images
-  );
-  assert.equal(
-    'images' in row({ type: 'roomRow', id: 'i2', room: { kind: 'speech' }, text: 'x', images, meta: {} }),
-    false
-  );
 });

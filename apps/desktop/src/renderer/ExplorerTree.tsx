@@ -42,7 +42,9 @@ import { SetiFileIcon } from './SetiFileIcon';
 import { ProjectRecoverySurface } from './ProjectRecoverySurface';
 import { explorerContextMenu, useExplorerMenu } from './explorer-context-menu';
 import { explorerTreeKeyDown } from './explorer-tree-keys';
+import { liftNativeDrag } from './drag-lift';
 import { onWindowDragExit } from './file-drag';
+import { IconButton } from './ui/primitives';
 
 const DRAG_EXPAND_DELAY_MS = 500;
 const NO_RELS: ReadonlySet<string> = new Set();
@@ -88,22 +90,12 @@ function onTreeBackground(event: { target: EventTarget; currentTarget: EventTarg
 }
 
 /** Fills a row drag: the dragged paths as plain text and as the composer's
- *  project-path payload, with an "N items" badge for a multi-row drag. */
-function fillRowDrag(event: React.DragEvent, projectPath: string, rels: string[]): void {
+ *  project-path payload. One row is lifted itself; of several, a card says how many. */
+function fillRowDrag(event: React.DragEvent<HTMLElement>, projectPath: string, rels: string[]): void {
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.setData('text/plain', rels.join('\n'));
   event.dataTransfer.setData(COMPOSER_PROJECT_PATHS_MIME, JSON.stringify({ projectPath, paths: rels }));
-  if (rels.length <= 1) return;
-  const ghost = document.createElement('div');
-  ghost.className = 'explorer-drag-badge';
-  ghost.textContent = `${rels.length} items`;
-  document.body.appendChild(ghost);
-  try {
-    event.dataTransfer.setDragImage(ghost, 0, 0);
-  } catch {
-    /* jsdom */
-  }
-  window.setTimeout(() => ghost.remove(), 0);
+  liftNativeDrag(event.nativeEvent, rels.length === 1 ? event.currentTarget : entriesLabel(rels));
 }
 
 /** The host header's four tree actions, portaled into its slot. */
@@ -124,24 +116,35 @@ function ExplorerHeaderActions({
 }) {
   return (
     <>
-      <button type="button" aria-label={t('New file')} data-tooltip={t('New File…')} onClick={onNewFile}>
-        <FilePlus size={16} aria-hidden="true" />
-      </button>
-      <button type="button" aria-label={t('New folder')} data-tooltip={t('New Folder…')} onClick={onNewFolder}>
-        <FolderPlus size={16} aria-hidden="true" />
-      </button>
-      <button type="button" aria-label={t('Refresh files')} data-tooltip={t('Refresh Explorer')} onClick={onRefresh}>
-        <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        aria-label={t('Collapse all folders')}
+      <IconButton
+        size="sm"
+        icon={<FilePlus size={16} aria-hidden="true" />}
+        label={t('New file')}
+        data-tooltip={t('New File…')}
+        onClick={onNewFile}
+      />
+      <IconButton
+        size="sm"
+        icon={<FolderPlus size={16} aria-hidden="true" />}
+        label={t('New folder')}
+        data-tooltip={t('New Folder…')}
+        onClick={onNewFolder}
+      />
+      <IconButton
+        size="sm"
+        icon={<RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" />}
+        label={t('Refresh files')}
+        data-tooltip={t('Refresh Explorer')}
+        onClick={onRefresh}
+      />
+      <IconButton
+        size="sm"
+        icon={<ListCollapse size={16} aria-hidden="true" />}
+        label={t('Collapse all folders')}
         data-tooltip={t('Collapse All')}
         disabled={!canCollapseAll}
         onClick={onCollapseAll}
-      >
-        <ListCollapse size={16} aria-hidden="true" />
-      </button>
+      />
     </>
   );
 }
@@ -615,10 +618,7 @@ export const FilesRootPane = memo(function FilesRootPane({
       fillRowDrag(event, projectPath, rels);
       // A row taken out of the document mid-drag still gets the native dragend, which never reaches React's root listener.
       event.currentTarget.addEventListener('dragend', endDrag, { once: true });
-      // A frame later, so the drag image is taken from the rows before they dim.
-      window.requestAnimationFrame(() => {
-        if (dragRels.current === rels) setDragSource(new Set(rels));
-      });
+      setDragSource(new Set(rels));
     },
     onDragOver: (event, row) => {
       if (dragRels.current.length === 0) return;
@@ -760,7 +760,7 @@ export const FilesRootPane = memo(function FilesRootPane({
             void performDrop('', event.ctrlKey || event.altKey);
           }}
           onDragLeave={(event) => {
-            if (onTreeBackground(event)) setDropTarget(null);
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) leaveDrop();
           }}
         >
           {rootVisible && treeItems}

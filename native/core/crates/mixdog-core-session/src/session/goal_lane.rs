@@ -23,28 +23,20 @@ impl<T> SessionGoals for T where
 pub const CONTINUATION_MODE: &str = mixdog_protocol::message_class::GOAL_CONTINUATION_SOURCE;
 const CLOSEOUT_MODE: &str = mixdog_protocol::message_class::GOAL_CLOSEOUT_SOURCE;
 
-/// How a continuation decision a test holds ends ([`decision_hold`]).
-#[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code, reason = "armed by this crate's unit tests; compiled for test-support so the decision behaves as in a test build"))]
-pub(crate) enum DecisionFault {
-    /// The Goal runtime's decision failed (read as none).
-    Fail,
-}
-
-/// The continuation decisions a test holds, by session: `arrived` is told, then the decision ends as `go` says (a dropped `go`
-/// lets it run as usual).
+/// The continuation decisions a test holds, by session: `arrived` is told, then the decision waits until `go` is dropped.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) static DECISION_HOLDS: std::sync::Mutex<Vec<DecisionHold>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn decision_hold(thread: &str) -> Option<DecisionFault> {
+pub(crate) async fn decision_hold(thread: &str) {
     let held = {
         let mut holds = DECISION_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         holds.iter().position(|(at, _, _)| at == thread).map(|at| holds.remove(at))
     };
-    let (_, arrived, go) = held?;
-    let _ = arrived.send(());
-    go.await.ok()
+    if let Some((_, arrived, go)) = held {
+        let _ = arrived.send(());
+        let _ = go.await;
+    }
 }
 
 /// The `goalContinuation` inputs of the facade (`goal-facade-api.mjs`): the session's todo list
@@ -206,6 +198,12 @@ pub fn is_goal_entry(entry: &Value) -> bool {
     matches!(entry.get("mode").and_then(Value::as_str), Some(CONTINUATION_MODE | CLOSEOUT_MODE))
 }
 
+/// What an active Goal queues by itself and decides again at the next start: its continuation and the notice of its nearing
+/// deadline.
+pub fn decided_again(entry: &Value) -> bool {
+    !is_closeout(entry) && (is_goal_entry(entry) || (entry.get("isMeta") == Some(&Value::Bool(true)) && entry.get("goalId").is_some()))
+}
+
 /// The statuses a user prompt retires (`ARCHIVED_STATUSES`).
 fn archived(goal: &Goal) -> bool {
     matches!(goal.get("status").and_then(Value::as_str), Some("complete" | "stopped"))
@@ -287,16 +285,16 @@ pub fn usage_limited(error: &mixdog_protocol::TurnError) -> bool {
     error.provider_error.as_ref().is_some_and(|p| matches!(p.kind.as_str(), "quota_exhausted" | "entitlement" | "billing"))
 }
 
-/// `onGoalTurnSettled`'s detail. A turn the user's message took over leaves the Goal as it is: the user steers the work and
-/// did not stop it.
-pub fn settle_detail(status: &str, error: Option<&mixdog_protocol::TurnError>, automatic: bool, tool_calls: u64, taken_over: bool) -> Value {
+/// `onGoalTurnSettled`'s detail. `goes_on`: nobody stopped the work with the turn (the user's message took it over, or the core
+/// stopped under it), so the Goal is left as it is.
+pub fn settle_detail(status: &str, error: Option<&mixdog_protocol::TurnError>, automatic: bool, tool_calls: u64, goes_on: bool) -> Value {
     json!({
         "status": status,
         "error": error.map(|e| Value::String(e.message.clone())).unwrap_or(Value::Null),
         "usageLimited": error.is_some_and(usage_limited),
         "automatic": automatic,
         "toolCalls": tool_calls,
-        "preserveGoalState": taken_over,
+        "preserveGoalState": goes_on,
     })
 }
 
@@ -335,4 +333,4 @@ pub fn control_request(method: &str, params: &Value) -> Result<Value, mixdog_cor
 
 /// One continuation decision a test holds: its session, the `arrived` sender and the `go` receiver.
 #[cfg(any(test, feature = "test-support"))]
-type DecisionHold = (String, tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<DecisionFault>);
+type DecisionHold = (String, tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);

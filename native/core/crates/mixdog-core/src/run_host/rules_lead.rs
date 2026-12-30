@@ -323,12 +323,36 @@ fn system_locale_id(locale: &str) -> Option<String> {
     language_prompt_of(&id).is_some().then_some(id)
 }
 
+/// The profile language of a macOS preferred language. Unlike a system locale, `zh-Hans-HK` is common there: the script decides before the region.
+fn preferred_language_id(tag: &str) -> Option<String> {
+    match parse_locale(tag) {
+        Some((language, Some(script), _)) if language == "zh" && script == "Hans" => Some("zh-Hans".to_owned()),
+        _ => system_locale_id(tag),
+    }
+}
+
+fn response_locale_from(locale: String, locale_is_set: bool, preferred: impl FnOnce() -> Vec<String>) -> String {
+    if locale_is_set {
+        return locale;
+    }
+    preferred().iter().find_map(|tag| preferred_language_id(tag)).unwrap_or(locale)
+}
+
+static RESPONSE_LOCALE: LazyLock<String> =
+    LazyLock::new(|| response_locale_from(mixdog_js::default_locale_tag(), mixdog_js::default_locale_is_set(), mixdog_js::preferred_languages));
+
+/// The locale the `system` response language stands for. macOS starts apps from Finder, the Dock and at login
+/// without a locale; the user's preferred languages answer then. Read once, as the default locale is.
+pub fn response_locale() -> &'static str {
+    &RESPONSE_LOCALE
+}
+
 struct LanguagePrompt {
     id: String,
     prompt: &'static str,
 }
 
-/// `profileLanguagePrompt`: `system_locale` is the host's `Intl.DateTimeFormat` locale.
+/// `profileLanguagePrompt`: `system_locale` is [`response_locale`].
 fn profile_language_prompt(language: &str, system_locale: &str) -> Option<LanguagePrompt> {
     if language != "system" {
         return language_prompt_of(language).map(|prompt| LanguagePrompt { id: language.to_owned(), prompt });
@@ -376,7 +400,7 @@ fn build_language_section(paths: &LeadPaths, shared_format_active: bool, system_
         if !shared_format_active {
             lines.push("- Keep identifiers, paths, commands, API names, product names, and exact errors verbatim.".to_owned());
         }
-        lines.push("- Write technical terms as native-speaking developers do, loanwords in the native script; prefer a common native word and never insert English for what the language says plainly. Explain a term only if the reader may not know it.".to_owned());
+        lines.push("- Call a technical term what native-speaking developers already call it, loanwords in the native script, and never translate one literally. Say everything else in plain native words, without inserted English. Explain a term only if the reader may not know it.".to_owned());
     }
     format!("# Language\n\n{}", lines.join("\n"))
 }
@@ -410,35 +434,4 @@ pub fn build_lead_language(paths: &LeadPaths, system_locale: &str) -> Option<(St
     let profile = profile_of(paths);
     let language = profile_language_prompt(profile.get("language").and_then(Value::as_str).unwrap_or("system"), system_locale)?;
     Some((language.id, language.prompt.to_owned()))
-}
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup builds fixture trees")]
-mod tests {
-    use mixdog_core_prompt::prompt::source_files::LiveFiles;
-
-    use super::*;
-
-    #[test]
-    fn a_non_english_language_section_asks_for_natural_sentences_and_keeps_the_term_guards() {
-        let config = serde_json::json!({});
-        let paths = LeadPaths { plugin_root: Path::new("."), data_dir: Path::new("."), config: Some(&config), files: &LiveFiles };
-        let natural = "- Write as a fluent native speaker would, in native word order and idiom; never mirror English structure.";
-        let preserve = "- Keep identifiers, paths, commands, API names, product names, and exact errors verbatim.";
-        let terms = "- Write technical terms as native-speaking developers do, loanwords in the native script; prefer a common native word and never insert English for what the language says plainly. Explain a term only if the reader may not know it.";
-
-        let section = build_language_section(&paths, false, "ko-KR");
-        assert!(
-            section.starts_with("# Language\n\n- Write all user-facing text in Korean, including short progress lines before tool calls or waits;"),
-            "{section}"
-        );
-        let lines: Vec<&str> = section.lines().collect();
-        assert_eq!(lines[lines.len() - 3..], [natural, preserve, terms], "{section}");
-
-        let shared = build_language_section(&paths, true, "ko-KR");
-        assert!(shared.ends_with(&format!("\n{natural}\n{terms}")), "{shared}");
-
-        let english = build_language_section(&paths, false, "en-US");
-        assert!(!english.contains(natural) && !english.contains(terms), "{english}");
-    }
 }

@@ -58,6 +58,7 @@ use super::control::ControlCell;
 use super::control::Ctl;
 use super::directory::CreateSpec;
 use super::directory::DirInner;
+use super::pending;
 use super::prompt_submission::LaneAttachments;
 use super::prompt_submission::LongText;
 use super::prompt_submission::NoStore;
@@ -333,8 +334,16 @@ fn caller_cancelled(_: mixdog_rt::GateCancelled) -> CoreError {
     CoreError::Cancelled { by: "caller".into() }
 }
 
+/// The prompt of `params` against what `provider` and `model` take of its attachments; the refusal is the submit's answer.
+pub(super) async fn admit_prompt(intake: &dyn super::PromptIntake, thread: &ThreadId, provider: &str, model: &str, params: &Value) -> Result<(), CoreError> {
+    intake.admit(thread, provider, model, params).await.map_err(|refusal| match refusal.code {
+        Some(code) => mixdog_core_base::support::coded("session", code, refusal.message),
+        None => mixdog_core_base::support::failed("session", refusal.message),
+    })
+}
+
 /// `work`, dropped once the caller's `cancel` fires ([`caller_cancelled`]).
-async fn cancellable<T>(cancel: &mixdog_rt::CancellationToken, work: impl std::future::Future<Output = T>) -> Result<T, CoreError> {
+pub(super) async fn cancellable<T>(cancel: &mixdog_rt::CancellationToken, work: impl std::future::Future<Output = T>) -> Result<T, CoreError> {
     Scope::new().cancel(cancel).run(work).await.done().ok_or(mixdog_rt::GateCancelled).map_err(caller_cancelled)
 }
 
@@ -586,7 +595,7 @@ impl SessionHandle {
             materialize_prompt_submission(&NoStore, &prompt, &options, long_text)
         };
         let Submission { prompt, options } = taken.map_err(|message| mixdog_core_base::support::failed("session", message))?;
-        req.params["input"]["prompt"] = prompt;
+        req.params["input"]["prompt"] = cancellable(cancel, self.deps.prompt_intake.place(&self.id, prompt)).await?;
         // Only the pasted tables change; options the submission did not give stay ungiven.
         for key in ["pastedImages", "pastedTexts"] {
             if let Some(table) = options.get(key) {
@@ -682,12 +691,18 @@ impl SessionHandle {
         self.start_wait(&cancel, "session-seat", self.create_session()).await??;
         let _admitted = directory.gate().enter(&self.id).ok_or_else(|| self.closing())?;
         let in_order = warned(id, TurnStage::Starting, Some("submit-order"), self.submits.enter(&cancel)).await.0.map_err(caller_cancelled)?;
+        // The attachments' intake comes before anything of the message is stored: the refusal is the submit's answer.
+        let header = self.header_snapshot();
+        let running = pending::Route::of(&header);
+        // A pick held for the next turn is the route this message goes on.
+        let route = pending::Route::picked(&header).unwrap_or_else(|| running.clone());
+        let intake = &*self.deps.prompt_intake;
+        self.start_wait(&cancel, "attachments", admit_prompt(intake, &self.id, &route.provider, &route.model, &req.params)).await??;
+        // A message only the held pick takes is not for the turn still running on the route before it.
+        let waits =
+            route != running && self.start_wait(&cancel, "attachments", intake.admit(&self.id, &running.provider, &running.model, &req.params)).await?.is_err();
+        pending::record_wait(&mut req.params, waits.then_some(&route));
         warned(id, TurnStage::Starting, Some("prompt"), self.take_in_prompt(&mut req, &cancel)).await.0?;
-        // The attachments' intake comes first: the refusal is the submit's answer.
-        let provider = self.header_snapshot().get("provider").and_then(Value::as_str).unwrap_or_default().to_owned();
-        self.start_wait(&cancel, "attachments", self.deps.prompt_intake.admit(&self.id, &provider, &req.params))
-            .await?
-            .map_err(|message| mixdog_core_base::support::failed("session", message))?;
         let mut named = super::staged_originals::named_originals(&req.params);
         named.sort();
         named.dedup();
@@ -981,12 +996,23 @@ impl SessionHandle {
             .cloned()
             .ok_or_else(|| CoreError::InvalidParams { path: "messages".into(), expected: "the room row messages".into() })?;
         let _one_at_a_time = self.reactions.enter(&req.ctx.cancel).await.map_err(caller_cancelled)?;
-        let context = self.history_context();
         // An inheritance carries the source's messages whole (`target.messages.push(...)`): none is judged held.
-        let fresh = if dedupe { super::room_log::fresh_rows(context.read().await?.iter().map(|(_, message)| message), messages) } else { messages };
-        if fresh.is_empty() {
+        let fresh = if dedupe {
+            // An earlier post whose caller stopped waiting, or whose write failed, may still be on its way to the log. Asked
+            // first: a row stored in between is read from the log.
+            let unsaved = cancellable(&req.ctx.cancel, self.unsaved_rows()).await??;
+            let stored = self.history_context().read().await?;
+            let unstored = super::room_log::fresh_rows(stored.iter().map(|(_, message)| message), messages);
+            if unstored.is_empty() {
+                return Ok(Reply::Value(json!({ "added": 0 })));
+            }
+            // With every row on its way the commit still goes: it is stored behind them, so its answer says they are.
+            super::room_log::fresh_rows(unsaved.iter().map(|(_, message, _)| message), unstored)
+        } else if messages.is_empty() {
             return Ok(Reply::Value(json!({ "added": 0 })));
-        }
+        } else {
+            messages
+        };
         // Each row's facts read the prompt-attachment store: an io-lane job.
         let store = self.deps.attachments.clone();
         let rows = on_lane_wait(self.deps.lanes.io, &req.ctx.cancel, move |lane| {
@@ -1096,7 +1122,9 @@ fn run_stop_reply(
     facts: &stop::Facts,
 ) -> Value {
     let mut reply = stop_reply(Some(turn), true);
-    reply["restoreText"] = json!(decision.restore_text);
+    // The prompt read back with its images: their captions are with them.
+    let written = restored.filter(|_| !decision.restore_text.is_empty()).and_then(|restored| restored["text"].as_str());
+    reply["restoreText"] = json!(written.map_or(decision.restore_text.as_str(), mixdog_js::js_trim));
     reply["restoredSubmissionIds"] = json!(decision.restored_ids);
     if let Some(id) = restore_id.filter(|_| !decision.restore_text.is_empty()) {
         reply["restoreId"] = json!(id);
@@ -1124,7 +1152,7 @@ fn run_stop_reply(
 fn fresh_heir_state(header: &mut mixdog_store::schema::record::Header) {
     const COMPACTION_CONFIG: [&str; 9] =
         ["auto", "model", "summaryModel", "timeoutMs", "memoryTimeoutMs", "bufferTokens", "mainBufferTokens", "reservedTokens", "boundaryTokens"];
-    const NOT_CARRIED: [&str; 49] = [
+    const NOT_CARRIED: [&str; 51] = [
         "offloadInheriting",
         "offloadInheritingBoot",
         "bp3Cursor",
@@ -1139,6 +1167,8 @@ fn fresh_heir_state(header: &mut mixdog_store::schema::record::Header) {
         "lastOutputTokens",
         "lastProviderSendAt",
         "lastTurnCompletedAt",
+        "newsEndedAt",
+        "quietEndedAt",
         "lastPromptTokens",
         "lastProviderCachedPrefixTokens",
         "lastProviderCacheObservation",
@@ -1191,6 +1221,7 @@ fn fresh_heir_state(header: &mut mixdog_store::schema::record::Header) {
         "pendingProjectMove",
         "projectMoveFailed",
         super::owner_opens::VISUAL_OPENS_KEY,
+        super::thread_switches::PREFIX_SENT_AT,
     ] {
         header.shift_remove(key);
     }

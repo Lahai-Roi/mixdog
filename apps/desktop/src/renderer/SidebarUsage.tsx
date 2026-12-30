@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { invalidateSidebarReferenceForMutation } from './sidebar-reference-cache';
 import { showErrorToast } from './desktop-toasts';
+import { emptyStateHost } from './empty-state-host';
 
 import { PaneSurfaceGate } from './PaneSurfaceGate';
 import { t } from './i18n';
@@ -23,14 +24,10 @@ import {
   holdUsageDashboardCadence,
   refreshUsageDashboard,
   subscribeUsageDashboard,
-  usageResetRowAccount,
-  usageResetRowProvider,
-  usageResetWindowKeys,
   type UsageApi,
   type UsageRecord,
 } from './usage-dashboard-store';
-import { displayUsagePercent, usageToneClass } from './usage-percent';
-import { usageResetPresentation } from './usage-reset-time';
+import { usageLimits } from './usage-limits';
 import {
   usageResetSchedule as resetSchedule,
   usageResetText as resetText,
@@ -43,7 +40,10 @@ import { useUsageResetVerification } from './use-usage-reset-verification';
 import { ProviderAccountPicker } from './ProviderAccountPicker';
 import { focusQuotaUsage } from './usage-surface-mode';
 import { prefetchQuotaUsage } from './quota-usage-cache';
-import { SUBSCRIPTIONS, type Subscription } from './subscription-providers';
+import { orderedSubscriptions, SUBSCRIPTIONS, type Subscription } from './subscription-providers';
+import { useBotOrder } from './bot-order-store';
+import { useProviderReorder } from './provider-reorder';
+import { SideViewHeader, SideViewTitle } from './side-view-title';
 import {
   quotaWindows,
   subscriptionRow,
@@ -62,13 +62,9 @@ import {
   type UsageAccountPool,
 } from './usage-account-pools';
 import { useCodexResetCredit } from './use-codex-reset-credit';
-import { CompactSwitch } from './settings/capability-controls';
+import { Switch } from './ui/switch';
 
 export { usagePinEntries, type UsageRailBars, type UsageRailSlots } from './usage-pin-entries';
-
-function quotaWindowKey(window: UsageRecord, index: number): string {
-  return String(window.id || window.window || window.period || window.label || `window:${index}`);
-}
 
 function subscriptionConnected(row: UsageRecord): boolean {
   return row.authenticated === true || quotaWindows(row).length > 0;
@@ -140,7 +136,7 @@ function CreditLine({
         )}
         {inUse && <em className="sidebar-usage-credit-badge">{t('In use')}</em>}
       </span>
-      <CompactSwitch
+      <Switch
         className="sidebar-usage-credit-switch"
         label={t('Use credits')}
         checked={on}
@@ -270,12 +266,12 @@ function useCreditSwitch(api: UsageApi | undefined) {
  *  its name over the rows its members' readings and accounts list, each once. */
 function usageRowGroups(
   dashboard: Parameters<typeof subscriptionRow>[0],
-  accountPools: ReturnType<typeof useUsageAccountPools>
+  accountPools: ReturnType<typeof useUsageAccountPools>,
+  subscriptions: readonly Subscription[]
 ): UsageRowGroup[] {
   const rowGroups: UsageRowGroup[] = [];
-  for (const subscription of SUBSCRIPTIONS) {
+  for (const subscription of subscriptions) {
     const row = subscriptionRow(dashboard, subscription);
-    if (!subscriptionConnected(row)) continue;
     const accounts = accountPools.get(subscription.provider)?.accounts ?? [];
     const family = usageRowFamily(subscription.key);
     let group = rowGroups.find((candidate) => candidate.key === family.key);
@@ -343,16 +339,16 @@ export function SidebarUsage({
   const snapshot = useSyncExternalStore(subscribeUsageDashboard, getUsageDashboardSnapshot);
   const dashboard = snapshot.dashboard;
   const rowsPresent = rows(dashboard).length > 0;
-  const anyConnected = SUBSCRIPTIONS.some((subscription) =>
+  const subscriptions = orderedSubscriptions(useBotOrder()).filter((subscription) =>
     subscriptionConnected(subscriptionRow(dashboard, subscription))
   );
+  const anyConnected = subscriptions.length > 0;
+  const reorder = useProviderReorder<HTMLDivElement>(subscriptions.map((subscription) => subscription.provider));
   const resetAts = rows(dashboard)
     .flatMap((row) => quotaWindows(row))
     .map((window) => timestamp(window.resetAt))
     .filter((value): value is number => value !== null);
-  const { failedWindowKeys, verifyingWindowKeys } = useUsageResetVerification({
-    resetAts,
-  });
+  const verification = useUsageResetVerification({ resetAts });
   const awaitingFirstUsage = !rowsPresent && (snapshot.status === 'idle' || snapshot.status === 'loading');
   const accountPools = useUsageAccountPools(
     api,
@@ -404,47 +400,31 @@ export function SidebarUsage({
   };
 
   const hidden = useMemo(() => new Set(hiddenRows), [hiddenRows]);
-  // The quota windows of one provider row or one of its accounts, less the rows the user hid. The reset keys are taken
-  // over every window, so a hidden row never shifts another's.
-  const renderMeters = (windows: UsageRecord[], subscription: Subscription, account = '', resetRow?: UsageRecord) => {
-    const { provider } = subscription;
-    const windowKeys = usageResetWindowKeys(
-      windows,
-      resetRow ? usageResetRowProvider(resetRow, provider) : provider,
-      resetRow ? usageResetRowAccount(resetRow) : account
-    );
-    return windows.map((window, index) => {
-      if (hidden.has(usageRowKey(subscription.key, window))) return null;
-      const percent = usedPercent(window);
-      const resetAt = timestamp(window.resetAt);
-      const windowKey = windowKeys[index];
-      const resetPresentation = usageResetPresentation({
-        percent,
-        resetAt,
-        refreshedAt: snapshot.refreshedAt,
-        verificationFailed: resetAt !== null && failedWindowKeys.has(windowKey),
-        verifying: resetAt !== null && verifyingWindowKeys.has(windowKey),
-      });
-      const effectivePercent = resetPresentation.percent;
-      const displayedPercent = displayUsagePercent(effectivePercent);
-      const tone = usageToneClass(effectivePercent);
-      const resetSentence = resetPresentation.resetTextOverride === null ? resetText(window.resetAt) : '';
+  // The quota windows of one provider row or one of its accounts.
+  const renderMeters = (windows: UsageRecord[], subscription: Subscription, account = '', resetRow?: UsageRecord) =>
+    usageLimits(windows, subscription, {
+      hidden,
+      refreshedAt: snapshot.refreshedAt,
+      verification,
+      account,
+      resetRow,
+    }).map((limit) => {
+      const resetSentence = limit.resetOverride === null ? resetText(limit.resetAt) : '';
       return (
         <span
-          className={`sidebar-usage-meter${tone}`}
-          key={quotaWindowKey(window, index)}
-          {...quotaTrigger(provider, String(window.label || ''), account)}
+          className={`sidebar-usage-meter${limit.tone}`}
+          key={limit.id}
+          {...quotaTrigger(subscription.provider, String(limit.window.label || ''), account)}
         >
-          <small title={windowLabel(window)}>{windowLabel(window)}</small>
-          <em title={resetSentence || undefined}>{resetPresentation.resetTextOverride ?? resetText(window.resetAt)}</em>
-          <b>{displayedPercent === null ? '—' : `${displayedPercent}%`}</b>
+          <small title={limit.name}>{limit.name}</small>
+          <em title={resetSentence || undefined}>{limit.resetOverride ?? resetSentence}</em>
+          <b>{limit.share}</b>
           <i>
-            <i style={{ width: `${effectivePercent ?? 0}%` }} />
+            <i style={{ width: `${limit.percent ?? 0}%` }} />
           </i>
         </span>
       );
     });
-  };
 
   const reset = useCodexResetCredit(api, dashboard, sidebarOpen);
   const clearReset = reset.clear;
@@ -474,7 +454,7 @@ export function SidebarUsage({
     observer.observe(content);
     return () => observer.disconnect();
   }, [awaitingFirstUsage]);
-  const rowGroups = usageRowGroups(dashboard, accountPools);
+  const rowGroups = usageRowGroups(dashboard, accountPools, subscriptions);
   return (
     <section
       className="sidebar-usage"
@@ -487,8 +467,8 @@ export function SidebarUsage({
     >
       {/* Same title-row grammar as the rail panels (Sessions/Projects…):
           36px header, 28px action boxes, 16px glyphs. */}
-      <header className="sidebar-usage-heading session-panel-header">
-        <span className="session-panel-title">{t('Usage')}</span>
+      <SideViewHeader className="sidebar-usage-heading session-panel-header">
+        <SideViewTitle className="session-panel-title">{t('Usage')}</SideViewTitle>
         <div className="session-panel-header-actions">
           {onOpenStats && (
             <button
@@ -530,13 +510,15 @@ export function SidebarUsage({
             <Plus size={16} aria-hidden="true" />
           </button>
         </div>
-      </header>
+      </SideViewHeader>
       <PaneSurfaceGate ready={!awaitingFirstUsage} label={t('Loading usage…')}>
         <div className="sidebar-usage-content" ref={contentRef}>
-          <div id="sidebar-usage-list" className="sidebar-usage-list">
+          <div id="sidebar-usage-list" className="sidebar-usage-list" ref={reorder.listRef}>
             {/* Flat roster: header (icon · name · soonest reset) with
-            EVERY quota window inline beneath — nothing left to drill into. */}
-            {SUBSCRIPTIONS.map((subscription) => {
+            EVERY quota window inline beneath — nothing left to drill into.
+            Only connected providers are listed, so a row here always
+            reads as connected and never as a first-load placeholder. */}
+            {subscriptions.map((subscription) => {
               const row = subscriptionRow(dashboard, subscription);
               const windows = quotaWindows(row);
               const credits = creditsOf(row);
@@ -545,17 +527,15 @@ export function SidebarUsage({
               const inUse = (account: { id: string }) => Number(account.id === pool?.selectedId);
               const listedAccounts = [...expandableAccounts(pool)].sort((a, b) => inUse(b) - inUse(a));
               const emptyUsageLabel = checking ? t('Loading usage…') : t('No usage limits to show');
-              // Only connected providers are listed, so a row here always
-              // reads as connected and never as a first-load placeholder.
-              if (!subscriptionConnected(row)) return null;
               return (
                 <div
                   className="sidebar-usage-row"
                   key={subscription.key}
                   data-usage-provider={subscription.key}
                   aria-busy={checking}
+                  {...reorder.blockProps(subscription.provider)}
                 >
-                  <span className="sidebar-usage-line">
+                  <span className="sidebar-usage-line" {...reorder.lineProps(subscription.provider)}>
                     <span className="sidebar-usage-provider-icon">
                       <ProviderIcon provider={subscription.provider} />
                     </span>
@@ -650,7 +630,7 @@ export function SidebarUsage({
           </div>
           {/* Every provider comes back as a row, connected or not: no row at all is a read that failed. */}
           {rowsPresent && !anyConnected && (
-            <div className="utility-dock-empty mx-empty-state">
+            <div className="utility-dock-empty mx-empty-state" ref={emptyStateHost}>
               <span>{t('No usage limits to show')}</span>
               {onAddProviders && (
                 <button type="button" className="mx-button is-md" onClick={onAddProviders}>
@@ -660,7 +640,7 @@ export function SidebarUsage({
             </div>
           )}
           {!rowsPresent && snapshot.status === 'unavailable' && (
-            <div className="utility-dock-empty mx-empty-state">
+            <div className="utility-dock-empty mx-empty-state" ref={emptyStateHost}>
               <span>{t("Couldn't load usage.")}</span>
             </div>
           )}

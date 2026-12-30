@@ -3,6 +3,9 @@ import { formatElapsed } from '../time-format.mjs';
 import { titleizeAgentName } from './agent-surface.mjs';
 import { displayTerminalStatus, prefixElapsed } from './terminal-status.mjs';
 import { parseTaskNotification } from '../../shared/task-notification-envelope.mjs';
+import { taskControlLabel } from '../tool-work-units.mjs';
+import { truncateToolText } from '../tool-primitives.mjs';
+import { ALREADY_GIVEN_LINE_RE } from '../tool-result-summary.mjs';
 
 // Surfaces whose background task renders as a Shell job.
 const SHELL_TASK_SURFACES = new Set(['shell', 'bash', 'bash_session', 'shell_command', 'task']);
@@ -10,6 +13,10 @@ const BACKGROUND_TASK_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'explore'
 
 export function isBackgroundTaskTool(normalizedName) {
   return BACKGROUND_TASK_TOOL_NAMES.has(String(normalizedName || '').toLowerCase());
+}
+
+export function isLiveTaskStatus(status) {
+  return /^(running|pending|queued)$/i.test(status || '');
 }
 
 function parseBackgroundTaskResult(value) {
@@ -40,13 +47,14 @@ function parseHeadedBackgroundTask(text) {
   const rest = allLines.slice(start + 1);
   const blank = rest.findIndex((line) => !line.trim());
   const headLines = blank >= 0 ? rest.slice(0, blank) : rest;
-  const body =
+  const after =
     blank >= 0
       ? rest
           .slice(blank + 1)
           .join('\n')
           .trim()
       : '';
+  const body = ALREADY_GIVEN_LINE_RE.test(after) ? '' : after;
   const fields = {};
   for (const line of headLines) {
     const match = /^([a-zA-Z][\w-]*):\s*(.*)$/.exec(line.trim());
@@ -64,8 +72,7 @@ function parseHeadedBackgroundTask(text) {
     finishedAt: fields.finished || fields.finishedat || '',
     body,
     error,
-    hasResponse:
-      Boolean(body) && !isBackgroundErrorOnlyBody(body, error) && !/^(running|pending|queued)$/i.test(status),
+    hasResponse: Boolean(body) && !isBackgroundErrorOnlyBody(body, error) && !isLiveTaskStatus(status),
   };
 }
 
@@ -127,16 +134,41 @@ function backgroundTaskDisplayName(normalizedName, meta = {}) {
 
 // Task control keeps its own verb: list/read/cancel act on a task, whatever
 // surface (shell, web search, agent) the task belongs to.
-const TASK_CONTROL_TITLES = new Map([
-  ['list', 'List tasks'],
-  ['read', 'Read task'],
-  ['status', 'Read task'],
-  ['cancel', 'Cancel task'],
+export function taskControlTitle(normalizedName, args = {}, kind = '') {
+  const title = String(normalizedName || '').toLowerCase() === 'task' ? taskControlLabel(args) : '';
+  if (title !== 'Stop background task') return title;
+  if (kind === 'command') return 'Stop command';
+  return kind === 'agent' ? 'Stop agent' : title;
+}
+
+const TASK_KIND_OF_SURFACE = new Map([
+  ['shell', 'command'],
+  ['agent', 'agent'],
+  ['tool', 'tool'],
 ]);
 
-export function taskControlTitle(normalizedName, args = {}) {
-  if (String(normalizedName || '').toLowerCase() !== 'task') return '';
-  return TASK_CONTROL_TITLES.get(String(args?.action || args?.type || '').toLowerCase()) || '';
+/** What a `task` call's own result tells of the task it names: its kind (`command`, `agent`, `tool`) and its words. */
+function taskToldByResult(result) {
+  const [head] = String(result || '').split('\n\n', 1);
+  const field = (name) => new RegExp(`^${name}: (.*)$`, 'm').exec(head)?.[1].trim() ?? '';
+  if (head.startsWith('background task\n')) {
+    const label = truncateToolText(field('tag') || field('label'));
+    return { kind: TASK_KIND_OF_SURFACE.get(field('surface')) ?? '', label };
+  }
+  // Only a command's stop can be left pending or unconfirmed.
+  if (/^status: cancel-(?:pending|unconfirmed)\ntask_id: /.test(head)) return { kind: 'command', label: '' };
+  const cancelled = /^status: completed\ntask_id: (.*)\ncancelled: (\w+)\//.exec(head);
+  if (!cancelled) return { kind: '', label: '' };
+  const kind = TASK_KIND_OF_SURFACE.get(cancelled[2]) ?? '';
+  // The answer repeats the name the call gave: the agent's tag, or the id the app made for its task.
+  const tagged = kind === 'agent' && !cancelled[1].startsWith('task_agent_');
+  return { kind, label: tagged ? truncateToolText(cancelled[1]) : '' };
+}
+
+/** The task a `task` call names: as the call that started it gave it (`startedTask`), else as the result tells. */
+export function namedTask(started, result) {
+  const told = taskToldByResult(result);
+  return { kind: String(started?.kind || told.kind), label: String(started?.label || told.label) };
 }
 
 export function backgroundTaskResultTitle(normalizedName, meta = {}) {
@@ -149,7 +181,7 @@ export function backgroundTaskResultTitle(normalizedName, meta = {}) {
 export function backgroundTaskActionTitle(normalizedName, meta = {}) {
   const display = backgroundTaskDisplayName(normalizedName, meta);
   if (/^queued$/i.test(meta.status || '')) return `Queued ${display}`;
-  if (/^(running|pending|queued)$/i.test(meta.status || '')) {
+  if (isLiveTaskStatus(meta.status)) {
     return String(meta.type || '').toLowerCase() === 'progress' ? `${display} progress` : `Started ${display}`;
   }
   if (meta.hasResponse) return backgroundTaskResultTitle(normalizedName, meta);
@@ -172,13 +204,12 @@ export function backgroundTaskDetail(meta = {}, elapsed = '') {
   const parts = [];
   const status = /^queued$/i.test(meta.status || '') ? 'Queued' : displayTerminalStatus(meta.status);
   if (status) parts.push(status);
-  if (meta.taskId) parts.push(`task_id: ${meta.taskId}`);
   const firstBodyLine =
     String(meta.body || '')
       .split('\n')
       .map((line) => line.trim())
       .find(Boolean) || '';
-  if (firstBodyLine && /^(running|pending|queued)$/i.test(meta.status || '')) parts.push(firstBodyLine);
+  if (firstBodyLine && isLiveTaskStatus(meta.status)) parts.push(firstBodyLine);
   return prefixElapsed(parts.join(' · '), elapsed);
 }
 
@@ -186,10 +217,20 @@ export function isBackgroundTaskResponseArgs(normalizedName, args = {}) {
   if (!isBackgroundTaskTool(normalizedName)) return false;
   const type = String(args?.action || args?.type || '').toLowerCase();
   const status = String(args?.status || '').toLowerCase();
-  if (/^(running|pending|queued)$/i.test(status)) return false;
+  if (isLiveTaskStatus(status)) return false;
   return (
     type === 'result' ||
     type === 'completion' ||
     (/^(completed|cancelled|canceled)$/i.test(status) && Boolean(args?.task_id))
+  );
+}
+
+/** The card is about a background task, by its own arguments: a task tool's call, or a report naming the task. The
+ *  envelope in a call's result only says that the call went on in the background. */
+export function isBackgroundTaskReport(normalizedName, args = {}) {
+  return (
+    String(normalizedName || '').toLowerCase() === 'task' ||
+    Boolean(args?.task_id || args?.taskId) ||
+    isBackgroundTaskResponseArgs(normalizedName, args)
   );
 }

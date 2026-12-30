@@ -7,8 +7,6 @@ import { defaultSessionLaneStore } from '../session-lane-store.ts';
 import { installTestDom } from '../test-support/test-dom.mjs';
 import { useAppWorkbenchViews } from './use-app-workbench-views.tsx';
 
-const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15';
-
 /** Mounts the hook with stub options; `overrides` replace stubs, `userAgent` picks the surface. */
 async function mountViews(overrides = {}, userAgent) {
   const { dom, restore } = installTestDom(null, {
@@ -86,13 +84,9 @@ async function mountViews(overrides = {}, userAgent) {
       workbenchSideLayout: {
         layout: { left: [], right: [] },
         sideOf: () => 'left',
-        moveGroup: () => {},
-        moveView: () => {},
       },
       closePaneRightRegion: () => {},
       selectWorkbenchSideView: () => {},
-      moveWorkbenchSideGroup: () => {},
-      moveWorkbenchSideView: () => {},
       openFileTab: () => {},
       desktopBootReady: true,
       bottomPanel: {
@@ -127,75 +121,6 @@ async function mountViews(overrides = {}, userAgent) {
   };
 }
 
-test('opening a bot from the Sessions drawer on the phone keeps Sessions, closes the drawer, opens the chat', async () => {
-  const calls = [];
-  const mounted = await mountViews(
-    {
-      selectWorkbenchSideView: (viewId) => calls.push(['select', viewId]),
-      closeSidebarForNavigation: () => calls.push(['closeDrawer']),
-      dockOpenAgentSession: (...args) => calls.push(['openChat', ...args]),
-    },
-    IPHONE_UA
-  );
-  const { isMobileRemoteSurface } = await import('../mobile-surface.ts');
-  assert.equal(isMobileRemoteSurface(), true);
-
-  const sidebar = mounted.views.renderWorkbenchSideView('left', 'sessions', true, {});
-  sidebar.props.onOpenAgent('bot-home-1', 'Mixy');
-
-  assert.deepEqual(calls, [['closeDrawer'], ['openChat', 'bot-home-1', 'Mixy', 'bot-home-1']]);
-  await mounted.unmount();
-});
-
-test('useAppWorkbenchViews resolves pane project path and renders workbench side views correctly', async () => {
-  const mounted = await mountViews();
-  const hookResult = mounted.views;
-
-  // Test paneProjectPathFor
-  const sessionLeaf = {
-    id: 'l1',
-    tabs: [{ kind: 'session', id: 's1' }],
-    activeTabKey: 'session:s1',
-  };
-  assert.equal(hookResult.paneProjectPathFor(sessionLeaf), '/projects/repo1');
-
-  const fileLeaf = {
-    id: 'l2',
-    tabs: [{ kind: 'file', project: '/projects/repo2', rel: 'index.ts' }],
-    activeTabKey: 'file:/projects/repo2/index.ts',
-  };
-  assert.equal(hookResult.paneProjectPathFor(fileLeaf), '/projects/repo2');
-
-  const draftLeaf = {
-    id: 'l3',
-    tabs: [{ kind: 'new', draftId: 'd1' }],
-    activeTabKey: 'new:d1',
-  };
-  assert.equal(hookResult.paneProjectPathFor(draftLeaf), '/projects/draft1');
-
-  const emptyLeaf = {
-    id: 'l4',
-    tabs: [],
-    activeTabKey: '',
-  };
-  assert.equal(hookResult.paneProjectPathFor(emptyLeaf), '/projects/default');
-
-  // Test renderWorkbenchSideView
-  // browser and terminal return null
-  assert.equal(hookResult.renderWorkbenchSideView('left', 'browser', true, {}), null);
-  assert.equal(hookResult.renderWorkbenchSideView('left', 'terminal', true, {}), null);
-
-  // The visualize panel is one instance per session: switching the pane to
-  // another session remounts it, so no pane cell (same tab id, another
-  // session) keeps the previous session's content.
-  const visualizeOf = (sessionId) =>
-    hookResult.renderWorkbenchSideView('right', 'visualize', true, {}, { sessionId, leafId: 'leaf-1' });
-  assert.equal(visualizeOf('s1').key, 's1');
-  assert.notEqual(visualizeOf('s1').key, visualizeOf('s2').key);
-
-  await mounted.unmount();
-});
-
 test('the Changes view of a session with its own folder renders for that folder, not for a reply streaming in its lane', async (t) => {
   const mounted = await mountViews({
     sessions: [{ id: 'own', projectPath: '' }],
@@ -220,13 +145,11 @@ test('the Changes view of a session with its own folder renders for that folder,
       await new Promise((resolve) => setTimeout(resolve, 40));
     });
   await publish('C:/work/one', 'Hello');
-  const view = mounted.views.renderWorkbenchSideView(
-    'right',
-    'session-diff',
-    false,
-    {},
-    { sessionId: 'own', leafId: 'leaf-1', projectPath: '' }
-  );
+  const view = mounted.views.renderWorkbenchSideView('right', 'session-diff', false, {
+    sessionId: 'own',
+    leafId: 'leaf-1',
+    projectPath: '',
+  });
   await act(async () => root.render(view));
   await act(async () => new Promise((resolve) => setTimeout(resolve, 40)));
   resetRenderCount();

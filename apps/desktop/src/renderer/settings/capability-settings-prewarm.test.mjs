@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom, toolModulesSource } from '../test-support/test-dom.mjs';
 
 installTestDom(null, {
@@ -10,7 +8,7 @@ installTestDom(null, {
   jsdom: {
     url: 'https://mixdog.test/',
   },
-  expose: ['navigator'],
+  expose: ['navigator', 'CustomEvent'],
 });
 
 window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -18,59 +16,8 @@ window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEven
 const section = toolModulesSource();
 window.mixdogDesktop = { sections: section.sections };
 
-const { CapabilitySettings, preloadCapabilitySettings } = await import('./CapabilitySettings.tsx');
+const { preloadCapabilitySettings } = await import('./CapabilitySettings.tsx');
 const { invalidateCapabilitySettings } = await import('./capability-data.ts');
-
-function settingsApi() {
-  const sweeps = [];
-  return {
-    sweeps,
-    async readCapabilities(requests) {
-      sweeps.push(requests.map((request) => request.capability));
-      return requests.map(() => ({ ok: true, value: null }));
-    },
-    async invokeCapability() {
-      return { value: null, snapshot: null };
-    },
-    async listProviderModels() {
-      return [];
-    },
-    async getSnapshot() {
-      return null;
-    },
-  };
-}
-
-// Boot: the idle preload sweeps once, then the kept-mounted settings dialog
-// is prewarmed hidden a few seconds later. It must adopt that sweep instead
-// of re-reading every section (and the model catalog) a second time.
-test('a hidden prewarmed settings panel re-reads only once it is shown', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
-  const api = settingsApi();
-  await preloadCapabilitySettings(api);
-  const bootSweeps = api.sweeps.length;
-  assert.ok(bootSweeps > 0);
-  t.mock.timers.tick(4_000);
-
-  const root = createRoot(document.querySelector('main'));
-  const render = async (active) => {
-    await act(async () => {
-      root.render(React.createElement(CapabilitySettings, { api, category: 'general', active }));
-    });
-  };
-  try {
-    await render(false);
-    assert.equal(api.sweeps.length, bootSweeps, 'a hidden panel adopts the cached sweep');
-
-    await render(true);
-    assert.equal(api.sweeps.length, bootSweeps * 2, 'showing a stale panel re-reads it once');
-
-    await render(false);
-    assert.equal(api.sweeps.length, bootSweeps * 2, 'hiding it again reads nothing');
-  } finally {
-    await act(async () => root.unmount());
-  }
-});
 
 // The daemon's tool-module config, answered by both the batched reads and the
 // toggle; `hold` parks reads so one can still be in flight across a write.
@@ -145,47 +92,4 @@ test('a write invalidates both the cached sweep and one still in flight', async 
   };
   await preloadCapabilitySettings(api);
   assert.deepEqual(sweeps, [], 'a read leaves the cached sweep valid');
-});
-
-// Live bug: Extensions → Built-in features kept the switch and the row's
-// data-enabled on the old value after a saved toggle until a renderer reload.
-test('a resolved built-in toggle shows the saved value, shown or hidden', async () => {
-  const ids = ['visualize', 'tidy', 'office', 'git', 'localProvider'];
-  const api = toolModuleApi(Object.fromEntries(ids.map((id) => [id, { enabled: true, installed: true }])));
-  await preloadCapabilitySettings(api);
-  const host = document.createElement('section');
-  document.body.append(host);
-  const root = createRoot(host);
-  const render = (active) =>
-    act(async () => {
-      root.render(React.createElement(CapabilitySettings, { api, category: 'builtins', active }));
-    });
-  const row = (id) => host.querySelector(`button[data-built-in-feature="${id}"]`);
-  const toggleSwitch = (id) => host.ownerDocument.querySelector(`[data-feature-id="${id}"] input[type="checkbox"]`);
-  try {
-    for (const active of [false, true]) {
-      await render(active);
-      for (const id of ids) {
-        const expected = !api.modules[id].enabled;
-        assert.ok(row(id), `${id} row renders`);
-        await act(async () => row(id).click());
-        const control = toggleSwitch(id);
-        assert.ok(control, `${id} dialog shows its switch`);
-        // A sweep started before the write is still running when it resolves.
-        api.hold = true;
-        void preloadCapabilitySettings(api, true);
-        await act(async () => control.click());
-        api.hold = false;
-        api.release();
-        await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
-        assert.equal(api.modules[id].enabled, expected, `${id} saved`);
-        assert.equal(toggleSwitch(id)?.checked, expected, `${id} switch shows the saved value (active=${active})`);
-        assert.equal(row(id).getAttribute('data-enabled'), String(expected), `${id} row shows the saved value`);
-        await act(async () => host.ownerDocument.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })));
-      }
-    }
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
 });

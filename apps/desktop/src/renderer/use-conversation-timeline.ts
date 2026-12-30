@@ -7,12 +7,12 @@ import type { ConversationView } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { commandActivityStartedAt, commandShowsActivity } from './transcript-status';
 import { useConversationFollowEffects } from './use-conversation-follow-effects';
-import type { TranscriptRowModel } from './transcript-rows';
+import { groupSteps, type TranscriptRowModel, type TurnWorkRow } from './transcript-rows';
 import { cardsWithCallsAbove, placeOfFirstRecord, useTranscriptRows } from './use-conversation-rows';
 import type { ConversationTranscriptSource } from './use-conversation-transcript-source';
 import type { ConversationViewport } from './use-conversation-viewport';
 import { TRANSCRIPT_HISTORY_TOP_PX, useTranscriptHistoryFill } from './use-transcript-history';
-import { transcriptScrollExtent, transcriptScrollPosition } from './use-transcript-follow';
+import { transcriptScrollExtent, scrollMetrics } from './use-transcript-follow';
 import { NOTIFICATION_JUMP_LATEST_EVENT } from './use-push-notification-navigation';
 import { bodyPendingInView, useTranscriptReveal } from './use-transcript-reveal';
 import { reportPaneEntry } from './session-read-diagnostics';
@@ -33,14 +33,20 @@ import {
   voidReaderPlace,
 } from './transcript-list-reader-place';
 import { useTranscriptJump, waitingTranscriptJump } from './transcript-jump';
+import { chooseWork } from './chosen-work';
 
 const idOf = (item: { id?: unknown } | undefined | null): string | undefined =>
   item?.id === undefined || item.id === null ? undefined : String(item.id);
 const singleItem = (row: TranscriptRowModel | undefined) => (row && 'item' in row ? row.item : undefined);
-const firstItemId = (row: TranscriptRowModel | undefined): string | undefined =>
-  idOf(row?._tag === 'ToolActivity' ? row.items[0] : singleItem(row));
-const lastItemId = (row: TranscriptRowModel | undefined): string | undefined =>
-  idOf(row?._tag === 'ToolActivity' ? row.items.at(-1) : singleItem(row));
+const firstItemId = (row: TranscriptRowModel | undefined): string | undefined => {
+  if (row?._tag === 'TurnWork') return firstItemId(row.rows[0]);
+  return idOf(row?._tag === 'ToolActivity' ? groupSteps(row)[0] : singleItem(row));
+};
+const lastItemId = (row: TranscriptRowModel | undefined): string | undefined => {
+  // Open, its rows stand under it and say for themselves.
+  if (row?._tag === 'TurnWork') return lastItemId(row.open ? row.rows[0] : row.rows.at(-1));
+  return idOf(row?._tag === 'ToolActivity' ? groupSteps(row).at(-1) : singleItem(row));
+};
 
 /** The ids of the first and last transcript items in the reader's view: the rows the viewport crosses where it is
  *  scrolled to now (the list's own sizes say which; the rows it draws follow a frame later), from the first row downward
@@ -127,6 +133,7 @@ export function useConversationTimeline({
     transcriptHasOlder?: boolean;
     transcriptHasNewer?: boolean;
     transcriptHistoryFailed?: boolean;
+    streamingThought?: TranscriptItem | null;
   };
   sessionKey: string;
   draftMode: boolean;
@@ -160,7 +167,9 @@ export function useConversationTimeline({
   const version = typeof snapshot.transcriptWindowVersion === 'number' ? snapshot.transcriptWindowVersion : undefined;
   const generation = snapshot.transcriptGeneration;
   const visit = usePanePresentation().visit;
-  const frame = { items: source.settledItems, identity, visit, generation, version };
+  // What the phone stored of its last view stands in for the PC's own state (remote-stored-view.ts).
+  const stored = snapshot.transcriptStored === true;
+  const frame = { items: source.settledItems, identity, visit, generation, version, stored };
   const shown = useRef<(typeof frame & { first: string }) | null>(null);
   const previous = shown.current;
   const head = idOf(frame.items[0]);
@@ -173,7 +182,7 @@ export function useConversationTimeline({
     readerAt &&
     previous?.identity === identity &&
     previous.visit === visit &&
-    previous.generation === generation &&
+    (previous.generation === generation || previous.stored) &&
     previous.version !== version &&
     !listHeld &&
     showTimeline &&
@@ -232,12 +241,14 @@ export function useConversationTimeline({
       pendingItems,
       steerItems,
       liveItem,
+      liveThought: source.streamingThought,
       busy: snapshot.busy,
       commandBusy: snapshot.commandBusy,
       commandActivityVisible: commandShowsActivity(snapshot),
       commandActivityStartedAt: commandActivityStartedAt(snapshot),
       optimisticActivityStartedAt,
       room,
+      following,
       footerFollowsCards: !agentMode,
       bandRest: !agentMode && !source.transcriptHasNewer,
     });
@@ -255,6 +266,18 @@ export function useConversationTimeline({
   useReaderPlaceVersion();
   const opening = draftMode ? null : pendingReaderPlace(pane, sessionKey);
   const placedRows = !opening || rowOfPlace(transcriptRows, opening) >= 0;
+  // A record the reader is taken to behind a turn's line has it opened; one they stood at stays folded, as it is now.
+  // The rows behind a line are read as they were cut: calls after a question stand behind another line than those before.
+  const behindLine = useMemo(() => {
+    if (placedRows || opening?.top !== 'center') return undefined;
+    const shut = transcriptRows.filter((row): row is TurnWorkRow => row._tag === 'TurnWork' && !row.open);
+    const behind = shut.flatMap((line) => line.rows);
+    const row = behind[rowOfPlace(behind, opening)];
+    return row && shut.find((line) => line.rows.includes(row));
+  }, [opening, placedRows, transcriptRows]);
+  useLayoutEffect(() => {
+    if (behindLine) chooseWork(behindLine.rows.map(({ key }) => [key, true]));
+  }, [behindLine]);
   // A place whose record is held and shows no row (a record the rows hide) puts its reader on the first row after it,
   // or at the end when none follows: it is not waited on. A window paged by scroll offsets reads nothing around a record
   // (no `transcriptReaderAt`, no read around out): a record its rows do not hold is not reached, and the reader is at the
@@ -262,7 +285,9 @@ export function useConversationTimeline({
   const unreached =
     !source.transcriptReaderAt && !source.transcriptAroundReading && snapshot.transcriptPreview !== true ? 'end' : null;
   const offRows =
-    opening && !placedRows && !listHeld ? (placeOffRows(transcriptRows, settledItems, opening) ?? unreached) : null;
+    opening && !placedRows && !behindLine && !listHeld
+      ? (placeOffRows(transcriptRows, settledItems, opening) ?? unreached)
+      : null;
   useLayoutEffect(() => {
     if (offRows === 'end') voidReaderPlace(pane, sessionKey);
     else if (offRows) openReaderPlace(pane, sessionKey, offRows);
@@ -295,6 +320,7 @@ export function useConversationTimeline({
     };
   }
   const authoritative = snapshot.transcriptPreview !== true;
+  const showable = authoritative || stored;
   const populated = transcriptListShown && transcriptRows.length > 0;
   // The visit waits for what would move its rows once shown, whether the pane still shows the conversation it leaves or
   // has put this one's loading state up: a place the rows cannot reach yet while bodies in view or below it are still
@@ -337,8 +363,9 @@ export function useConversationTimeline({
     visit: presentation.visit,
     enabled: populated,
     active: watchVisible,
-    // Keep preview rows mounted while hidden, but let only the authoritative transcript complete the visit.
-    provisional: !authoritative,
+    // Keep preview rows mounted while hidden, but let only the authoritative transcript complete the visit, or what the phone
+    // stored of it: the PC's state then takes its place in the list shown.
+    provisional: !showable,
     draft,
     viewport,
     content,
@@ -456,10 +483,10 @@ export function useConversationTimeline({
     const timer = setTimeout(() => onEntryStalled(sessionKey), TRANSCRIPT_READ_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [entryStalling, entryVisit, onEntryStalled, sessionKey, watchVisible]);
-  // A disabled reveal reads as revealed: rows count as an entry once revealed, and only an authoritative lane's.
+  // A disabled reveal reads as revealed: rows count as an entry once revealed, and only a lane's that may be shown.
   useLayoutEffect(() => {
-    if (authoritative && entered) onEntryRevealed?.(sessionKey);
-  }, [authoritative, entered, onEntryRevealed, sessionKey]);
+    if (showable && entered) onEntryRevealed?.(sessionKey);
+  }, [showable, entered, onEntryRevealed, sessionKey]);
   useLayoutEffect(() => {
     onTranscriptHiddenChange?.(!transcriptRevealed);
     return () => onTranscriptHiddenChange?.(false);
@@ -486,7 +513,7 @@ export function useConversationTimeline({
       if (at) readerAt?.(at.first, at.last);
       return;
     }
-    const position = root ? transcriptScrollPosition(root) : null;
+    const position = root ? scrollMetrics(root) : null;
     const askOlder =
       position !== null &&
       ((position.viewportHeight > 0 && position.maxScrollTop < 1) ||
@@ -494,10 +521,30 @@ export function useConversationTimeline({
     if (at) readerAt?.(at.first, at.last, askOlder);
     else if (askOlder) requestEarlierTranscript();
   }, [agentMode, following, readerAt, requestEarlierTranscript, viewport, retained]);
+  // Over stored rows nothing is read; where their reader stands is kept for the state that takes their place.
+  const storedReader = useRef<string | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the window's revision and the rows' count are the triggers
   useEffect(() => {
-    if (readerAt && transcriptRevealed) reportReader();
-  }, [readerAt, reportReader, revision, transcriptRevealed, transcriptRows.length]);
+    if ((readerAt || stored) && transcriptRevealed) reportReader();
+  }, [readerAt, reportReader, revision, stored, transcriptRevealed, transcriptRows.length]);
+  useEffect(() => {
+    const root = viewport.current;
+    if (!stored || !root) return undefined;
+    const onScroll = (): void => {
+      storedReader.current = readerItems(root, rowsRef.current)?.first ?? null;
+    };
+    root.addEventListener('scroll', onScroll, { passive: true });
+    return () => root.removeEventListener('scroll', onScroll);
+  }, [stored, viewport]);
+  // A reader on a row the PC's window does not hold any more (the conversation went on) is at its end, as one who enters now.
+  useLayoutEffect(() => {
+    const at = storedReader.current;
+    if (stored || !authoritative || at === null) return;
+    storedReader.current = null;
+    if (following || itemPlacesById(settledItems).has(at)) return;
+    voidReaderPlace(pane, sessionKey);
+    resumeFollow();
+  }, [authoritative, following, pane, resumeFollow, sessionKey, settledItems, stored]);
   // The find bar's "load earlier": the page above the rows held, wherever the reader is, read through the window as
   // any older page (a positioned window is told the reader stands from the oldest row held down to its view).
   const loadOlderHistory = useCallback(() => {
@@ -564,6 +611,7 @@ export function useConversationTimeline({
       settledTurnKeys,
       liveItems: liveSettledItems,
       turnSettled: turnSettled && !source.transcriptHasNewer,
+      rows: transcriptRows,
     },
     /** What runs is past the last turn's end and has settled no row yet (use-conversation-rows.ts). */
     turnPastEnd,

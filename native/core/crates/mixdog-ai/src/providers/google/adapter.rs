@@ -1,6 +1,7 @@
 type SettingLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 use crate::transport::deadlines::GEMINI_MODELS;
+use crate::transport::deadlines::INPUT_COUNT;
 use crate::transport::deadlines::MODEL_STREAM_FETCH;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use mixdog_core_api::domain::input_count::InputCount;
 use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
 use mixdog_core_api::domain::provider::AttemptHandle;
 use mixdog_core_api::domain::provider::Boundary;
@@ -27,6 +29,7 @@ use mixdog_core_api::domain::provider::RetryLineStyle;
 use mixdog_core_api::domain::provider::Role;
 use mixdog_core_api::domain::provider::SendEnd;
 use mixdog_core_api::domain::provider::SendStages;
+use mixdog_core_api::domain::provider::StopReason;
 use mixdog_core_api::domain::provider::StreamEvent;
 use mixdog_core_api::domain::provider::WireCodec;
 use mixdog_core_api::domain::provider::WireDecoder;
@@ -44,6 +47,7 @@ use super::auth::RequestAuth;
 use super::cache::layer::Ask;
 use super::cache::layer::ExplicitCache;
 use super::cache::policy::CacheRequest;
+use super::claude;
 use super::codec::Attach;
 use super::codec::GoogleCodec;
 use super::codec::Target;
@@ -597,8 +601,19 @@ impl GoogleAdapter {
         let judged = self.lookup.sanitize_listed("vertex-ai", table.iter().chain(&added).cloned().collect());
         added.retain(|record| judged.iter().any(|kept| kept.id == record.id));
         let mut rows = table;
+        self.fill_media("vertex-ai", &mut rows);
         rows.extend(added);
         (rows, complete, cause)
+    }
+
+    /// Rows no catalogue enriched take the audio and video input of the model they are mapped to there, where they state none.
+    fn fill_media(&self, provider: &str, rows: &mut [ModelRecord]) {
+        for row in rows {
+            let stated = row.media_inputs();
+            if !stated.complete() {
+                row.set_media_inputs(stated.or(self.lookup.declared_media_inputs(provider, &row.id)));
+            }
+        }
     }
 }
 
@@ -644,13 +659,15 @@ impl ModelListing for GoogleAdapter {
             Target::Antigravity { origin, project, client_version } => {
                 // `listModels`: a roster within its TTL answers without a fetch and is not written again.
                 if let Some(cache) = &self.roster_cache
-                    && let Some(records) = cache.load(false).await
+                    && let Some(mut records) = cache.load(false).await
                 {
+                    self.fill_media("antigravity-oauth", &mut records);
                     self.set_roster(&records);
                     return Ok(records);
                 }
                 let body = self.fetch_listing(&models::antigravity_request(origin, project, &client_version.get())).await?;
-                let records = models::antigravity_records(&body, self.codec.traits())?;
+                let mut records = models::antigravity_records(&body, self.codec.traits())?;
+                self.fill_media("antigravity-oauth", &mut records);
                 self.set_roster(&records);
                 if let Some(cache) = &self.roster_cache {
                     cache.save(&records).await;
@@ -748,7 +765,31 @@ fn unary_failure(mut error: ProviderError) -> ProviderError {
 }
 
 #[async_trait]
+impl InputCount for GoogleAdapter {
+    fn counts(&self, model: &str) -> bool {
+        self.codec.counts(model)
+    }
+
+    async fn count_input(&self, request: &ModelRequest) -> Result<u64, ProviderError> {
+        let (request, _) = self.served(Arc::new(request.clone()));
+        let wire = self.codec.count_wire(&request)?;
+        let authorization = self.admitted(self.auth.authorize().await?)?;
+        let response = self.driver.aux().send(Self::authorized(&wire, &authorization), INPUT_COUNT).await?;
+        let succeeded = response.is_success();
+        let read = response.read_all().await?;
+        if !succeeded {
+            return Err(self.codec.classify(&self.scrubbed(read)));
+        }
+        crate::input_count::counted_tokens(&read.body, "totalTokens")
+    }
+}
+
+#[async_trait]
 impl ProviderAdapter for GoogleAdapter {
+    fn input_count(&self) -> Option<&dyn InputCount> {
+        (!matches!(self.codec.target(), Target::Antigravity { .. })).then_some(self as &dyn InputCount)
+    }
+
     fn release_send(&self, group: &str) {
         self.global_sends.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(group);
         self.gemini_sends.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(group);
@@ -1221,12 +1262,23 @@ impl GoogleAdapter {
 
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange_claude(&self, request: &Arc<ModelRequest>, model: &VertexModel) -> Result<Exchanged, ProviderError> {
-        let (mut response, mut attempt) = self.dispatch(request, &self.claude_fitted(request, model, false).await?).await?;
-        let global = response.status == 404 && self.codec.falls_back_to_global(request);
-        if global {
-            (response, attempt) = self.dispatch(request, &self.claude_fitted(request, model, true).await?).await?;
+        let mut global = false;
+        loop {
+            let wire = self.claude_fitted(request, model, global).await?;
+            let (response, attempt) = self.dispatch(request, &wire).await?;
+            if response.status == 404 && !global && self.codec.falls_back_to_global(request) {
+                global = true;
+                continue;
+            }
+            if response.status == 400 {
+                let refused = self.scrubbed(response.read_all().await?);
+                if claude::refused_thinking_extra(&refused, &wire, model) {
+                    continue;
+                }
+                return Err(self.codec.classify_for(&refused, request, global));
+            }
+            return Ok(Exchanged { response, queue: VecDeque::new(), global, attempt, cached: None, wire: None });
         }
-        Ok(Exchanged { response, queue: VecDeque::new(), global, attempt, cached: None, wire: None })
     }
 
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
@@ -1466,11 +1518,12 @@ impl GoogleStream {
     }
 
     fn require_answer(&mut self, request: &ModelRequest) {
-        self.answer_required = true;
+        let may_end_empty = request.options.may_end_empty;
+        self.answer_required = !may_end_empty;
         self.after_tool_result = request.messages.iter().rev().find(|m| m.role != Role::System).is_some_and(|m| m.role == Role::Tool);
         // The turn-wide check above judges the first hop; each continued hop is judged on its own answer.
         if let Decoder::Gemini(decoder) = &mut self.decoder {
-            decoder.judge_hops(self.after_tool_result);
+            decoder.judge_hops(self.after_tool_result || may_end_empty);
         }
     }
 
@@ -1670,7 +1723,9 @@ impl GoogleStream {
         for mut event in events {
             match &mut event {
                 StreamEvent::TextDelta(_) | StreamEvent::ToolCallDone(_) => self.produced_output = true,
-                StreamEvent::Completed { stop: None, .. } if self.answer_required && !self.produced_output && !self.after_tool_result => {
+                StreamEvent::Completed { stop: None | Some(StopReason::EndTurn), .. }
+                    if self.answer_required && !self.produced_output && !self.after_tool_result =>
+                {
                     let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
                     err.code = Some("no_response_text".into());
                     err.message = "the response finished without any answer".into();

@@ -1,5 +1,15 @@
-import { type Dispatch, type ReactNode, type SetStateAction, useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import {
+  type CSSProperties,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { DesktopCapability } from '../shared/contract';
 import { t } from './i18n';
 import { uiNumber } from './ui-format';
@@ -9,9 +19,13 @@ import { CopyControl } from './transcript-primitives';
 // @ts-expect-error Shared context map has no separate declaration file.
 import { buildContextMap } from '../../../../packages/protocol-client/src/rows/context-inspection.mjs';
 import { emptyStateHost } from './empty-state-host';
+import { useMobileBack } from './mobile-back';
+import { usePhoneSurfaceMarked } from './mobile-surface';
+import { NARROW_SHELL_QUERY, useMediaBand } from './use-responsive-shell-bands';
 
-/** `tokenizer`: counted with the model's own vocabulary. Anything else, or none, is an estimate. */
-type TokenSource = 'tokenizer' | 'tokenizer_approx' | 'mixed';
+/** `provider`: the provider's own count. `tokenizer`: counted with the model's own vocabulary. Anything else, or none, is
+ *  an estimate. */
+type TokenSource = 'provider' | 'tokenizer' | 'tokenizer_approx' | 'mixed';
 type Category = {
   key: string;
   label: string;
@@ -20,7 +34,7 @@ type Category = {
   tokenSource?: TokenSource;
   count: number;
 };
-type Entry = {
+export type Entry = {
   id: string;
   category: string;
   label: string;
@@ -34,6 +48,8 @@ type Entry = {
   ordinal?: number;
   name?: string;
   toolResults?: { name: string; tokens: number }[];
+  /** Joined the conversation after the measured request: no figure of the measured total holds it. */
+  pending?: boolean;
 };
 type Calibration = {
   source: 'provider' | 'estimate';
@@ -48,7 +64,22 @@ export type ContextInspection = {
   entries: Entry[];
   estimatedTokens: number;
   calibration?: Calibration;
+  /** The core still counts parts of this reading (command-surface-lifecycle.ts asks for them once). */
+  counting?: boolean;
 };
+
+type RowOrder = <T>(rows: T[], keyOf: (row: T) => string) => T[];
+
+/** Keeps rows where a reading first showed them: figures that arrive for it later move none. */
+export function useRowOrder(revision: string): RowOrder {
+  const shown = useRef({ revision, places: new Map<string, number>() });
+  if (shown.current.revision !== revision) shown.current = { revision, places: new Map() };
+  const { places } = shown.current;
+  return (rows, keyOf) => {
+    for (const row of rows) if (!places.has(keyOf(row))) places.set(keyOf(row), places.size);
+    return [...rows].sort((a, b) => (places.get(keyOf(a)) ?? 0) - (places.get(keyOf(b)) ?? 0));
+  };
+}
 
 const GROUP_LABELS: Record<string, string> = {
   user: 'User',
@@ -88,21 +119,22 @@ export function contextPreviewMarkdown(text: string, kind?: string): string {
   return `${fence}json\n${text}\n${fence}`;
 }
 
-/** A count is printed as it is; an estimate carries the approximation mark. */
-export function shownTokens(row: { tokens: number; tokenSource?: string }): string {
-  return row.tokenSource === 'tokenizer' ? uiNumber(row.tokens) : `≈${uiNumber(row.tokens)}`;
+export function isCounted(row: { tokenSource?: string }): boolean {
+  return row.tokenSource === 'provider' || row.tokenSource === 'tokenizer';
 }
 
-/** The total of rows, a count only when every row that costs anything is one. */
-function shownTotal(rows: readonly { tokens: number; tokenSource?: string }[]): string {
-  const counted =
-    rows.some((row) => row.tokenSource === 'tokenizer') &&
-    rows.every((row) => row.tokens <= 0 || row.tokenSource === 'tokenizer');
-  return shownTokens({ tokens: sumTokens(rows), tokenSource: counted ? 'tokenizer' : undefined });
+/** What an entry takes of the context; one that takes none of what the figures measure has none. */
+function entryFigure(entry: Entry): string {
+  return entry.pending || entry.state === 'deferred' ? '—' : uiNumber(entry.tokens);
 }
 
-function sumTokens(rows: readonly { tokens: number }[]): number {
-  return rows.reduce((sum, row) => sum + row.tokens, 0);
+function groupFigure(entries: readonly Entry[]): string {
+  const rows = entries.filter((entry) => !entry.pending);
+  return !rows.length || rows[0].group === 'deferred' ? '—' : uiNumber(sumTokens(rows));
+}
+
+function sumTokens(rows: readonly { tokens: number; pending?: boolean }[]): number {
+  return rows.reduce((sum, row) => (row.pending ? sum : sum + row.tokens), 0);
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -150,7 +182,7 @@ function entryPreviewContents({
           <ChevronLeft size={16} />
         </button>
         <h3>{entry ? entryLabel(entry) : ''}</h3>
-        <span>{entry ? shownTokens(entry) : ''}</span>
+        <strong>{entry ? entryFigure(entry) : ''}</strong>
       </header>
       {preview.truncated ? (
         <p className="context-inspector-note context-detail-note">{t('Preview limited to 32,000 characters.')}</p>
@@ -189,6 +221,7 @@ function groupedEntries(entries: Entry[]): [string, Entry[]][] {
 function entryListContents({
   category,
   entries,
+  inOrder,
   expanded,
   setExpanded,
   tokenTitle,
@@ -197,13 +230,15 @@ function entryListContents({
 }: {
   category: Category;
   entries: Entry[];
+  inOrder: RowOrder;
   expanded: Record<string, boolean>;
   setExpanded: Dispatch<SetStateAction<Record<string, boolean>>>;
-  tokenTitle(entry: { tokens: number; estimatedTokens?: number }): string | undefined;
+  tokenTitle(entry: { tokens: number; estimatedTokens?: number; pending?: boolean }): string | undefined;
   onPreview?(entry: Entry): void;
-  onClose(): void;
+  /** Back to the categories, where the entries took their place. */
+  onClose?(): void;
 }) {
-  const ordered = groupedEntries(entries);
+  const ordered = inOrder(groupedEntries(entries), ([key]) => `group:${category.key}:${key}`);
   const grouped = ordered.length > 1;
   const row = (entry: Entry) => (
     <button
@@ -219,20 +254,21 @@ function entryListContents({
         {entry.state === 'deferred' ? <small className="context-entry-badge">{t('Deferred')}</small> : null}
         {entry.toolResults?.length ? <small className="context-entry-tools">{toolResultLine(entry)}</small> : null}
       </span>
-      <strong>{entry.state === 'deferred' ? '—' : shownTokens(entry)}</strong>
+      <strong>{entryFigure(entry)}</strong>
     </button>
   );
   return (
     <>
       <header className="context-detail-bar">
+        {onClose && (
+          <button type="button" className="context-detail-icon" onClick={onClose} aria-label={t('Close entries')}>
+            <ChevronLeft size={16} />
+          </button>
+        )}
         <i aria-hidden="true" data-context-key={category.key} />
         <h3>{t(category.label)}</h3>
-        <span title={tokenTitle(category)}>
-          {t('{{count}} items', { count: category.count })} · {shownTokens(category)}
-        </span>
-        <button type="button" className="context-detail-icon" onClick={onClose} aria-label={t('Close entries')}>
-          <X size={16} />
-        </button>
+        <small>{t('{{count}} items', { count: category.count })}</small>
+        <strong title={tokenTitle(category)}>{uiNumber(category.tokens)}</strong>
       </header>
       <div className="context-entry-list">
         {!grouped && entries.map(row)}
@@ -250,7 +286,7 @@ function entryListContents({
                   <ChevronRight size={14} aria-hidden="true" />
                   <span>{groupLabel(key)}</span>
                   <small>{t('{{count}} items', { count: rows.length })}</small>
-                  <strong>{key === 'deferred' ? '—' : shownTotal(rows)}</strong>
+                  <strong>{groupFigure(rows)}</strong>
                 </button>
                 {open ? rows.map(row) : null}
               </div>
@@ -307,6 +343,19 @@ function useEntryPreview(inspection: ContextInspection, request: ContextRequest 
   return { preview, openPreview, closePreview };
 }
 
+/** Where the panes take each other's place, the keyboard goes with them: to the way back out of the opened category, and
+ *  back to its row. */
+function useFocusFollowsPane(inspector: RefObject<HTMLElement | null>, opened: string): void {
+  const shown = useRef(opened);
+  useEffect(() => {
+    const left = shown.current;
+    if (left === opened) return;
+    shown.current = opened;
+    const next = opened ? '.context-detail-icon' : `button.context-mix-row[data-context-key="${left}"]`;
+    inspector.current?.querySelector<HTMLElement>(next)?.focus();
+  }, [inspector, opened]);
+}
+
 /** Categories with positive token counts, ordered largest first. */
 export function rankContextCategories<T extends { tokens: number }>(categories: readonly T[]): T[] {
   return categories.filter((category) => category.tokens > 0).sort((a, b) => b.tokens - a.tokens);
@@ -342,26 +391,42 @@ export function ContextInspector({
   windowTokens,
   measuredUsage = null,
   request,
+  onOpened,
 }: {
   inspection: ContextInspection;
   windowTokens: number;
-  /** The provider-measured usage the header shows; what exceeds the categories is listed as unattributed. */
+  /** The provider-measured usage the header shows, which the categories are within; what exceeds them is listed as
+   *  unattributed. */
   measuredUsage?: number | null;
   request?: ContextRequest;
+  /** Whether a category's entries have the whole page. */
+  onOpened: (opened: boolean) => void;
 }) {
   const [category, setCategory] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [messagesOpen, setMessagesOpen] = useState(true);
   const [hovered, setHovered] = useState('');
-  const [bubble, setBubble] = useState<{ x: number; y: number; flip: boolean; text: string } | null>(null);
+  const [bubble, setBubble] = useState<{ across: number; y: number; flip: boolean; text: string } | null>(null);
+  const root = useRef<HTMLElement>(null);
+  // One pane at a time: the entries take the categories' place (24-context-dock.css, `data-one-pane`). A phone held
+  // sideways is wide enough for two but far too low.
+  const phone = usePhoneSurfaceMarked();
+  const onePane = useMediaBand(NARROW_SHELL_QUERY) || phone;
   const { preview, openPreview, closePreview } = useEntryPreview(inspection, request);
-  const rankedCategories = rankContextCategories(inspection.categories.filter((row) => row.key !== 'host'));
+  const inOrder = useRowOrder(inspection.revision);
+  const rankedCategories = inOrder(
+    rankContextCategories(inspection.categories.filter((row) => row.key !== 'host')),
+    (row) => `category:${row.key}`
+  );
   if (category && !rankedCategories.some((row) => row.key === category)) setCategory('');
-  const tree = contextCategoryTree(rankedCategories);
+  const tree = inOrder(contextCategoryTree(rankedCategories), (node) => `tree:${node.key}`);
   const treeOrder = tree.flatMap((node) => (isCategoryGroup(node) ? node.children : [node]));
+  // Beside the categories the entries are always shown: until one is chosen, the largest one's.
+  const selected = rankedCategories.find((row) => row.key === category) ?? (onePane ? undefined : rankedCategories[0]);
+  useFocusFollowsPane(root, onePane && selected ? selected.key : '');
   const categorizedTokens = sumTokens(rankedCategories);
   const unattributed = measuredUsage != null && measuredUsage > categorizedTokens;
-  const measuredTokens = unattributed ? measuredUsage : Math.max(categorizedTokens, inspection.estimatedTokens);
+  const measuredTokens = measuredUsage ?? Math.max(categorizedTokens, inspection.estimatedTokens);
   const uncategorizedTokens = Math.max(0, measuredTokens - categorizedTokens);
   const mapCategories =
     uncategorizedTokens > 0 ? [...treeOrder, { key: 'used', tokens: uncategorizedTokens }] : treeOrder;
@@ -374,34 +439,36 @@ export function ContextInspector({
   };
   const calibration = inspection.calibration;
   const calibrated = calibration?.source === 'provider';
-  const tokenTitle = (entry: { tokens: number; estimatedTokens?: number }) =>
-    calibrated && entry.estimatedTokens !== undefined && entry.estimatedTokens !== entry.tokens
-      ? t('Raw estimate: ≈{{tokens}}', { tokens: uiNumber(entry.estimatedTokens) })
+  const tokenTitle = (entry: { tokens: number; estimatedTokens?: number; pending?: boolean }) =>
+    entry.estimatedTokens !== undefined && (entry.pending || (calibrated && entry.estimatedTokens !== entry.tokens))
+      ? t('Raw estimate: {{tokens}}', { tokens: uiNumber(entry.estimatedTokens) })
       : undefined;
-  const entries = inspection.entries.filter((entry) => entry.category === category);
+  const entries = inspection.entries.filter((entry) => entry.category === selected?.key);
   const freeTokens = Math.max(0, windowTokens - measuredTokens);
-  const percentLabel = (tokens: number) =>
-    windowTokens > 0 ? `${Math.round((tokens / windowTokens) * 1000) / 10}%` : '';
+  const percentOf = (tokens: number) => Math.round((tokens / windowTokens) * 1000) / 10;
+  const percentLabel = (tokens: number) => (windowTokens > 0 ? `${percentOf(tokens)}%` : '');
+  const estimatedShare = (tokens: number) =>
+    windowTokens > 0 ? t('Estimated share: {{percent}}%', { percent: percentOf(tokens) }) : undefined;
   // Every block already knows its category, so hovering one can say which
   // share it belongs to and how big that share is — the same numbers as the
   // row in the list.
   const cellKey = (node: EventTarget | null) => (node instanceof HTMLElement ? node.dataset.contextKey || '' : '');
   const cellSummary = (key: string) => {
     if (key === 'free') {
-      return [t('Free space'), percentLabel(freeTokens), `≈${uiNumber(freeTokens)}`].filter(Boolean).join(' · ');
+      return [t('Free space'), percentLabel(freeTokens), uiNumber(freeTokens)].filter(Boolean).join(' · ');
     }
     if (key === 'used') {
       return [
         t(unattributed ? 'Unattributed' : 'Used'),
         percentLabel(uncategorizedTokens),
-        `≈${uiNumber(uncategorizedTokens)}`,
+        uiNumber(uncategorizedTokens),
       ]
         .filter(Boolean)
         .join(' · ');
     }
     const row = rankedCategories.find((item) => item.key === key);
     if (!row) return '';
-    return [t(row.label), t('{{count}} items', { count: row.count }), percentLabel(row.tokens), shownTokens(row)]
+    return [t(row.label), t('{{count}} items', { count: row.count }), percentLabel(row.tokens), uiNumber(row.tokens)]
       .filter(Boolean)
       .join(' · ');
   };
@@ -420,13 +487,11 @@ export function ContextInspector({
     const mapRect = mapNode.getBoundingClientRect();
     const cellRect = cell.getBoundingClientRect();
     const top = cellRect.top - mapRect.top;
-    // Keep the bubble inside the map — an edge block would otherwise push it
-    // past the dialog — and hang it under the block on the top rows, where
-    // there is nothing above to hold it.
+    // The bubble hangs under the block on the top rows, where there is
+    // nothing above to hold it.
     const flip = top <= 28;
-    const centre = cellRect.left - mapRect.left + cellRect.width / 2;
     setBubble({
-      x: Math.min(Math.max(centre, 80), Math.max(80, mapRect.width - 80)),
+      across: (cellRect.left - mapRect.left + cellRect.width / 2) / mapRect.width,
       y: flip ? top + cellRect.height : top,
       flip,
       text: cellSummary(key),
@@ -436,7 +501,7 @@ export function ContextInspector({
     t('Each block represents approximately {{tokens}} tokens.', {
       tokens: uiNumber(Math.ceil(map.blockTokens)),
     }),
-    t('Category estimates are not provider measurements.'),
+    rankedCategories.every(isCounted) ? '' : t('Category estimates are not provider measurements.'),
     map.overflow ? t('Estimated content exceeds the context window.') : '',
   ]
     .filter(Boolean)
@@ -448,27 +513,24 @@ export function ContextInspector({
       key={row.key}
       data-context-key={row.key}
       data-hot={hovered === row.key ? 'true' : undefined}
-      aria-pressed={category === row.key}
+      aria-pressed={selected?.key === row.key}
       onClick={() => selectCategory(row.key)}
-      aria-label={`${t(row.label)} · ${t('{{count}} items', { count: row.count })} · ${shownTokens(row)}`}
+      aria-label={`${t(row.label)} · ${t('{{count}} items', { count: row.count })} · ${uiNumber(row.tokens)}`}
     >
       <i aria-hidden="true" />
-      <span>
-        {t(row.label)}
-        <small>{t('{{count}} items', { count: row.count })}</small>
-      </span>
-      <em>{percentLabel(row.tokens)}</em>
-      <strong title={tokenTitle(row)}>{shownTokens(row)}</strong>
+      <span>{t(row.label)}</span>
+      <small>{t('{{count}} items', { count: row.count })}</small>
+      <em title={isCounted(row) ? undefined : estimatedShare(row.tokens)}>{percentLabel(row.tokens)}</em>
+      <strong title={tokenTitle(row)}>{uiNumber(row.tokens)}</strong>
     </button>
   );
-  const selected = rankedCategories.find((row) => row.key === category);
   const previewEntry = preview ? entries.find((item) => item.id === preview.id) : undefined;
   let detail: ReactNode;
   if (!selected) {
     detail = (
-      <div className="context-detail-empty mx-empty-state" ref={emptyStateHost}>
-        <p>{t('Select a category to list its entries here.')}</p>
-      </div>
+      <p className="context-detail-empty mx-empty-state" ref={emptyStateHost}>
+        {t('No entries.')}
+      </p>
     );
   } else {
     detail = (
@@ -482,93 +544,119 @@ export function ContextInspector({
           : entryListContents({
               category: selected,
               entries,
+              inOrder,
               expanded,
               setExpanded,
               tokenTitle,
               onPreview: request ? (entry) => void openPreview(entry) : undefined,
-              onClose: () => selectCategory(''),
+              onClose: onePane ? () => selectCategory('') : undefined,
             })}
       </section>
     );
   }
+  const opened = onePane && selected !== undefined;
+  useLayoutEffect(() => {
+    onOpened(opened);
+    return () => onOpened(false);
+  }, [opened, onOpened]);
+  // The system Back takes the steps the panes' own arrows take, the preview's first.
+  useMobileBack(opened, () => selectCategory(''));
+  useMobileBack(preview !== null, closePreview);
   return (
-    <section className="context-inspector" aria-label={t('Context inspector')}>
-      <aside className="context-inspector-nav">
-        {/* The map is one image for assistive tech — the per-block hover copy is
-            a pointer affordance, so the native title is gone (it would double
-            up with the bubble) and the note rides the label. */}
-        {/* biome-ignore lint/a11y/useKeyWithClickEvents: the block map click is a pointer affordance; the same categories are reachable from the keyboard-operable nav list */}
-        <div
-          className="context-block-map"
-          role="img"
-          aria-label={`${t('Estimated context composition')}. ${mapNote}`}
-          data-hover={hovered ? 'true' : undefined}
-          onPointerOver={(event) => trackBubble(event.currentTarget, event.target)}
-          onPointerLeave={() => {
-            setHovered('');
-            setBubble(null);
-          }}
-          onClick={(event) => {
-            const key = cellKey(event.target);
-            if (key && key !== 'free' && key !== 'host' && key !== 'used') selectCategory(key);
-          }}
-        >
-          {map.cells.map((key: string, index: number) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: map cells are positional blocks and never reorder
-            <i key={index} data-context-key={key} data-muted={hovered && hovered !== key ? 'true' : undefined} />
-          ))}
-          {bubble && (
-            <span
-              className="context-block-bubble"
-              aria-hidden="true"
-              data-flip={bubble.flip ? 'true' : undefined}
-              style={{ left: `${bubble.x}px`, top: `${bubble.y}px` }}
-            >
-              {bubble.text}
-            </span>
-          )}
-        </div>
-        <div className="context-mix-list">
-          {tree.map((node) => {
-            if (!isCategoryGroup(node)) return categoryRow(node);
-            const count = t('{{count}} items', { count: node.count });
-            const label = `${t(node.label)} · ${count} · ${shownTotal(node.children)}`;
-            return (
-              <div className="context-tree-group" key="messages-group" data-open={messagesOpen ? 'true' : undefined}>
-                <button
-                  type="button"
-                  className="context-mix-row context-tree-head"
-                  data-context-group={node.key}
-                  data-hot={!messagesOpen && node.children.some((child) => child.key === hovered) ? 'true' : undefined}
-                  aria-expanded={messagesOpen}
-                  aria-label={label}
-                  onClick={() => setMessagesOpen((open) => !open)}
+    <section
+      ref={root}
+      className="context-inspector"
+      aria-label={t('Context inspector')}
+      data-one-pane={onePane ? 'true' : undefined}
+      data-opened={opened ? 'true' : undefined}
+    >
+      {!opened && (
+        <>
+          {/* The map is one image for assistive tech — the per-block hover copy is
+              a pointer affordance, so the native title is gone (it would double
+              up with the bubble) and the note rides the label. */}
+          {/* biome-ignore lint/a11y/useKeyWithClickEvents: the block map click is a pointer affordance; the same categories are reachable from the keyboard-operable nav list */}
+          <div
+            className="context-block-map"
+            role="img"
+            aria-label={`${t('Estimated context composition')}. ${mapNote}`}
+            data-hover={hovered ? 'true' : undefined}
+            onPointerOver={(event) => trackBubble(event.currentTarget, event.target)}
+            onPointerLeave={() => {
+              setHovered('');
+              setBubble(null);
+            }}
+            onClick={(event) => {
+              const key = cellKey(event.target);
+              if (key && key !== 'free' && key !== 'host' && key !== 'used') selectCategory(key);
+            }}
+          >
+            {map.cells.map((key: string, index: number) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: map cells are positional blocks and never reorder
+              <i key={index} data-context-key={key} data-muted={hovered && hovered !== key ? 'true' : undefined} />
+            ))}
+            {bubble && (
+              <span
+                className="context-block-bubble"
+                aria-hidden="true"
+                data-flip={bubble.flip ? 'true' : undefined}
+                style={{ '--context-bubble-across': `${bubble.across * 100}%`, top: `${bubble.y}px` } as CSSProperties}
+              >
+                {bubble.text}
+              </span>
+            )}
+          </div>
+          <aside className="context-inspector-nav">
+            <div className="context-mix-list">
+              {tree.map((node) => {
+                if (!isCategoryGroup(node)) return categoryRow(node);
+                const count = t('{{count}} items', { count: node.count });
+                const hot = !messagesOpen && node.children.some((child) => child.key === hovered);
+                return (
+                  <div
+                    className="context-tree-group"
+                    key="messages-group"
+                    data-open={messagesOpen ? 'true' : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="context-mix-row context-tree-head"
+                      data-context-group={node.key}
+                      data-hot={hot ? 'true' : undefined}
+                      aria-expanded={messagesOpen}
+                      aria-label={`${t(node.label)} · ${count} · ${uiNumber(node.tokens)}`}
+                      onClick={() => setMessagesOpen((open) => !open)}
+                    >
+                      <i aria-hidden="true" data-context-key={node.key} />
+                      <span>{t(node.label)}</span>
+                      <small>{count}</small>
+                      <em title={node.children.every(isCounted) ? undefined : estimatedShare(node.tokens)}>
+                        {percentLabel(node.tokens)}
+                      </em>
+                      <strong>{uiNumber(node.tokens)}</strong>
+                    </button>
+                    {messagesOpen && <div className="context-tree-children">{node.children.map(categoryRow)}</div>}
+                  </div>
+                );
+              })}
+              {unattributed && uncategorizedTokens > 0 && (
+                <div
+                  className="context-mix-row"
+                  data-context-key="used"
+                  data-hot={hovered === 'used' ? 'true' : undefined}
                 >
-                  <i aria-hidden="true" data-context-key={node.key} />
-                  <span>
-                    {t(node.label)}
-                    <small>{count}</small>
-                  </span>
-                  <em>{percentLabel(node.tokens)}</em>
-                  <strong>{shownTotal(node.children)}</strong>
-                </button>
-                {messagesOpen && (
-                  <div className="context-tree-children">{node.children.map(categoryRow)}</div>
-                )}
-              </div>
-            );
-          })}
-          {unattributed && uncategorizedTokens > 0 && (
-            <div className="context-mix-row" data-context-key="used" data-hot={hovered === 'used' ? 'true' : undefined}>
-              <i aria-hidden="true" />
-              <span>{t('Unattributed')}</span>
-              <em>{percentLabel(uncategorizedTokens)}</em>
-              <strong>{`≈${uiNumber(uncategorizedTokens)}`}</strong>
+                  <i aria-hidden="true" />
+                  <span>{t('Unattributed')}</span>
+                  <em title={estimatedShare(uncategorizedTokens)}>{percentLabel(uncategorizedTokens)}</em>
+                  <strong>{uiNumber(uncategorizedTokens)}</strong>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </aside>
-      <div className="context-inspector-detail">{detail}</div>
+            {onePane && !rankedCategories.length && detail}
+          </aside>
+        </>
+      )}
+      {(!onePane || opened) && <div className="context-inspector-detail">{detail}</div>}
     </section>
   );
 }

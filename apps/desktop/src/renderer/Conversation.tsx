@@ -1,5 +1,5 @@
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { lazyComponent } from './deferred-module';
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { paneComposerRouteView } from './desktop-snapshot-store';
 import { HandoffQuestionsContext } from './handoff-questions-context';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
@@ -35,6 +35,7 @@ import { offerConversationFind } from './conversation-find-store';
 import { ConversationFindQueryContext } from './conversation-find-hint';
 import { usePaneKey } from './pane-key-context';
 import { useMobileRemoteSurface } from './mobile-surface';
+import { isRemoteLinkAway, subscribeRemoteLink } from './remote-connection-state';
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
 const OWN_FIND = '.xterm, .monaco-editor, .rich-markdown';
@@ -160,6 +161,8 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
     onTaken: actions.composerQueuedRestored,
   });
   const steerItems = steer.visibleSteerItems;
+  // An entry is not waited on while the phone is away from its PC: its bound starts again on the return.
+  const linkAway = useSyncExternalStore(subscribeRemoteLink, isRemoteLinkAway);
   const timeline = useConversationTimeline({
     view,
     source,
@@ -174,7 +177,7 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
     agentMode,
     listHeld: waitingForLane || props.transcriptListHeld,
     onEntryRevealed,
-    onEntryStalled,
+    onEntryStalled: linkAway ? undefined : onEntryStalled,
     onTranscriptHiddenChange,
   });
   const { renderTranscriptRow, turnLoop, turnEndWork } = useConversationRowRenderer({

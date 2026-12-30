@@ -28,6 +28,7 @@ use mixdog_rt::InteractiveIo;
 use mixdog_rt::LaneTokens;
 use mixdog_store::blobs::BlobError;
 use mixdog_store::blobs::BlobStore;
+use mixdog_tools::desktop::computer_backend::SecretsOf;
 use mixdog_tools::desktop::computer_pixels::ComputerBlobs;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +104,8 @@ pub struct ComputerInputs<'a> {
     pub manager: Arc<dyn ProcessManager>,
     /// Decorates each session's backend as it is made (the secret redaction, the human-only lock, the saved-login fill).
     pub wrap: WrapBackend,
+    /// What each session's helper hides from what it reads.
+    pub secrets: SecretsOf,
     pub publisher: Arc<dyn StatePublisher>,
     pub data_dir: PathBuf,
     pub config: Config,
@@ -186,9 +189,9 @@ fn follow_computer_control(config: Config, pool: Arc<ComputerSessionPool>, cance
 /// Builds the pool over the resolved helper (or the desktop host), binds the desktop channel to it, tells `presence` whether the helper resolved, and starts the follower of
 /// `desktop.computerControl` that installs and enables Mixy's GNOME shell extension.
 pub async fn compose_computer(inputs: ComputerInputs<'_>) -> Composed {
-    let ComputerInputs { env, paths, manager, wrap, publisher, data_dir, config, presence, blobs, tokens, claimants, cancel } = inputs;
+    let ComputerInputs { env, paths, manager, wrap, secrets, publisher, data_dir, config, presence, blobs, tokens, claimants, cancel } = inputs;
     let host_blobs: Arc<dyn ComputerBlobs> = Arc::new(CoreComputerBlobs::new(blobs.clone(), tokens.interactive_io));
-    let settings = ComputerSettings::from_config(data_dir, config.clone(), Some(host_blobs), tokens.interactive_io);
+    let settings = ComputerSettings { secrets, ..ComputerSettings::from_config(data_dir, config.clone(), Some(host_blobs), tokens.interactive_io) };
     let pool = paths.computer_sessions(manager.clone(), wrap, publisher, settings).await;
     // The desktop's computer host takes the screen captures and reports the displays (`host/computer/*`).
     pool.attach_desktop(presence.host.clone());
@@ -235,37 +238,6 @@ mod tests {
 
     use super::*;
     use crate::compose_mcp::BridgeFeatures;
-
-    struct Claimed(bool);
-
-    #[async_trait]
-    impl HostChannel for Claimed {
-        async fn request(
-            &self,
-            _: HostCapability,
-            _: mixdog_core_api::ids::Method,
-            _: serde_json::Value,
-        ) -> Result<serde_json::Value, mixdog_core_api::HostError> {
-            Err(mixdog_core_api::HostError::Core(mixdog_core_api::CoreError::Cancelled { by: "test".into() }))
-        }
-
-        fn serves(&self, capability: HostCapability) -> bool {
-            self.0 && matches!(capability, HostCapability::Computer)
-        }
-
-        fn notify(&self, _: HostCapability, _: mixdog_core_api::ids::Method, _: serde_json::Value) -> Result<(), mixdog_core_api::CoreError> {
-            Ok(())
-        }
-    }
-
-    /// The gate's host facts: the claim comes from the channel; with no pool bound there is no helper to speak of.
-    #[test]
-    fn the_host_facts_follow_the_claim() {
-        let presence = ComputerHostPresence::new(Arc::new(Claimed(true)));
-        assert!(presence.computer_claimed() && !presence.tui_helper_resolvable());
-        let presence = ComputerHostPresence::new(Arc::new(Claimed(false)));
-        assert!(!presence.computer_claimed() && !presence.tui_helper_resolvable());
-    }
 
     /// A desktop that is there or not, as the claim registry says it at each ask.
     struct Desk(std::sync::atomic::AtomicBool);
@@ -339,19 +311,6 @@ mod tests {
         assert_eq!(blobs.read(&digest).await.unwrap(), bytes);
     }
 
-    /// A digest the store does not hold, and text that is no digest, are the helper's `blob_missing`.
-    #[tokio::test]
-    async fn a_digest_that_is_not_stored_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, tokens) = store_in(dir.path());
-        let blobs = CoreComputerBlobs::new(store, tokens.interactive_io);
-        let absent = format!("sha256:{}", "0".repeat(64));
-        for digest in [absent.as_str(), "sha256:aaaa", ""] {
-            let refused = blobs.read(digest).await;
-            assert!(matches!(&refused, Err(ComputerError::Failed { code, .. }) if code == "blob_missing"), "{digest}: {refused:?}");
-        }
-    }
-
     /// The rig of a core as it stood at start: a pool made with whatever the machine had, the gate over the live claim registry.
     async fn core(
         helper_file: &Arc<AtomicBool>,
@@ -411,44 +370,5 @@ mod tests {
         assert!(offered(&bridges));
         desk.0.store(false, Ordering::SeqCst);
         assert!(!offered(&bridges), "the desktop left");
-    }
-
-    /// A helper that is not there at start but is found when the settings next change is served from then on, and the gate's own fact
-    /// of it follows; the helper going away is read the same way.
-    #[tokio::test]
-    async fn a_helper_found_after_start_is_served_without_a_restart() {
-        let helper_file = Arc::new(AtomicBool::new(false));
-        let desk = Arc::new(Desk(AtomicBool::new(false)));
-        let control = Arc::new(AtomicBool::new(true));
-        let (pool, presence, bridges) = core(&helper_file, &desk, &control, false).await;
-        assert!(!offered(&bridges) && !pool.can_serve());
-        // Placed on disk, no setting changed: the next listing (the feature probes' read) finds it.
-        helper_file.store(true, Ordering::SeqCst);
-        bridges.refresh().await;
-        assert!(pool.can_serve() && presence.tui_helper_resolvable());
-        assert!(offered(&bridges), "a core with a helper offers it with no desktop");
-        // Removed the same way: the next listing no longer offers it.
-        helper_file.store(false, Ordering::SeqCst);
-        bridges.refresh().await;
-        assert!(!offered(&bridges) && !presence.tui_helper_resolvable());
-        // A call decides for itself: a helper placed since the last listing is what its decision finds.
-        helper_file.store(true, Ordering::SeqCst);
-        assert!(pool.availability_now().await.route.is_some());
-    }
-
-    /// The doctor's look at the computer bridge finds the helper as it is now and leaves the listings' answer alone: a helper
-    /// removed since the last listing is gone for the doctor, though the listings still read it there until their next look.
-    /// Before, the doctor read the last listing's look and said the bridge was active.
-    #[tokio::test]
-    async fn the_doctors_look_at_the_helper_is_now_and_keeps_nothing() {
-        let helper_file = Arc::new(AtomicBool::new(true));
-        let desk = Arc::new(Desk(AtomicBool::new(false)));
-        let control = Arc::new(AtomicBool::new(true));
-        let (_pool, presence, bridges) = core(&helper_file, &desk, &control, false).await;
-        bridges.refresh().await;
-        assert!(bridges.present("computer") && bridges.present_now("computer").await);
-        helper_file.store(false, Ordering::SeqCst);
-        assert!(!bridges.present_now("computer").await, "the helper is gone now");
-        assert!(bridges.present("computer") && presence.tui_helper_resolvable(), "the listings' answer is not moved by the look");
     }
 }

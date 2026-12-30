@@ -31,6 +31,8 @@
       "/def/time",
       "/def/at",
       "/def/timezone",
+      "/def/everyMinutes",
+      "/def/firstAt",
       "/def/days",
       "/def/days/*",
       "/def/cwd",
@@ -43,6 +45,8 @@
       "/entry/description",
       "/entry/time",
       "/entry/at",
+      "/entry/everyMinutes",
+      "/entry/firstAt",
       "/entry/timezone",
       "/entry/days",
       "/entry/days/*",
@@ -80,6 +84,15 @@
     "/draft/worktree": {
      "source": "native/core/crates/mixdog-core-session/src/session/new_task.rs (a truthy check, replaced with {})",
      "fields": []
+    },
+    "/initialInput/prompt/*/attachmentReference": {
+     "source": "native/core/crates/mixdog-core-host-media/src/attachment_placement.rs (a client's part that carries it is dropped)",
+     "open": {
+      "": {
+       "class": "refused",
+       "reason": "the core's own mark on a note it wrote, never a client's"
+      }
+     }
     }
    },
    "thread/delete": {
@@ -376,6 +389,22 @@
     }
    },
    "project/deleteWorktree": {
+    "/input": {
+     "source": "native/core/crates/mixdog-core-session/src/session/project/service.rs",
+     "fields": [
+      "/entryId"
+     ]
+    }
+   },
+   "project/restoreWorktree": {
+    "/input": {
+     "source": "native/core/crates/mixdog-core-session/src/session/project/service.rs",
+     "fields": [
+      "/entryId"
+     ]
+    }
+   },
+   "project/keepWorktree": {
     "/input": {
      "source": "native/core/crates/mixdog-core-session/src/session/project/service.rs",
      "fields": [
@@ -691,6 +720,21 @@
      ]
     }
    },
+   "config/setAutoEffortJudge": {
+    "/judge": {
+     "source": "native/core/crates/mixdog-core-config/src/tool_modules/value.rs patched_effort_judge",
+     "fields": [
+      "/kind",
+      "/source",
+      "/address",
+      "/model",
+      "/route/provider",
+      "/route/model",
+      "/route/effort",
+      "/route/account"
+     ]
+    }
+   },
    "config/installBuiltinFeature": {
     "/options": {
      "source": "native/core/crates/mixdog-core-config/src/config/service.rs installBuiltinFeature",
@@ -818,6 +862,14 @@
      "fields": []
     }
    },
+   "channel/getChannelSetup": {
+    "/options": {
+     "source": "native/core/crates/mixdog-services/src/channels/stored_files.rs asked",
+     "fields": [
+      "/attachments"
+     ]
+    }
+   },
    "channel/setWebhookConfig": {
     "/patch": {
      "source": "native/core/crates/mixdog-services/src/channels/ports.rs WebhookPatch::from_params",
@@ -837,6 +889,8 @@
       "/description",
       "/time",
       "/at",
+      "/everyMinutes",
+      "/firstAt",
       "/timezone",
       "/days",
       "/days/*",
@@ -844,6 +898,12 @@
       "/attachments/*",
       "/owner",
       "/executorAgentId"
+     ]
+    },
+    "/options": {
+     "source": "native/core/crates/mixdog-services/src/channels/stored_files.rs asked",
+     "fields": [
+      "/attachments"
      ]
     }
    },
@@ -860,6 +920,12 @@
       "/attachments/*",
       "/owner",
       "/executorAgentId"
+     ]
+    },
+    "/options": {
+     "source": "native/core/crates/mixdog-services/src/channels/stored_files.rs asked",
+     "fields": [
+      "/attachments"
      ]
     }
    },
@@ -1802,6 +1868,12 @@
       "/phase",
       "/button"
      ]
+    },
+    "/order": {
+     "source": "native/core/crates/mixdog-exthost/src/browser_input_order.rs InputOrder::parse",
+     "fields": [
+      "/stream"
+     ]
     }
    },
    "visualize/command": {
@@ -2070,6 +2142,17 @@
     "/options": {
      "source": "native/core/crates/mixdog-core-session/src/session/tui_client_methods.rs heavy (reads only the truthiness of `heavy`)",
      "fields": []
+    }
+   },
+   "turn/start": {
+    "/input/prompt/*/attachmentReference": {
+     "source": "native/core/crates/mixdog-core-host-media/src/attachment_placement.rs (a client's part that carries it is dropped)",
+     "open": {
+      "": {
+       "class": "refused",
+       "reason": "the core's own mark on a note it wrote, never a client's"
+      }
+     }
     }
    }
   },
@@ -2616,7 +2699,8 @@
    "fields": [
     "notification client/perfLog /line",
     "notification terminal/input /data",
-    "request browser/command /input/text"
+    "request browser/command /input/text",
+    "request shell/prompt/answer /text"
    ]
   },
   {
@@ -2785,6 +2869,7 @@
     "request channel/call /args/webhook/port",
     "request channel/setWebhookConfig /patch/domain",
     "request channel/setWebhookConfig /patch/port",
+    "request config/setAutoEffortJudge /judge/address",
     "request config/setNetworkProxy /patch/url",
     "request connections/ssh/cleanup /target",
     "request connections/ssh/inspect /target",
@@ -2944,6 +3029,7 @@
     "answer model/proxy/execute /result/failure/quotaScope",
     "answer model/proxy/execute /result/failure/transport/fault",
     "answer model/proxy/execute /result/models/*/defaultReasoningLevel",
+    "answer model/proxy/execute /result/models/*/mediaWire",
     "answer model/proxy/execute /result/models/*/mode",
     "answer model/proxy/execute /result/models/*/picker/defaultModelParameters/*",
     "answer model/proxy/execute /result/models/*/picker/modelParameterOptions/*/kind",
@@ -3041,12 +3127,15 @@
     "request channel/call /args/entry/attachments/*",
     "request channel/call /args/entry/owner",
     "request channel/call /args/entry/parser",
+    "request channel/getChannelSetup /options/attachments",
     "request channel/retryRoutineDelivery /kind",
     "request channel/saveSchedule /entry/attachments/*",
     "request channel/saveSchedule /entry/owner",
+    "request channel/saveSchedule /options/attachments",
     "request channel/saveWebhook /entry/attachments/*",
     "request channel/saveWebhook /entry/owner",
     "request channel/saveWebhook /entry/parser",
+    "request channel/saveWebhook /options/attachments",
     "request computer/userControl /action",
     "request computer/userControl /reason",
     "request config/batchWrite /edits/*/mode",
@@ -3058,6 +3147,8 @@
     "request config/read /keys/*",
     "request config/saveStarterGuideState /state/visited/*",
     "request config/setBotOrder /order/*",
+    "request config/setAutoEffortJudge /judge/kind",
+    "request config/setAutoEffortJudge /judge/source",
     "request config/setCompactionSettings /input/summaryMode",
     "request config/setExtensionScope /kind",
     "request config/setNetworkProxy /patch/exceptions",
@@ -3214,6 +3305,10 @@
     "request room/send /input/options/priority",
     "request room/send /input/prompt/*/textKind",
     "request room/send /input/prompt/*/type",
+    "request shell/prompt/act /action",
+    "request storage/cleanStorage /input/kind",
+    "request storage/listStorageItems /query/kind",
+    "request storage/previewStorageClean /input/kind",
     "request thread/agentControl /args/scope",
     "request thread/agentControl /args/taskType",
     "request thread/agentControl /args/term",
@@ -3405,6 +3500,11 @@
     "request config/installBuiltinFeature /options/engines/*",
     "request config/setAutoClear /input/provider",
     "request config/setAutoEffortBase /level",
+    "request config/setAutoEffortJudge /judge/model",
+    "request config/setAutoEffortJudge /judge/route/account",
+    "request config/setAutoEffortJudge /judge/route/effort",
+    "request config/setAutoEffortJudge /judge/route/model",
+    "request config/setAutoEffortJudge /judge/route/provider",
     "request config/setModelPreferences /changes/*/model",
     "request config/setWebSearchRoute /next/effort",
     "request config/setWebSearchRoute /next/fallbacks/*/effort",
@@ -3435,6 +3535,7 @@
     "request media/setMediaPin /input/model",
     "request media/startMediaJob /input/model",
     "request modelProxy/run /allowedProviders/*",
+    "request modelProxy/run /call/learnMedia",
     "request modelProxy/run /call/model",
     "request modelProxy/run /call/provider",
     "request modelProxy/run /call/request/messages/*/nativeToolSearch/provider",
@@ -3709,6 +3810,8 @@
     "request review/diff/get /oldPath",
     "request review/diff/get /path",
     "request room/send /input/options/pastedImages/*/sourcePath",
+    "request room/send /input/options/pastedTexts/*/sourcePath",
+    "request room/send /input/prompt/*/sourcePath",
     "request search/start /roots/*",
     "request skills/setDisabledSkills /names/*",
     "request skills/skillsStatus /options/cwd",
@@ -3723,6 +3826,8 @@
     "request thread/setCwd /path",
     "request thread/start /draft/projectPath",
     "request thread/start /initialInput/options/pastedImages/*/sourcePath",
+    "request thread/start /initialInput/options/pastedTexts/*/sourcePath",
+    "request thread/start /initialInput/prompt/*/sourcePath",
     "request thread/start /projectPath",
     "request thread/switchContext /input/cwd",
     "request thread/undo /forcePaths/*",
@@ -3745,6 +3850,8 @@
     "request transfer/trash/entry /rel",
     "request transfer/trash/info /path",
     "request turn/start /input/options/pastedImages/*/sourcePath",
+    "request turn/start /input/options/pastedTexts/*/sourcePath",
+    "request turn/start /input/prompt/*/sourcePath",
     "request transfer/serverDownload/begin /downloadsDir",
     "request transfer/serverDownload/begin /root",
     "request transfer/serverDownload/begin /rel",
@@ -3859,6 +3966,7 @@
     "request account/testCustomProvider /input/apiKey",
     "request account/testCustomProvider /input/apiKeyEnv",
     "request account/testCustomProvider /input/extraApiKeys/*/apiKey",
+    "request config/setAutoEffortJudge /secret",
     "request channel/call /args/entry/secret",
     "request channel/saveWebhook /entry/secret",
     "request connections/ssh/serverLoginSaveKey /key",
@@ -3911,7 +4019,8 @@
     "request connections/ssh/serverLoginComplete /redirectUrl",
     "request connector/addConnectorAccount /input/appPassword",
     "request connector/addConnectorAccount /input/email",
-    "request mcp/addMcpServer /input/email"
+    "request mcp/addMcpServer /input/email",
+    "request shell/prompt/provideSecret /secret"
    ]
   },
   {
@@ -3928,16 +4037,22 @@
     "request channel/call /args/def/at",
     "request channel/call /args/def/days",
     "request channel/call /args/def/days/*",
+    "request channel/call /args/def/everyMinutes",
+    "request channel/call /args/def/firstAt",
     "request channel/call /args/def/time",
     "request channel/call /args/def/timezone",
     "request channel/call /args/entry/at",
     "request channel/call /args/entry/days",
     "request channel/call /args/entry/days/*",
+    "request channel/call /args/entry/everyMinutes",
+    "request channel/call /args/entry/firstAt",
     "request channel/call /args/entry/time",
     "request channel/call /args/entry/timezone",
     "request channel/saveSchedule /entry/at",
     "request channel/saveSchedule /entry/days",
     "request channel/saveSchedule /entry/days/*",
+    "request channel/saveSchedule /entry/everyMinutes",
+    "request channel/saveSchedule /entry/firstAt",
     "request channel/saveSchedule /entry/time",
     "request channel/saveSchedule /entry/timezone",
     "request config/completeOnboarding /payload/version",
@@ -3948,6 +4063,7 @@
     "request initialize /clientInfo/version",
     "request memory/recall /args/period",
     "request modelProxy/run /call/request/options/hostedTools/*/userLocation/timezone",
+    "request stats/getSharedStats /input/day",
     "request thread/delete /ifIdle/lastUsedAt",
     "request thread/goal/control /args/time_limit_minutes",
     "request transfer/readRange /version",
@@ -4212,6 +4328,7 @@
     "request browser/command /input/key",
     "request browser/stream /sessionId",
     "request browser/webrtcSignal /signal/documentId",
+    "request browser/command /order/stream",
     "request channel/call /args/def/executorAgentId",
     "request channel/call /args/entry/executorAgentId",
     "request channel/call /args/sessionId",
@@ -4303,6 +4420,8 @@
     "request config/setAutoClear /threadId",
     "request config/setAutoEffortBase /opId",
     "request config/setAutoEffortBase /threadId",
+    "request config/setAutoEffortJudge /opId",
+    "request config/setAutoEffortJudge /threadId",
     "request config/setAutoUpdate /opId",
     "request config/setAutoUpdate /threadId",
     "request config/setBotOrder /opId",
@@ -4464,6 +4583,7 @@
     "request host/state/set /value/*/sessionId",
     "request host/state/set /value/*/tabs/*/id",
     "request host/state/set /value/*/tabs/*/panes/*/remoteRenderId",
+    "request host/state/set /value/*/tabs/*/thumbnailId",
     "request host/state/set /value/jobId",
     "request host/state/set /value/sessionId",
     "request host/state/set /value/*",
@@ -4472,6 +4592,7 @@
     "request host/state/set /value/state/sessionId",
     "request host/state/set /value/state/tabs/*/id",
     "request host/state/set /value/state/tabs/*/panes/*/remoteRenderId",
+    "request host/state/set /value/state/tabs/*/thumbnailId",
     "request host/state/set /value/tabs/*/id",
     "request host/state/set /value/windows/*/connectionId",
     "request host/state/set /value/windows/*/sessionIds/*",
@@ -4722,6 +4843,9 @@
     "request project/getProjectConnectors /threadId",
     "request project/getProjectUndoSnapshots /threadId",
     "request project/inspectProjectBranch /threadId",
+    "request project/keepWorktree /input/entryId",
+    "request project/keepWorktree /opId",
+    "request project/keepWorktree /threadId",
     "request project/listWorktrees /threadId",
     "request project/manageProjectBranch /opId",
     "request project/manageProjectBranch /threadId",
@@ -4732,6 +4856,9 @@
     "request project/pruneWorktrees /threadId",
     "request project/removeWorktree /opId",
     "request project/removeWorktree /threadId",
+    "request project/restoreWorktree /input/entryId",
+    "request project/restoreWorktree /opId",
+    "request project/restoreWorktree /threadId",
     "request project/selectProjectBranch /opId",
     "request project/selectProjectBranch /threadId",
     "request project/setArchivedSessionWorktrees /input/sessionIds/*",
@@ -4809,6 +4936,8 @@
     "request room/send /input/options/retryAttemptId",
     "request room/send /input/options/retryTurnId",
     "request room/send /input/prompt/*/attachmentRef",
+    "request room/send /input/prompt/*/attachmentReference/**",
+    "request room/send /input/prompt/*/reference",
     "request room/send /input/threadId",
     "request room/send /opId",
     "request room/update /input/members/*",
@@ -4821,6 +4950,9 @@
     "request search/start /sessionId",
     "request search/stop /sessionId",
     "request search/update /sessionId",
+    "request shell/prompt/act /promptId",
+    "request shell/prompt/answer /promptId",
+    "request shell/prompt/provideSecret /promptId",
     "request skills/addSkill /opId",
     "request skills/addSkill /threadId",
     "request skills/getDisabledSkills /threadId",
@@ -4837,6 +4969,29 @@
     "request skills/skillContent /threadId",
     "request skills/skillsStatus /threadId",
     "request statusline/read /sessionId",
+    "request stats/getSharedStats /threadId",
+    "request stats/previewStatsReport /threadId",
+    "request stats/setStatsSharing /opId",
+    "request stats/setStatsSharing /threadId",
+    "request storage/cancelStorageClean /opId",
+    "request storage/cancelStorageClean /runId",
+    "request storage/cancelStorageClean /threadId",
+    "request storage/cleanStorage /input/confirmed/*/copies/*",
+    "request storage/cleanStorage /input/confirmed/*/files/*",
+    "request storage/cleanStorage /input/confirmed/*/id",
+    "request storage/cleanStorage /input/confirmed/*/stamp",
+    "request storage/cleanStorage /input/ids/*",
+    "request storage/cleanStorage /opId",
+    "request storage/cleanStorage /threadId",
+    "request storage/getStorageSummary /threadId",
+    "request storage/listStorageItems /query/cursor",
+    "request storage/listStorageItems /threadId",
+    "request storage/previewStorageClean /input/confirmed/*/copies/*",
+    "request storage/previewStorageClean /input/confirmed/*/files/*",
+    "request storage/previewStorageClean /input/confirmed/*/id",
+    "request storage/previewStorageClean /input/confirmed/*/stamp",
+    "request storage/previewStorageClean /input/ids/*",
+    "request storage/previewStorageClean /threadId",
     "request takeover/ready /sessionId",
     "request takeover/ready /takeoverId",
     "request takeover/state /secretRequestIds/*",
@@ -4889,8 +5044,10 @@
     "request thread/delete /opId",
     "request thread/delete /threadId",
     "request thread/finalAnswer/read /threadId",
+    "request thread/fork /beforePosition",
     "request thread/fork /intoThreadId",
     "request thread/fork /opId",
+    "request thread/fork /throughPosition",
     "request thread/fork /threadId",
     "request thread/getBranchMenu /threadId",
     "request thread/getSessionUsage /options/sessionIds/*",
@@ -4998,6 +5155,8 @@
     "request thread/start /initialInput/options/retryAttemptId",
     "request thread/start /initialInput/options/retryTurnId",
     "request thread/start /initialInput/prompt/*/attachmentRef",
+    "request thread/start /initialInput/prompt/*/attachmentReference/**",
+    "request thread/start /initialInput/prompt/*/reference",
     "request thread/start /opId",
     "request thread/switchContext /opId",
     "request thread/switchContext /threadId",
@@ -5061,6 +5220,8 @@
     "request turn/start /input/options/retryAttemptId",
     "request turn/start /input/options/retryTurnId",
     "request turn/start /input/prompt/*/attachmentRef",
+    "request turn/start /input/prompt/*/attachmentReference/**",
+    "request turn/start /input/prompt/*/reference",
     "request turn/start /opId",
     "request turn/start /threadId",
     "request turn/steer /expectedTurnId",

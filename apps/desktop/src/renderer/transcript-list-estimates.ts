@@ -5,50 +5,76 @@ import {
   handoffVariantAt,
   roomPassIsQuiet,
   routineReplyIsQuiet,
+  taskReportHidden,
 } from './agent-chat-place';
 import { holdsAskUser } from './ask-user-record';
 import { browserOpenedPage, savedSignInSites } from './browser-peek-line';
 import { connectorCardIds } from './connector-card-ids';
 import type { TranscriptItem } from './desktop-types';
 import type { TranscriptRowEstimate } from './transcript-flow-virtualizer';
-import { desktopToolActivityTerminalRuns } from './transcript-tool-core';
+import { desktopToolActivityRanInTerminal } from './transcript-tool-core';
+import { replyTimeVariant } from './transcript-list-geometry';
 import {
   type TranscriptRowSurface,
   transcriptRowHeightStore,
   transcriptRowInitialPrior,
 } from './transcript-row-estimates';
 import { useSessionsNeedingUser } from './session-attention-index';
-import type { TranscriptRowModel } from './transcript-rows';
+import { groupSteps, isUnsaid, type TranscriptRowModel } from './transcript-rows';
+import { handoffsShown, handoffsShownAt, shownIndex, wholeIndex, wholeRows } from './turn-fold';
 import { TRANSCRIPT_RELEARN_ATTRIBUTE, TRANSCRIPT_ROW_ESTIMATE } from './transcript-virtual-cache';
 
 /** Whether a row's painting depends on other rows: the rows that carry a
  *  turn's hand-off lines (its live band, its last reply, a round of a turn
  *  with no reply), and a task report a hand-off line makes quiet. */
 const variesWithContext = (row: TranscriptRowModel | undefined) =>
-  row?._tag === 'ToolActivity' || row?._tag === 'Thinking' || row?._tag === 'AssistantPart';
+  row?._tag === 'ToolActivity' || row?._tag === 'Thinking' || row?._tag === 'AssistantPart' || row?._tag === 'TurnWork';
 
-/** `lines:N` for the N hand-off lines a row carries, `hidden` for a task report that paints nothing, '' otherwise. The
- *  height store learns each apart; the list marks each painted row with it (TranscriptList.tsx data-variant). */
+/** `lines:N` for the N hand-off lines a row carries, `timed` for a reply with its own time under it, `hidden` for a task
+ *  report that paints nothing, '' otherwise. The height store learns each apart; the list marks each painted row with it
+ *  (TranscriptList.tsx data-variant). */
 export function transcriptRowVariant(
   rows: readonly TranscriptRowModel[],
   index: number,
   _waiting: ReadonlySet<string>
 ): string {
   if (!variesWithContext(rows[index])) return '';
-  return handoffVariantAt(rows, index);
+  const handoffs = handoffVariant(rows, index);
+  return handoffs === 'hidden' ? handoffs : [handoffs, replyTimeVariant(rows[index])].filter(Boolean).join('|');
+}
+
+function handoffVariant(rows: readonly TranscriptRowModel[], index: number): string {
+  const whole = wholeRows(rows);
+  if (whole === rows) return handoffVariantAt(rows, index);
+  if (taskReportHidden(whole, wholeIndex(rows, index))) return 'hidden';
+  const lines = handoffsShownAt(rows, index).length;
+  return lines ? `lines:${lines}` : '';
 }
 
 /** The first of the first `kept` rows, which `rows` shares with `prior`, whose variant (transcriptRowVariant) may differ
  *  between the two lists; `kept` when none. A row's variant is read from rows after it: a later wait hides a report, a
  *  turn's lines move to its newest reply. */
-export function transcriptVariantsChangedBefore(
+function transcriptVariantsChangedBefore(
   rows: readonly TranscriptRowModel[],
   prior: readonly TranscriptRowModel[],
   kept: number
 ): number {
-  const before = handoffPlaces(prior);
-  const after = handoffPlaces(rows);
-  if (before === after) return kept;
+  const before = handoffPlaces(wholeRows(prior));
+  const after = handoffPlaces(wholeRows(rows));
+  const folds = wholeRows(rows) !== rows || wholeRows(prior) !== prior;
+  if (before === after && (!folds || after.lines.size + after.supersededWaits.size === 0)) return kept;
+  if (folds) {
+    const from = handoffsShown(prior);
+    const to = handoffsShown(rows);
+    const waits = (list: readonly TranscriptRowModel[], places: typeof after) =>
+      new Set([...places.supersededWaits.keys()].map((at) => shownIndex(list, at)));
+    const waited = waits(prior, before);
+    const waiting = waits(rows, after);
+    const differ = [...new Set([...from.keys(), ...to.keys(), ...waited, ...waiting])].filter(
+      (at) => (from.get(at)?.length ?? 0) !== (to.get(at)?.length ?? 0) || waited.has(at) !== waiting.has(at)
+    );
+    return Math.min(kept, ...differ.filter((at) => at >= 0));
+  }
   const moved = handoffsMovedSince(after, before) ?? [
     ...after.lines.keys(),
     ...before.lines.keys(),
@@ -67,10 +93,12 @@ export function transcriptVariantsChangedBefore(
   return first;
 }
 
-const paintsNothing = (row: TranscriptRowModel, variant: string, surface: TranscriptRowSurface) =>
+/** Whether what a row says already tells that it paints nothing, before it is drawn. */
+const knownBlank = (row: TranscriptRowModel, variant: string, surface: TranscriptRowSurface) =>
   variant === 'hidden' ||
   (row._tag === 'AssistantPart' && (roomPassIsQuiet(row.item) || routineReplyIsQuiet(row.item))) ||
   (row._tag === 'Thinking' && surface === 'room' && !variant) ||
+  (row._tag === 'ToolActivity' && !variant && groupSteps(row).every(isUnsaid)) ||
   // A chat paints of a tool round only its questions and the lines and cards its calls leave under it: known from
   // the row, not learned from a first paint at an estimate, which moved every row under it once per shape and width.
   (row._tag === 'ToolActivity' && surface !== 'coding' && !variant && !chatRoundPaints(row.items));
@@ -78,7 +106,7 @@ const paintsNothing = (row: TranscriptRowModel, variant: string, surface: Transc
 const chatRoundPaints = (items: readonly TranscriptItem[]) =>
   items.some(holdsAskUser) ||
   connectorCardIds(items).length > 0 ||
-  desktopToolActivityTerminalRuns(items).length > 0 ||
+  desktopToolActivityRanInTerminal(items) ||
   savedSignInSites(items).length > 0 ||
   browserOpenedPage(items) !== null;
 
@@ -132,7 +160,7 @@ export function useTranscriptRowEstimates({
           // A row measured before is as tall as it was: what other rows seated under it (a turn's cards, a member's
           // questions, a child's line) is in that height and in nothing the row says.
           if (
-            paintsNothing(row, variant, surface) &&
+            knownBlank(row, variant, surface) &&
             !transcriptRowHeightStore().remembers(row, timelineWidth.current, surface, variant)
           ) {
             heldEstimates.current.set(row.key, 0);
@@ -172,8 +200,8 @@ export function useTranscriptRowEstimates({
       ),
     [rowsRef, viewport, surfaceRef]
   );
-  // The sizes kept are those of the rows the list holds: once they outnumber the rows (the window let rows go), a row
-  // that left takes its estimate, its variant and its measured size with it. It is measured again if it is read again.
+  // What is kept by row is for the rows the list holds: once it outnumbers them (the window let rows go), a row that
+  // left takes its estimate and its variant with it. It is estimated again if it comes back.
   useLayoutEffect(() => {
     const rows = rowsRef.current;
     const kept = [heldEstimates.current, heldVariants.current, fallbackEstimates.current];
@@ -219,7 +247,6 @@ export function useTranscriptRowEstimates({
         row._tag !== 'Thinking' &&
         row._tag !== 'BandRest' &&
         !('live' in row && row.live) &&
-        !('active' in row && row.active) &&
         !element.querySelector('[data-transcript-pending]') &&
         element.getAttribute('data-disclosure-animating') !== 'true' &&
         !element.querySelector('[data-disclosure-animating="true"]') &&
@@ -235,8 +262,6 @@ export function useTranscriptRowEstimates({
   );
   return {
     timelineWidth,
-    heldEstimates,
-    fallbackEstimates,
     relearnFrame,
     estimateRow,
     learnRowSizeAt,

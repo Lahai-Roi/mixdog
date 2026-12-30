@@ -27,6 +27,12 @@ import { invokeTurnChanges, normalizeChangePath, REAPPLY_TURN_CHANGES_CAPABILITY
 import { turnChangesRefusal } from './turn-changes-refusal';
 import { isOutcomeUnknown } from '../shared/outcome-unknown';
 import { announceStatus } from './status-announcer';
+import { foldAttachmentTokens, restoreAttachmentsFromRecord } from './composer-attachment-restore';
+import { stashComposerAttachments, stashComposerDraft } from './composer-draft';
+import { reselectComposerSkill, sentSkill } from './composer-skill';
+import { OPEN_IMPORTED_SESSION_EVENT, type OpenImportedSessionDetail } from './import-conversation-events';
+import { markdownPlainText } from './markdown-plain-text';
+import { addReplyQuote, focusQuotedComposer } from './reply-quotes';
 import {
   registerReleaseSessionUndoHook,
   registerUndoOps,
@@ -42,6 +48,7 @@ export {
   isUndoTarget,
   MessageUndoProvider,
   releaseSessionUndo,
+  sessionUndoState,
   undoCutOf,
   updateSessionUndo,
   useMessageUndo,
@@ -228,10 +235,10 @@ export function undoCutText(receipt: DesktopUndoResult): string {
   return `${t('Undone to here')} · ${turns}, ${files}`;
 }
 
-/** A handed-back prompt as the composer restores one: text, pasted texts and images, and its file parts. */
+/** A handed-back prompt as the composer restores one: text and skill, pasted texts and images, and its file parts. */
 function offerRecord(offer: DesktopUndoPromptOffer): RecordValue {
   return {
-    text: offer.text,
+    ...sentSkill(offer.text),
     pastedTexts: offer.pastedTexts,
     pastedImages: offer.pastedImages,
     content: offer.attachments,
@@ -390,6 +397,19 @@ function offerPrompt(sessionId: string, offer: DesktopUndoPromptOffer, handlers:
   const record = offerRecord(offer);
   if (handlers.offer(record)) markUndoOp(offer.opId, { delivered: true });
   else updateSessionUndo(sessionId, { offer: { opId: offer.opId, record } });
+}
+
+/** The prompt a new session was forked ahead of, into that session's composer before it opens. */
+function stashForkedPrompt(sessionId: string, record: RecordValue): void {
+  const ids = { reservedIds: new Set<number>(), sequence: { current: 1 } };
+  const { text, skill } = sentSkill(String(record.text || ''));
+  const restored = restoreAttachmentsFromRecord(record, text, ids);
+  const prompt = foldAttachmentTokens(restored.text, restored.attachments);
+  stashComposerDraft(sessionId, prompt.text);
+  stashComposerAttachments(sessionId, prompt.attachments);
+  reselectComposerSkill(sessionId, skill);
+  if (typeof record.notice === 'string')
+    updateSessionUndo(sessionId, { failure: { tone: 'info', line: record.notice } });
 }
 
 /** The band's prompt went into the composer, or the reader dismissed it: no reload offers it again. */
@@ -725,6 +745,41 @@ export function watchForcedUndoFiles(
   };
 }
 
+/** Where a fork ends: before a prompt, or through a reply. */
+export type ForkPoint = { beforePosition: string } | { throughPosition: string };
+
+const forkingSessions = new Set<string>();
+
+/** Opens a new session holding the conversation up to the pressed message; `restore` puts the prompt forked before in
+ *  its composer. */
+export async function forkConversation(sessionId: string, at: ForkPoint, restore = false): Promise<void> {
+  const inherit = window.mixdogDesktop?.inheritSession;
+  if (!sessionId || !inherit || forkingSessions.has(sessionId)) return;
+  forkingSessions.add(sessionId);
+  updateSessionUndo(sessionId, { failure: undefined });
+  try {
+    const result = await inherit(sessionId, null, at);
+    if (restore && result.restoredPrompt) stashForkedPrompt(result.sessionId, result.restoredPrompt);
+    // Refreshes the session list, then opens: the new session is not in it yet.
+    window.dispatchEvent(
+      new CustomEvent<OpenImportedSessionDetail>(OPEN_IMPORTED_SESSION_EVENT, {
+        detail: { sessionId: result.sessionId },
+      })
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    updateSessionUndo(sessionId, { failure: { line: `${t('Could not fork from this message.')} ${reason}` } });
+  } finally {
+    forkingSessions.delete(sessionId);
+  }
+}
+
+/** Quotes a whole reply into the session's composer, as its selection menu quotes a passage. */
+export async function quoteReply(sessionId: string, text: string): Promise<void> {
+  const words = await markdownPlainText(text);
+  if (addReplyQuote(sessionId, text, words)) focusQuotedComposer(sessionId);
+}
+
 registerUndoOps({
   undoFailureOf,
   confirmUndo,
@@ -732,4 +787,6 @@ registerUndoOps({
   abandonUndoOp,
   reconcileUndoReceipt,
   watchForcedUndoFiles,
+  forkConversation,
+  quoteReply,
 } as typeof import('./message-undo'));

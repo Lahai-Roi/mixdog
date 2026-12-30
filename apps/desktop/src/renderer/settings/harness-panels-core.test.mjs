@@ -29,7 +29,6 @@ window.mixdogDesktop = { setTitleBarDimmed() {}, rendererDiagnostic() {} };
 
 const { createRoot } = await import('react-dom/client');
 const { HarnessSystemPanel } = await import('./harness-system-panel.tsx');
-const { HarnessModelPanel } = await import('./harness-model-panel.tsx');
 const { HarnessToolsPanel } = await import('./harness-tools-panel.tsx');
 const { HarnessOutputStylePanel, HarnessDelegationPanel } = await import('./harness-style-mode-panels.tsx');
 const { prefetchHarnessTools } = await import('./harness-state.ts');
@@ -95,7 +94,7 @@ async function mountPanel(ctx, Component, initialContext) {
   ctx.after(async () => {
     await act(async () => root.unmount());
     host.remove();
-    for (const node of document.querySelectorAll('.settings-confirm-layer, .mx-menu')) node.remove();
+    for (const node of document.querySelectorAll('.mx-dialog-layer, .mx-menu')) node.remove();
   });
   return { host, render };
 }
@@ -355,7 +354,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
     [...host.querySelectorAll('.harness-block')].find(
       (node) => node.querySelector('.harness-row-title')?.textContent === title
     );
-  const badges = (title) => [...block(title).querySelectorAll('.settings-status')].map((node) => node.textContent);
+  const badges = (title) => [...block(title).querySelectorAll('.mx-chip')].map((node) => node.textContent);
   assert.deepEqual(rowTitles(host), ['Korean commits', 'Tool calls'], 'custom rules sit among shipped rules');
   assert.deepEqual(badges('Korean commits'), ['Custom'], 'a custom rule is never marked modified');
   assert.equal(badges('Tool calls').includes('Custom'), false);
@@ -371,7 +370,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   const addButton = findGroup(host, 'System rules').querySelector('button[aria-label="Add system rule"]');
   await click(addButton);
   const dialog = document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('h3')?.textContent, 'Add system rule');
+  assert.equal(dialog.querySelector('h2')?.textContent, 'Add system rule');
   assert.equal(dialog.querySelector('footer .harness-core-model-note')?.textContent, 'Applies from the next request');
   await click(findButton(dialog, 'Add'));
   assert.ok(dialog.textContent.includes('Enter a title.'));
@@ -390,7 +389,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   const customBlock = block('Korean commits');
   assert.equal(findButton(customBlock, 'Reset to default'), undefined);
   assert.ok(findButton(customBlock, 'Delete'));
-  assert.equal(customBlock.querySelector('.harness-editor .harness-field-label')?.textContent, 'Title');
+  assert.equal(customBlock.querySelector('.harness-editor .mx-field-label')?.textContent, 'Title');
   await setControlValue(customBlock.querySelector('input[name="system-rule-label"]'), 'Commits in Korean');
   assert.equal(findButton(customBlock, 'Save').disabled, false, 'a title edit alone is saveable');
   await setControlValue(customBlock.querySelector('input[name="system-rule-label"]'), ' ');
@@ -406,7 +405,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   deleteConflict = true;
   await click(findButton(block('Commits in Korean'), 'Delete'));
   const staleConfirm = document.querySelector('[role="alertdialog"]');
-  assert.equal(staleConfirm.querySelector('h3')?.textContent, 'Delete custom rule?');
+  assert.equal(staleConfirm.querySelector('h2')?.textContent, 'Delete custom rule?');
   await click(findButton(staleConfirm, 'Delete'));
   assert.deepEqual(
     calls.filter(([capability]) => capability === 'deleteSystemRule').at(-1),
@@ -421,193 +420,6 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   await click(findButton(document.querySelector('[role="alertdialog"]'), 'Delete'));
   assert.deepEqual(calls.at(-1), ['deleteSystemRule', ['user-commit', 'uc-3']]);
   assert.deepEqual(rowTitles(host), ['Tool calls', 'Short answers']);
-});
-
-test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide aside, an off-list drop is refused, Escape cancels, Alt+Arrow keeps focus while saving', async (ctx) => {
-  const calls = [];
-  const files = ['alpha', 'beta', 'gamma'].map((id) => makeFile('shared', id, `${id} body`, { label: id }));
-  const context = makeContext({
-    data: { instructionFiles: files },
-    async run(capability, args) {
-      calls.push([capability, args]);
-      if (capability === 'saveHarnessMeta')
-        return { disabledBlocks: [], order: args[0].order ?? {}, disabledTools: [] };
-      return { ok: true };
-    },
-  });
-  const { host, render } = await mountPanel(ctx, HarnessSystemPanel, context);
-  const rect = (top, height, width = 300) => ({ top, height, bottom: top + height, left: 0, right: width, width });
-  const blocks = () => [...host.querySelectorAll('.harness-block')];
-  // alpha stands open (an editor under its head); each rule sits below the ones
-  // before it and, like a real layout box, moves with its own translateY.
-  const heightOf = (block) => (block.querySelector('.harness-row-title').textContent === 'alpha' ? 120 : 40);
-  const shift = (block) => Number(/translateY\((-?[\d.]+)px\)/.exec(block.style.transform)?.[1] ?? 0);
-  const topOf = (block) =>
-    blocks()
-      .slice(0, blocks().indexOf(block))
-      .reduce((sum, before) => sum + heightOf(before), 0) + shift(block);
-  blocks()[0].parentElement.getBoundingClientRect = () => rect(0, 200);
-  for (const block of blocks()) block.getBoundingClientRect = () => rect(topOf(block), heightOf(block));
-  window.HTMLElement.prototype.setPointerCapture = () => {};
-  window.HTMLElement.prototype.releasePointerCapture = () => {};
-  const pointer = (type, clientX, clientY) => {
-    const event = new window.MouseEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      clientX,
-      clientY,
-      button: 0,
-      buttons: type === 'pointerup' ? 0 : 1,
-    });
-    Object.defineProperty(event, 'pointerId', { value: 1 });
-    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
-    return event;
-  };
-  const fire = (node, event) => act(async () => node.dispatchEvent(event));
-  const grip = (title) => host.querySelector(`button.harness-system-grip[aria-label="Move ${title}"]`);
-  const lifted = () => blocks().map((block) => block.classList.contains('is-lifted'));
-  const shifts = () => blocks().map((block) => block.style.transform);
-  const orderSaves = () => calls.filter(([capability]) => capability === 'saveHarnessMeta');
-  const arrowUp = (title) =>
-    fire(grip(title), new window.KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true }));
-
-  // gamma (40px) rises past the open alpha (120px): the slot comes from the rows' own heights.
-  assert.equal(grip('gamma').dataset.dragHandle, 'grip touch');
-  await fire(grip('gamma'), pointer('pointerdown', 10, 170));
-  await fire(grip('gamma'), pointer('pointermove', 10, 50));
-  assert.deepEqual(lifted(), [false, false, true]);
-  assert.deepEqual(shifts(), ['translateY(40px)', 'translateY(40px)', 'translateY(-120px)']);
-  assert.equal(grip('gamma').dataset.dragging, 'true', 'the grip holds the pointer');
-  await fire(grip('gamma'), pointer('pointerup', 10, 50));
-  assert.deepEqual(orderSaves(), [['saveHarnessMeta', [{ order: { shared: ['gamma', 'alpha', 'beta'] } }]]]);
-  assert.deepEqual(rowTitles(host), ['gamma', 'alpha', 'beta']);
-  assert.deepEqual(lifted(), [false, false, false]);
-  assert.deepEqual(shifts(), ['', '', '']);
-
-  await fire(grip('beta'), pointer('pointerdown', 10, 170));
-  await fire(grip('beta'), pointer('pointermove', 10, 10));
-  assert.deepEqual(shifts().slice(0, 2), ['translateY(40px)', 'translateY(40px)']);
-  await fire(grip('beta'), pointer('pointermove', 420, 10));
-  assert.equal(grip('beta').dataset.dragInvalid, '', 'off the list the held grip shows not-allowed');
-  assert.deepEqual(shifts().slice(0, 2), ['', ''], 'a refused drop moves no rule aside');
-  await fire(grip('beta'), pointer('pointerup', 420, 10));
-  assert.equal(orderSaves().length, 1, 'an off-list drop keeps the order');
-  assert.equal(grip('beta').dataset.dragInvalid, undefined);
-
-  await fire(grip('beta'), pointer('pointerdown', 10, 170));
-  await fire(grip('beta'), pointer('pointermove', 10, 10));
-  await fire(document.body, new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  assert.deepEqual(lifted(), [false, false, false]);
-  assert.deepEqual(shifts(), ['', '', '']);
-  await fire(grip('beta'), pointer('pointerup', 10, 10));
-  assert.equal(orderSaves().length, 1, 'a cancelled drag keeps the order');
-
-  // The order saves optimistically: while it saves the grip stays live and focused for the next move.
-  await act(async () => grip('beta').focus());
-  await arrowUp('beta');
-  assert.deepEqual(orderSaves().at(-1), ['saveHarnessMeta', [{ order: { shared: ['gamma', 'beta', 'alpha'] } }]]);
-  await render({ ...context, pending: 'harness-meta' });
-  assert.equal(grip('beta').disabled, false);
-  assert.equal(document.activeElement === grip('beta'), true, 'focus stays on the moved rule');
-  await arrowUp('beta');
-  assert.deepEqual(orderSaves().at(-1), ['saveHarnessMeta', [{ order: { shared: ['beta', 'gamma', 'alpha'] } }]]);
-  assert.equal(document.activeElement === grip('beta'), true);
-  await render(context);
-
-  // Grabbed by the top of its grip and dragged down past the next rule's middle.
-  await fire(grip('beta'), pointer('pointerdown', 10, 5));
-  await fire(grip('beta'), pointer('pointermove', 10, 60));
-  assert.deepEqual(shifts().slice(1), ['translateY(-40px)', '']);
-  await fire(grip('beta'), pointer('pointerup', 10, 60));
-  assert.deepEqual(orderSaves().at(-1), ['saveHarnessMeta', [{ order: { shared: ['gamma', 'beta', 'alpha'] } }]]);
-});
-
-test('HarnessSystemPanel: a rule cannot be reordered while a category reset is in flight', async (ctx) => {
-  const calls = [];
-  let finishReset;
-  const files = ['alpha', 'beta'].map((id) => makeFile('shared', id, `${id} body`, { label: id }));
-  const context = makeContext({
-    data: {
-      instructionFiles: files,
-      harnessMeta: { disabledBlocks: [], order: { shared: ['beta', 'alpha'] }, disabledTools: [] },
-    },
-    async run(capability, args) {
-      calls.push([capability, args]);
-      if (capability === 'resetHarnessCategory') {
-        await new Promise((resolve) => (finishReset = resolve));
-        return { category: 'system', removed: [], meta: { disabledBlocks: [], order: {}, disabledTools: [] } };
-      }
-      if (capability === 'saveHarnessMeta')
-        return { disabledBlocks: [], order: args[0].order ?? {}, disabledTools: [] };
-      return undefined;
-    },
-  });
-  const { host } = await mountPanel(ctx, HarnessSystemPanel, context);
-  const grip = (title) => host.querySelector(`button.harness-system-grip[aria-label="Move ${title}"]`);
-  assert.deepEqual(rowTitles(host), ['beta', 'alpha']);
-  await click(findButton(host, 'Reset'));
-  await click(findButton(document.querySelector('[role="alertdialog"]'), 'Reset'));
-  assert.equal(typeof finishReset, 'function', 'the reset is in flight');
-
-  // A save queued behind the reset would write the pre-reset order back over it.
-  assert.equal(grip('alpha').disabled, true);
-  await act(async () =>
-    grip('alpha').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true }))
-  );
-  assert.deepEqual(
-    calls.filter(([capability]) => capability === 'saveHarnessMeta'),
-    []
-  );
-
-  await act(async () => finishReset());
-  assert.deepEqual(rowTitles(host), ['alpha', 'beta'], 'the reset order shows');
-  assert.equal(grip('alpha').disabled, false);
-});
-
-test('HarnessSystemPanel: preview opens from Common settings, shows the whole Lead prompt with tools, and Back keeps the unsaved draft', async (ctx) => {
-  const calls = [];
-  const file = makeFile('shared', '05-tool-calls', 'Original', { label: 'Tool Calls' });
-  const context = makeContext({
-    data: { models: [], instructionFiles: [file] },
-    async run(capability, args) {
-      calls.push([capability, args]);
-      if (capability === 'previewHarness') {
-        return {
-          text: 'Preview text',
-          blocks: { base: 'Preview text' },
-          tools: {
-            immediate: [{ name: 'read', description: 'Read a file.', inputSchema: { type: 'object' } }],
-            deferred: [],
-          },
-        };
-      }
-      return undefined;
-    },
-  });
-  const { host } = await mountPanel(ctx, HarnessSystemPanel, context);
-  assert.equal(host.querySelector('.harness-toolbar'), null, 'no reorder/preview toolbar');
-  assert.equal(findButton(host, 'Reorder'), undefined);
-  assert.equal(host.querySelector('input[type="checkbox"][aria-label="System rules"]'), null, 'no group switch');
-  await click(host.querySelector('.harness-row-trigger'));
-  await setControlValue(host.querySelector('textarea'), 'Draft body');
-
-  const previewButton = findGroup(host, 'Common settings').querySelector('.harness-system-preview-btn');
-  assert.equal(previewButton.textContent.trim(), 'Preview');
-  await click(previewButton);
-  assert.ok(host.querySelector('textarea')?.closest('[hidden]'));
-  assert.ok(host.querySelector('.harness-system-preview-code').textContent.includes('Preview text'));
-
-  const code = host.querySelector('.harness-system-preview-code').textContent;
-  assert.ok(code.indexOf('Preview text') < code.indexOf('"name": "read"'), 'prompt first, then tools');
-  assert.equal(host.querySelector('.harness-system-preview [role="combobox"], .harness-system-preview select'), null);
-  assert.equal(host.querySelector('.harness-system-preview input'), null);
-  assert.deepEqual(
-    calls.filter(([capability]) => capability === 'previewHarness'),
-    [['previewHarness', [{ role: 'lead' }]]]
-  );
-  await click(host.querySelector('.harness-system-preview-back'));
-  assert.equal(host.querySelector('textarea').closest('[hidden]'), null);
-  assert.equal(host.querySelector('textarea').value, 'Draft body');
 });
 
 test('HarnessToolsPanel: mockup groups/labels, no category switches/delete/preview, automatic badge, per-tool toggle, reset, excerpts', async (ctx) => {
@@ -715,7 +527,7 @@ test('HarnessToolsPanel: mockup groups/labels, no category switches/delete/previ
 
   // web_fetch is feature-blocked: Feature off warning badge, switch locked OFF without duplicate Inactive text
   const webFetchBlock = rowFor('web_fetch');
-  assert.ok(webFetchBlock.querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(webFetchBlock.querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   const webFetchSwitch = webFetchBlock.querySelector('input[type="checkbox"]');
   assert.equal(webFetchSwitch.checked, false);
   assert.equal(webFetchSwitch.disabled, true);
@@ -734,7 +546,7 @@ test('HarnessToolsPanel: mockup groups/labels, no category switches/delete/previ
   // Per-tool toggles for built-in, MCP, and custom/other tools write the Lead list only; feature-blocked switch ignores clicks
   await click(readRow.querySelector('input[type="checkbox"]'));
   assert.deepEqual(calls.at(-1), ['saveHarnessMeta', [{ classDisabledTools: { lead: ['web_fetch', 'read'] } }]]);
-  assert.equal(readRow.querySelector('.harness-core-tool-changed')?.textContent, 'Changed');
+  assert.equal(readRow.querySelector('.mx-chip[data-tone="key"]')?.textContent, 'Changed');
   const callCountBeforeLockedClick = calls.length;
   await click(webFetchSwitch);
   assert.equal(calls.length, callCountBeforeLockedClick);
@@ -806,7 +618,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
       (node) => node.querySelector('.harness-row-code')?.textContent === id
     );
   const toggle = (id) => row(id).querySelector('input[type="checkbox"]');
-  const changedBadge = (id) => row(id).querySelector('.harness-core-tool-changed')?.textContent;
+  const changedBadge = (id) => row(id).querySelector('.mx-chip[data-tone="key"]')?.textContent;
   const classReset = () => findButton(host.querySelector('.harness-toolbar'), 'Reset');
   const pick = async (label) => {
     await pointerOpen(combo());
@@ -824,7 +636,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   assert.equal(toggle('read').checked, true);
   assert.equal(toggle('shell').checked, false);
   assert.equal(toggle('agent').disabled, false);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(classReset(), undefined);
   assert.equal(row('load_tool'), undefined);
 
@@ -838,7 +650,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   // Agents: the class-locked tool has no loading for the class, so it sits in neither section
   await pick('Agents');
   assert.equal(row('agent'), undefined);
-  assert.equal(host.querySelector('.harness-row-badges .settings-status:not(.harness-core-tool-changed)'), null);
+  assert.equal(host.querySelector('.harness-row-badges .mx-chip:not([data-tone="key"])'), null);
   assert.equal(classReset(), undefined);
 
   // A toggle for Agents starts from a copy of disabledTools and writes only the agent key
@@ -871,7 +683,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   assert.equal(classReset(), undefined);
   assert.equal(toggle('read').checked, true);
   assert.equal(toggle('shell').checked, false);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
 });
 
 test('HarnessToolsPanel: Default and Deferred sections move tools per class, drop overrides moved back, and reset them', async (ctx) => {
@@ -922,8 +734,8 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
     [...host.querySelectorAll('.harness-block')].find(
       (node) => node.querySelector('.harness-row-code')?.textContent === id
     );
-  const move = (id) => row(id).querySelector('.harness-core-tool-move');
-  const changed = (id) => row(id).querySelector('.harness-core-tool-changed')?.textContent;
+  const move = (id) => row(id).querySelector('[data-tooltip^="Move to"]');
+  const changed = (id) => row(id).querySelector('.mx-chip[data-tone="key"]')?.textContent;
   const classReset = () => findButton(host.querySelector('.harness-toolbar'), 'Reset');
   const footerReset = () => host.querySelector('.harness-footer button');
   const pick = async (label) => {
@@ -944,13 +756,12 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
   assert.equal(move('read').getAttribute('data-tooltip'), 'Move to Deferred');
   assert.equal(move('session').getAttribute('data-tooltip'), 'Move to Default');
   assert.equal(move('web_fetch').disabled, true);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(classReset(), undefined);
   assert.equal(footerReset().disabled, false, 'a stored loading override alone allows the page reset');
 
   // The move sits between the Inactive text and the switch
-  const [moveControl, switchControl] = [...row('read').querySelector('.harness-row').children].slice(-2);
-  assert.ok(moveControl.classList.contains('harness-core-tool-move'));
+  const switchControl = [...row('read').querySelector('.harness-row').children].at(-1);
   assert.ok(switchControl.classList.contains('compact-switch'));
 
   // Move read down: lead override, Changed, focus follows the button, class Reset appears
@@ -1007,305 +818,8 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
   assert.deepEqual(calls.at(-1), ['resetHarnessCategory', ['tools']]);
   assert.deepEqual(sectionIds('Default'), ['read', 'shell']);
   assert.deepEqual(sectionIds('Deferred'), ['session', 'web_fetch']);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(footerReset().disabled, true);
-});
-
-test('HarnessToolsPanel: class-locked tools and tools without a class default sit in neither section; stray override keys do not count', async (ctx) => {
-  const context = makeContext({
-    api: {
-      async invokeCapability(request) {
-        if (request.capability !== 'listHarnessTools') return { value: [] };
-        return {
-          value: [
-            { id: 'read', group: 'files', defaultLoading: { lead: 'eager', agent: 'eager' } },
-            { id: 'react', group: 'agents', classLocked: ['lead', 'agent'], defaultLoading: { bot: 'eager' } },
-            { id: 'session', group: 'agents', classLocked: ['agent'], defaultLoading: { lead: 'deferred' } },
-            { id: 'mystery', group: 'other' },
-          ],
-        };
-      },
-    },
-    data: {
-      harnessMeta: {
-        disabledBlocks: [],
-        order: {},
-        disabledTools: [],
-        classToolLoading: { lead: { ghost: 'deferred', react: 'deferred', mystery: 'deferred' } },
-      },
-    },
-  });
-  const { host } = await mountPanel(ctx, HarnessToolsPanel, context);
-  const sectionTitles = () => [...host.querySelectorAll('.settings-group > header h3')].map((node) => node.textContent);
-  const ids = () =>
-    [...host.querySelectorAll('.harness-block')].map(
-      (node) => (node.querySelector('.harness-row-code') ?? node.querySelector('.harness-row-title')).textContent
-    );
-  const classReset = () => findButton(host.querySelector('.harness-toolbar'), 'Reset');
-
-  assert.deepEqual(sectionTitles(), ['Default', 'Deferred']);
-  assert.deepEqual(ids(), ['read', 'session']);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
-  assert.equal(classReset(), undefined);
-  assert.equal(host.querySelector('.harness-footer button').disabled, true);
-
-  await pointerOpen(host.querySelector('.harness-toolbar button[role="combobox"]'));
-  await click([...document.querySelectorAll('[role="option"]')].find((node) => node.textContent.trim() === 'Agents'));
-  assert.deepEqual(sectionTitles(), ['Default']);
-  assert.deepEqual(ids(), ['read']);
-});
-
-test('HarnessToolsPanel: the first paint shows loading, never the empty list, until the tools arrive', async (ctx) => {
-  const listed = Promise.withResolvers();
-  const context = makeContext({
-    api: {
-      invokeCapability(request) {
-        return request.capability === 'listHarnessTools' ? listed.promise : Promise.resolve({ value: [] });
-      },
-    },
-  });
-  const painted = [];
-  function FirstPaint(props) {
-    const ref = React.useRef(null);
-    React.useLayoutEffect(() => {
-      painted.push(ref.current.textContent);
-    }, []);
-    return React.createElement('div', { ref }, React.createElement(HarnessToolsPanel, props));
-  }
-  const { host } = await mountPanel(ctx, FirstPaint, context);
-  assert.equal(painted.length, 1);
-  assert.match(painted[0], /Loading tools…/);
-  assert.doesNotMatch(painted[0], /No tools available\./);
-  assert.match(host.textContent, /Loading tools…/);
-
-  await act(async () => {
-    listed.resolve({
-      value: withLoading([{ id: 'read', group: 'files', automatic: false, disabled: false, featureBlocked: false }]),
-    });
-  });
-  assert.deepEqual(rowTitles(host), ['Read file']);
-  assert.doesNotMatch(host.textContent, /Loading tools…|No tools available\./);
-});
-
-test('HarnessToolsPanel: tools fetched when Settings opened paint on the first frame', async (ctx) => {
-  const api = {
-    async invokeCapability(request) {
-      if (request.capability !== 'listHarnessTools') return { value: [] };
-      return {
-        value: withLoading([{ id: 'read', group: 'files', automatic: false, disabled: false, featureBlocked: false }]),
-      };
-    },
-  };
-  await act(async () => {
-    prefetchHarnessTools(api);
-  });
-  const painted = [];
-  function FirstPaint(props) {
-    const ref = React.useRef(null);
-    React.useLayoutEffect(() => {
-      painted.push(ref.current.querySelector('.harness-row-title')?.textContent);
-    }, []);
-    return React.createElement('div', { ref }, React.createElement(HarnessToolsPanel, props));
-  }
-  await mountPanel(ctx, FirstPaint, makeContext({ api }));
-  assert.deepEqual(painted, ['Read file']);
-});
-
-test('HarnessToolsPanel: Korean catalog matches mockup labels and keeps custom tool names literal', async (ctx) => {
-  const { readFileSync } = await import('node:fs');
-  const { default: i18next } = await import('../i18n.ts');
-  const previous = i18next.language;
-  const ko = JSON.parse(readFileSync(new URL('../locales/ko.json', import.meta.url), 'utf8'));
-  i18next.addResourceBundle('ko-tools-test', 'translation', ko);
-  ctx.after(async () => {
-    await i18next.changeLanguage(previous);
-    i18next.removeResourceBundle('ko-tools-test', 'translation');
-  });
-  await i18next.changeLanguage('ko-tools-test');
-
-  const context = makeContext({
-    api: {
-      async invokeCapability(request) {
-        if (request.capability === 'listHarnessTools') {
-          return {
-            value: withLoading([
-              { id: 'read', group: 'files', automatic: false, disabled: false, featureBlocked: false },
-              { id: 'shell', group: 'execution', automatic: false, disabled: false, featureBlocked: false },
-              { id: 'react', group: 'agents', automatic: false, disabled: false, featureBlocked: false },
-              {
-                id: 'browser',
-                group: 'extensions',
-                automatic: false,
-                disabled: false,
-                featureBlocked: false,
-                defaultLoading: { lead: 'deferred' },
-              },
-              { id: 'mcp__gmail__send_email', group: 'mcp', automatic: false, disabled: false, featureBlocked: false },
-              { id: 'load_tool', group: 'bridge', automatic: true, disabled: false, featureBlocked: false },
-              { id: 'call_tool', group: 'bridge', automatic: true, disabled: false, featureBlocked: false },
-              { id: 'Agent', group: 'other', automatic: false, disabled: false, featureBlocked: false },
-            ]),
-          };
-        }
-        return { value: [] };
-      },
-    },
-    data: { harnessMeta: { disabledBlocks: [], order: {}, disabledTools: [] } },
-  });
-
-  const { host } = await mountPanel(ctx, HarnessToolsPanel, context);
-  assert.deepEqual(
-    [...host.querySelectorAll('.settings-group > header h3')].map((node) => node.textContent),
-    ['기본', '지연 로딩']
-  );
-  assert.deepEqual(rowTitles(host), [
-    '파일 읽기',
-    '커맨드 실행',
-    '메시지 반응 · 봇 전용',
-    'mcp__gmail__send_email',
-    'Agent',
-    '브라우저 조작',
-  ]);
-  const browserMove = [...host.querySelectorAll('.harness-core-tool-move')].at(-1);
-  assert.equal(browserMove.getAttribute('aria-label'), '브라우저 조작 · browser · 기본으로 옮기기');
-  assert.equal(host.querySelector('.harness-core-tool-move').getAttribute('data-tooltip'), '지연 로딩으로 옮기기');
-  assert.equal(host.querySelector('.harness-page-note').textContent, '바꾼 설정은 새 대화부터 적용됩니다.');
-  assert.equal(findButton(host, '초기화').disabled, true);
-});
-
-test('HarnessOutputStylePanel: radio selection, inline edit/reset without toggle/delete, and common format without tool activity', async (ctx) => {
-  const calls = [];
-  const context = makeContext({
-    data: {
-      models: [],
-      outputStyles: {
-        current: { id: 'detailed' },
-        styles: [
-          { id: 'detailed', label: 'Detailed' },
-          { id: 'simple', label: 'Simple' },
-          { id: 'minimal', label: 'Minimal' },
-          { id: 'extreme-minimal', label: 'Extreme Minimal' },
-        ],
-      },
-      instructionFiles: [
-        makeFile('outputStyle', 'detailed', 'Detailed body.', {
-          label: 'Detailed',
-          path: '/secret/output-styles/detailed.md',
-        }),
-        makeFile('outputStyle', 'simple', 'Simple body.', {
-          label: 'Simple',
-          userOverride: true,
-          modified: true,
-        }),
-        makeFile('outputStyle', 'common', 'Common format.', { label: 'Shared Output Format' }),
-      ],
-    },
-    async run(capability, args) {
-      calls.push([capability, args]);
-      if (capability === 'saveInstructionFile') {
-        return makeFile('outputStyle', args[0].id, args[0].body, {
-          label: 'Shared Output Format',
-          userOverride: true,
-          modified: true,
-          revision: 'common-2',
-        });
-      }
-      return { ok: true };
-    },
-  });
-
-  const { host } = await mountPanel(ctx, HarnessOutputStylePanel, context);
-  assertNoLeakage(host, ['/secret/output-styles/detailed.md', 'detailed.md']);
-  assert.equal(host.querySelectorAll('input[type="checkbox"]').length, 0, 'no toggles on output style panel');
-
-  const detailedRadio = host.querySelector('input[type="radio"][aria-label="Detailed"]');
-  const simpleRadio = host.querySelector('input[type="radio"][aria-label="Simple"]');
-  assert.equal(detailedRadio.checked, true);
-  assert.equal(simpleRadio.checked, false);
-  await click(simpleRadio);
-  assert.deepEqual(calls.at(-1), ['setOutputStyle', ['simple']]);
-
-  // Shared output format group and inline save
-  const commonGroup = findGroup(host, 'Shared output format');
-  assert.ok(commonGroup);
-  await click(commonGroup.querySelector('.harness-row-trigger'));
-  await setControlValue(commonGroup.querySelector('textarea'), 'Updated common format.');
-  assert.equal(findButton(commonGroup, 'Delete'), undefined);
-  await click(findButton(commonGroup, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'outputStyle', id: 'common', body: 'Updated common format.', expectedRevision: 'common-1' }],
-  ]);
-
-  // Expand tool activity moved to Settings → Display.
-  assert.equal(findGroup(host, 'Tool activity'), undefined);
-  assert.equal(host.querySelector('button[role="combobox"][aria-label="Expand tool activity"]'), null);
-});
-
-test('HarnessDelegationPanel: edits only the default mode, with no scope switcher, and inline edit', async (ctx) => {
-  const calls = [];
-  const invoked = [];
-  const context = makeContext({
-    api: {
-      async invokeCapability(request) {
-        invoked.push(request);
-        return {
-          value: { mode: request.args[0] },
-          snapshot: { sessionId: 'sess_1', orchestrationMode: request.args[0] },
-        };
-      },
-    },
-    snapshot: { sessionId: 'sess_1', orchestrationMode: 'focused' },
-    data: {
-      models: [],
-      orchestrationMode: 'balanced',
-      instructionFiles: [
-        makeFile('delegation', 'none', 'Solo body.', { label: 'Solo', path: '/secret/orchestration/none.md' }),
-        makeFile('delegation', 'focused', 'Focused body.', { label: 'Focused' }),
-        makeFile('delegation', 'balanced', 'Balanced body.', { label: 'Balanced' }),
-        makeFile('delegation', 'swarm', 'Swarm body.', { label: 'Swarm', userOverride: true, modified: true }),
-      ],
-    },
-    async run(capability, args) {
-      calls.push([capability, args]);
-      if (capability === 'saveInstructionFile') {
-        return makeFile('delegation', args[0].id, args[0].body, {
-          label: 'Swarm',
-          userOverride: true,
-          modified: true,
-          revision: 'swarm-2',
-        });
-      }
-      return { mode: args[0] };
-    },
-  });
-
-  const { host } = await mountPanel(ctx, HarnessDelegationPanel, context);
-  assertNoLeakage(host, ['/secret/orchestration/none.md', 'none.md']);
-  assert.equal(host.querySelectorAll('input[type="checkbox"]').length, 0);
-
-  // No default / current-session switcher: an open session does not change what this page edits.
-  assert.equal(host.querySelector('[role="group"][aria-label="Scope"]'), null);
-  assert.equal(findButton(host, 'Default value'), undefined);
-  assert.equal(findButton(host, 'Current session'), undefined);
-  assert.equal(host.querySelector('input[type="radio"][aria-label="Collaborative"]').checked, true);
-  await click(host.querySelector('input[type="radio"][aria-label="Solo"]'));
-  assert.deepEqual(calls.at(-1), ['setOrchestrationMode', ['none']]);
-  assert.deepEqual(invoked, []);
-
-  // Inline edit works with no Delete button
-  const swarmTrigger = [...host.querySelectorAll('.harness-row-trigger')].find((node) =>
-    node.textContent.includes('Swarm')
-  );
-  await click(swarmTrigger);
-  const swarmBlock = swarmTrigger.closest('.harness-block');
-  assert.equal(findButton(swarmBlock, 'Delete'), undefined);
-  await setControlValue(swarmBlock.querySelector('textarea'), 'Updated swarm.');
-  await click(findButton(swarmBlock, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'delegation', id: 'swarm', body: 'Updated swarm.', expectedRevision: 'swarm-1' }],
-  ]);
 });
 
 const selectedMode = (host) => host.querySelector('input[type="radio"]:checked')?.getAttribute('aria-label');
@@ -1381,68 +895,6 @@ for (const { Panel, section, group, id, initial, recovered, selection } of [
     assert.equal(editor.value, 'Edited elsewhere');
   });
 }
-
-test('Harness labels: keep output style names and matching user names literal while localizing modes and roles', async (ctx) => {
-  const { default: i18next } = await import('../i18n.ts');
-  const previous = i18next.language;
-  i18next.addResourceBundle('zz', 'translation', {
-    Detailed: 'Translated detailed',
-    Simple: 'Translated simple',
-    Minimal: 'Translated minimal',
-    'Extreme Minimal': 'Translated extreme minimal',
-    'Shared output format': 'Translated common',
-    Solo: 'Translated solo',
-    Assisted: 'Translated assisted',
-    Collaborative: 'Translated collaborative',
-    Swarm: 'Translated swarm',
-    Agent: 'Translated agent',
-  });
-  ctx.after(async () => {
-    await i18next.changeLanguage(previous);
-    i18next.removeResourceBundle('zz', 'translation');
-  });
-  await i18next.changeLanguage('zz');
-  const context = makeContext({
-    data: {
-      models: [],
-      outputStyles: {
-        configured: 'custom',
-        styles: [
-          { id: 'detailed', label: 'Detailed' },
-          { id: 'simple', label: 'Simple' },
-          { id: 'minimal', label: 'Minimal' },
-          { id: 'extreme-minimal', label: 'Extreme Minimal' },
-          { id: 'custom', label: 'Simple' },
-        ],
-      },
-      instructionFiles: [
-        makeFile('outputStyle', 'common', 'Shared', { label: 'Shared Output Format' }),
-        makeFile('delegation', 'none', 'Solo text', { label: 'Solo' }),
-        makeFile('model', 'custom', 'Model text', { label: 'Agent', role: ['worker'], shipped: false }),
-      ],
-    },
-  });
-  const { host: styles } = await mountPanel(ctx, HarnessOutputStylePanel, context);
-  assert.deepEqual(rowTitles(styles), [
-    'Detailed',
-    'Simple',
-    'Minimal',
-    'Extreme Minimal',
-    'Simple',
-    'Translated common',
-  ]);
-  assert.equal(selectedMode(styles), 'Simple');
-  const { host: modes } = await mountPanel(ctx, HarnessDelegationPanel, context);
-  assert.deepEqual(rowTitles(modes), [
-    'Translated solo · Solo',
-    'Translated assisted · Assisted',
-    'Translated collaborative · Collaborative',
-    'Translated swarm · Swarm',
-  ]);
-  const { host: models } = await mountPanel(ctx, HarnessModelPanel, context);
-  assert.deepEqual(rowTitles(models), ['Agent']);
-  assert.match(models.querySelector('.harness-core-rule-scope').textContent, /^Translated agent/);
-});
 
 test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and restore saved settings', async (ctx) => {
   const calls = [];
@@ -1539,7 +991,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   assert.equal(plan.querySelector('input[type="checkbox"]').checked, false);
   assert.equal(plan.querySelector('input[type="checkbox"]').disabled, true);
   assert.equal(stateText(plan), undefined);
-  const planBadges = [...plan.querySelectorAll('.harness-row-badges .settings-status')];
+  const planBadges = [...plan.querySelectorAll('.harness-row-badges .mx-chip')];
   assert.deepEqual(
     planBadges.map((n) => n.textContent),
     ['Modified', 'Tool off']
@@ -1551,7 +1003,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   const research = ruleRow('Research');
   assert.equal(research.querySelector('input[type="checkbox"]').checked, false);
   assert.equal(research.querySelector('input[type="checkbox"]').disabled, true);
-  assert.ok(research.querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(research.querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   assert.equal(stateText(research), undefined);
   await click(research.querySelector('.harness-row-trigger'));
   assert.ok(research.textContent.includes('Excluded from the prompt while the feature is off.'));
@@ -1564,13 +1016,13 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   await sysMount.render(makeSysCtx(['todo', 'memory'], ['shared/72-memory']));
   assert.equal(ruleRow('Recall').querySelector('input[type="checkbox"]').checked, false);
   assert.equal(ruleRow('Recall').querySelector('input[type="checkbox"]').disabled, true);
-  assert.equal(ruleRow('Recall').querySelector('.harness-row-badges .settings-status')?.textContent, 'Tool off');
+  assert.equal(ruleRow('Recall').querySelector('.harness-row-badges .mx-chip')?.textContent, 'Tool off');
   assert.equal(ruleRow('Memory').querySelector('input[type="checkbox"]').disabled, true);
 
   // Re-enabling memory feature/tool keeps Memory OFF (its saved setting) and unlocks it
   featureBlockedMemory = true;
   await sysMount.render(makeSysCtx(['todo'], ['shared/72-memory']));
-  assert.ok(ruleRow('Memory').querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(ruleRow('Memory').querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   featureBlockedMemory = false;
   await sysMount.render(makeSysCtx(['todo'], ['shared/72-memory']));
   assert.equal(ruleRow('Memory').querySelector('input[type="checkbox"]').checked, false);
@@ -1586,7 +1038,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   );
   assert.equal(planLocked(), true);
   assert.deepEqual(
-    [...ruleRow('Plan').querySelectorAll('.harness-row-badges .settings-status')].map((n) => n.textContent),
+    [...ruleRow('Plan').querySelectorAll('.harness-row-badges .mx-chip')].map((n) => n.textContent),
     ['Modified', 'Tool off']
   );
   await sysMount.render(makeSysCtx([], ['shared/72-memory'], { lead: ['todo'], bot: ['todo'], agent: ['todo'] }));

@@ -16,12 +16,13 @@ import type { DesktopRemoteBrowserControl } from '../shared/contract';
 import { EGO_REMOTE_HOME_TAB_ID, isEgoRemoteTabId } from '../shared/ego-remote';
 import { remoteBrowserDriveViewport, remoteBrowserImagePoint } from '../shared/remote-browser';
 import { useCompositionFinisher } from './remote-composition';
-import { remoteWebrtcHost } from './remote-webrtc-bridge';
+import { remoteBrowserInputOrdered, remoteWebrtcHost } from './remote-webrtc-bridge';
 import { remotePinchMaxZoom } from './remote-view-zoom';
 import { useNarrowToolbar, useRemoteFrameZoom, useRemoteView, type RemoteZoom } from './remote-browser-view';
 import { useRemoteWebrtc } from './use-remote-webrtc';
 import { useBrowserCredentials, useHistorySuggestions } from './browser-pane-hooks';
 import { BrowserImportDialog } from './BrowserImportDialog';
+import { BrowserPageList } from './BrowserPageList';
 import { BrowserPagePrompts } from './BrowserPagePrompts';
 import { BrowserTabStrip } from './BrowserTabStrip';
 import { EgoAgentBar, egoNoticeText, useEgoAgentControl } from './ego-agent-control';
@@ -239,7 +240,7 @@ function useRemotePageInput({
             await api.remoteBrowserControlOrdered(ownerSessionId, input, order);
           else await api?.remoteBrowserControl?.(ownerSessionId, input);
         },
-        pipelined: () => remoteWebrtcHost(api),
+        pipelined: () => remoteBrowserInputOrdered(api),
         failure: inputFailure,
         settled: () => {},
         lost: typingLost,
@@ -266,12 +267,13 @@ function useRemotePageInput({
           const named = grant ? { ...input, egoGrant: grant } : input;
           return routeRef.current ? routeRef.current(named) : inputQueue.enqueue(named);
         },
+        pipelined: () => remoteBrowserInputOrdered(api),
         failure: (message) => setActionFailure(browserInputNotice(message)),
         secretField: () => secretFieldRef.current,
         lost: typingLost,
         shortcut: (name) => shortcutRef.current(name),
       }),
-    [inputQueue, frameRef, setActionFailure, routeRef, accessRef, secretFieldRef, typingLost]
+    [api, inputQueue, frameRef, setActionFailure, routeRef, accessRef, secretFieldRef, typingLost]
   );
   // The phone's typing bar sends at once (what is typed stays in the bar until
   // send), so no half-typed syllable ever needs finishing before a touch; the
@@ -1055,6 +1057,19 @@ export default function RemoteBrowserPane({
         {/* Every touch on the page drives the PC page, so the phone's
             swipe that pushes this sheet away starts on its own edge strip. */}
         {phone && <div className="browser-remote-swipe-grip" data-edge-swipe-grip="" aria-hidden="true" />}
+        {frame?.list && !viewOnly && active && !awaitingFit && (
+          <BrowserPageList
+            key={`${frame.documentId}:${frame.list.id}`}
+            list={frame.list}
+            picture={surfaceRef}
+            page={contentRef}
+            phone={phone}
+            keyboard={phone ? undefined : keyboardRef}
+            choose={(requestId, index) =>
+              void control({ type: 'choose-option', requestId, index, documentId: frame.documentId })
+            }
+          />
+        )}
         {frame?.dialog && !viewOnly && (
           <BrowserPagePrompts
             key={`${frame.documentId}:${frame.dialog.id}`}

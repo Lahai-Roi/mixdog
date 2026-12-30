@@ -16,7 +16,7 @@ import { createBrowserCookieJar } from './cookie-jar';
 import { createBrowserDisplayTextures } from './display-textures';
 import { createBrowserDisplayTracking } from './display-tracking';
 import { createBrowserDocuments } from './documents';
-import { browserDocumentId, BrowserGuestStateStore } from './host-state';
+import { browserLoadId, BrowserGuestStateStore } from './host-state';
 import { createBrowserHostPageIdentity } from './host-page-identity';
 import { browserUrlPolicyFromEnvironment } from './host-policy';
 import { createBrowserIntercept } from './intercept';
@@ -25,6 +25,8 @@ import { createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserLinkedSignIns } from './linked-sign-in';
 import { LinkedSignInStore } from './linked-sign-in-store';
 import { createBrowserPartition } from './partition';
+import { browserOpenRequest } from './page-reveal';
+import { type ConversationsOver, createBrowserPartViews } from './part-views';
 import type { BrowserPermissionPolicyStore } from './permissions';
 import type { FillEngine } from './credential-autofill';
 import { CredentialVault } from './credential-vault';
@@ -381,23 +383,36 @@ function createBrowserHostDevtools(
   return { intercept, engineIntercept, engineLane, cdp, documents, settle };
 }
 
-function createBrowserHostTextures(window: BrowserWindow, state: BrowserGuestStateStore) {
+/** Whether this PC's window shows a page as a view of its own rather than as a picture of it. Windows does;
+ *  `MIXDOG_BROWSER_NATIVE_VIEW` says otherwise, either way. */
+export function browserNativeView(env = process.env, platform = process.platform): boolean {
+  const wanted = String(env.MIXDOG_BROWSER_NATIVE_VIEW || '');
+  return wanted ? /^(?:1|true|yes)$/i.test(wanted) : platform === 'win32';
+}
+
+function createBrowserHostTextures(
+  views: Pick<ReturnType<typeof createBrowserPartViews<BrowserWindow>>, 'windowOf' | 'sessionOf'>,
+  state: BrowserGuestStateStore
+) {
   return createBrowserDisplayTextures({
-    document: (guest) => browserDocumentId(state, guest),
+    document: (guest) => browserLoadId(state, guest),
     importTexture: (texture, released) =>
       sharedTexture.importSharedTexture({
         textureInfo: texture.textureInfo,
         allReferencesReleased: released,
       }),
-    send: (texture, sessionId, id) =>
-      sharedTexture.sendSharedTexture(
+    send: async (texture, viewer, id) => {
+      const window = views.windowOf(viewer);
+      if (!window || window.isDestroyed()) throw new Error('Browser page changed during capture.');
+      await sharedTexture.sendSharedTexture(
         {
           frame: window.webContents.mainFrame,
           importedSharedTexture: texture,
         },
-        sessionId,
+        views.sessionOf(viewer),
         id
-      ),
+      );
+    },
   });
 }
 
@@ -408,6 +423,8 @@ export function createBrowserHostFoundation(
   options: {
     /** The session's work runs on a remote server (ssh window), not this PC. */
     remoteSession: boolean;
+    onRendererEvent?: (channel: string, ...args: unknown[]) => void;
+    conversationsOver?: ConversationsOver;
     onDiagnostic?: Diagnostic;
     requestApproval?: (request: BrowserApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
     /** Sites may ask to connect a HID device (the `browserHidDevices` setting). */
@@ -428,6 +445,25 @@ export function createBrowserHostFoundation(
     confirmSubmit: !/^(?:0|false|no|off)$/i.test(String(process.env.MIXDOG_BROWSER_CONFIRM_SUBMIT || '').trim()),
   });
   const sessions = new BrowserSessionRegistry(options.onDiagnostic);
+  /** To the page of one window, the main one or a part's. */
+  const sendToWindow = (target: BrowserWindow, channel: string, ...args: unknown[]): void => {
+    if (target.isDestroyed() || target.webContents.isDestroyed()) return;
+    target.webContents.send(channel, ...args);
+  };
+  const views = createBrowserPartViews<BrowserWindow>({
+    sessions,
+    pageId: (guest) => state.pageId(guest),
+    mainWindow: window,
+    over: options.conversationsOver,
+    emptied: (sessionId, target) =>
+      sendToWindow(target, DESKTOP_IPC.browserOpenRequested, browserOpenRequest(sessionId, 'hide')),
+    raise: (target) => {
+      if (target.isDestroyed()) return;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+    },
+  });
   /** Foreground gestures serialize together; named background pages get their
    *  own queues so independent research tabs can actually run concurrently. */
   const commandChains = new Map<string, Promise<unknown>>();
@@ -444,14 +480,15 @@ export function createBrowserHostFoundation(
   /** The single edge to the display client: a window already torn down simply
    *  stops hearing about browser state, and never fails the work reporting it. */
   const sendToRenderer = (channel: string, ...args: unknown[]): void => {
+    options.onRendererEvent?.(channel, ...args);
     if (window.isDestroyed() || window.webContents.isDestroyed()) return;
     window.webContents.send(channel, ...args);
   };
 
   const urlPolicy = browserUrlPolicyFromEnvironment({ remote: options.remoteSession });
   const urls = createBrowserUrlAdmission({ policy: urlPolicy });
-  const nativeView = /^(?:1|true|yes)$/i.test(String(process.env.MIXDOG_BROWSER_NATIVE_VIEW || ''));
   const httpSignIns = createBrowserHttpSignIns((guest) => state.peek(guest)?.agentAction !== undefined);
+  const nativeView = browserNativeView();
   const storage = createBrowserHostStorage(
     window.webContents.session,
     state,
@@ -465,7 +502,7 @@ export function createBrowserHostFoundation(
     options.onSignInsImported
   );
   const devtools = createBrowserHostDevtools(state, urlPolicy, storage.partition.permissions.refused);
-  const displayTextures = createBrowserHostTextures(window, state);
+  const displayTextures = createBrowserHostTextures(views, state);
   const trackedDisplay = createBrowserDisplayTracking(sessions);
   // A page shown or hidden changes its facts (`visible`): the engine lane re-reads them. One shown or driven paints.
   const display: typeof trackedDisplay = {
@@ -482,9 +519,10 @@ export function createBrowserHostFoundation(
       devtools.engineLane.visibilityChanged(guest);
       if (active) pageIdentity.painting(guest);
     },
-    setNativeShown(sessionId, guest) {
-      trackedDisplay.setNativeShown(sessionId, guest);
-      for (const page of sessions.visibleGuests(sessionId)) devtools.engineLane.visibilityChanged(page);
+    setNativeShown(viewer, guest) {
+      trackedDisplay.setNativeShown(viewer, guest);
+      if (views.isGone(viewer)) return;
+      for (const page of sessions.visibleGuests(views.sessionOf(viewer))) devtools.engineLane.visibilityChanged(page);
       if (guest) pageIdentity.painting(guest);
     },
     setRemoteViewing(sessionId, viewing) {
@@ -506,11 +544,13 @@ export function createBrowserHostFoundation(
     state,
     approvals,
     sessions,
+    views,
     commandChains,
     isBackgroundBusy,
     isForegroundBusy,
     pendingReads,
     sendToRenderer,
+    sendToWindow,
     urlPolicy,
     urls,
     nativeView,

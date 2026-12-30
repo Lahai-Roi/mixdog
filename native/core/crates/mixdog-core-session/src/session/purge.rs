@@ -21,9 +21,9 @@ use mixdog_rt::CancellationToken;
 use mixdog_rt::InLane;
 use mixdog_rt::LaneToken;
 use mixdog_rt::MaintenanceIo;
+use mixdog_services::memory::boot::MemoryStack;
 use mixdog_services::memory::forget::Forgetting;
 use mixdog_services::memory::session_search::ingest::SessionSearchIngest;
-use mixdog_services::memory::transcript::TranscriptIngest;
 use mixdog_tools::fs::ReadState;
 
 use super::agent_registry::AgentRegistry;
@@ -36,12 +36,13 @@ use super::tool_events::ToolEventsLog;
 use super::worktree::WorktreeMaintenance;
 use mixdog_store::schema::record::Header;
 
-/// The memory service's transcript ingest as the transcript hook sees it: the read positions
-/// kept per transcript file (`memoryRuntime.forgetTranscripts`).
+/// The memory service as the transcripts see it: what it holds of a deleted conversation, and the
+/// read positions kept per transcript file.
 #[async_trait]
-pub trait IngestOffsets: Send + Sync {
-    /// Drops the persisted position of each transcript; the number of entries removed.
-    async fn forget_transcripts(&self, paths: &[PathBuf]) -> usize;
+pub trait ConversationMemory: Send + Sync {
+    /// Drops the read positions and the recall entries of the conversations recorded as deleted
+    /// (`mixdog_services::memory::deleted::record`).
+    async fn forget_deleted_conversations(&self);
 
     /// Replaces a transcript line for line with `rewrite` of its text, its read position kept on
     /// the same line (`TranscriptIngest::rewrite_transcript`); whether the file changed.
@@ -49,13 +50,13 @@ pub trait IngestOffsets: Send + Sync {
 }
 
 #[async_trait]
-impl IngestOffsets for TranscriptIngest {
-    async fn forget_transcripts(&self, paths: &[PathBuf]) -> usize {
-        TranscriptIngest::forget_transcripts(self, paths).await
+impl ConversationMemory for MemoryStack {
+    async fn forget_deleted_conversations(&self) {
+        MemoryStack::forget_deleted_conversations(self).await;
     }
 
     async fn rewrite_transcript(&self, path: &Path, rewrite: mixdog_services::memory::transcript::LineRewrite) -> std::io::Result<bool> {
-        TranscriptIngest::rewrite_transcript(self, path, rewrite).await
+        self.transcripts().rewrite_transcript(path, rewrite).await
     }
 }
 
@@ -70,14 +71,16 @@ pub struct PurgeOwners {
     pub read_state: Arc<ReadState>,
     /// The prompt-cache warmer: its chain, turns, touch and idle-gap stores and warm use.
     pub warm: Arc<Warmer>,
-    /// The memory service's transcript ingest; `None` when memory is off (Node's
-    /// `memoryRuntime?.forgetTranscripts`).
-    pub ingest_offsets: Option<Arc<dyn IngestOffsets>>,
+    /// The memory service; `None` when memory is off.
+    pub memory: Option<Arc<dyn ConversationMemory>>,
     /// The process's transcript writers: a deleted session's writer is stopped, its queued lines
     /// discarded and its later appends refused before its files go (`purgeSessionTranscripts`).
     pub transcripts: Option<Arc<super::transcript_writer::TranscriptFiles>>,
     /// The provider registry: each provider's connections of the session.
     pub providers: Arc<mixdog_ai::registry::providers::ProviderRegistry>,
+    /// The deletes the user ordered: only with one of those go what the Antigravity CLI keeps of the session in files and what memory
+    /// holds of the conversation.
+    pub user_deletes: Arc<UserDeletes>,
     /// The agent tool's worker-turn observer.
     pub worker_turns: WorkerTurns,
     /// The worker index (`registry.forgetDeletedSession`).
@@ -124,15 +127,25 @@ pub fn project_slug(cwd: &str) -> String {
     resolved.replace('/', "-")
 }
 
+/// What a session leaves once it is deleted: nothing uses it, and that it goes was decided with it.
+const DELETED: mixdog_statefile::Last = mixdog_statefile::Last { unused: true, unchanged: true, allowed: true };
+
+/// Whether the last check lets `path` of the data folder `data` go.
+fn may_go(lane: &InLane<MaintenanceIo>, data: &Path, path: &Path) -> bool {
+    mixdog_statefile::last_check(lane, &mixdog_statefile::kind_root(data, path), path, DELETED).is_ok()
+}
+
 /// `clearOffloadSessionSync`: the session's offloaded tool results (`*.txt`), then its folder.
-fn clear_offloaded(lane: &InLane<MaintenanceIo>, dir: &Path) {
+fn clear_offloaded(lane: &InLane<MaintenanceIo>, data: &Path, dir: &Path) {
     let Ok(names) = mixdog_statefile::list_dir(lane, dir) else { return };
-    for name in names.iter().filter(|name| name.ends_with(".txt")) {
+    for path in names.iter().filter(|name| name.ends_with(".txt")).map(|name| dir.join(name)) {
         mixdog_rt::job_progress();
-        let _ = mixdog_statefile::remove_file(lane, &dir.join(name));
+        if may_go(lane, data, &path) {
+            let _ = mixdog_statefile::remove_file(lane, &path);
+        }
     }
     // `rmdirSync`: only an empty folder goes.
-    if mixdog_statefile::list_dir(lane, dir).is_ok_and(|left| left.is_empty()) {
+    if mixdog_statefile::list_dir(lane, dir).is_ok_and(|left| left.is_empty()) && may_go(lane, data, dir) {
         let _ = mixdog_statefile::remove_dir_all(lane, dir);
     }
 }
@@ -150,10 +163,14 @@ fn remove_transcripts(paths: &[PathBuf]) {
     }
 }
 
-/// `rmSync(dir, { recursive: true, force: true })` / `unlinkSync` that ignores what is gone.
-fn remove_all(lane: &InLane<MaintenanceIo>, targets: &[PathBuf]) {
+/// `rmSync(dir, { recursive: true, force: true })` / `unlinkSync` that ignores what is gone: what a session that is deleted
+/// leaves in `data`.
+fn remove_all(lane: &InLane<MaintenanceIo>, data: &Path, targets: &[PathBuf]) {
     for target in targets {
         mixdog_rt::job_progress();
+        if !may_go(lane, data, target) {
+            continue;
+        }
         let _ = match mixdog_statefile::metadata(lane, target) {
             Ok(meta) if meta.is_dir() => mixdog_statefile::remove_dir_all(lane, target),
             Ok(_) => mixdog_statefile::remove_file(lane, target),
@@ -171,7 +188,7 @@ pub struct FileOwners {
     pub maintenance: MaintenanceIo,
     /// The one read state of the read, edit and apply_patch tools.
     pub read_state: Arc<ReadState>,
-    pub ingest_offsets: Option<Arc<dyn IngestOffsets>>,
+    pub memory: Option<Arc<dyn ConversationMemory>>,
     pub transcripts: Option<Arc<super::transcript_writer::TranscriptFiles>>,
 }
 
@@ -187,8 +204,15 @@ pub struct FileHooks {
 }
 
 impl FileHooks {
+    /// The hooks of deletes the user ordered.
     pub fn new(owners: FileOwners) -> Self {
-        let FileOwners { data_dir, mixdog_home, maintenance, read_state, ingest_offsets, transcripts: writers } = owners;
+        Self::forgetting(owners, |_| true)
+    }
+
+    /// The hooks of deletes of which `forgotten` says, by the session's id, whether memory forgets the conversation: what retention
+    /// removes by age stays remembered.
+    fn forgetting(owners: FileOwners, forgotten: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        let FileOwners { data_dir, mixdog_home, maintenance, read_state, memory, transcripts: writers } = owners;
         let lane = maintenance;
         let data = data_dir.clone();
         let transcript_export = hook(move |id, _| {
@@ -208,16 +232,19 @@ impl FileHooks {
                 return done();
             }
             let dir = data.join("tool-results").join(mixdog_core_run::run_host::artifact::safe_segment(id));
-            on_lane(lane, move |lane| clear_offloaded(lane, &dir))
+            let data = data.clone();
+            on_lane(lane, move |lane| clear_offloaded(lane, &data, &dir))
         });
+        let data = data_dir.clone();
         let transcripts = hook(move |id, cwds| {
-            if id.is_empty() {
+            if !stored_id(id) {
                 return done();
             }
             let projects = mixdog_home.join("projects");
             let cwd_paths: Vec<PathBuf> =
                 cwds.iter().filter(|cwd| !cwd.is_empty()).map(|cwd| projects.join(project_slug(cwd)).join(format!("{id}.jsonl"))).collect();
-            let (writers, offsets, id) = (writers.clone(), ingest_offsets.clone(), id.to_owned());
+            let recorded = memory.is_some() && forgotten(id);
+            let (writers, memory, id, data) = (writers.clone(), memory.clone(), id.to_owned(), data.clone());
             Box::pin(async move {
                 // The writers' own paths first, then the known cwds' (`knownPaths` and `cwds`): the
                 // writer is stopped and refused from here on, so nothing recreates a file below.
@@ -230,16 +257,17 @@ impl FileHooks {
                         paths.push(path);
                     }
                 }
-                let offsets = offsets.filter(|_| !paths.is_empty());
-                on_lane(lane, {
-                    let paths = paths.clone();
-                    move |_| remove_transcripts(&paths)
+                on_lane(lane, move |lane| {
+                    if recorded && let Err(error) = mixdog_services::memory::deleted::record(lane, &data, &id, &paths) {
+                        tracing::warn!(%error, "session delete: the recall entries could not be marked for removal");
+                    }
+                    remove_transcripts(&paths);
                 })
                 .await;
-                // Not awaited: the position blob is a best-effort request to the memory service.
-                if let Some(offsets) = offsets {
-                    drop(mixdog_rt::spawn("session-delete-offsets", mixdog_rt::TaskClass::Work, async move {
-                        offsets.forget_transcripts(&paths).await;
+                // Not awaited: the database may still be opening. The record keeps what this leaves undone.
+                if let Some(memory) = memory {
+                    drop(mixdog_rt::spawn("session-delete-recall", mixdog_rt::TaskClass::Work, async move {
+                        memory.forget_deleted_conversations().await;
                     }));
                 }
             })
@@ -266,34 +294,85 @@ impl FileHooks {
             // The archive (`deleteCompactionArchive`) and the pending sidecar a 1.4.5 daemon left
             // for jobs it never published (`removePendingSidecar`, `compaction-archive-capture.mjs:738`).
             let sessions = data.join("sessions");
-            let [archive, pending] = [format!("{id}.compaction-archive.jsonl"), format!("{id}.compaction-archive.pending")].map(|name| sessions.join(name));
-            let recovery = super::recovery_mark::dir(&data, id);
-            on_lane(lane, move |lane| remove_all(lane, &[archive, pending, recovery]))
+            let paths = [
+                sessions.join(format!("{id}.compaction-archive.jsonl")),
+                sessions.join(format!("{id}.compaction-archive.pending")),
+                super::recovery_mark::dir(&data, id),
+            ];
+            let data = data.clone();
+            on_lane(lane, move |lane| remove_all(lane, &data, &paths))
         });
         let scratch_dir = hook(move |id, _| {
             let Some(dir) = mixdog_tools::exec::session_scratch_dir(&data_dir, id) else { return done() };
             // Earlier versions named the folder after the full id.
             let legacy = data_dir.join("scratch").join(id);
-            on_lane(lane, move |lane| remove_all(lane, &[dir, legacy]))
+            let data = data_dir.clone();
+            on_lane(lane, move |lane| remove_all(lane, &data, &[dir, legacy]))
         });
         Self { transcript_export, tool_result_offload, transcripts, read_cache, connector_accounts, compaction_archive, scratch_dir }
     }
 }
 
+/// The sessions whose delete the user ordered, for as long as it runs. A delete by age or by a sweep is never among them.
+/// Two orders for one session may overlap: it stays among them until the last ends.
+#[derive(Default)]
+pub struct UserDeletes(std::sync::Mutex<std::collections::HashMap<String, usize>>);
+
+impl UserDeletes {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin(&self, session_id: &str) {
+        *self.sessions().entry(session_id.to_owned()).or_default() += 1;
+    }
+
+    fn end(&self, session_id: &str) {
+        let mut sessions = self.sessions();
+        if let Some(orders) = sessions.get_mut(session_id) {
+            *orders -= 1;
+            if *orders == 0 {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    fn is_under_way(&self, session_id: &str) -> bool {
+        self.sessions().contains_key(session_id)
+    }
+}
+
+/// The provider registry's hook, with the Antigravity CLI's files of the session where the user ordered the delete. Any other
+/// delete leaves them to the storage page.
+fn provider_connections_hook(
+    providers: Arc<mixdog_ai::registry::providers::ProviderRegistry>,
+    files: Arc<mixdog_ai::providers::antigravity_cli::SessionFiles>,
+    user_deletes: Arc<UserDeletes>,
+) -> Arc<dyn PurgeHook> {
+    hook(move |id, cwds| {
+        providers.release_session(id);
+        if !user_deletes.is_under_way(id) {
+            return done();
+        }
+        let (files, id, cwds) = (files.clone(), id.to_owned(), cwds.to_vec());
+        Box::pin(async move { files.forget(&id, &cwds).await })
+    })
+}
+
 impl PurgeHooks {
     /// The hooks bound to `owners`, in a booted 1.4.5 daemon's order.
     pub fn new(owners: PurgeOwners) -> Self {
-        let PurgeOwners { data_dir, mixdog_home, maintenance, read_state, warm, ingest_offsets, transcripts, providers, worker_turns, agents, retention } =
+        let PurgeOwners { data_dir, mixdog_home, maintenance, read_state, warm, memory, transcripts, providers, user_deletes, worker_turns, agents, retention } =
             owners;
-        let files = FileHooks::new(FileOwners { data_dir, mixdog_home, maintenance, read_state, ingest_offsets, transcripts });
+        let provider_files = Arc::new(mixdog_ai::providers::antigravity_cli::SessionFiles::new(&data_dir, maintenance));
+        let ordered = user_deletes.clone();
+        let files =
+            FileHooks::forgetting(FileOwners { data_dir, mixdog_home, maintenance, read_state, memory, transcripts }, move |id| ordered.is_under_way(id));
         let cache_warm = hook(move |id, _| {
             warm.purge_session(id);
             done()
         });
-        let provider_connections = hook(move |id, _| {
-            providers.release_session(id);
-            done()
-        });
+        let provider_connections = provider_connections_hook(providers, provider_files, user_deletes);
         let worker_turns = hook(move |id, _| {
             worker_turns.forget(id);
             done()
@@ -388,6 +467,8 @@ pub struct SessionReleases {
     pub ended: Vec<SessionRelease>,
     /// The session was deleted: what must outlive a close (a closed session can still be asked of) goes. A delete is an end too.
     pub deleted: Vec<SessionRelease>,
+    /// Told of each delete the user orders, from its start to its end: the purge hooks ask it.
+    pub user_deletes: Arc<UserDeletes>,
 }
 
 impl SessionReleases {
@@ -561,12 +642,14 @@ impl DeleteSeams for SessionDeletion {
     }
 
     async fn user_delete_asked(&self, session_id: &str) {
+        self.releases.user_deletes.begin(session_id);
         if let Some(memory) = &self.memory {
             memory.asked(session_id).await;
         }
     }
 
     async fn user_delete_ended(&self, session_id: &str, gone: bool) {
+        self.releases.user_deletes.end(session_id);
         match &self.memory {
             Some(memory) if gone => memory.deleted(session_id).await,
             Some(memory) => memory.kept(session_id).await,
@@ -575,6 +658,7 @@ impl DeleteSeams for SessionDeletion {
     }
 
     fn user_delete_untold(&self, session_id: &str) {
+        self.releases.user_deletes.end(session_id);
         if let Some(memory) = &self.memory {
             memory.unsure(session_id);
         }
@@ -588,5 +672,95 @@ impl DeleteSeams for SessionDeletion {
 
     fn thread_deleted(&self, thread: &ThreadId) {
         self.deleted.publish(thread);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test setup")]
+mod tests {
+    use super::*;
+
+    /// The memory service: whether the conversation was on record, and its transcript gone, when it was asked.
+    struct Asked(PathBuf, PathBuf, tokio::sync::mpsc::UnboundedSender<(bool, bool)>);
+
+    #[async_trait]
+    impl ConversationMemory for Asked {
+        async fn forget_deleted_conversations(&self) {
+            let _ = self.2.send((self.0.exists(), !self.1.exists()));
+        }
+
+        async fn rewrite_transcript(&self, _: &Path, _: mixdog_services::memory::transcript::LineRewrite) -> std::io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_puts_the_conversation_on_record_and_has_its_recall_entries_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, cwd) = (dir.path().join("data"), dir.path().join("work").to_string_lossy().into_owned());
+        let transcript = dir.path().join("projects").join(project_slug(&cwd)).join("sess_gone.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let (asked, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let record = data_dir.join("deleted-conversations").join("sess_gone.json");
+        let user_deletes = Arc::new(UserDeletes::default());
+        let ordered = user_deletes.clone();
+        let owners = FileOwners {
+            data_dir,
+            mixdog_home: dir.path().to_path_buf(),
+            maintenance: mixdog_rt::testing::tokens().maintenance_io,
+            read_state: Arc::new(ReadState::new(None)),
+            memory: Some(Arc::new(Asked(record.clone(), transcript.clone(), asked))),
+            transcripts: None,
+        };
+        let hooks = FileHooks::forgetting(owners, move |id| ordered.is_under_way(id));
+        hooks.transcripts.purge("sess_gone", std::slice::from_ref(&cwd)).await;
+        assert_eq!(answers.recv().await, Some((false, true)), "what goes by age stays remembered");
+
+        std::fs::write(&transcript, "{}\n").unwrap();
+        user_deletes.begin("sess_gone");
+        hooks.transcripts.purge("sess_gone", std::slice::from_ref(&cwd)).await;
+        assert_eq!(answers.recv().await, Some((true, true)));
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(kept["transcripts"][0], transcript.to_string_lossy().as_ref());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_delete_the_user_ordered_takes_the_antigravity_conversation_along() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("acp-agents").join("runtime").join("acct");
+        let conversation = "0a1b2c3d-0000-4000-8000-000000000001";
+        let database = account.join("antigravity-cli").join("conversations").join(format!("{conversation}.db"));
+        let key: String = sha2::Sha256::digest("sess_a\0/here").iter().map(|byte| format!("{byte:02x}")).collect();
+        let checkpoint = account.join("mixdog-sessions").join(format!("{key}.json"));
+        for (file, text) in
+            [(&database, "turns".to_owned()), (&checkpoint, serde_json::json!({ "conversation_id": conversation, "session": "sess_a" }).to_string())]
+        {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let user_deletes = Arc::new(UserDeletes::default());
+        let hook = provider_connections_hook(
+            Arc::new(mixdog_ai::registry::providers::ProviderRegistry::new(Arc::new(super::super::testing::NoProviders))),
+            Arc::new(mixdog_ai::providers::antigravity_cli::SessionFiles::new(dir.path(), mixdog_rt::testing::tokens().maintenance_io)),
+            user_deletes.clone(),
+        );
+        let cwds = ["/here".to_owned()];
+
+        user_deletes.begin("sess_b");
+        hook.purge("sess_a", &cwds).await;
+        assert!(database.exists() && checkpoint.exists(), "a delete by age or by a sweep leaves them");
+
+        user_deletes.begin("sess_a");
+        user_deletes.end("sess_a");
+        hook.purge("sess_a", &cwds).await;
+        assert!(database.exists() && checkpoint.exists(), "the order ended");
+
+        user_deletes.begin("sess_a");
+        user_deletes.begin("sess_a");
+        user_deletes.end("sess_a");
+        hook.purge("sess_a", &cwds).await;
+        assert!(!database.exists() && !checkpoint.exists());
     }
 }

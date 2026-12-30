@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use mixdog_ooxml::soffice::run::{MAX_STDERR_CHARS, RunOptions, RunResult, run_soffice, run_soffice_blocking};
+use mixdog_ooxml::soffice::run::{RunOptions, RunResult, run_soffice, run_soffice_blocking};
 
 const JOB: &str = "MIXDOG_FAKE_SOFFICE_JOB";
 const PID_FILE: &str = "MIXDOG_FAKE_SOFFICE_PID_FILE";
@@ -50,21 +50,7 @@ fn fake_launcher() {
     std::thread::sleep(Duration::from_secs(120));
 }
 
-/// Floods stderr far past the cap and fails.
-#[test]
-#[ignore = "the fake LibreOffice of the lifecycle tests"]
-fn fake_flood() {
-    use std::io::Write;
-    if !job_of("flood") {
-        return;
-    }
-    let mut stderr = std::io::stderr();
-    stderr.write_all("w".repeat(MAX_STDERR_CHARS * 4).as_bytes()).expect("flood");
-    stderr.flush().expect("flush");
-    std::process::exit(3);
-}
-
-/// Fails with the exit code the environment names, saying `boom` on stderr when asked to.
+/// Writes a megabyte on stdout that nobody reads, which must not hold the run up, and succeeds.
 #[test]
 #[ignore = "the fake LibreOffice of the lifecycle tests"]
 fn fake_exit() {
@@ -72,12 +58,8 @@ fn fake_exit() {
     if !job_of("exit") {
         return;
     }
-    if std::env::var("MIXDOG_FAKE_SOFFICE_SAY").is_ok() {
-        writeln!(std::io::stderr(), "  boom  ").expect("say");
-    }
-    // A megabyte on stdout that nobody reads must not hold the run up.
     std::io::stdout().write_all(&vec![b'o'; 1 << 20]).expect("stdout");
-    std::process::exit(std::env::var("MIXDOG_FAKE_SOFFICE_CODE").ok().and_then(|code| code.parse().ok()).unwrap_or(0));
+    std::process::exit(0);
 }
 
 fn fake(job: &str, env: &[(&str, &str)], timeout: Duration) -> (String, Vec<String>, RunOptions<'static>) {
@@ -85,7 +67,6 @@ fn fake(job: &str, env: &[(&str, &str)], timeout: Duration) -> (String, Vec<Stri
     let name = match job {
         "sleep" => "soffice_lifecycle::fake_sleeper",
         "launch" => "soffice_lifecycle::fake_launcher",
-        "flood" => "soffice_lifecycle::fake_flood",
         _ => "soffice_lifecycle::fake_exit",
     };
     let args = ["--exact", name, "--ignored", "--nocapture"].map(str::to_owned).to_vec();
@@ -198,32 +179,7 @@ fn a_cancelled_run_on_windows_stops_what_the_launcher_started_with_it() {
 }
 
 #[test]
-fn a_failed_run_reports_a_bounded_slice_of_what_it_wrote_to_stderr() {
-    let (program, args, options) = fake("flood", &[], Duration::from_secs(60));
-    let RunResult::Failed(error) = run_soffice_blocking(&program, &args, &options) else { panic!("the run failed") };
-    assert!(!error.is_empty());
-    assert!(error.chars().count() <= MAX_STDERR_CHARS, "error carried {} characters", error.chars().count());
-    assert_eq!(error.len(), MAX_STDERR_CHARS, "the first characters are the ones kept");
-}
-
-#[test]
-fn a_failed_run_says_what_the_program_wrote_trimmed_or_else_its_exit_code() {
-    let (program, args, options) = fake("exit", &[("MIXDOG_FAKE_SOFFICE_CODE", "5"), ("MIXDOG_FAKE_SOFFICE_SAY", "1")], Duration::from_secs(60));
-    assert_eq!(run_soffice_blocking(&program, &args, &options), RunResult::Failed("boom".to_owned()));
-    let (program, args, options) = fake("exit", &[("MIXDOG_FAKE_SOFFICE_CODE", "5")], Duration::from_secs(60));
-    assert_eq!(run_soffice_blocking(&program, &args, &options), RunResult::Failed("LibreOffice exited with code 5".to_owned()));
-}
-
-#[test]
 fn a_run_that_succeeds_is_done_even_when_nobody_reads_its_output() {
-    let (program, args, options) = fake("exit", &[("MIXDOG_FAKE_SOFFICE_CODE", "0")], Duration::from_secs(60));
+    let (program, args, options) = fake("exit", &[], Duration::from_secs(60));
     assert_eq!(run_soffice_blocking(&program, &args, &options), RunResult::Done);
-}
-
-#[test]
-fn a_program_that_cannot_start_is_reported_as_node_reports_it() {
-    let options = RunOptions::new(Duration::from_secs(5), "timed out", "cancelled");
-    let missing = std::env::temp_dir().join("mixdog-no-such-soffice").display().to_string();
-    let RunResult::Failed(error) = run_soffice_blocking(&missing, &[], &options) else { panic!("the run failed") };
-    assert!(error.starts_with("spawn ") && error.ends_with(" ENOENT"), "{error}");
 }

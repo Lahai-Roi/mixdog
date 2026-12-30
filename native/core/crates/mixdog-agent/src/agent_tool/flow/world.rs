@@ -130,13 +130,15 @@ pub trait SpawnWorld: Send + Sync {
 
 /// The Lead workspace gate a spawn goes through (`admission-gate.mjs`), the session runtime's own:
 /// a spawn is prepared under it and runs in the root a worktree-bound Lead locks its workers to.
+#[async_trait]
 pub trait SpawnAdmission: Send + Sync {
     /// `getWorkspaceCwdLock(ownerIds)`: the execution root a Lead in a worktree locks its workers to.
     fn workspace_cwd_lock(&self, owner_ids: &[String]) -> Option<String>;
-    /// `enterWorkerSpawn(ownerIds)`: held while a worker is prepared, so no Lead workspace
+    /// `enterWorkerSpawn(ownerIds)`: held until the worker's first turn has started, so no Lead workspace
     /// transition runs in the meantime; refused (Node throws) while one of those Leads' workspace
-    /// changes, with the refusal's message.
-    fn enter_worker_spawn(&self, owner_ids: &[String]) -> Result<Box<dyn Send>, String>;
+    /// changes or `cwd` is being removed, with the refusal's message. `cwd`: the folder the worker is to work in, which no
+    /// removal takes meanwhile.
+    async fn enter_worker_spawn(&self, owner_ids: &[String], cwd: &str) -> Result<Box<dyn Send>, String>;
 }
 
 /// A worker session reused by a `send`, and the manager and surface that hold it.

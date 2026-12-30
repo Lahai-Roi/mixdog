@@ -10,11 +10,20 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::locks::path_key;
 use crate::repo::hex;
+use crate::worktree::activity::uuid_like;
 use crate::worktree::registry::STORE_DIR;
 
 pub const SLUG_MAX_LENGTH: usize = 40;
 const FALLBACK_SLUG: &str = "task";
 const NAME_MAX_LENGTH: usize = 64;
+const ADJECTIVES: &[&str] = &[
+    "amber", "bright", "brisk", "calm", "clear", "cosy", "crisp", "early", "fresh", "gentle", "golden", "green", "happy", "kind", "light", "lively", "lucky",
+    "mellow", "mild", "neat", "noble", "quick", "quiet", "silver", "smooth", "snowy", "steady", "sunny", "swift", "tidy", "warm", "wise",
+];
+const NOUNS: &[&str] = &[
+    "acorn", "bay", "birch", "breeze", "brook", "cedar", "cloud", "comet", "coral", "dune", "fern", "field", "forest", "garden", "harbor", "hill", "island",
+    "lake", "lantern", "leaf", "maple", "meadow", "moon", "orchard", "pebble", "pine", "reef", "river", "stone", "valley", "wave", "willow",
+];
 
 /// Why `name` cannot be a worktree slug (folder name and branch component), or `None`.
 pub fn name_error(name: &str) -> Option<&'static str> {
@@ -67,7 +76,20 @@ fn trim_slug(value: &str, max: usize) -> String {
     cut.trim_end_matches('-').to_owned()
 }
 
-/// A short, Windows-safe folder name and branch suffix derived from the task's first message.
+/// A random adjective and noun: `quiet-harbor`.
+fn word_pair() -> String {
+    let drawn = u32::from_str_radix(&uuid_like()[..8], 16).expect("hex digits") as usize;
+    format!("{}-{}", ADJECTIVES[drawn % ADJECTIVES.len()], NOUNS[drawn / ADJECTIVES.len() % NOUNS.len()])
+}
+
+/// [`slug_from_hint`] of a task's first message; a word pair too when all it has is digits or a single letter.
+pub fn slug_from_prompt(prompt: &str) -> String {
+    let slug = slug_from_hint(prompt);
+    if slug.len() == 1 || !slug.bytes().any(|b| b.is_ascii_lowercase()) { word_pair() } else { slug }
+}
+
+/// A short, Windows-safe folder name and branch suffix derived from `hint`: its Latin words and digits, or a word pair when it
+/// has none.
 pub fn slug_from_hint(hint: &str) -> String {
     let mut slug = String::new();
     // `normalize('NFKD')`, the combining marks (U+0300..U+036F) dropped, lower-cased, then every run of anything else a space.
@@ -88,7 +110,7 @@ pub fn slug_from_hint(hint: &str) -> String {
         slug = next;
     }
     if slug.is_empty() {
-        slug = FALLBACK_SLUG.to_owned();
+        slug = word_pair();
     }
     if is_reserved(&slug) {
         slug = format!("{slug}-{FALLBACK_SLUG}");
@@ -123,68 +145,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slugs_come_from_the_first_words_and_stay_unique() {
-        assert_eq!(slug_from_hint("Fix the Login bug!"), "fix-the-login-bug");
-        assert_eq!(slug_from_hint("!!!"), "task");
-        assert_eq!(slug_from_hint("con"), "con-task");
-        let taken = ["task".to_owned(), "task-2".to_owned()];
-        assert_eq!(unique_slug("task", |c| taken.iter().any(|t| t == c)), "task-3");
-        assert!(name_error("a..b").is_some());
-        assert!(name_error("ok-name_1.2").is_none());
-    }
-
-    /// `<prefix>-` and exactly eight lowercase hex digits.
-    fn is_random_suffixed(candidate: &str, prefix: &str) -> bool {
-        candidate
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    }
-
-    /// Accents fold to their base letters, anything else becomes a word break, words join with `-` while the slug stays within 40
-    /// characters, and a first word longer than that is cut and loses a trailing `-`.
-    #[test]
-    fn a_hint_becomes_a_folded_lowercase_dashed_slug_within_the_length_limit() {
-        assert_eq!(slug_from_hint("Résumé  Déjà-vu: 42 things"), "resume-deja-vu-42-things");
-        assert_eq!(slug_from_hint("  ...  "), "task");
-        assert_eq!(slug_from_hint("日本語"), "task");
-        // 30 + 1 + 9 fits exactly; one more letter does not, so the slug stops before that word.
-        let thirty = "a".repeat(30);
-        assert_eq!(slug_from_hint(&format!("{thirty} bbbbbbbbb")), format!("{thirty}-bbbbbbbbb"));
-        assert_eq!(slug_from_hint(&format!("{thirty} bbbbbbbbbb ccc")), thirty);
-        assert_eq!(slug_from_hint(&"z".repeat(60)), "z".repeat(40));
-        for reserved in ["con", "PRN", "aux", "nul", "com1", "lpt9"] {
-            assert_eq!(slug_from_hint(reserved), format!("{}-task", reserved.to_lowercase()), "{reserved}");
-        }
-        assert!(name_error(&slug_from_hint("Fix the Login bug!")).is_none());
-    }
-
-    /// A taken base is followed by `-2`, `-3`, …; the suffix counts inside the 40-character limit; after fifty candidates the
-    /// answer is the base and eight hex digits; an invalid base falls back to `task`.
-    #[test]
-    fn a_taken_slug_gets_a_numeric_then_a_random_suffix_within_the_limit() {
-        let taken = ["fix".to_owned(), "fix-2".to_owned(), "fix-4".to_owned()];
-        assert_eq!(unique_slug("fix", |c| taken.iter().any(|t| t == c)), "fix-3");
-        assert_eq!(unique_slug("not valid!", |c| c == "task"), "task-2");
-        let long = "a".repeat(40);
-        let slug = unique_slug(&long, |c| c == long);
-        assert_eq!(slug, format!("{}-2", "a".repeat(38)));
-        let slug = unique_slug("fix", |candidate| !is_random_suffixed(candidate, "fix"));
-        assert!(is_random_suffixed(&slug, "fix"), "{slug}");
-        let slug = unique_slug(&long, |candidate| !is_random_suffixed(candidate, &"a".repeat(31)));
-        assert!(is_random_suffixed(&slug, &"a".repeat(31)) && slug.len() == 40 && name_error(&slug).is_none(), "{slug}");
-    }
-
-    #[test]
     fn a_name_that_cannot_be_a_folder_or_a_branch_is_refused_with_its_reason() {
         assert_eq!(name_error(""), Some("a name is required"));
         assert_eq!(name_error(&"a".repeat(65)), Some("at most 64 characters"));
         assert!(name_error(&"a".repeat(64)).is_none());
+        assert!(name_error("ok-name_1.2").is_none());
         for bad in ["-lead", ".lead", "a b", "a/b", "é"] {
             assert_eq!(name_error(bad), Some("use letters, digits, \".\", \"_\" or \"-\", starting with a letter or digit"), "{bad}");
         }
         for bad in ["a..b", "trail.", "x.lock", "X.LOCK"] {
             assert_eq!(name_error(bad), Some("not a valid git branch component"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_task_whose_first_message_has_no_usable_latin_word_is_named_by_a_word_pair() {
+        let is_pair = |slug: &str| slug.split_once('-').is_some_and(|(adjective, noun)| ADJECTIVES.contains(&adjective) && NOUNS.contains(&noun));
+        for prompt in ["", "로그인 화면을 고쳐줘", "ログインを直して", "修复登录", "3번 버그", "2024 12", "x", "A안으로 해줘"] {
+            let slug = slug_from_prompt(prompt);
+            assert!(is_pair(&slug) && name_error(&slug).is_none(), "{prompt}: {slug}");
+            assert_eq!(slug_from_hint(&slug), slug);
+            assert_eq!(unique_slug(&slug, |name| name == slug), format!("{slug}-2"));
+        }
+        for (prompt, slug) in [("Fix the login page", "fix-the-login-page"), ("API 오류 고쳐줘", "api"), ("v2 배포", "v2"), ("con", "con-task")] {
+            assert_eq!(slug_from_prompt(prompt), slug);
+        }
+        for given in ["7", "x"] {
+            assert_eq!(slug_from_hint(given), given);
         }
     }
 }

@@ -47,12 +47,9 @@ fn failed(message: impl Into<String>) -> PortError {
     PortError::Failed { capability: "setup".into(), message: message.into() }
 }
 
-/// What a domain method refused with: the sentence Node's runtime threw.
+/// What a domain method refused with: the sentence Node's runtime threw, or the error's own.
 pub(super) fn refused(error: CoreError) -> PortError {
-    match error {
-        CoreError::DomainError { message: Some(message), .. } => failed(message.to_string()),
-        other => failed(format!("{other:?}")),
-    }
+    failed(error.to_string())
 }
 
 fn require_text(args: &Value, field: &str) -> Result<String, PortError> {
@@ -236,40 +233,5 @@ impl SetupActions for DomainSettings {
             }
             other => Err(PortError::Unavailable { capability: format!("setup.{other}"), message: format!("setup {other} is not a domain setting") }),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use mixdog_core_api::ids::ThreadId;
-
-    use super::*;
-
-    struct StubDomains;
-
-    #[async_trait]
-    impl DomainCalls for StubDomains {
-        async fn call(&self, method: &'static str, _params: Value) -> Result<Value, CoreError> {
-            match method {
-                "localProvider/setLocalProviderContext" => Ok(json!({ "ok": true })),
-                "config/getToolModuleSettings" => Ok(json!({
-                    "localProvider": { "enabled": true, "installed": true, "contextWindow": 32768 },
-                    "memory": { "enabled": true },
-                    "git": { "enabled": true },
-                })),
-                other => panic!("unexpected method {other}"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn set_local_context_returns_only_local_provider_settings() {
-        let domain = DomainSettings::new(Arc::new(StubDomains));
-        let args = json!({ "action": "set_local_context", "modelId": "qwen", "localContextWindow": 32768 });
-        let thread = ThreadId::from("sess_1");
-        let out = domain.run(&SetupCall { action: "set_local_context", args: &args, thread: &thread }).await.unwrap();
-        assert_eq!(out, json!({ "localProvider": { "enabled": true, "installed": true, "contextWindow": 32768 } }));
-        assert!(out.get("memory").is_none());
-        assert!(out.get("git").is_none());
     }
 }

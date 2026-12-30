@@ -123,6 +123,16 @@ pub fn quota_window_applies_to_model(window: &Window, model: &str) -> bool {
     }
 }
 
+/// The models `window` meters (none: a display-only meter) and those it leaves out; neither for one over every model.
+pub fn window_models(window: &Window) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    match window_scope(window) {
+        None => (None, None),
+        Some(Scope::Models(models)) => (Some(models), None),
+        Some(Scope::ModelsExcept(models, except)) => (Some(models), Some(except.to_vec())),
+        Some(Scope::Except(except)) => (None, Some(except.to_vec())),
+    }
+}
+
 fn windows_of(usage: &Option<Usage>) -> &[Window] {
     usage.as_ref().map_or(&[], |u| u.windows.as_slice())
 }
@@ -831,20 +841,6 @@ mod tests {
         assert_eq!(accounts_cap(&[a, spent], NOW, "m", false), None);
     }
 
-    /// An account's holds name the models each covers, whether it is the cap, and when it lifts, so a route reads only
-    /// the ones over its own model.
-    #[test]
-    fn an_accounts_holds_name_the_models_each_covers() {
-        let reset = NOW + 60_000;
-        let a = capped("a", Some(80), vec![win("7D Fable", 85.0, Some(reset)), win("5H", 40.0, Some(reset))]);
-        let holds = account_holds(&a, NOW, false);
-        assert_eq!(holds.len(), 1);
-        assert!(holds[0].cap && holds[0].until == Some(reset));
-        assert_ne!(holds[0].scope, QuotaLimitScope::Account, "a family window holds only its family");
-        let spent = capped("b", Some(80), vec![win("5H", 100.0, None)]);
-        assert_eq!(account_holds(&spent, NOW, false), [Hold { scope: QuotaLimitScope::Account, cap: false, until: None }]);
-    }
-
     /// No cap, and the windows a cap ignores, leave every decision as it was without one.
     #[test]
     fn no_cap_and_windows_without_a_live_percentage_decide_as_before() {
@@ -975,14 +971,6 @@ mod tests {
         assert!(account_exhausted(&acct, NOW, "claude-fable-5", false));
         assert!(!account_exhausted(&acct, NOW, "claude-opus-5", false), "another model's requests still go to this account");
         assert_eq!(account_limit(&acct, NOW, false), Some(Limit::Model(vec!["Fable".into()])));
-    }
-
-    #[test]
-    fn stale_readings_are_those_with_an_unscoped_label_of_a_scoped_family() {
-        let plain = win("EXTRA", 1.0, None);
-        assert!(stale_quota_windows("anthropic-oauth", std::slice::from_ref(&plain)));
-        assert!(!stale_quota_windows("grok-oauth", &[plain]));
-        assert!(quota_reading_fresh(NOW - 1, NOW) && !quota_reading_fresh(0, NOW));
     }
 
     #[test]

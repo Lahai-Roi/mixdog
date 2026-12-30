@@ -552,34 +552,6 @@ pub fn transpose(matrix: &Value) -> Result<Value, Failure> {
     Ok(Value::Array((0..first.len()).map(|at| Value::Array(rows.iter().map(|row| cell(row, at)).collect())).collect()))
 }
 
-/// `findField(database, title)`: the index of the column whose first row is `title`, else `#VALUE!`.
-pub fn find_field(database: &[Value], title: &Value) -> Value {
-    let head = |row: &Value| match row {
-        Value::Array(items) => items.first().cloned().unwrap_or(Value::Undefined),
-        _ => Value::Undefined,
-    };
-    database.iter().position(|row| js_strict_equals(&head(row), title)).map_or(Value::Error(ErrorValue::Value), |at| Value::Number(at as f64))
-}
-
-/// `initial(array, idx)`: the array without its last `idx` (one by default) elements; a value that is not an array is
-/// returned as it is.
-pub fn initial(array: &Value, idx: Option<usize>) -> Value {
-    let Value::Array(items) = array else {
-        return array.clone();
-    };
-    let idx = idx.filter(|idx| *idx != 0).unwrap_or(1);
-    Value::Array(items[..items.len().saturating_sub(idx)].to_vec())
-}
-
-/// `rest(array, idx)`: the array without its first `idx` (one by default) elements.
-pub fn rest(array: &Value, idx: Option<usize>) -> Value {
-    let Value::Array(items) = array else {
-        return array.clone();
-    };
-    let idx = idx.filter(|idx| *idx != 0).unwrap_or(1);
-    Value::Array(items.get(idx..).unwrap_or_default().to_vec())
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Criteria: `COUNTIF(range, ">5")` and its family
 
@@ -774,16 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn flatten_splices_arrays_of_any_depth_in_order() {
-        let nested = Value::Array(vec![n(1.0), Value::Array(vec![n(2.0), Value::Array(vec![n(3.0)])]), Value::Array(vec![])]);
-        let flat = flatten(&[nested, n(4.0), Value::Array(vec![n(5.0)])]);
-        let numbers: Vec<f64> = flat.iter().map(number_of).collect();
-        assert_eq!(numbers, [1.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(flatten(&[]).len(), 0);
-        assert_eq!(flatten(&[Value::text("a")]).len(), 1);
-    }
-
-    #[test]
     fn parse_bool_and_string() {
         assert!(matches!(parse_bool(&Value::text("true")), Value::Bool(true)));
         assert!(matches!(parse_bool(&n(0.0)), Value::Bool(false)));
@@ -848,9 +810,6 @@ mod tests {
         assert_eq!(get_matrix_size(&[Value::Array(vec![n(1.0), n(2.0)]), Value::Array(vec![n(3.0)])]), (2, 2));
         assert!(matches!(create_matrix(&n(0.0), &n(2.0)), Ok(Value::Error(ErrorValue::Value))));
         assert!(matches!(create_matrix(&Value::Undefined, &n(2.0)), Ok(Value::Error(ErrorValue::Na))));
-        assert!(
-            matches!(find_field(&[Value::Array(vec![Value::text("a")]), Value::Array(vec![Value::text("b")])], &Value::text("b")), Value::Number(at) if at == 1.0)
-        );
     }
 
     #[test]

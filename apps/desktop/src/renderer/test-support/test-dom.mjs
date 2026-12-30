@@ -1,13 +1,40 @@
 import { createRequire } from 'node:module';
 import { act } from 'react';
+import { pageParseBudget } from '../live-parse-budget';
+import { REPLY_STYLE_KEY } from './reply-style.mjs';
 
 // react-dom decides at load time whether a DOM exists, and jsdom is expensive to parse when a file only
 // imports non-DOM helpers or skips DOM tests, so both load lazily on first use.
 const require = createRequire(import.meta.url);
+// These tests render again before a frame is drawn, on a machine whose speed is no reader's.
+pageParseBudget.frameMs = Number.POSITIVE_INFINITY;
 let cachedJsdom;
 function getJsdom() {
   cachedJsdom ??= require('jsdom').JSDOM;
   return cachedJsdom;
+}
+
+/** jsdom renders no boxes, so nothing is ever measured but a page's frame and the picture over it: those are given a box at
+ *  once, as in a window that shows them (visualize-frame-size.ts), so their pages load. */
+export class FrameSizeObserver {
+  #observed = new Set();
+  #callback;
+  constructor(callback) {
+    this.#callback = callback;
+  }
+  observe(target) {
+    if (!target.matches('iframe, .visualize-last-picture')) return;
+    this.#observed.add(target);
+    queueMicrotask(() => {
+      if (this.#observed.has(target)) this.#callback([{ target, contentRect: { width: 400, height: 300 } }], this);
+    });
+  }
+  unobserve(target) {
+    this.#observed.delete(target);
+  }
+  disconnect() {
+    this.#observed.clear();
+  }
 }
 
 const BASE_GLOBALS = ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT'];
@@ -84,6 +111,7 @@ function withSectionsForLegacyPool(host) {
  * @param {object} [options.jsdom]           extra JSDOM options (url defaults to https://mixdog.test/)
  * @param {string[]} [options.expose]        window properties also installed as globals (HTMLElement, Node, ...)
  * @param {Record<string, unknown>} [options.globals]  arbitrary extra globals (e.g. navigator override)
+ * @param {string} [options.replyStyle]      how much of a turn's work the conversation shows (default all of it)
  * @param {boolean} [options.actEnvironment] set IS_REACT_ACT_ENVIRONMENT (default true)
  * @param {string|false} [options.rootId]    when set, createRoot on that element and unmount on restore ('root' default with default html)
  */
@@ -93,12 +121,14 @@ export function installTestDom(t, options = {}) {
     jsdom = {},
     expose = [],
     globals = {},
+    replyStyle = 'full',
     actEnvironment = true,
     rootId = false,
   } = options;
   const JSDOM = getJsdom();
   const dom = new JSDOM(html, { url: 'https://mixdog.test/', ...jsdom });
   const { window } = dom;
+  if (replyStyle && window.origin !== 'null') window.localStorage.setItem(REPLY_STYLE_KEY, replyStyle);
   // Frames still pending at restore are cancelled: one firing after it would
   // find requestAnimationFrame gone.
   const frames = new Set();
@@ -133,15 +163,8 @@ export function installTestDom(t, options = {}) {
       frames.delete(handle);
       clearTimeout(handle);
     },
-    // jsdom has no ResizeObserver and renders no boxes, so this one never delivers. A suite that drives resizes
-    // installs its own, before this call or through `globals`.
-    ResizeObserver:
-      globalThis.ResizeObserver ??
-      class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
+    // A suite that drives resizes installs its own, before this call or through `globals`.
+    ResizeObserver: globalThis.ResizeObserver ?? FrameSizeObserver,
     ...Object.fromEntries(expose.map((key) => [key, window[key]])),
     ...globals,
   };

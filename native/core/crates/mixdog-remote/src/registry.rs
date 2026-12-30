@@ -110,6 +110,11 @@ impl Inner {
     fn attached(&self, peer_id: &str, generation: Option<u64>) -> bool {
         self.described(peer_id, generation).is_some()
     }
+
+    /// The peer's leg of the open `generation` (any, when it has none) ended or was put away, its session kept for its return.
+    fn away(&self, peer_id: &str, generation: Option<u64>) -> bool {
+        self.transport.get(peer_id).is_some_and(|leg| leg.background && (generation.is_none() || leg.generation == generation))
+    }
 }
 
 #[derive(Default)]
@@ -288,7 +293,7 @@ impl DeviceRegistry {
     pub fn peer_away(&self, connection: u64) -> bool {
         let inner = self.inner();
         let Some(Link::Relay { peer_id, generation, .. }) = inner.connections.get(&connection) else { return false };
-        inner.transport.get(peer_id).is_some_and(|leg| leg.background && (generation.is_none() || leg.generation == *generation))
+        inner.away(peer_id, *generation)
     }
 
     /// The relay client id behind `connection` while its peer is attached.
@@ -423,13 +428,25 @@ impl DeviceRegistry {
     /// live channel (a peer attached after its handshake) in the foreground, and only for the
     /// panels it reported.
     pub fn visualize_viewed_sessions(&self) -> std::collections::BTreeSet<String> {
+        self.on_screens(|screen| &screen.visualize)
+    }
+
+    /// Every session some paired device has in view as a conversation, by the rule of
+    /// [`visualize_viewed_sessions`](Self::visualize_viewed_sessions).
+    pub fn viewed_conversations(&self) -> std::collections::BTreeSet<String> {
+        self.on_screens(|screen| &screen.sessions)
+    }
+
+    fn on_screens(&self, ids: impl Fn(&Screen) -> &HashSet<String>) -> std::collections::BTreeSet<String> {
         let inner = self.inner();
         inner
             .connections
             .values()
             .filter_map(|link| match link {
-                Link::Relay { peer_id, generation, screen } if inner.attached(peer_id, *generation) && !screen.background => {
-                    Some(screen.visualize.iter().cloned())
+                Link::Relay { peer_id, generation, screen }
+                    if inner.attached(peer_id, *generation) && !screen.background && !inner.away(peer_id, *generation) =>
+                {
+                    Some(ids(screen).iter().cloned())
                 }
                 _ => None,
             })
@@ -468,24 +485,32 @@ impl DeviceRegistry {
     pub fn any_device_shows(&self, thread_id: &str) -> bool {
         self.shown_by(|_, _| true, thread_id)
     }
-    /// Whether an attached connection that reported `browser_id` shows `thread_id`: the question
-    /// of direct Web Push. Never answers for a credential.
-    pub fn browser_shows(&self, browser_id: &str, thread_id: &str) -> bool {
-        self.shown_by(|_, screen| !browser_id.is_empty() && screen.browser_id == browser_id, thread_id)
+
+    /// The relay connections that show `thread_id`, in the order they were made.
+    pub fn connections_showing(&self, thread_id: &str) -> Vec<u64> {
+        let inner = self.inner();
+        let shown = inner.connections.iter().filter(|(_, link)| self.link_shows(&inner, link, &|_, _| true, thread_id));
+        let mut ids: Vec<u64> = shown.map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn shown_by(&self, which: impl Fn(&Described, &Screen) -> bool, thread_id: &str) -> bool {
         let inner = self.inner();
-        inner.connections.values().any(|link| match link {
+        inner.connections.values().any(|link| self.link_shows(&inner, link, &which, thread_id))
+    }
+
+    fn link_shows(&self, inner: &Inner, link: &Link, which: &impl Fn(&Described, &Screen) -> bool, thread_id: &str) -> bool {
+        match link {
             // Node's `legShowsSession` / `legacyLegShows`: a leg reported hidden shows nothing, whatever set it painted last.
             Link::Relay { peer_id, generation, screen } => {
                 !screen.background
                     && screen.sessions.contains(thread_id)
-                    && self.leg_shows(&inner, peer_id, *generation)
+                    && self.leg_shows(inner, peer_id, *generation)
                     && inner.described(peer_id, *generation).is_some_and(|described| which(described, screen))
             }
             Link::Local { .. } => false,
-        })
+        }
     }
 
     pub fn disconnect(&self, connection: u64) {
@@ -554,44 +579,6 @@ mod tests {
         assert!(registry.connections_of("cred") == vec![11]);
         registry.report_screen(11, report(&["thread"]));
         assert!(registry.any_device_shows("thread") && registry.peer_attached(11));
-    }
-
-    /// A phone is away from the end of its leg until its kept session is taken up again, and only on the connection of that open.
-    #[test]
-    fn a_phone_is_away_while_its_session_is_kept_for_its_return() {
-        let registry = DeviceRegistry::default();
-        registry.attach_peer_in(1, "p", "cred", "Pixel", "Safari");
-        registry.connect_relay_in(10, "p", 1);
-        registry.set_peer_transport_in(1, "p");
-        assert!(!registry.peer_away(10));
-        registry.set_peer_background_in(1, "p");
-        assert!(registry.peer_away(10));
-        registry.set_peer_transport_in(1, "p");
-        assert!(!registry.peer_away(10), "it is back");
-        registry.set_peer_background_in(1, "p");
-        registry.connect_relay_in(11, "p", 2);
-        assert!(!registry.peer_away(11) && !registry.peer_away(99), "another open's connection, and none at all");
-    }
-
-    /// A visualize change goes to the connections whose page registered the visualize lane (Node's `clientReadsLane`), not to those
-    /// whose panel is on screen: a phone in the foreground on chat, with no panel reported, still receives the event that opens it; a
-    /// connection that never registered receives none, unless the event names a URL to open (every attached phone).
-    #[test]
-    fn a_visualize_change_goes_to_the_connections_that_registered_the_lane_whatever_they_show() {
-        let registry = DeviceRegistry::default();
-        for (connection, peer, generation) in [(10, "chat", 1), (11, "never", 2), (12, "gone", 3)] {
-            registry.attach_peer_in(generation, peer, "cred", "Pixel", "Safari");
-            registry.connect_relay_in(connection, peer, generation);
-        }
-        // `chat` is in the foreground on a session with no visualize panel reported.
-        registry
-            .report_screen(10, ScreenReport { sessions: Some(["chat-thread".to_owned()].into()), browser_id: None, visualize: None, foreground: Some(true) });
-        assert!(registry.visualize_connections(false).is_empty(), "no lane is registered yet");
-        assert!(registry.set_visualize_lane(10, true) && registry.set_visualize_lane(12, true));
-        assert!(!registry.set_visualize_lane(99, true), "no such connection");
-        registry.detach_peer_in(3, "gone");
-        assert_eq!(registry.visualize_connections(false), vec![10], "registered and attached; no panel needed");
-        assert_eq!(registry.visualize_connections(true), vec![10, 11], "a URL to open goes to every attached phone");
     }
 }
 

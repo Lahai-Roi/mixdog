@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, rmSync, watch as watchDirectory, writeFileSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { constants as osConstants, freemem, hostname, setPriority, totalmem } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setMainOutputDir } from './built-paths';
 import { createLocalRelayHost } from './local-relay-host';
 import { loginTakeoverOf } from './browser/login-takeover-snapshot';
@@ -14,7 +14,6 @@ setMainOutputDir(import.meta.dirname);
 
 import {
   app,
-  BrowserWindow,
   clipboard,
   crashReporter,
   dialog,
@@ -28,6 +27,7 @@ import {
   webContents,
 } from 'electron';
 
+import { BrowserWindow, windowsHeldHidden } from './browser-window';
 import { type CoreTakeoverState, takeoverGate } from './takeover-gate';
 import {
   allowsTaskbarFlash,
@@ -74,7 +74,7 @@ import { createTurnAttention, type TurnAttention } from './turn-attention';
 import type { InitializeResponse, WindowFocusEntry } from '../../../../packages/protocol/src/index.ts';
 import { paintedSessionIds, screenSessionIds, watchScreenSessions, windowHasSessionOpen } from './screen-sessions';
 import { micaLibraryPath } from './window-mica';
-import { onProtocolAttached, publishScreenSessions } from './protocol/screen-sessions-publish';
+import { onProtocolAttached, publishScreenSessions, watchScreenWindow } from './protocol/screen-sessions-publish';
 import { adoptProfileIfBehind } from './protocol/profile-adopt';
 import { desktopIdentity } from './desktop-identity';
 import {
@@ -152,7 +152,11 @@ import type { VisualizeHostEvent } from '../shared/visualize';
 import { createBootTimeline } from './boot-timeline';
 import { reportDefaultsSeparation } from './protocol/defaults-separation';
 import { ensurePrivateRuntimeRoot, resolveRuntimeRoot } from '../shared/core-src/runtime/shared/runtime-root.mjs';
+import { conversationsOver } from '../shared/surface-owner';
 import type { BrowserHost } from './browser/host-types';
+import { overPageWindow } from './browser/over-page-view';
+import { browserPaneReports } from './browser/pane-reports';
+import { isBrowserViewPart, separateBrowserHost } from './browser/part-views';
 import { claimResources } from './host/claim-resources';
 import type { ComputerHost } from './computer';
 import type { ComputerCommand } from './computer/shared/types';
@@ -178,7 +182,7 @@ import { nativeT, nativeUiLanguage, refreshNativeUiLanguage } from './native-i18
 import { readHostWindowDisplayPreferences } from './host-display-preferences';
 import { applyEgoRemoteEnabled, createDesktopEgoRemote, createEgoRemotePreference } from './ego-remote';
 import { DesktopSettingsStore, desktopSettingsPort } from './settings-store';
-import { desktopUpdater, startAutoUpdater } from './updater';
+import { desktopUpdater, PACKAGED_USER_DATA_DIRECTORY, startAutoUpdater } from './updater';
 import {
   DESKTOP_WINDOW_OPTIONS,
   configureTitleBarThemePersistence,
@@ -198,6 +202,13 @@ import type { PcAccess } from './pc-access';
 import type { RemoteControllerKeyRecord, RemoteControllerKeysOwed } from '../shared/remote-controller-key';
 import { fileSnapshots } from './file-snapshot';
 import { clampBoundsToWorkArea, keepWindowOnDisplays, persistWindowState, readWindowState } from './window-state';
+import type { SeparatePart } from '../shared/separate-window';
+import { createSeparateBounds } from './separate/bounds';
+import { registerSeparateMainIpc, registerSeparateSelfIpc } from './separate/ipc';
+import { createSeparateWindows, type SeparateWindow, type SeparateWindowEvents } from './separate/registry';
+import { limitedIpcMain, SEPARATE_RIGHTS, type SeparateRights } from './separate/rights';
+import { createStudioStarts, sendStudioStart } from './separate/studio-starts';
+import { createSeparateFrame, separateMainWindow, windowsPlaceable } from './separate/windows';
 import {
   normalizeTranscriptReadDiagnostic,
   setTranscriptReadDiagnosticSink,
@@ -247,9 +258,6 @@ const desktopBootScenario = String(process.env.MIXDOG_BOOT_SCENARIO || '')
   .replace(/[^A-Za-z0-9_.:-]/g, '')
   .slice(0, 80);
 const DESKTOP_WINDOW_SHOW_DEADLINE_MS = 3_000;
-// Start checks (app-start.electron.test.mjs) run the whole app with its window held off every display: the boot, the
-// renderer handshake and the core connection happen as usual, only the show step is skipped.
-const desktopWindowHeldHidden = process.env.MIXDOG_DESKTOP_HIDDEN_WINDOW === '1';
 let launchFollowsUpdate: Promise<boolean> | null = null;
 const launchVersionPath = () => join(app.getPath('userData'), LAUNCH_VERSION_FILE);
 const launchRecordWriteFailure = (error: unknown) =>
@@ -267,7 +275,6 @@ const profileFileFailure =
     });
 
 // Unpackaged Electron derives userData from the package name (@mixdog/desktop); pin it to the packaged app's profile.
-const PACKAGED_USER_DATA_DIRECTORY = 'mixdog-desktop';
 if (process.env.MIXDOG_DESKTOP_USER_DATA) {
   app.setPath('userData', resolve(process.env.MIXDOG_DESKTOP_USER_DATA));
   if (!process.env.MIXDOG_DATA_DIR && !process.env.MIXDOG_BRIDGE_DISCOVERY_DIR) {
@@ -743,6 +750,27 @@ function startDaemonService(): void {
 registerMediaScheme();
 const settingsStore = new DesktopSettingsStore(desktopSettingsPort(localConnection));
 let mainWindow: BrowserWindow | null = null;
+/** The parts of the main window in windows of their own, with what each may ask, and hear, of this process. */
+const separateFrames = new Map<BrowserWindow, SeparateRights>();
+function pushToSeparateWindows(channel: string, ...args: unknown[]): void {
+  for (const [window, rights] of separateFrames) {
+    if (rights.pushes.has(channel) && !window.isDestroyed()) window.webContents.send(channel, ...args);
+  }
+}
+const separateWindowOf = (contentsId: number): BrowserWindow | null =>
+  [...separateFrames.keys()].find((window) => !window.isDestroyed() && window.webContents.id === contentsId) ?? null;
+const appInFront = (): boolean =>
+  [mainWindow, ...separateFrames.keys()].some((each) => each && !each.isDestroyed() && each.isFocused());
+const separateScreenWatchers = new Set<() => void>();
+const separateScreens = {
+  windows: () => separateFrames.keys(),
+  watch(onChange: () => void): () => void {
+    separateScreenWatchers.add(onChange);
+    return () => {
+      separateScreenWatchers.delete(onChange);
+    };
+  },
+};
 let browserHost: BrowserHost | null = null;
 /** The always-on-top desktop pet (Settings → General → Desktop pet). */
 let desktopPet: DesktopPet | null = null;
@@ -903,6 +931,11 @@ function ensureVisualize(): Promise<DesktopVisualize> {
     }
     const created = mod.createDesktopVisualize({
       window: () => mainWindow,
+      separateWindows: () =>
+        [...separateFrames]
+          .filter(([, { pushes }]) => pushes.has(DESKTOP_IPC.visualizeChanged))
+          .map(([window]) => window),
+      appInFront,
       invokeDesktopOperation: (method, args) => localService.invokeDesktopOperation(method, args),
       browserAvailable: () => browserFeatureInstalled,
       watchBrowserTab: (sessionId, requestId) => {
@@ -934,6 +967,8 @@ function ensureVisualize(): Promise<DesktopVisualize> {
       }),
       remoteViewing: async (sessionId) =>
         (await localService.invokeDesktopOperation('visualizeRemoteViewing', [sessionId])) === true,
+      remoteConversation: async (sessionId) =>
+        (await localService.invokeDesktopOperation('visualizeRemoteConversation', [sessionId])) === true,
       // Kept versions of visualize tabs: app data, never the project.
       versionsDirectory: join(app.getPath('userData'), 'visualize-versions'),
       // A chat card reopening a closed tab: the session's own working directory.
@@ -975,7 +1010,8 @@ function refreshCorePageOrigin(): void {
 // Keep-awake spans the app lifetime, not one window: agents keep working
 // while the window is closed on macOS and through renderer reloads.
 const awakeService = new AgentAwakeService(powerSaveBlocker);
-let turnAttention: TurnAttention | null = null;
+/** One each for this PC's main window and its separate ones. */
+const turnAttentions = new Map<BrowserWindow, TurnAttention>();
 let unsubscribeCoreWork: (() => void) | null = null;
 let unsubscribeServiceSettings: (() => void) | null = null;
 let unsubscribeUpdaterRelay: (() => void) | null = null;
@@ -1010,6 +1046,8 @@ let latestSessions: readonly DesktopSessionSummary[] = [];
 // A sub-agent asks as its root bot and its notification opens the top-level chat.
 let latestAgentPool: readonly DesktopAgentPoolRow[] = [];
 const approvalSources = { sessions: () => latestSessions, agentPool: () => latestAgentPool };
+const conversationsOverSession = (sessionId: string) =>
+  conversationsOver(sessionId, { sessions: latestSessions, pool: latestAgentPool });
 /** A session's conversation for the notification decision, from the roster. */
 const notificationConversation = (sessionId: string): NotificationConversation =>
   notificationConversationOf(latestSessions.find((session) => session.id === sessionId) ?? { id: sessionId });
@@ -1031,6 +1069,10 @@ function installBrowserApprovalHooks(mod: BrowserSubsystem): void {
     },
     audit: browserApprovalGrants.audit,
     downloadsDir: () => app.getPath('downloads'),
+    cardWindows: (sessionIds) =>
+      separateWindows
+        .listeners((part) => isBrowserViewPart(part) && sessionIds.includes(part.sessionId))
+        .flatMap((contentsId) => separateWindowOf(contentsId) ?? []),
     surfaceSessionId: (sessionId) => mod.approvalSurfaceSessionId(sessionId, approvalSources),
     // These Electron dialogs are not core requests. Paired phones get only their waiting session ids.
     onPendingSessions: (sessionIds) => hostRole.host.reports.browserApprovalSessions(sessionIds),
@@ -1174,6 +1216,7 @@ const takeovers = createTakeoverState({
   publish: (state) => hostRole.host.reports.loginTakeovers(state),
   tell: (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.browserTakeoverState, state);
+    pushToSeparateWindows(DESKTOP_IPC.browserTakeoverState, state);
   },
   onOpenFailed: (sessionId, id, message) => takeoverReport('takeover-open-failed', { sessionId, id, message }),
 });
@@ -1436,12 +1479,15 @@ function publishWindowFocus(): void {
   const windows: WindowFocusEntry[] = [];
   for (const [connectionId, window] of connectionWindows) {
     if (window.isDestroyed()) continue;
-    const sessionIds = screenSessionIds(window);
+    // This PC's connection has its separate windows beside the main one.
+    const shown = [window, ...(connectionId === LOCAL_CONNECTION_ID ? separateFrames.keys() : [])].filter(
+      (each) => !each.isDestroyed()
+    );
     windows.push({
       connectionId,
-      visible: window.isVisible() && !window.isMinimized(),
-      focused: window.isFocused(),
-      sessionIds,
+      visible: shown.some((each) => each.isVisible() && !each.isMinimized()),
+      focused: shown.some((each) => each.isFocused()),
+      sessionIds: [...new Set(shown.flatMap((each) => screenSessionIds(each)))],
     });
   }
   windowHost.publishFocus(windows);
@@ -1776,7 +1822,7 @@ function startDeferredDesktopServices(): Promise<void> {
 
 async function remoteAccessInfo(options?: { activate?: boolean }): Promise<DesktopRemoteAccessInfo | null> {
   const descriptor = await localService.invokeDesktopOperation('remoteAccessInfo', [options?.activate !== false]);
-  const { remoteAccessInfoFromDescriptor } = await import('./remote-access-window');
+  const { remoteAccessInfoFromDescriptor } = await import('./remote-access-info');
   return remoteAccessInfoFromDescriptor(descriptor);
 }
 
@@ -1888,6 +1934,8 @@ function scheduleDeferredDesktopServices(window: BrowserWindow): void {
           const update = (await localProtocol.call('config/getUpdateSettings', {})) as { autoUpdate?: boolean } | null;
           return typeof update?.autoUpdate === 'boolean' ? update.autoUpdate : undefined;
         },
+        // The core looks at the published statistics with each check; what fails is left to the next one.
+        () => void localProtocol.call('stats/lookIn', {}).catch(() => undefined),
         (message, data) => {
           diagnostics?.write('updater', { message, ...data });
         }
@@ -1942,6 +1990,7 @@ function disposeDesktopResources(): Promise<void> {
   computerUseOverlay = null;
   desktopPet?.dispose();
   desktopPet = null;
+  const separateWindowsStopped = separateWindows.dispose();
   if (!disposalPromise) {
     diagnostics?.write('desktop-stop');
     // Paired phones' whole-PC screen sessions release their held keys and
@@ -2015,6 +2064,7 @@ function disposeDesktopResources(): Promise<void> {
       localConnection.dispose(),
       windowStateFlush,
       ...[...windowStates.values()].map((state) => state.flush()),
+      separateWindowsStopped,
       flushPaneLayoutFiles(),
       diagnostics?.flush(),
     ])
@@ -2407,13 +2457,20 @@ function createMainBrowserWindow(
         `--mixdog-process-started-at=${desktopProcessStartedAt}`,
         ...(desktopBootScenario ? [`--mixdog-boot-scenario=${desktopBootScenario}`] : []),
         ...(afterUpdate ? ['--mixdog-after-update=1'] : []),
-        // The window's identity: the title bar names the server it drives.
-        `--mixdog-connection-id=${encodeURIComponent(connection.id)}`,
-        `--mixdog-connection-kind=${connection.kind}`,
-        `--mixdog-connection-name=${encodeURIComponent(connection.name)}`,
+        ...connectionArguments(connection),
+        ...(connection.kind === 'local' ? ['--mixdog-separate=main'] : []),
       ],
     },
   });
+}
+
+/** The window's identity: the title bar names the server it drives. */
+function connectionArguments(connection: ConnectionIdentity): string[] {
+  return [
+    `--mixdog-connection-id=${encodeURIComponent(connection.id)}`,
+    `--mixdog-connection-kind=${connection.kind}`,
+    `--mixdog-connection-name=${encodeURIComponent(connection.name)}`,
+  ];
 }
 
 /** Per-connection storage name: ids are user data, file and partition names
@@ -2496,11 +2553,25 @@ function installRendererSessionPolicy(target: Electron.Session): void {
   });
   const trustedPermissionSender = (webContents: Electron.WebContents | null) =>
     webContents && !webContents.isDestroyed() && windowRoutes.has(webContents.id) ? webContents : null;
+  const permitted = (
+    webContents: Electron.WebContents | null,
+    permission: string,
+    details?: Parameters<typeof desktopPermissionAllowed>[3],
+    requestingOrigin?: string
+  ): boolean => {
+    if (
+      !desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents), details, requestingOrigin)
+    )
+      return false;
+    const window = webContents && BrowserWindow.fromWebContents(webContents);
+    const rights = window && separateFrames.get(window);
+    return !rights || rights.permissions.has(permission);
+  };
   target.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
-    desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents), details, requestingOrigin)
+    permitted(webContents, permission, details, requestingOrigin)
   );
   target.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    const allowed = desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents), details);
+    const allowed = permitted(webContents, permission, details);
     if (!allowed) {
       diagnostics?.write('permission-request', { permission });
     }
@@ -2654,9 +2725,9 @@ function installRendererHangRecovery(window: BrowserWindow): void {
   });
 }
 
-/** The renderer stays on the document it was opened with, and opens no others. */
+/** The renderer stays on the document it was opened with, and opens no others but the views over its native pages. */
 function installNavigationGuards(window: BrowserWindow, isAllowedNavigation: (candidate: string) => boolean): void {
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.setWindowOpenHandler((details) => overPageWindow(window, details) ?? { action: 'deny' });
   window.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedNavigation(url)) event.preventDefault();
   });
@@ -2712,7 +2783,7 @@ function createWindowPresentation(
     shown = true;
     if (showDeadline) clearTimeout(showDeadline);
     showDeadline = null;
-    if (desktopWindowHeldHidden) {
+    if (windowsHeldHidden) {
       diagnostics?.write('window-held-hidden', { durationMs: Date.now() - startupStartedAt, forced: force, reason });
       afterWindowShown?.();
       return;
@@ -2928,9 +2999,13 @@ const firstLocalWindowReady = new Promise<void>((resolve) => {
   resolveLocalWindowReady = resolve;
 });
 
+function browserGoneFrom(window: BrowserWindow): boolean {
+  return localWindowTarget?.window !== window || window.isDestroyed() || appClosing();
+}
+
 function ensureBrowserHostForWindow(window: BrowserWindow): Promise<BrowserHost> {
   const target = localWindowTarget;
-  if (!target || target.window !== window || window.isDestroyed() || appClosing()) {
+  if (!target || browserGoneFrom(window)) {
     return Promise.reject(new Error('The in-app browser is not open.'));
   }
   if (target.host) return Promise.resolve(target.host);
@@ -2968,6 +3043,11 @@ async function ensureBrowserHost(): Promise<BrowserHost> {
 function createBrowserIpcProxy(window: BrowserWindow): BrowserIpcHost {
   const ready = () => ensureBrowserHostForWindow(window);
   const hostNeverStarted = () => !browserHost && !localWindowTarget?.creating;
+  const reports = browserPaneReports({
+    gone: () => browserGoneFrom(window),
+    neverStarted: hostNeverStarted,
+    ready,
+  });
   return {
     browserImportSources: () => ready().then((host) => host.browserImportSources()),
     browserImport: (...args) => ready().then((host) => host.browserImport(...args)),
@@ -2976,18 +3056,7 @@ function createBrowserIpcProxy(window: BrowserWindow): BrowserIpcHost {
       ready().then((host) => host.browserCookieAutoImportConfigure(...args)),
     browserCookieAutoImportForgetKey: () => ready().then((host) => host.browserCookieAutoImportForgetKey()),
     browserHistorySearch: (...args) => ready().then((host) => host.browserHistorySearch(...args)),
-    releaseSession: async (...args) => {
-      if (hostNeverStarted()) return;
-      (await ready()).releaseSession(...args);
-    },
-    setGuestActive: async (...args) => {
-      if (!args[2] && hostNeverStarted()) return;
-      (await ready()).setGuestActive(...args);
-    },
-    browserPanelShown: async (...args) => {
-      if (!args[1] && hostNeverStarted()) return;
-      (await ready()).browserPanelShown(...args);
-    },
+    ...reports,
     configureGuestViewport: (...args) => ready().then((host) => host.configureGuestViewport(...args)),
     browserCredentialSuggestions: (...args) => ready().then((host) => host.browserCredentialSuggestions(...args)),
     browserCredentialFill: (...args) => ready().then((host) => host.browserCredentialFill(...args)),
@@ -3001,6 +3070,7 @@ function createBrowserIpcProxy(window: BrowserWindow): BrowserIpcHost {
       !existsSync(join(desktopUserData, 'browser-state', 'page-identity.bin'))
         ? null
         : ready().then((host) => host.browserPageIdentity(url, preview)),
+    browserLeaveFullscreen: (...args) => ready().then((host) => host.browserLeaveFullscreen(...args)),
     browserSignedInSites: () => ready().then((host) => host.browserSignedInSites()),
     browserSignOutSite: (...args) => ready().then((host) => host.browserSignOutSite(...args)),
     browserClearSignIns: () => ready().then((host) => host.browserClearSignIns()),
@@ -3033,16 +3103,19 @@ function installLocalWindowFeatures(
   const stopScreenSessionsBase = publishScreenSessions(
     window,
     (method, params) => localProtocol?.notify(method, params),
-    (listener) => (localProtocol ? onProtocolAttached(localProtocol, listener) : () => {})
+    (listener) => (localProtocol ? onProtocolAttached(localProtocol, listener) : () => {}),
+    separateScreens
   );
   const syncVisualizeShown = (): void => {
-    latestVisualizeShownSessions = paintedSessionIds(window);
+    latestVisualizeShownSessions = [...new Set([window, ...separateFrames.keys()].flatMap(paintedSessionIds))];
     if (visualize) void visualize.setShownSessions(latestVisualizeShownSessions);
   };
   const stopVisualizeShown = watchScreenSessions(window, syncVisualizeShown);
+  const stopVisualizeBeside = separateScreens.watch(syncVisualizeShown);
   const stopScreenSessions = (): void => {
     stopScreenSessionsBase();
     stopVisualizeShown();
+    stopVisualizeBeside();
     latestVisualizeShownSessions = [];
     if (visualize) void visualize.setShownSessions([]);
   };
@@ -3140,6 +3213,8 @@ function createLocalBrowserHost(
     // The streamed page's document and geometry reach the core as `host/browser/page`.
     onStreamedPageChanged: (sessionId) => hostRole.host.streamedPageChanged(sessionId),
     onTakeoverChanged: (sessionId, takeover) => takeovers.pageChanged(sessionId, takeover),
+    onRendererEvent: pushToSeparateWindows,
+    separateWindows: { ...separateWindows, over: conversationsOverSession },
     publishRemoteImportProgress: async (progress) => {
       await localService.invokeDesktopOperation('browserRemoteImportProgress', [progress]);
     },
@@ -3160,15 +3235,11 @@ function createLocalBrowserHost(
   });
 }
 
-function attachLocalWindowLifecycle(
-  window: BrowserWindow,
-  target: LocalWindowTarget,
-  stopScreenSessions: () => void
-): void {
-  // Taskbar attention: flash/bounce when a turn this window has open finishes while
-  // it is unfocused; focusing it clears the signal.
-  turnAttention = createTurnAttention({
-    isFocused: () => !window.isDestroyed() && window.isFocused(),
+/** Taskbar attention: flash/bounce when a turn this window has open finishes while no window of this PC's is focused;
+ *  focusing it clears the signal. */
+function attendTurns(window: BrowserWindow): void {
+  const attention = createTurnAttention({
+    isFocused: appInFront,
     shows: (sessionId) => windowHasSessionOpen(window, sessionId),
     allows: (sessionId) => allowsTaskbarFlash(pcNotificationView(), notificationConversation(sessionId), Date.now()),
     flashFrame: (flag) => {
@@ -3182,9 +3253,16 @@ function attachLocalWindowLifecycle(
         }
       : {}),
   });
-  window.on('focus', () => {
-    turnAttention?.onFocus();
-  });
+  turnAttentions.set(window, attention);
+  window.on('focus', () => attention.onFocus());
+}
+
+function attachLocalWindowLifecycle(
+  window: BrowserWindow,
+  target: LocalWindowTarget,
+  stopScreenSessions: () => void
+): void {
+  attendTurns(window);
   // A renderer that starts over is told of the sign-ins still open.
   window.webContents.on('did-finish-load', () => takeovers.retell());
   window.on('close', (event) => {
@@ -3211,7 +3289,8 @@ function attachLocalWindowLifecycle(
         : Promise.resolve();
     browserHostDisposal = Promise.all([browserHostDisposal, disposeWindowHost]).then(() => undefined);
     mainWindow = null;
-    turnAttention = null;
+    turnAttentions.delete(window);
+    void separateWindows.dispose();
   });
 }
 
@@ -3229,6 +3308,135 @@ const showConnectionWindow = createConnectionWindowOpener<DesktopConnection, Bro
   },
   create: (connection) => createWindow(connection),
 });
+
+/** The parts of this PC's window in windows of their own. A server window has none: its page is bound to one handler
+ *  table, its own files and its own storage partition. */
+const separatePlaceable = windowsPlaceable(
+  process.platform,
+  process.env,
+  app.commandLine.getSwitchValue('ozone-platform')
+);
+const studioStarts = createStudioStarts((input) => sendStudioStart(localConnection.protocol, input));
+const separateWindows = createSeparateWindows({
+  main: () => (mainWindow && !mainWindow.isDestroyed() ? separateMainWindow(mainWindow) : null),
+  create: createSeparateWindow,
+  bounds: createSeparateBounds(
+    join(app.getPath('userData'), 'separate-windows.json'),
+    profileFileFailure('separate-windows-file-failed')
+  ),
+  screens: { workAreaFor: (bounds) => screen.getDisplayMatching(bounds).workArea },
+  cursor: () => screen.getCursorScreenPoint(),
+  placeable: separatePlaceable,
+  diagnose: (event, fields) => diagnostics?.write(event, fields),
+});
+separateWindows.watch(({ type, part, contentsId }) => {
+  const window = type === 'live' && isBrowserViewPart(part) ? separateWindowOf(contentsId) : null;
+  if (window && isBrowserViewPart(part)) loadedBrowserSubsystem?.showBrowserApprovals(window, part.sessionId);
+});
+
+function createSeparateWindow(
+  part: SeparatePart,
+  bounds: Electron.Rectangle,
+  events: SeparateWindowEvents
+): SeparateWindow {
+  const { developmentUrl, packagedRendererPath, rendererUrl, brandIconPath } = resolveRendererTarget();
+  const page = new URL('separate.html', rendererUrl);
+  return createSeparateFrame({
+    part,
+    bounds,
+    icon: brandIconPath,
+    preload: join(import.meta.dirname, '../preload/index.js'),
+    arguments: connectionArguments(localConnection),
+    install: (window) => installSeparateWindow(window, part, (candidate) => candidate === page.href),
+    load: (window) =>
+      developmentUrl
+        ? window.loadURL(page.href)
+        : window.loadFile(join(dirname(packagedRendererPath), 'separate.html')),
+    quitting: appQuitting,
+    placeable: separatePlaceable,
+    events,
+  });
+}
+
+/** What a separate window has of a window of the app: the main window's connection, its own handler table with the rights
+ *  of its part, and the same guards. */
+function installSeparateWindow(
+  window: BrowserWindow,
+  part: SeparatePart,
+  isAllowedNavigation: (candidate: string) => boolean
+): void {
+  const startedAt = Date.now();
+  const rights = SEPARATE_RIGHTS[part.kind];
+  windowRoutes.register(window.webContents, LOCAL_CONNECTION_ID);
+  separateFrames.set(window, rights);
+  watchScreenWindow(window, () => {
+    for (const watcher of separateScreenWatchers) watcher();
+  });
+  attendTurns(window);
+  reportWindowFocusChanges(window);
+  installDesktopWindowMaterial(window, writeBootDiagnostic);
+  pinShellZoom(window);
+  window.webContents.on('will-attach-webview', (event) => event.preventDefault());
+  const inputReporter = createUserInputReporter({ report: (at) => localConnection.protocol?.noteUserInput(at) });
+  inputReporter.watch(window.webContents, () =>
+    computerUseOperates(hostRole.computerPill, electronWindowForNativeId, window)
+  );
+  userInputReporters.add(inputReporter);
+  const disposeIpc = installWindowIpc(
+    window,
+    localConnection,
+    mainWindow &&
+      separateBrowserHost(
+        createBrowserIpcProxy(mainWindow),
+        part,
+        () => separateWindows.own.shows(window.webContents.id) ?? part,
+        conversationsOverSession
+      ),
+    // A page that lost its storage starts over in a new process and reads it again: the main window holds the rescue.
+    {
+      lost: () => !window.isDestroyed() && window.webContents.forcefullyCrashRenderer(),
+      take: () => null,
+      restored: () => undefined,
+      exited: () => false,
+    },
+    rights
+  );
+  const stopHostLists = rights.pushes.has(DESKTOP_IPC.hostListsChanged)
+    ? forwardConnectionLink(window.webContents)
+    : () => undefined;
+  const stopPetSettings = part.kind === 'settings' ? desktopPet?.attachSettings(window.webContents) : undefined;
+  windowIpcDisposers.set(window, () => {
+    disposeIpc();
+    stopHostLists();
+    stopPetSettings?.();
+  });
+  const onRendererDiagnostic = rendererDiagnosticListener(window, localConnection);
+  ipcMain.on(DESKTOP_IPC.rendererDiagnostic, onRendererDiagnostic);
+  installRendererConsoleErrorTail(window.webContents, startedAt, (fields) =>
+    diagnostics?.write('renderer-console-error', { ...fields, separate: part.kind })
+  );
+  installDefaultContextMenu(window.webContents);
+  installNavigationGuards(window, isAllowedNavigation);
+  window.once('closed', () => {
+    separateFrames.delete(window);
+    turnAttentions.delete(window);
+    inputReporter.stop();
+    userInputReporters.delete(inputReporter);
+    ipcMain.removeListener(DESKTOP_IPC.rendererDiagnostic, onRendererDiagnostic);
+    windowIpcDisposers.get(window)?.();
+    windowIpcDisposers.delete(window);
+    publishWindowFocus();
+  });
+}
+
+/** A page of the main window that starts over holds no window any more; its parts stay in theirs and it reads which. */
+function installSeparateWindowsLife(window: BrowserWindow): void {
+  window.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) separateWindows.mainLeft();
+  });
+  window.webContents.on('render-process-gone', () => separateWindows.mainLeft());
+  window.on('hide', () => separateWindows.mainHidden());
+}
 
 /** The server windows the core asked for (`host/window/open`): one record each (its endpoint is asked of this PC's core), and
  *  for as long as the window lives this process's service connection to that server's core (the window's desktop
@@ -3395,7 +3603,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
 
   const onRendererDiagnostic = rendererDiagnosticListener(window, connection);
   ipcMain.on(DESKTOP_IPC.rendererDiagnostic, onRendererDiagnostic);
-  // The renderer's notice was on screen: retire the pending update announcement.
+  // The update's banner was closed or followed: retire its pending announcement.
   if (local) {
     installWhatsNewAcknowledge(ipcMain, window, {
       version: app.getVersion(),
@@ -3442,6 +3650,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   };
   ipcMain.on(DESKTOP_IPC.reloadInterface, onReloadRequest);
   window.once('closed', () => ipcMain.removeListener(DESKTOP_IPC.reloadInterface, onReloadRequest));
+  if (local) installSeparateWindowsLife(window);
 
   installNavigationGuards(window, isAllowedNavigation);
   const presentation = createWindowPresentation(
@@ -3496,14 +3705,21 @@ function installWindowIpc(
   window: BrowserWindow,
   connection: DesktopConnection,
   windowBrowserHost: BrowserIpcHost | null,
-  localStorageRescue: LocalStorageRescue
+  localStorageRescue: LocalStorageRescue,
+  /** A separate window's; every other window has all of its connection's. */
+  rights?: SeparateRights
 ): () => void {
   const local = connection.kind === 'local';
+  if (local && (!rights || rights.pushes.has(DESKTOP_IPC.visualizeChanged))) visualize?.guardWindow(window.webContents);
   const ipcScope = ipcRouter.scope(window.webContents.id, connection.id);
+  if (rights) registerSeparateSelfIpc({ window, ipcMain: ipcScope, windows: separateWindows, starts: studioStarts });
+  else if (local)
+    registerSeparateMainIpc({ window, ipcMain: ipcScope, windows: separateWindows, starts: studioStarts });
   const removeWindowIpc = registerDesktopIpc(window, connection.client, {
     app,
     translateUi: nativeT,
-    ipcMain: ipcScope,
+    ipcMain: rights ? limitedIpcMain(ipcScope, rights) : ipcScope,
+    pushes: rights?.pushes,
     dialog,
     shell,
     connectionKind: connection.kind,
@@ -3563,8 +3779,12 @@ function installWindowIpc(
         }
       : {}),
     remoteHosts: remoteHostsHandle(),
-    paneLayoutFile: connectionPaneLayoutFile(connection),
-    rendererCaches: connectionRendererCaches(connection),
+    ...(rights
+      ? {}
+      : {
+          paneLayoutFile: connectionPaneLayoutFile(connection),
+          rendererCaches: connectionRendererCaches(connection),
+        }),
     localStorageRescue,
   });
   return () => {
@@ -3702,7 +3922,9 @@ function subscribeSessionLanes(): void {
     connection: localProtocol,
     subscribeSessions: (listener) => localService.subscribeSessions(listener),
     holdUntil: (until) => awakeService.holdUntil(until),
-    turnEnded: (sessionId) => turnAttention?.onTurnEnd(sessionId),
+    turnEnded: (sessionId) => {
+      for (const attention of turnAttentions.values()) attention.onTurnEnd(sessionId);
+    },
   });
   // Every session's roster, not just the active pane:
   // the final-answer rule needs background work as well as turn state.

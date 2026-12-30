@@ -86,11 +86,6 @@ impl Row {
         let len = u32::try_from(json.len()).expect("settled record fits u32");
         Self { page: Page::pack(json.as_bytes()), start: 0, end: len }
     }
-
-    #[cfg(test)]
-    pub(super) fn same_page(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.page, &other.page)
-    }
 }
 
 /// Sequential reads share the last inflated page, including when a write copies the original JSON forward.

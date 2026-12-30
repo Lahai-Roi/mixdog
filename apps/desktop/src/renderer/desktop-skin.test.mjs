@@ -26,7 +26,7 @@ test('Skin is the category right after Notifications, a device page on a remote 
   assert.ok(!settingsCategoriesForSurface(true, true).some((category) => category.value === 'skin'));
   assert.deepEqual(
     DEVICE_SETTINGS_CATEGORIES.map((category) => category.value),
-    ['skin', 'display']
+    ['skin', 'display', 'composer']
   );
 });
 
@@ -62,7 +62,6 @@ test('a device that stored a removed skin id falls back to no skin', async (t) =
     window.localStorage.setItem('mixdog.desktop.skin.v1', JSON.stringify({ id, accent: '#e07938' }));
     skin.applyStoredSkin();
     assert.equal(skin.getSkinId(), 'none', id);
-    assert.equal(skin.skinActive(), false, id);
     assert.equal(root.dataset.mixdogSkin, undefined, id);
     assert.equal(root.style.getPropertyValue('--mx-skin-image'), '', id);
     assert.equal(skin.getSkinPlate(), 'light', id);
@@ -510,10 +509,7 @@ test('mobile skin video releases its decoder when hidden and restores src and pl
     userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
   });
   const { syncSkinMotion } = await import('./skin-motion.ts');
-  syncSkinMotion(
-    { key: 'custom:1', kind: 'video', poster: 'poster.jpg', source: () => 'blob:custom-video' },
-    () => {}
-  );
+  syncSkinMotion({ key: 'custom:1', kind: 'video', poster: 'poster.jpg', source: () => 'blob:custom-video' }, () => {});
   const el = video();
   assert.ok(el);
   assert.equal(el.getAttribute('src'), 'blob:custom-video');

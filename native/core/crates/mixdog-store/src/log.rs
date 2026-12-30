@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use mixdog_core_api::domain::ownership::FenceReason;
 use mixdog_core_api::domain::ownership::Ownership;
+use mixdog_fsio::space::is_disk_full;
 use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
 
@@ -776,6 +777,56 @@ pub fn read_frame<L: IoLane>(lane: &InLane<L>, dir: &Path, pos: FramePos, frame_
     FrameReader::default().read(lane, dir, pos, frame_len)
 }
 
+/// Hands `each` the records from `from` up to `to` whose payload begins as one of `kinds` does. Of every other frame the header
+/// alone is read, so a long span costs little.
+pub fn records_between<L: IoLane>(
+    lane: &InLane<L>,
+    dir: &Path,
+    from: FramePos,
+    to: FramePos,
+    kinds: &[&[u8]],
+    mut each: impl FnMut(Record),
+) -> Result<(), ReadError> {
+    let mut reader = FrameReader::default();
+    let mut at = from;
+    while at.file_no <= to.file_no {
+        let path = dir.join(log_name(at.file_no));
+        // The numbers of the files have gaps.
+        let file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && at.offset == 0 => {
+                at.file_no += 1;
+                continue;
+            }
+            file => file.map_err(err(IoOp::Open, &path))?,
+        };
+        let size = if at.file_no == to.file_no { to.offset } else { file.metadata().map_err(err(IoOp::Read, &path))?.len() };
+        let mut file = io::BufReader::with_capacity(16 * 1024, file);
+        file.seek(SeekFrom::Start(at.offset)).map_err(err(IoOp::Read, &path))?;
+        while at.offset < size {
+            let mut head = [0; HEADER_LEN];
+            file.read_exact(&mut head).map_err(err(IoOp::Read, &path))?;
+            // Zeros past the last frame of a file.
+            if head[0] == 0 {
+                break;
+            }
+            let Ok(Some(len)) = framing::check_header(&head, at.ordinal) else { return Err(damaged_at(at)) };
+            let mut begins = [0; 24];
+            let begins = &mut begins[..len.min(24)];
+            file.read_exact(begins).map_err(err(IoOp::Read, &path))?;
+            let frame_len = (len + FRAME_OVERHEAD) as u64;
+            if kinds.iter().any(|kind| begins.starts_with(kind)) {
+                each(reader.read(lane, dir, at, frame_len)?);
+            }
+            file.seek_relative((len - begins.len() + 1) as i64).map_err(err(IoOp::Read, &path))?;
+            at.offset += frame_len;
+            // A marker has the ordinal of the frame after it.
+            at.ordinal += u64::from(!begins.starts_with(GROUP_MARKER));
+        }
+        (at.file_no, at.offset) = (at.file_no + 1, 0);
+    }
+    Ok(())
+}
+
 /// The ordinal of the `session` frame (0, or a fork's `base.end_ordinal_exclusive`),
 /// from the header of `log.000000`; checked by the read that follows.
 pub(crate) fn first_ordinal_unlaned(dir: &Path) -> Result<u64, OpenError> {
@@ -993,6 +1044,11 @@ pub trait WriterIo: Send + Sync {
     fn open_append(&self, path: &Path) -> io::Result<Box<dyn LogFile>>;
     /// `publish_file` (SM §7.2).
     fn publish(&self, path: &Path, bytes: &[u8]) -> Result<(), IoError>;
+    /// Frees room after `error`, a write a full disk refused: true when the write is worth repeating once. The repeat may fail
+    /// too, as another program can take the room first.
+    fn make_room(&self, _error: &io::Error) -> bool {
+        false
+    }
 }
 
 /// Ordinary handles; std opens them with `FILE_SHARE_READ|WRITE|DELETE` on Windows, so
@@ -1069,6 +1125,9 @@ pub enum Outcome {
     Unknown,
 }
 
+/// The [`AppendError::io_kind`] of a write a full disk refused.
+pub const DISK_FULL: &str = "disk_full";
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppendError {
     /// `barrier_failed`: rolled back and synced; not applied.
@@ -1102,8 +1161,11 @@ impl AppendError {
         }
     }
 
-    /// The failing step: the I/O primitive, or the non-I/O cause.
+    /// The failing step: the I/O primitive, or the non-I/O cause; [`DISK_FULL`] for any step a full disk refused.
     pub fn io_kind(&self) -> String {
+        if self.full_disk().is_some() {
+            return DISK_FULL.into();
+        }
         match self {
             AppendError::BarrierFailed(e) | AppendError::Indeterminate(e) | AppendError::Refused(e) => e.op.to_string(),
             AppendError::Fenced { reason, .. } => format!("fenced:{reason:?}"),
@@ -1111,6 +1173,14 @@ impl AppendError {
             AppendError::Blob(_) => "blob".into(),
             AppendError::Encode(_) => "encode".into(),
         }
+    }
+
+    /// The system's refusal when the disk (or this user's share of it) was full.
+    fn full_disk(&self) -> Option<&io::Error> {
+        let (AppendError::BarrierFailed(e) | AppendError::Indeterminate(e) | AppendError::Refused(e) | AppendError::Blob(BlobError::Io(e))) = self else {
+            return None;
+        };
+        is_disk_full(&e.source).then_some(&e.source)
     }
 }
 
@@ -1166,17 +1236,26 @@ impl LogWriter {
         let _writing = crate::log_epoch::writing_dir(dir);
         let start = record.base.as_ref().map_or(0, |b| b.end_ordinal_exclusive);
         let _blob_pin = crate::blob_gc::pin_digests(session.blobs.iter().map(|b| &b.digest));
-        for blob in &session.blobs {
-            deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b))?;
-        }
         let mut lookup = blob_lookup(&session.blobs);
         let header: Header = resolve_slot(&record.header, &mut lookup).map_err(FoldError::Body)?;
         let mut buf = Vec::with_capacity(session.frame_len());
         framing::encode_into(&mut buf, start, &session.payload);
         let path = dir.join(log_name(0));
         revalidate(&deps)?;
-        fsio::create_dir_durable(dir).map_err(AppendError::BarrierFailed)?;
-        deps.io.publish(&path, &buf).map_err(AppendError::BarrierFailed)?;
+        let publish = || -> Result<(), AppendError> {
+            for blob in &session.blobs {
+                deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b))?;
+            }
+            fsio::create_dir_durable(dir).map_err(AppendError::BarrierFailed)?;
+            deps.io.publish(&path, &buf).map_err(AppendError::BarrierFailed)
+        };
+        let mut published = publish();
+        if let Some(full) = published.as_ref().err().and_then(AppendError::full_disk)
+            && deps.io.make_room(full)
+        {
+            published = publish();
+        }
+        published?;
         drop(_blob_pin);
         let pos = FramePos { ordinal: start, file_no: 0, offset: 0 };
         let fold = Fold::from_session(record, header, pos);
@@ -1251,6 +1330,13 @@ impl LogWriter {
     #[cfg(test)]
     pub(crate) fn set_rotate_at(&mut self, bytes: u64) {
         self.rotate_at = bytes;
+    }
+
+    /// From now on the log is written through `io`.
+    #[cfg(test)]
+    pub(crate) fn set_io(&mut self, io: Arc<dyn WriterIo>) {
+        self.deps.io = io;
+        self.file = None;
     }
 
     pub fn state(&self) -> &WriterState {
@@ -1419,10 +1505,14 @@ impl LogWriter {
         };
         let (buf, positions, lens) = frame_batch(&batch, checkpoint.as_ref(), group_file, self.fold.next_ordinal, file_no, base, batch_len);
         let _blob_pin = crate::blob_gc::pin_digests(checkpoint.iter().chain(&batch).flat_map(|e| e.blobs.iter().map(|b| &b.digest)));
-        for blob in checkpoint.iter().chain(&batch).flat_map(|e| &e.blobs) {
-            deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b).inspect(|_| LOG_WRITES.add(b.len(), 2)))?;
+        let mut written = self.write_all(&deps, &batch, checkpoint.as_ref(), &buf, rotate, file_no, end);
+        if let Some(full) = written.as_ref().err().and_then(AppendError::full_disk)
+            && deps.io.make_room(full)
+        {
+            // The repeat starts where the first one did: a rollback the full disk refused too is run first.
+            written = self.ready().and_then(|_| self.write_all(&deps, &batch, checkpoint.as_ref(), &buf, rotate, file_no, end));
         }
-        self.write_batch(&batch, &buf, rotate, file_no, end)?;
+        written?;
         drop(_blob_pin);
         let frames = self.fold_durable(&batch, checkpoint.is_some(), effects, &positions, &lens, &mut lookup);
         if checkpoint.is_some() {
@@ -1437,6 +1527,24 @@ impl LogWriter {
             positions: positions[skip..].to_vec(),
             projection: Projection { session: self.fold.session.clone(), frames, head: std::sync::Arc::new(CatalogHead::of(&self.fold)) },
         })
+    }
+
+    /// The batch on disk: its blobs, then its frames behind one barrier.
+    #[allow(clippy::too_many_arguments, reason = "one batch as [`Self::append`] laid it out, written the same way twice")]
+    fn write_all(
+        &mut self,
+        deps: &WriterDeps,
+        batch: &[Encoded],
+        checkpoint: Option<&Encoded>,
+        buf: &[u8],
+        rotate: bool,
+        file_no: u32,
+        end: u64,
+    ) -> Result<(), AppendError> {
+        for blob in checkpoint.into_iter().chain(batch).flat_map(|e| &e.blobs) {
+            deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b).inspect(|_| LOG_WRITES.add(b.len(), 2)))?;
+        }
+        self.write_batch(batch, buf, rotate, file_no, end)
     }
 
     #[cfg_attr(not(feature = "crash-hook"), allow(unused_variables, reason = "only the crash hook reads the batch"))]
@@ -1455,7 +1563,16 @@ impl LogWriter {
             revalidate(&deps)?;
             let path = self.path(file_no);
             // A failed publish leaves the writer Clean on the old file (SM §8 rule 4).
-            deps.io.publish(&path, buf).map_err(AppendError::BarrierFailed)?;
+            if let Err(mut failed) = deps.io.publish(&path, buf) {
+                // One that failed after its rename left this batch in place: refused, it goes as a rollback cuts a frame, or a
+                // later batch that still fits the old file would be read before it.
+                if std::fs::read(&path).is_ok_and(|held| held == buf)
+                    && let Err(left) = std::fs::remove_file(&path)
+                {
+                    failed.source = io::Error::new(failed.source.kind(), format!("{}; its file could not be removed: {left}", failed.source));
+                }
+                return Err(AppendError::BarrierFailed(failed));
+            }
             self.file_no = file_no;
             self.file = deps.io.open_append(&path).ok();
             self.state = WriterState::Clean { end: buf.len() as u64 };

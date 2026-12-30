@@ -28,6 +28,7 @@ use super::accounted::AccountOf;
 use crate::accounts::ACCOUNT_PROVIDERS;
 use crate::catalog::PricedUsage;
 use crate::catalog::PricingCatalog;
+use crate::catalog::Reported;
 use crate::catalog::UsageArgs;
 use crate::service::admin_route::jnum;
 
@@ -111,6 +112,33 @@ pub struct UsageRow {
     #[serde(serialize_with = "int_or_float")]
     pub elapsed_ms: f64,
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareTag>,
+}
+
+/// What the shared statistics count a send by, beside its row; only described where they can be joined
+/// ([`mixdog_rt::uses::offered`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareTag {
+    /// The agent the send was for.
+    pub role: String,
+    pub effort: String,
+    /// The effort is the automatic adjustment's, not one a person fixed.
+    pub auto: bool,
+    /// The session the send is of.
+    pub thread: String,
+    /// The task the send belongs to: the turn it began with.
+    pub turn: String,
+    /// The turn the send is of, where the app went on in it with the task of another ([`mixdog_rt::uses::Running::part`]).
+    pub part: String,
+    /// The change record of the send's turn is kept under it.
+    pub checkpoint: String,
+    /// The row is the request's outcome, not an attempt it gave up or one the user cancelled.
+    pub request: bool,
+    /// How long the send's turn has taken so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_ms: Option<u64>,
 }
 
 /// What a usage object says (`usage.inputTokens` and friends); `input_tokens`
@@ -126,6 +154,7 @@ pub struct Facts {
     pub cache_write_1h_tokens: f64,
     pub cost_usd: Option<f64>,
     pub raw_service_tier: Option<String>,
+    pub reported: Reported,
 }
 
 impl Facts {
@@ -140,6 +169,7 @@ impl Facts {
         cache_write_1h_tokens: 0.0,
         cost_usd: None,
         raw_service_tier: None,
+        reported: Reported::NONE,
     };
     /// A failure that reported nothing: zero tokens, zero cost.
     pub const FAILED: Facts = Facts {
@@ -152,6 +182,7 @@ impl Facts {
         cache_write_1h_tokens: 0.0,
         cost_usd: Some(0.0),
         raw_service_tier: None,
+        reported: Reported::NONE,
     };
     /// A completed send that only parked work on an open upstream prompt: zero placeholders, no cost.
     pub const DEFERRED: Facts = Facts {
@@ -164,6 +195,7 @@ impl Facts {
         cache_write_1h_tokens: 0.0,
         cost_usd: None,
         raw_service_tier: None,
+        reported: Reported::NONE,
     };
     /// Tokens, or a provider-reported cost (a cost-only report is still a billed request).
     pub fn recordable(&self) -> bool {
@@ -189,6 +221,7 @@ impl From<&Usage> for Facts {
                 .and_then(|raw| raw.get("service_tier"))
                 .filter(|tier| crate::service::admin_route::truthy(Some(tier)))
                 .map(mixdog_js::value_to_string),
+            reported: usage.raw.as_ref().map_or(Reported::NONE, Reported::of),
         }
     }
 }
@@ -249,8 +282,8 @@ pub struct Completed {
 /// How a send ended.
 pub enum Outcome<'a> {
     Completed(Completed),
-    /// A completed send that only parked work on an open upstream prompt: written as a request-log-only
-    /// `cost_source = "none"` row, excluded from statistics and quota totals.
+    /// A completed send that only parked work on an open upstream prompt, or ended such a pause that used nothing: written
+    /// as a request-log-only `cost_source = "none"` row, excluded from statistics and quota totals.
     Deferred(Completed),
     /// The user cancelled; `reported` is the last observed usage and `model` is its serving model when known.
     Cancelled {
@@ -373,7 +406,8 @@ pub fn make_usage_record(args: &RecordArgs, pricing: &dyn UsagePricing, new_id: 
 
 /// [`make_usage_record`] with the attempt's dispatched tier (`priority`, `fast`, `ultrafast`, `flex`, or empty): only
 /// speed tiers (`priority`, `fast`, `ultrafast`) are written beside the price snapshot as `sentSpeedTier` so `flex`
-/// still groups as Standard speed; pricing reads `args.request_service_tier`.
+/// still groups as Standard speed, as does a `fast` one reported served at standard speed; pricing reads
+/// `args.request_service_tier`.
 pub fn make_usage_record_with(args: &RecordArgs, speed_tier: &str, pricing: &dyn UsagePricing, new_id: &dyn Fn() -> String) -> Result<UsageRow, String> {
     make_usage_record_inner(args, speed_tier, false, pricing, new_id)
 }
@@ -414,6 +448,7 @@ fn make_usage_record_inner(
         kind: Some(kind.to_owned()),
         ts: Some(args.ts as f64),
         media: args.media.clone(),
+        reported: facts.reported.clone(),
         ..UsageArgs::default()
     });
     let supplied = facts.cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
@@ -439,8 +474,8 @@ fn make_usage_record_inner(
     if !facts.output_tokens_known && !no_usage {
         rates_obj.insert("outputTokensKnown".into(), Value::Bool(false));
     }
-    if matches!(speed_tier, "priority" | "fast" | "ultrafast") {
-        rates_obj.insert("sentSpeedTier".into(), json!(speed_tier));
+    if let Some(tier @ ("priority" | "fast" | "ultrafast")) = facts.reported.served(Some(speed_tier)) {
+        rates_obj.insert("sentSpeedTier".into(), json!(tier));
     }
     let cost_source = if no_usage { NO_USAGE_COST_SOURCE } else { cost_source_of(kind, cost_usd.is_some(), reported) };
     let session_id = match args.session_id.as_deref() {
@@ -476,6 +511,7 @@ fn make_usage_record_inner(
         ttft_ms: args.ttft_ms.filter(|ms| ms.is_finite()).map(|ms| ms.max(0.0)),
         elapsed_ms: pos(args.elapsed_ms),
         id: String::new(),
+        share: None,
     };
     row.id = match &args.id {
         Some(id) if !id.is_empty() => id.clone(),
@@ -566,6 +602,7 @@ pub struct SendAccounting {
     abandoned: Vec<Abandoned>,
     /// The dispatched tier of the latest attempt (see [`Self::note_attempt_speed`]).
     speed_tier: String,
+    share: Option<ShareTag>,
 }
 
 /// What recording did: the last write failure, if any (`usageAccountingError`).
@@ -623,7 +660,13 @@ impl SendAccounting {
             pinned_account: None,
             abandoned: Vec::new(),
             speed_tier: String::new(),
+            share: None,
         }
+    }
+
+    pub fn with_share(mut self, share: Option<ShareTag>) -> Self {
+        self.share = share;
+        self
     }
 
     /// The roster each row's account is read from.
@@ -746,7 +789,15 @@ impl SendAccounting {
             facts,
         };
         let outcome = match make_usage_record_inner(&args, speed_tier, deferred, self.pricing.as_ref(), self.new_id.as_ref()) {
-            Ok(built) => sink.record_queued(built).await,
+            Ok(mut built) => {
+                let request = matches!(row.outcome, Some(RowOutcome::Completed { .. } | RowOutcome::Failed { .. }));
+                // A deferred step used nothing yet: the request that settles its prompt has it all.
+                built.share = self.share.clone().filter(|_| !deferred).map(|share| match mixdog_rt::uses::task(&share.turn) {
+                    Some(mixdog_rt::uses::Running { turn, part, checkpoint, ms }) => ShareTag { request, turn, part, checkpoint, task_ms: Some(ms), ..share },
+                    None => ShareTag { request, ..share },
+                });
+                sink.record_queued(built).await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {

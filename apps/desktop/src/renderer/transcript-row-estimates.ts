@@ -2,16 +2,21 @@ import type { RendererCacheName } from '../shared/renderer-cache';
 import type { TranscriptItem } from './desktop-types';
 import { profileCacheStorage } from './profile-cache-storage';
 import { isThreadDivider } from './transcript-primitives';
-import type { TranscriptRowModel } from './transcript-rows';
+import { groupSteps, type TranscriptRowModel } from './transcript-rows';
+import { followsWithin, isInside } from './turn-fold';
 import {
   TRANSCRIPT_AFTER_CHANGES_STEP_PX,
-  TRANSCRIPT_BAND_LEAD_PX,
+  TRANSCRIPT_BAND_STEP_PX,
   TRANSCRIPT_COLLAPSED_TOOL_ROW_PX,
   TRANSCRIPT_DIVIDER_STEP_PX,
+  TRANSCRIPT_INSIDE_STEP_PX,
+  TRANSCRIPT_LINE_STEP_PX,
   TRANSCRIPT_LIVE_ASSISTANT_ROW_PX,
+  TRANSCRIPT_OPENED_FOOT_PX,
   TRANSCRIPT_PART_STEP_PX,
   TRANSCRIPT_ROW_ESTIMATE,
   TRANSCRIPT_THINKING_ROW_PX,
+  TRANSCRIPT_UNDER_LINE_STEP_PX,
 } from './transcript-virtual-cache';
 
 /** What paints the rows: a coding transcript, a bot's chat, or a group room
@@ -28,7 +33,12 @@ const SHAPE_LIMIT = 400;
 const SHAPE_WIDTH_STEP = 32;
 const SAVE_DELAY_MS = 2_000;
 
+/** Of the stylesheet the heights were measured under: heights stored under another are let go. Raised as the steps between
+ *  rows change. */
+const LAYOUT = 3;
+
 interface StoredHeights {
+  layout: number;
   keys: [string, number][];
   shapes: [string, number[]][];
 }
@@ -92,7 +102,7 @@ function markdownFeatures(item: TranscriptItem, text: string): string {
 }
 
 /** Coarse content signature: rows with one shape render to similar heights. */
-export function transcriptRowShape(row: TranscriptRowModel): string {
+function transcriptRowShape(row: TranscriptRowModel): string {
   const text = row._tag === 'UserMessage' || row._tag === 'AssistantPart' ? textOf(row.item) : '';
   const held = shapesByRow.get(row);
   if (held?.text === text) return held.shape;
@@ -104,8 +114,9 @@ export function transcriptRowShape(row: TranscriptRowModel): string {
 function shapeOf(row: TranscriptRowModel, text: string): string {
   switch (row._tag) {
     case 'TurnGap':
-    case 'Thinking':
     case 'BandRest':
+    case 'TurnWork':
+    case 'Thinking':
       return row._tag;
     case 'UserMessage': {
       let lines = 1;
@@ -115,34 +126,46 @@ function shapeOf(row: TranscriptRowModel, text: string): string {
       }
       // A steer line (waiting, sending or read) adds one fixed-height line.
       const steerLine = row.item?.steer || row.item?.steered === true || row.item?.fromQueue === true ? 1 : 0;
-      return `user:${lengthBucket(text)}:${lines}:${row.attachedUser ? 1 : 0}:${steerLine}`;
+      // The 0 keeps the shape the one stored heights were learned under.
+      return `user:${lengthBucket(text)}:${lines}:0:${steerLine}`;
     }
     case 'AssistantPart': {
       // A room's typing bubble, quiet pass and speech are all empty-or-short
       // notices of very different heights: one shape would blend them.
-      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(text)}:${markdownFeatures(row.item, text)}:${row.completion ? 1 : 0}:${row.turnChanges ? 1 : 0}`;
+      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(text)}:${markdownFeatures(row.item, text)}:${row.completion ? 1 : 0}:${row.turnChanges ? 1 : 0}${row.inside ? ':inside' : ''}`;
     }
     case 'ToolActivity': {
-      const count = row.items.length;
-      const kinds = [...new Set(row.items.map((item) => item?.kind ?? ''))].sort().join('+');
-      return `tool:${kinds}:${count > 8 ? 9 : count}`;
+      if (row.made) return 'tool:made';
+      const steps = groupSteps(row);
+      const kinds = [...new Set(steps.map((item) => item?.kind ?? ''))].sort().join('+');
+      return `tool:${kinds}:${steps.length > 8 ? 9 : steps.length}${row.bare || row.apart ? ':bare' : ''}${row.alone ? ':alone' : ''}`;
     }
     case 'Error':
       return `error:${row.failures.length > 1 ? 2 : 1}:${row.turnChanges ? 1 : 0}`;
   }
 }
 
+/** How a row is drawn where its key does not tell: one row stands in the open or in the work opened under a turn's line,
+ *  there as its thoughts alone, or as what its calls made. '' in the open, as heights were stored before work folded. */
+function drawnAs(row: TranscriptRowModel): string {
+  if (row._tag === 'ToolActivity' && row.made) return '|made';
+  const inside = isInside(row) ? '|inside' : '';
+  if (row._tag !== 'ToolActivity' || !row.bare) return inside;
+  return `${inside}|bare${row.alone ? '|alone' : ''}`;
+}
+
 /** A row's kind: an unmeasured row of a shape not seen yet is estimated from the rows of its kind measured at that
  *  width, not from one height for every row. A message's kind keeps its length: a one-line note is not as tall as the
  *  long replies of its kind. */
-export function transcriptRowKind(row: TranscriptRowModel): string {
+function transcriptRowKind(row: TranscriptRowModel): string {
   switch (row._tag) {
     case 'UserMessage':
       return `user:${lengthBucket(textOf(row.item))}`;
     case 'AssistantPart':
       return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(textOf(row.item))}`;
     case 'ToolActivity':
-      return `tool:${row.items.length > 8 ? 9 : row.items.length}`;
+      if (row.made) return 'tool:made';
+      return `tool:${Math.min(9, groupSteps(row).length)}${row.bare || row.apart ? ':bare' : ''}${row.alone ? ':alone' : ''}`;
     case 'Error':
       return 'error';
     default:
@@ -151,17 +174,46 @@ export function transcriptRowKind(row: TranscriptRowModel): string {
 }
 
 /** Deterministic base prior when no row/shape height is learned yet (coding surface). */
-export function deterministicRowBasePrior(
+function deterministicRowBasePrior(
   row: TranscriptRowModel | undefined,
   surface: TranscriptRowSurface = 'coding'
 ): number | null {
   if (!row || surface !== 'coding') return null;
-  if (row._tag === 'Thinking') return TRANSCRIPT_THINKING_ROW_PX;
-  if (row._tag === 'BandRest') return TRANSCRIPT_BAND_LEAD_PX;
+  if (row._tag === 'Thinking' || row._tag === 'TurnWork') return TRANSCRIPT_THINKING_ROW_PX;
+  if (row._tag === 'BandRest') return TRANSCRIPT_BAND_STEP_PX;
   if (row._tag === 'AssistantPart' && row.live === true) return TRANSCRIPT_LIVE_ASSISTANT_ROW_PX;
   if (row._tag === 'ToolActivity') return TRANSCRIPT_COLLAPSED_TOOL_ROW_PX;
   return null;
 }
+
+/** Whether the live band, or what stands in its place, leads in under a row of this kind. */
+export const leadsBand = (tag: TranscriptRowModel['_tag'] | undefined): boolean =>
+  tag === 'AssistantPart' || tag === 'ToolActivity' || tag === 'TurnWork';
+/** Whether a row of this kind is a part of its turn: the one under it takes a step. */
+export const isTurnPart = (tag: TranscriptRowModel['_tag'] | undefined): boolean => leadsBand(tag) || tag === 'Error';
+/** Whether `row` is a divider that splits the thread. */
+export const dividesThread = (row: TranscriptRowModel | undefined): boolean =>
+  row?._tag === 'AssistantPart' && isThreadDivider(row.item);
+
+/** Whether `row` takes a turn's gap under `before` for its step: under the card of changed files that closes a turn, and
+ *  between the stretches of the work opened under a turn's line. */
+export function stepsWide(before: TranscriptRowModel | undefined, row: TranscriptRowModel): boolean {
+  if (isInside(row)) return before?._tag !== 'TurnWork' && !followsWithin(row, before);
+  return (before?._tag === 'AssistantPart' || before?._tag === 'Error') && Boolean(before.turnChanges);
+}
+
+/** Whether `row` is a text under the line of the work done with it: as near to it, open or not. */
+export const textUnderLine = (before: TranscriptRowModel | undefined, row: TranscriptRowModel): boolean =>
+  (before?._tag === 'TurnWork' || isInside(before)) && row._tag === 'AssistantPart' && !isInside(row);
+
+/** Whether `row` ends the work opened under a turn's line, over the text done with it. It keeps the room between the two:
+ *  that opens and shuts with the row. */
+export const endsOpened = (row: TranscriptRowModel, next: TranscriptRowModel | undefined): boolean =>
+  next?._tag === 'AssistantPart' &&
+  next.item.kind !== 'turndone' &&
+  !dividesThread(next) &&
+  isInside(row) &&
+  textUnderLine(row, next);
 
 /** Deterministic initial height prior including neighbour band/step padding (coding surface). */
 export function transcriptRowInitialPrior(
@@ -173,29 +225,27 @@ export function transcriptRowInitialPrior(
   const base = deterministicRowBasePrior(row, surface);
   if (base === null || !row) return null;
   const before = index > 0 ? rows[index - 1] : undefined;
-  if (row._tag === 'BandRest') return base + (before?.key === row.under ? 0 : TRANSCRIPT_THINKING_ROW_PX);
-  const previous = before?._tag;
-  const leadsBand = previous === 'AssistantPart' || previous === 'ToolActivity';
-  const partAbove = previous === 'AssistantPart' || previous === 'ToolActivity' || previous === 'Error';
-  const dividedAbove = before?._tag === 'AssistantPart' && isThreadDivider(before.item);
-  if (row._tag === 'Thinking') {
-    return base + (leadsBand ? TRANSCRIPT_BAND_LEAD_PX : 0);
-  }
-  const stepBefore = !dividedAbove && partAbove;
-  const afterChanges =
-    stepBefore && (before?._tag === 'AssistantPart' || before?._tag === 'Error') && Boolean(before.turnChanges);
+  if (row._tag === 'BandRest')
+    return before?.key === row.under ? base : TRANSCRIPT_BAND_STEP_PX + TRANSCRIPT_THINKING_ROW_PX;
+  const dividedAbove = dividesThread(before);
+  if (row._tag === 'TurnWork') return base + (isTurnPart(before?._tag) ? TRANSCRIPT_LINE_STEP_PX : 0);
+  if (row._tag === 'Thinking' || (row._tag === 'ToolActivity' && dividedAbove))
+    return base + (leadsBand(before?._tag) ? TRANSCRIPT_BAND_STEP_PX : 0);
+  const stepBefore = !dividedAbove && isTurnPart(before?._tag);
+  const afterChanges = stepBefore && stepsWide(before, row);
   let topPadding = 0;
   if (dividedAbove) topPadding = TRANSCRIPT_DIVIDER_STEP_PX;
   else if (afterChanges) topPadding = TRANSCRIPT_AFTER_CHANGES_STEP_PX;
-  else if (stepBefore) topPadding = TRANSCRIPT_PART_STEP_PX;
-  return base + topPadding;
+  else if (textUnderLine(before, row)) topPadding = TRANSCRIPT_UNDER_LINE_STEP_PX;
+  else if (stepBefore) topPadding = isInside(row) ? TRANSCRIPT_INSIDE_STEP_PX : TRANSCRIPT_PART_STEP_PX;
+  return base + topPadding + (endsOpened(row, rows[index + 1]) ? TRANSCRIPT_OPENED_FOOT_PX : 0);
 }
 
 /** Keys derived from an item id survive reloads; positional keys do not. */
 function persistentKey(row: TranscriptRowModel): boolean {
   if (row._tag === 'UserMessage' || row._tag === 'AssistantPart')
     return row.item?.id !== undefined && row.item?.id !== null;
-  if (row._tag === 'ToolActivity') return row.items.some((item) => item?.id !== undefined && item?.id !== null);
+  if (row._tag === 'ToolActivity') return groupSteps(row).some((item) => item?.id !== undefined && item?.id !== null);
   return row._tag === 'TurnGap';
 }
 
@@ -242,7 +292,8 @@ export function createTranscriptRowHeightStore(
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     const raw = storage?.getItem(STORAGE_KEY);
-    const stored = raw ? (JSON.parse(raw) as Partial<StoredHeights>) : null;
+    const read = raw ? (JSON.parse(raw) as Partial<StoredHeights>) : null;
+    const stored = read?.layout === LAYOUT ? read : null;
     for (const [key, size] of stored?.keys ?? []) if (typeof key === 'string' && size >= 0) keys.set(key, size);
     for (const [shape, samples] of stored?.shapes ?? []) {
       if (typeof shape !== 'string' || !Array.isArray(samples) || samples.length === 0) continue;
@@ -255,7 +306,10 @@ export function createTranscriptRowHeightStore(
   const save = () => {
     saveTimer = null;
     try {
-      storage?.setItem(STORAGE_KEY, JSON.stringify({ keys: [...keys], shapes: [...shapes] } satisfies StoredHeights));
+      storage?.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ layout: LAYOUT, keys: [...keys], shapes: [...shapes] } satisfies StoredHeights)
+      );
     } catch {
       /* quota or private mode: estimates stay in memory */
     }
@@ -270,7 +324,7 @@ export function createTranscriptRowHeightStore(
   // No variant leaves the key as it was stored before variants existed.
   const variantOf = (variant = '') => (variant ? `|${variant}` : '');
   const keyAt = (row: TranscriptRowModel, width: number, surface: TranscriptRowSurface = 'coding', variant?: string) =>
-    `${surfaceOf(surface)}${Math.round(width)}|${row.key}${variantOf(variant)}`;
+    `${surfaceOf(surface)}${Math.round(width)}|${row.key}${drawnAs(row)}${variantOf(variant)}`;
   const bucketAt = (width: number, surface: TranscriptRowSurface = 'coding') =>
     `${surfaceOf(surface)}${Math.round(width / SHAPE_WIDTH_STEP) * SHAPE_WIDTH_STEP}`;
   const shapeAt = (row: TranscriptRowModel, width: number, surface?: TranscriptRowSurface, variant?: string) =>

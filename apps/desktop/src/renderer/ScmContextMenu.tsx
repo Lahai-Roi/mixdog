@@ -1,10 +1,11 @@
-import { Check, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import type React from 'react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { phoneSafeInsets } from './anchored-panel';
 import { t } from './i18n';
+import { MenuCheck } from './menu-check';
 import { closeOnUserScroll } from './menu-dismiss';
 import { useMobileBack } from './mobile-back';
 import { PhoneSheetHead, usePhoneSheet } from './phone-sheet';
@@ -44,12 +45,25 @@ export interface ScmContextMenuItem {
   /** Tooltip; on a DISABLED item this is the reason it cannot run yet. */
   title?: string;
   icon?: React.ReactNode;
-  /** Shown at the row's end (a status dot). */
+  /** Shown after the label (a status dot), before the check. */
   trailing?: React.ReactNode;
   active?: boolean;
   pinned?: boolean;
   /** A separate pin control keeps the destination menu open. */
   onTogglePin?(): void;
+  /** What the item is picked up by, for a menu whose items can be dragged out of it. */
+  handle?: Pick<
+    React.HTMLAttributes<HTMLElement>,
+    | 'draggable'
+    | 'onDragStart'
+    | 'onPointerDown'
+    | 'onContextMenu'
+    | 'onClickCapture'
+    | 'onKeyDown'
+    | 'aria-keyshortcuts'
+  > & { 'data-drag-handle': string };
+  /** It is held now: its row stands empty. */
+  held?: boolean;
   /** A submenu that opens beside the item. */
   children?: Omit<ScmContextMenuItem, 'children'>[];
 }
@@ -65,6 +79,8 @@ export interface ScmContextMenuState {
   label: string;
   /** Optional visible caption above the items; not focusable or selectable. */
   heading?: string;
+  /** A menu that asks something: the heading is its question and this line stands under the answers. */
+  note?: string;
   /** Shown before the phone sheet's title (a gallery work's thumbnail). */
   headingLeading?: React.ReactNode;
   x: number;
@@ -106,13 +122,18 @@ function menuPosition(
   };
 }
 
+const hasIcon = (items: Omit<ScmContextMenuItem, 'children'>[]) => items.some((item) => item.icon);
+
 /** One menu entry: its action button, plus the separate pin control when it has one. */
 function ScmContextMenuRow({
   item,
+  iconColumn,
   submenu,
   onActivate,
 }: {
   item: ScmContextMenuItem;
+  /** Some row of the menu level has an icon: the others leave its room. */
+  iconColumn: boolean;
   /** The menu level's submenus; absent inside a submenu. */
   submenu?: Submenu<string>;
   onActivate(item: ScmContextMenuItem): void;
@@ -134,6 +155,7 @@ function ScmContextMenuRow({
       }
       disabled={item.disabled}
       title={item.title}
+      {...item.handle}
       {...intent}
       onPointerEnter={(event) => {
         item.onPrefetch?.();
@@ -145,34 +167,36 @@ function ScmContextMenuRow({
       }}
       onPointerDown={(event) => {
         if (event.button === 0) item.onPrefetch?.();
+        item.handle?.onPointerDown?.(event);
       }}
       onClick={opener ? opener.onClick : () => onActivate(item)}
     >
-      <span className={`dock-scm-context-check${item.icon ? ' is-icon' : ''}`}>
-        {item.icon ?? (item.checked && <Check size={12} aria-hidden="true" />)}
-      </span>
+      {iconColumn && <span className="dock-scm-context-icon">{item.icon}</span>}
       <span className="dock-scm-context-label">{item.label}</span>
       {item.trailing}
+      {item.checked !== undefined && <MenuCheck checked={item.checked} size={12} />}
       {opener && <ChevronRight size={12} aria-hidden="true" />}
     </button>
   );
-  if (!item.onTogglePin) return action;
+  if (!item.onTogglePin && !item.handle) return action;
   return (
-    <div className="dock-scm-context-menu-row" role="none">
+    <div className="dock-scm-context-menu-row" role="none" data-lifted={item.held ? '' : undefined}>
       {action}
-      <button
-        type="button"
-        className="dock-scm-context-pin"
-        data-pin-id={item.id}
-        role="menuitemcheckbox"
-        aria-checked={item.pinned}
-        aria-label={`${item.pinned ? t('Unpin') : t('Pin')}: ${item.label}`}
-        title={item.pinned ? t('Unpin') : t('Pin')}
-        {...submenu?.item()}
-        onClick={item.onTogglePin}
-      >
-        <RailPinIcon pinned={Boolean(item.pinned)} size={14} />
-      </button>
+      {item.onTogglePin && (
+        <button
+          type="button"
+          className="dock-scm-context-pin"
+          data-pin-id={item.id}
+          role="menuitemcheckbox"
+          aria-checked={item.pinned}
+          aria-label={`${item.pinned ? t('Unpin') : t('Pin')}: ${item.label}`}
+          title={item.pinned ? t('Unpin') : t('Pin')}
+          {...submenu?.item()}
+          onClick={item.onTogglePin}
+        >
+          <RailPinIcon pinned={Boolean(item.pinned)} size={14} />
+        </button>
+      )}
     </div>
   );
 }
@@ -182,21 +206,29 @@ export function ScmContextMenu({
   onClose,
   anchorRef,
   returnFocusRef,
+  className = '',
+  floating = false,
 }: {
   state: ScmContextMenuState | null;
   onClose(): void;
   anchorRef?: React.RefObject<HTMLElement | null>;
   /** Where focus goes when the menu closes, instead of the element that held it when the menu opened. */
   returnFocusRef?: React.RefObject<HTMLElement | null>;
+  className?: string;
+  /** On a phone too the menu stands beside what opened it, which stays in reach. */
+  floating?: boolean;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const subPanel = useRef<HTMLDivElement>(null);
+  const noteId = useId();
   const [style, setStyle] = useState<React.CSSProperties>({ position: 'fixed', left: 0, top: 0 });
   const open = Boolean(state);
-  // Id of the item whose submenu is open; a new menu starts with none.
+  const x = state?.x ?? 0;
+  const y = state?.y ?? 0;
+  // Id of the item whose submenu is open; a new menu starts with none, an owner's re-render keeps it.
   const [submenuId, setSubmenuId] = useState<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: state identity is the trigger
-  useEffect(() => setSubmenuId(null), [state]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another menu is the trigger
+  useEffect(() => setSubmenuId(null), [open, state?.label, x, y]);
   const submenu = useSubmenu<string>({
     menuOpen: open,
     openKey: submenuId,
@@ -204,9 +236,7 @@ export function ScmContextMenu({
     close: () => setSubmenuId(null),
     panel: () => subPanel.current,
   });
-  const x = state?.x ?? 0;
-  const y = state?.y ?? 0;
-  const phoneSheet = usePhoneSheet(open, onClose);
+  const phoneSheet = usePhoneSheet(open && !floating, onClose) && !floating;
 
   useLayoutEffect(() => {
     if (!open || phoneSheet) return;
@@ -263,6 +293,8 @@ export function ScmContextMenu({
   };
   const parent = state.items.find((item) => item.id === submenuId);
   const children = parent?.children;
+  const iconColumn = hasIcon(state.items);
+  const childIconColumn = hasIcon(children ?? []);
 
   // Roving focus over the items of the panel (menu or submenu) the key was pressed in; Tab leaves the menu.
   const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -272,10 +304,12 @@ export function ScmContextMenu({
 
   return createPortal(
     <div
-      className="dock-scm-context-menu"
+      className={`dock-scm-context-menu ${className}`.trim()}
       role="menu"
       ref={panel}
       aria-label={state.label}
+      aria-describedby={state.note ? noteId : undefined}
+      data-question={state.note ? '' : undefined}
       data-phone-sheet={phoneSheet ? '' : undefined}
       style={phoneSheet ? undefined : style}
       onKeyDown={onMenuKeyDown}
@@ -291,8 +325,13 @@ export function ScmContextMenu({
         )
       )}
       {state.items.map((item) => (
-        <ScmContextMenuRow key={item.id} item={item} submenu={submenu} onActivate={activate} />
+        <ScmContextMenuRow key={item.id} item={item} iconColumn={iconColumn} submenu={submenu} onActivate={activate} />
       ))}
+      {state.note && (
+        <p id={noteId} className="dock-scm-context-note" role="presentation">
+          {state.note}
+        </p>
+      )}
       {parent && children?.length ? (
         <SubmenuPanel
           anchor={submenu.element(parent.id)}
@@ -304,7 +343,7 @@ export function ScmContextMenu({
           onKeyDown={onMenuKeyDown}
         >
           {children.map((item) => (
-            <ScmContextMenuRow key={item.id} item={item} onActivate={activate} />
+            <ScmContextMenuRow key={item.id} item={item} iconColumn={childIconColumn} onActivate={activate} />
           ))}
         </SubmenuPanel>
       ) : null}

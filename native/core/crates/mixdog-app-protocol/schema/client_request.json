@@ -1340,7 +1340,10 @@
         "action": {
           "type": "string"
         },
-        "input": true
+        "input": true,
+        "order": {
+          "description": "The place of an `input` action in its sender's queue: `{v: 1, stream, run, seq}` (`RemoteWebrtcRelayInputOrder`). Once one of a run fails, the rest of that run is refused."
+        }
       },
       "required": [
         "action"
@@ -1499,6 +1502,7 @@
     "ChannelGetChannelSetupParams": {
       "description": "Params of `channel/getChannelSetup`.",
       "properties": {
+        "options": true,
         "threadId": {
           "type": [
             "string",
@@ -1597,6 +1601,7 @@
         "opId": {
           "type": "string"
         },
+        "options": true,
         "threadId": {
           "type": [
             "string",
@@ -1617,6 +1622,7 @@
         "opId": {
           "type": "string"
         },
+        "options": true,
         "threadId": {
           "type": [
             "string",
@@ -2457,6 +2463,33 @@
       },
       "required": [
         "level",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "ConfigSetAutoEffortJudgeParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setAutoEffortJudge`: the changed fields of the judge choice, and an API key to store.",
+      "properties": {
+        "judge": true,
+        "opId": {
+          "type": "string"
+        },
+        "secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "judge",
         "opId"
       ],
       "type": "object"
@@ -5791,6 +5824,13 @@
             "null"
           ]
         },
+        "openPages": {
+          "description": "Opens a page for the person looking at it: answers a `setup/hostRequest` with `open`. A client without it is never sent one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "optOutNotificationMethods": {
           "description": "Exact notification methods suppressed for this connection.",
           "items": {
@@ -7886,7 +7926,7 @@
           ]
         },
         "worktree": {
-          "description": "Today's `DesktopNewTaskWorktree`."
+          "description": "Today's `DesktopNewTaskWorktree`. `newWorktree`, beside a `branch` and only for a core whose `project/getProjectBranchMenu` says `acceptsNewWorktree`: `false` works in the checkout that holds the branch, else in the project folder switched to it (`create` makes it there), and never makes a worktree; `true` makes a worktree with a new branch that starts at `branch` and merges into it (with `create`: as without the field)."
         }
       },
       "type": "object"
@@ -7985,6 +8025,13 @@
           ]
         },
         "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourcePath": {
+          "description": "Where the file was picked, on the PC the core runs on.",
           "type": [
             "string",
             "null"
@@ -9483,6 +9530,26 @@
       ],
       "type": "object"
     },
+    "ProjectKeepWorktreeParams": {
+      "description": "Params of `project/keepWorktree`.",
+      "properties": {
+        "input": true,
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ProjectListParams": {
       "description": "Params of `project/list`.",
       "type": "object"
@@ -9611,6 +9678,26 @@
         }
       },
       "required": [
+        "opId"
+      ],
+      "type": "object"
+    },
+    "ProjectRestoreWorktreeParams": {
+      "description": "Params of `project/restoreWorktree`.",
+      "properties": {
+        "input": true,
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
         "opId"
       ],
       "type": "object"
@@ -9824,6 +9911,9 @@
                 "null"
               ]
             },
+            "attachmentReference": {
+              "description": "The files a core-made note names: the model reads its text, the transcript does not show it."
+            },
             "filename": {
               "type": [
                 "string",
@@ -9836,9 +9926,23 @@
                 "null"
               ]
             },
+            "reference": {
+              "description": "The core's own text the model gets in the content's place; a client's is replaced.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sizeBytes": {
               "type": [
                 "number",
+                "null"
+              ]
+            },
+            "sourcePath": {
+              "description": "Where the file was picked, on the PC the core runs on.",
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -9905,6 +10009,13 @@
                 "null"
               ]
             },
+            "sourcePath": {
+              "description": "Where the image was picked, on the PC the core runs on.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "enum": [
                 "image"
@@ -9941,9 +10052,23 @@
             "mimeType": {
               "type": "string"
             },
+            "reference": {
+              "description": "The core's own text the model gets in the content's place; a client's is replaced.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sizeBytes": {
               "type": [
                 "number",
+                "null"
+              ]
+            },
+            "sourcePath": {
+              "description": "Where the file was picked, on the PC the core runs on.",
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -10084,8 +10209,14 @@
           "type": "object"
         },
         {
-          "description": "`listModels`; `refresh` re-reads the provider first (`_refreshModelCache`).",
+          "description": "`listModels`; `refresh` re-reads the provider first (`_refreshModelCache`). `learnMedia` names the model whose `mediaWire` was `unlearned` and that a file goes to now: the PC learns it before it lists. Only a PC that said so is sent it.",
           "properties": {
+            "learnMedia": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "method": {
               "enum": [
                 "listModels"
@@ -10608,6 +10739,11 @@
             "integer",
             "null"
           ]
+        },
+        "mayEndEmpty": {
+          "default": false,
+          "description": "Nobody waits for an answer: an empty one is not asked for again. A peer that predates this field asks again.",
+          "type": "boolean"
         },
         "modelParameters": true,
         "parallelToolCalls": {
@@ -11615,6 +11751,104 @@
       ],
       "type": "string"
     },
+    "SharedStatsQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "day": {
+          "description": "The day before today the figures are about, `YYYY-MM-DD`, in place of a period.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "held": {
+          "description": "Answers with the figures kept and asks the server nothing; otherwise it is asked for the newest each time.",
+          "type": "boolean"
+        },
+        "period": {
+          "description": "Days the figures cover up to today: 1, 7 or 30. Without it and `day` only `sharing` is answered and nothing is fetched.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ShellPromptActParams": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ShellPromptAction"
+        },
+        "promptId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "promptId"
+      ],
+      "type": "object"
+    },
+    "ShellPromptAction": {
+      "oneOf": [
+        {
+          "description": "Close the card; the command goes on waiting, and a later question of it is shown.",
+          "enum": [
+            "dismiss"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "End the command.",
+          "enum": [
+            "stop"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "End an ordinary command and run it again where it can ask.",
+          "enum": [
+            "runInteractively"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ShellPromptAnswerParams": {
+      "description": "`shell/prompt/answer`: one line for a prompt that is no secret.",
+      "properties": {
+        "promptId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "promptId",
+        "text"
+      ],
+      "type": "object"
+    },
+    "ShellPromptProvideSecretParams": {
+      "description": "`shell/prompt/provideSecret`: the private answer. A `password` or `code` prompt takes no other, and every other `interactive` prompt takes it too (a person may know that a question is one the core did not take for a secret). It goes to the command alone.",
+      "properties": {
+        "promptId": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "promptId",
+        "secret"
+      ],
+      "type": "object"
+    },
     "SkillsAddSkillParams": {
       "description": "Params of `skills/addSkill`.",
       "properties": {
@@ -12150,6 +12384,66 @@
       ],
       "type": "object"
     },
+    "StatsGetSharedStatsParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/getSharedStats`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/SharedStatsQuery"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "StatsLookInParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/lookIn`: none; answers `null` at once.",
+      "type": "object"
+    },
+    "StatsPreviewStatsReportParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/previewStatsReport`.",
+      "properties": {
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StatsSetStatsSharingParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/setStatsSharing`.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "opId"
+      ],
+      "type": "object"
+    },
     "StatuslineReadParams": {
       "description": "Params of `statusline/read`.",
       "properties": {
@@ -12186,6 +12480,286 @@
       },
       "required": [
         "sessionId"
+      ],
+      "type": "object"
+    },
+    "StorageCancelStorageCleanParams": {
+      "additionalProperties": false,
+      "description": "Params of `storage/cancelStorageClean`.",
+      "properties": {
+        "opId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "opId",
+        "runId"
+      ],
+      "type": "object"
+    },
+    "StorageCleanInput": {
+      "additionalProperties": false,
+      "description": "What `storage/cleanStorage` deletes.",
+      "properties": {
+        "confirmed": {
+          "description": "Those of `ids` the person agreed to lose although they hold uncommitted or unmerged work: of the preview's `losses`. Every other one that does stays. The preview itself does not read it.",
+          "items": {
+            "$ref": "#/definitions/StorageLoss"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ids": {
+          "description": "Ids `listStorageItems` gave, 1 to 5000.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StorageKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the choice was made: the list of a kind, or without it the one of all that is safe. It is told on with the run and decides nothing."
+        }
+      },
+      "required": [
+        "ids"
+      ],
+      "type": "object"
+    },
+    "StorageCleanStorageParams": {
+      "additionalProperties": false,
+      "description": "Params of `storage/cleanStorage`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/StorageCleanInput"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "StorageGetStorageSummaryParams": {
+      "additionalProperties": false,
+      "description": "Params of `storage/getStorageSummary`.",
+      "properties": {
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StorageItemsQuery": {
+      "additionalProperties": false,
+      "description": "Which items `storage/listStorageItems` lists: those of `kind`, or with `safe` those of every kind the app itself considers disposable. One of the two is given.",
+      "properties": {
+        "cursor": {
+          "description": "`nextCursor` of the page before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StorageKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "description": "Default 100, at most 500.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "safe": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StorageKind": {
+      "description": "What a part of the data folder is.",
+      "oneOf": [
+        {
+          "description": "Managed worktrees.",
+          "enum": [
+            "worktrees"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The scratch folders of conversations and agents.",
+          "enum": [
+            "temporary"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Session logs, the blobs they name and their tool results.",
+          "enum": [
+            "conversations"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "What connected agent programs keep for their sessions.",
+          "enum": [
+            "agentWork"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Pictures and videos the app made.",
+          "enum": [
+            "media"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Files attached to prompts.",
+          "enum": [
+            "attachments"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The rest: shown, never cleanable as a whole.",
+          "enum": [
+            "other"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "StorageListStorageItemsParams": {
+      "additionalProperties": false,
+      "description": "Params of `storage/listStorageItems`.",
+      "properties": {
+        "query": {
+          "$ref": "#/definitions/StorageItemsQuery"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "StorageLoss": {
+      "additionalProperties": false,
+      "description": "A worktree with work in it and what is lost with it, as `storage/previewStorageClean` tells it for the question; sent back as it is in `confirmed` once the person agreed. One that holds other work by the time it is its turn stays.",
+      "properties": {
+        "copies": {
+          "description": "The first of those `uncommitted` counts that are included files (`.env` and the like) edited here, or the last of their kind as the project changed or lost its own: at most five, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "The first of those `uncommitted` counts that are no `copies`, by their paths below the worktree: at most five, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "stamp": {
+          "description": "Opaque: stands for this very work, by its content. Without it nothing with work in it is deleted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uncommitted": {
+          "description": "Files with uncommitted changes and those nothing else has; absent: none.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unmerged": {
+          "description": "Commits the branch it came from lacks; absent: none.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "StoragePreviewStorageCleanParams": {
+      "additionalProperties": false,
+      "description": "Params of `storage/previewStorageClean`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/StorageCleanInput"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input"
       ],
       "type": "object"
     },
@@ -12729,6 +13303,13 @@
     },
     "ThreadForkParams": {
       "properties": {
+        "beforePosition": {
+          "description": "A prompt's history position: the copy ends before that prompt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "compact": {
           "type": [
             "boolean",
@@ -12758,6 +13339,13 @@
         "threadId": {
           "description": "The source thread; it is never changed.",
           "type": "string"
+        },
+        "throughPosition": {
+          "description": "A reply's history position: the copy ends where that reply's turn ends.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -15359,6 +15947,13 @@
         "label": {
           "type": "string"
         },
+        "liveUnkept": {
+          "description": "The live files are not kept as a version. Always `true` when present.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "missing": {
           "description": "Always `true` when present.",
           "type": [
@@ -15410,6 +16005,20 @@
           "description": "A data URL.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "thumbnailId": {
+          "description": "In place of `thumbnail`: names the picture the desktop holds of `thumbnail_version`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thumbnailOffline": {
+          "description": "That picture was drawn without the outside network the page may use. Always `true` when present.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -16159,6 +16768,75 @@
         },
         "params": {
           "$ref": "#/definitions/ApprovalProvideSecretParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The answer to a command's question that is no secret (section `shellPrompts`); the first one for a prompt takes it. Like an approval's answer it is not an op.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "shell/prompt/answer"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ShellPromptAnswerParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The password or code a command asks for, from a local or SSH desktop, never a paired relay. Not an op, whose record would hold it.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "shell/prompt/provideSecret"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ShellPromptProvideSecretParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Closes a command's prompt, stops the command, or runs an ordinary one again where it can ask.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "shell/prompt/act"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ShellPromptActParams"
         }
       },
       "required": [
@@ -18344,6 +19022,52 @@
         },
         "params": {
           "$ref": "#/definitions/ProjectDeleteWorktreeParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Makes a worktree the idle cleanup took again now.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "project/restoreWorktree"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ProjectRestoreWorktreeParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Keeps a worktree from every automatic removal, or gives it back to them.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "project/keepWorktree"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ProjectKeepWorktreeParams"
         }
       },
       "required": [
@@ -20713,6 +21437,29 @@
         },
         "params": {
           "$ref": "#/definitions/ConfigSetAutoEffortBaseParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `setAutoEffortJudge`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "config/setAutoEffortJudge"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ConfigSetAutoEffortJudgeParams"
         }
       },
       "required": [
@@ -23565,6 +24312,213 @@
         },
         "params": {
           "$ref": "#/definitions/TidyGetTidyInstallStatusParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `getStorageSummary`: what the app's data takes on disk, by kind, from the last measurement.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "storage/getStorageSummary"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageGetStorageSummaryParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `listStorageItems`: what can be deleted, largest first.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "storage/listStorageItems"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageListStorageItemsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `previewStorageClean`: what the deletion of a choice would come to.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "storage/previewStorageClean"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StoragePreviewStorageCleanParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session configure action `cleanStorage`: deletes the chosen items; answers once the run is recorded, and the run is told by `storage/clean/updated`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "storage/cleanStorage"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageCleanStorageParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session configure action `cancelStorageClean`: the item at work is finished, the ones after it stay.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "storage/cancelStorageClean"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageCancelStorageCleanParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `getSharedStats`: the statistics people share, and whether this data folder takes part.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "stats/getSharedStats"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StatsGetSharedStatsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The desktop looks for an update: the core asks for the published statistics with it, in the background.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "stats/lookIn"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StatsLookInParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `previewStatsReport`: what the next report to the statistics server holds.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "stats/previewStatsReport"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StatsPreviewStatsReportParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session configure action `setStatsSharing`: takes part in the shared statistics, or no more.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "stats/setStatsSharing"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StatsSetStatsSharingParams"
         }
       },
       "required": [
@@ -29302,7 +30256,7 @@
       "type": "object"
     },
     {
-      "description": "UI-originated in-app browser control; forwarded as `host/browser/command`.",
+      "description": "UI-originated in-app browser control; forwarded as `host/browser/command`. Input of one page (`action: \"input\"`) is applied one at a time in the order it arrived.",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"

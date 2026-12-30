@@ -37,6 +37,7 @@ fn table_of(rows: &Value) -> io::Result<Table> {
         ppid: row["ppid"].as_u64().unwrap() as u32,
         pgid: row["pgid"].as_u64().unwrap() as u32,
         token: row["token"].as_str().unwrap().to_owned(),
+        name: String::new(),
     });
     Ok(Table::with_unreadable(procs.collect(), Vec::new()))
 }
@@ -421,7 +422,7 @@ async fn a_group_is_signalled_only_while_its_id_is_still_ours() {
 }
 
 fn proc(pid: u32, ppid: u32, pgid: u32, token: &str) -> Proc {
-    Proc { pid, ppid, pgid, token: token.to_owned() }
+    Proc { pid, ppid, pgid, token: token.to_owned(), name: format!("program-{token}") }
 }
 
 /// One read of the table: the rows it could read and the pids it could not.
@@ -501,7 +502,8 @@ fn kill_of(pid: u32, signal: Value) -> Value {
 /// The Rust safety contract of a cancel, which Node's `killShellDescendants` does not have: the complete sequence of
 /// table reads, single-pid identity reads, signals and waits for a reaped root whose group and one survivor are
 /// still ours. Beyond Node's trace it reads the root's row after the group grace (before the group SIGKILL) and the
-/// survivor's row before the SIGTERM and again after the grace, before the SIGKILL (decisions.md D-SV2).
+/// survivor's row before the SIGTERM and again after the grace, before the SIGKILL (decisions.md D-SV2), and once more
+/// before a look that finds the tree gone stops following it.
 #[tokio::test]
 async fn the_safety_reads_are_made_where_the_contract_says() {
     let survivor = proc(7000, 1, ROOT, "s1");
@@ -536,6 +538,7 @@ async fn the_safety_reads_are_made_where_the_contract_says() {
         row(7000),
         kill_of(7000, json!("SIGKILL")),
         json!({"op": "read"}),
+        row(7000),
     ];
     assert_eq!(*log.lock().unwrap(), expected);
 }
@@ -579,6 +582,61 @@ async fn a_tracked_survivor_the_table_cannot_read_is_unknown_then_gone() {
     assert_eq!(tree.observe(), Observation::Unknown, "there, and not verified");
     assert_eq!(tree.observe(), Observation::Gone, "its identity ended and nothing else is unaccounted for");
     assert!(tree.live.lock().unwrap().is_empty(), "no stale target is left to be signalled");
+}
+
+/// That a reaped root left nothing is told by its empty group, without reading the table; an unreaped root, a group with a member
+/// and a survivor followed since an earlier look are left to a look, until one finds that it ended.
+#[test]
+fn an_empty_group_tells_without_a_look_that_nothing_is_left() {
+    let known = |reaped: bool, member: bool, looks: usize| {
+        let (log, reads) = (Log::default(), Log::default());
+        let mut signals = ScriptedSignals::new(&log);
+        signals.group_probes = vec![member];
+        let reader = Split::new(vec![(vec![proc(7000, 1, ROOT, "s1")], vec![]), (vec![], vec![])]).logged(&reads);
+        let tree = Tree::new(reader, signals, ScriptedClock::new(&log), ROOT, None);
+        if reaped {
+            tree.root_reaped();
+        }
+        for _ in 0..looks {
+            tree.observe();
+        }
+        reads.lock().unwrap().clear();
+        let known = tree.known_gone();
+        assert!(reads.lock().unwrap().is_empty(), "nothing is read");
+        known
+    };
+    assert!(known(true, false, 0) && known(true, false, 2));
+    assert!(!known(false, false, 0) && !known(true, true, 0) && !known(true, false, 1));
+}
+
+/// Two looks overlap: the one whose table was read before a survivor started ends last, and the survivor is still followed.
+#[test]
+fn a_look_over_an_older_table_keeps_the_survivor_a_newer_one_met() {
+    let log = Log::default();
+    let survivor = proc(7001, 7000, 7001, "s2");
+    let mut signals = ScriptedSignals::new(&log);
+    signals.group_probes = vec![false];
+    let reader = Split::new(vec![(vec![survivor.clone()], vec![])]).rows(7001, vec![Row::Readable(survivor.clone())]);
+    let tree = Tree::new(reader, signals, ScriptedClock::new(&log), ROOT, None);
+    tree.root_reaped();
+    let older = Ok(Table::with_unreadable(vec![], vec![]));
+    let newer = Ok(Table::with_unreadable(vec![proc(7000, 1, ROOT, "s1"), survivor], vec![]));
+    // The first look follows the group's member, the second what that one started.
+    tree.observe_in(&newer);
+    tree.observe_in(&newer);
+    assert_eq!(tree.observe_in(&older), Observation::Gone);
+    assert!(!tree.known_gone());
+    assert_eq!(tree.observe(), Observation::Running(vec![Identity { pid: 7001, token: "s2".to_owned() }]));
+}
+
+/// Survivors are named by the row that verified them: a pid another process has taken since names nobody.
+#[test]
+fn a_survivor_is_named_by_the_row_that_shows_it() {
+    let survivor = Identity { pid: 7000, token: "s1".to_owned() };
+    let named = |procs| Table::with_unreadable(procs, vec![]).name(&survivor).map(str::to_owned);
+    assert_eq!(named(vec![proc(7000, 1, ROOT, "s1")]).as_deref(), Some("program-s1"));
+    assert_eq!(named(vec![proc(7000, 1, 1, "someone-else")]), None);
+    assert_eq!(named(vec![]), None);
 }
 
 /// A pid whose process cannot be read is never a signal target: whatever holds it now is not shown to be the
@@ -664,12 +722,4 @@ async fn a_process_the_kernel_will_not_show_does_not_stop_a_cancel() {
         expected.extend([kill_of(7000, json!("SIGTERM")), kill_of(7000, json!("SIGKILL"))]);
     }
     assert_eq!(sent, expected);
-}
-
-#[tokio::test]
-async fn the_retention_probe_asks_the_group_and_nothing_else() {
-    let log = Log::default();
-    let tree = Tree::new(ScriptedReader::new(&json!([[]]), &log), ScriptedSignals::new(&log), ScriptedClock::new(&log), ROOT, None);
-    assert!(tree.group_may_be_occupied());
-    assert_eq!(*log.lock().unwrap(), [json!({"op": "kill", "target": "group", "id": ROOT, "signal": 0})]);
 }

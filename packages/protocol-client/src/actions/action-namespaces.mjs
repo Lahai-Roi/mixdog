@@ -88,6 +88,8 @@ export const ACTION_NAMESPACES = Object.freeze({
     'pruneWorktrees',
     'deleteWorktree',
     'setArchivedSessionWorktrees',
+    'restoreWorktree',
+    'keepWorktree',
     'setProjectConnectorEnabled',
     'clearProjectUndoSnapshots',
   ],
@@ -191,6 +193,7 @@ export const ACTION_NAMESPACES = Object.freeze({
     'setWebSearchEnabled',
     'setWebSearchRoute',
     'setAutoEffortBase',
+    'setAutoEffortJudge',
     'setMemoryToolsEnabled',
     'setBuiltinToolEnabled',
     'installBuiltinFeature',
@@ -336,4 +339,6 @@ export const ACTION_NAMESPACES = Object.freeze({
   tools: ['toolsStatus'],
   memory: ['memoryControl', 'recall'],
   diagnostics: ['runDoctor'],
+  storage: ['getStorageSummary', 'listStorageItems', 'previewStorageClean', 'cleanStorage', 'cancelStorageClean'],
+  stats: ['getSharedStats', 'previewStatsReport', 'setStatsSharing'],
 });

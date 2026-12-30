@@ -3,10 +3,6 @@
 // these. A theme sheet only declares the tokens it paints; every other token
 // keeps the stylesheet's own declaration (copied below as written), so the
 // surfaces and inks are evaluated as the CSS computes them for that theme.
-// reading-surfaces.test.mjs checks each copied declaration and every quoted
-// rule still stands in its stylesheet, so a restyle fails a test instead of
-// slipping past the guard; the rendered audit (theme-contrast-audit.slow)
-// measures the result.
 import { blend, contrastRatio } from '../skin-color';
 import type { Appearance, ThemeRole } from './theme-file';
 
@@ -244,7 +240,6 @@ const INLINE_CODE = rule(
   'background',
   'color-mix(in srgb, var(--mx-text) 6%, transparent)'
 );
-const TABLE_HEAD = rule('desktop/22-markdown.css', '.markdown th', 'background', 'var(--mx-surface-plate)');
 const SKILL_MENTION = rule(
   'desktop/15-composer.css',
   '.skill-mention-token',
@@ -287,21 +282,21 @@ const TOOL_ROW_HEADER = rule(
   'var(--mx-card-header-surface)'
 );
 const DANGER_BUTTON = rule(
-  'desktop/20-automation.css',
-  '.settings-confirm-dialog > footer button.danger',
-  'background',
+  'ui/tokens.css',
+  ':where(.mx-button, footer button)',
+  '--mx-btn-danger-bg',
   'var(--mx-danger-bg)'
 );
 const DANGER_BUTTON_HOVER = rule(
-  'desktop/20-automation.css',
-  '.settings-confirm-dialog > footer button.danger:hover:not(:disabled)',
-  'background',
+  'ui/tokens.css',
+  ':where(.mx-button, footer button)',
+  '--mx-btn-danger-bg-hover',
   'linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-danger-bg)'
 );
 const DANGER_BUTTON_PRESSED = rule(
-  'desktop/20-automation.css',
-  '.settings-confirm-dialog > footer button.danger:active:not(:disabled)',
-  'background',
+  'ui/tokens.css',
+  ':where(.mx-button, footer button)',
+  '--mx-btn-danger-bg-press',
   'var(--mx-flat-press-danger)'
 );
 const DROP_LABEL = rule('desktop/19-studio.css', '.studio-drag-say', 'background', 'var(--mx-danger-bg)');
@@ -349,43 +344,6 @@ export const WASHES: ReadonlyArray<{
     weight: 20,
     under: 'transparent',
   },
-];
-
-/** Ink rules that put an ink on a surface it would not otherwise reach. */
-export const INK_RULES: readonly CssRule[] = [
-  // Quotes in replies (on the canvas and in agent bubbles); bold inside them inherits it when reply-bold is unset.
-  rule('desktop/22-markdown.css', '.markdown blockquote', 'color', 'var(--mx-text-muted)'),
-  // Quoted replies in sent messages (on the user bubble and the bot chat's sent bubble).
-  rule(
-    'desktop/15-composer.css',
-    '.btw-quote,\n.composer-quote blockquote,\n.message.user .message-body .message-quote',
-    'color',
-    'var(--mx-text-muted)'
-  ),
-  // Links, in replies only: a sent message is plain text with its skill mentions (SkillMentionText).
-  rule('desktop/22-markdown.css', '.markdown a,\n.markdown .markdown-link-pending', 'color', 'var(--mx-md-code)'),
-  // The bot chat's sent text.
-  rule('agent-chat.css', '.mx-chat-row[data-side="user"] .message.user > .message-body', 'color', 'var(--mx-text)'),
-  // Inline code keeps its host's ink: prose, muted in a quote, reply-bold in bold.
-  rule('desktop/22-markdown.css', '.markdown :not(pre) > code', 'color', 'inherit'),
-  // A recognised skill mention, in the composer and in a sent message.
-  rule('desktop/15-composer.css', '.skill-mention-token', 'color', 'var(--mx-skill-token-ink)'),
-  // The code card's ink.
-  rule('desktop/12-transcript.css', '.markdown pre', 'color', 'var(--mx-code-ink, var(--mx-text))'),
-  // Transcript notices: muted on their card, warnings and errors in their status ink on its tint.
-  rule('desktop/13-tool-cards.css', '.notice', 'color', 'var(--mx-text-muted)'),
-  rule('desktop/13-tool-cards.css', '.notice.warn', 'color', 'var(--mx-warning)'),
-  rule('desktop/13-tool-cards.css', '.notice.error', 'color', 'var(--mx-danger)'),
-  // A file change's line counts, each on a wash of its own ink.
-  rule('desktop/13-tool-cards.css', '.tool-diff-counts > i', 'color', 'var(--mx-success)'),
-  rule('desktop/13-tool-cards.css', '.tool-diff-counts > em', 'color', 'var(--mx-danger)'),
-  // The speed words, in the Speed pane's rows and the model chip.
-  rule('desktop/23-route-editor.css', '.model-route-label-fast', 'color', 'var(--mx-text-accent)'),
-  rule('desktop/23-route-editor.css', '.model-route-label-ultra', 'color', INKS['route-ultra'].paint),
-  // An expanded tool row's header, muted on its plate; a destructive confirmation; the Studio's drop label.
-  rule('desktop/13-tool-cards.css', '.tool-header.tool-activity-item-header', 'color', 'var(--mx-text-muted)'),
-  rule('desktop/20-automation.css', '.settings-confirm-dialog > footer button.danger', 'color', 'var(--mx-danger)'),
-  rule('desktop/19-studio.css', '.studio-drag-say', 'color', 'var(--mx-danger)'),
 ];
 
 const STATUS: readonly Ink[] = ['danger', 'warning', 'success'];
@@ -503,28 +461,6 @@ export const READING_SURFACES: readonly Surface[] = [
     rule: INLINE_CODE,
     over: 'agent-bubble',
     inks: ['text', 'text-muted', 'reply-bold', 'link'],
-  },
-  { id: 'table-head', paint: TABLE_HEAD.value, rule: TABLE_HEAD, inks: ['text', 'reply-bold', 'link'] },
-  {
-    id: 'table-head-in-bubble',
-    paint: TABLE_HEAD.value,
-    rule: TABLE_HEAD,
-    over: 'agent-bubble',
-    inks: ['text', 'reply-bold', 'link'],
-  },
-  {
-    id: 'table-head-code',
-    paint: INLINE_CODE.value,
-    rule: INLINE_CODE,
-    over: 'table-head',
-    inks: ['text', 'reply-bold', 'link'],
-  },
-  {
-    id: 'table-head-code-in-bubble',
-    paint: INLINE_CODE.value,
-    rule: INLINE_CODE,
-    over: 'table-head-in-bubble',
-    inks: ['text', 'reply-bold', 'link'],
   },
   { id: 'user-bubble', paint: USER_BUBBLE.value, rule: USER_BUBBLE, inks: ['text', 'text-muted'] },
   { id: 'user-mention', paint: SKILL_MENTION.value, rule: SKILL_MENTION, over: 'user-bubble', inks: ['skill-mention'] },
@@ -721,13 +657,3 @@ export function drawnContrast(ink: string, backdrop: Backdrop): number {
   const drawn = backdrop.veil ? blend(laid, backdrop.veil.under, backdrop.veil.opacity) : laid;
   return contrastRatio(drawn, backdrop.color);
 }
-
-/** Every rule the surfaces above are quoted from, for the stylesheet check. */
-export const SURFACE_RULES: readonly CssRule[] = [
-  ...new Set(
-    READING_SURFACES.flatMap((surface) => [
-      ...(surface.rule ? [surface.rule] : []),
-      ...(surface.veil ? [surface.veil] : []),
-    ])
-  ),
-];

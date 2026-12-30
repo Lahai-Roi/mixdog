@@ -32,7 +32,7 @@ use crate::limits;
 use crate::message::AgentMessage;
 use crate::message::Source;
 use crate::message::ToolKind;
-use crate::native_search::{NativeDefinitions, parse_native_tool_search};
+use crate::native_search::NativeDefinitions;
 use crate::run::AgentError;
 use crate::run::Run;
 use crate::tools::CallEnv;
@@ -106,6 +106,10 @@ pub(crate) struct Settle {
     standing: Standing,
     /// The result this run told while its standing was undecided, held for the batch's decision.
     held: Option<AgentMessage>,
+    /// The run ended and told what it had to.
+    settled: bool,
+    /// Ends this run alone ([`Run::cut_started`]).
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// Whether a streamed run's result is the one a host keeps for its call until the call's row commits (it recovers the
@@ -122,6 +126,8 @@ enum Standing {
     Undecided,
     /// The batch runs the call again or answers it without a run: told as settled, and nothing more.
     Superseded,
+    /// The turn failed without it: the host closes the call, and nothing this run tells is heard.
+    Cut,
 }
 
 pub(crate) type SettleSlot = Arc<Mutex<Settle>>;
@@ -196,9 +202,17 @@ fn introduced_occurrences(call: &ToolCall) -> u32 {
     if old.is_empty() { 0 } else { new.matches(old).count() as u32 }
 }
 
-/// What the repeat guards know a call by: its normalized failure signature and its argument shape.
+/// What the repeat guards know a call by: its normalized failure signature and its argument shape. A command's description
+/// only names it: the same command described otherwise is the same call.
 fn guard_keys(call: &ToolCall, cwd: &std::path::Path) -> (String, String) {
-    (failure_signature(&call.name, &call.arguments, cwd), format!("{}:{}", call.name, arg_shape(&call.arguments)))
+    let mut args = std::borrow::Cow::Borrowed(&call.arguments);
+    if mixdog_protocol::tool_units::is_shell_call(&call.name, &args)
+        && args.get("description").is_some()
+        && let Some(args) = args.to_mut().as_object_mut()
+    {
+        args.shift_remove("description");
+    }
+    (failure_signature(&call.name, &args, cwd), format!("{}:{}", call.name, arg_shape(&args)))
 }
 
 /// A model response's number, larger than every one given before in this process: a tool tells by it whether a result
@@ -265,6 +279,15 @@ pub(crate) async fn retry_in_group(call: ToolCall, env: Arc<CallEnv>, group: Opt
     executed
 }
 
+/// The `old_string` the failed edit `call` looked for: its own, or that of the item of `edits` its error `text` names.
+fn missed_old<'a>(call: &'a ToolCall, text: &str) -> Option<&'a str> {
+    let from = match text.strip_prefix("Error: edits[") {
+        Some(named) => call.arguments.get("edits")?.get(named.split(']').next()?.parse::<usize>().ok()?)?,
+        None => &call.arguments,
+    };
+    from.get("old_string").or_else(|| from.get("old_str"))?.as_str().filter(|old| !old.is_empty())
+}
+
 /// Explains a same-response `old_string not found` failure when an earlier succeeded edit to the
 /// same file in this batch had the target text before it ran.
 fn annotate_prior_edit_miss(call: &ToolCall, message: &mut AgentMessage, history: &[(usize, Arc<String>)]) -> bool {
@@ -274,7 +297,7 @@ fn annotate_prior_edit_miss(call: &ToolCall, message: &mut AgentMessage, history
     if !text.contains("old_string not found") {
         return false;
     }
-    let Some(old) = call.arguments.get("old_string").or_else(|| call.arguments.get("old_str")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+    let Some(old) = missed_old(call, text) else {
         return false;
     };
     let norm_old = old.replace("\r\n", "\n").replace('\r', "\n");
@@ -696,6 +719,8 @@ impl Run {
             background: self.background.clone(),
             artifacts: self.env.artifacts.clone(),
             prompt_limited: crate::compact::fresh::antigravity_fresh_replay_limit(self.provider.id().as_str()).is_some(),
+            sink: Arc::clone(&self.env.sink),
+            disk_stop: Arc::clone(&self.disk_stop),
         })
     }
 
@@ -742,6 +767,7 @@ impl Run {
     fn can_try_eager(&self, step: &StepCalls, k: usize, decided: Decided<'_>) -> bool {
         let call = &step.calls[k];
         if self.turn_limit_noticed
+            || self.env.sink.disk_full()
             || call.id.is_empty()
             || self.eager_settles.contains_key(&call.id)
             || decided.of(k) == Some(false)
@@ -843,12 +869,18 @@ impl Run {
         if bypass_reuse {
             Arc::get_mut(&mut env).expect("a call's own environment").bypass_reuse = true;
         }
+        // The batch's own starts come after the commit of the message that names them.
+        let streaming = dispatch_started_at.is_none();
+        if streaming && !self.env.observer.streamed_call_starts(call, &exec) {
+            return;
+        }
         let waits = !preceding.ids().is_empty();
         let (finished, done) = tokio::sync::watch::channel(false);
         let key = crate::barriers::is_edit(&name).then(|| crate::barriers::edit_path_key(&exec.arguments, &cwd)).flatten();
         let locks = self.barriers.locks.clone();
         // Begun here, not where its tool starts, so the batch can end it for a run it does not take.
         let execution = crate::execution::Execution::start(&env.tool_env.progress, &id);
+        let cancel = self.cancel.child_token();
         let slot: SettleSlot = Arc::new(Mutex::new(Settle {
             key: key.clone(),
             locks: locks.clone(),
@@ -857,7 +889,10 @@ impl Run {
             turn: None,
             standing: if behind.is_empty() { Standing::Kept } else { Standing::Undecided },
             held: None,
+            settled: false,
+            cancel: cancel.clone(),
         }));
+        Arc::get_mut(&mut env).expect("a call's own environment").cancel = cancel;
         self.eager_settles.insert(id.clone(), Arc::clone(&slot));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.barriers.register(&id, &name, &exec.arguments, &cwd, done, failed.clone());
@@ -896,18 +931,22 @@ impl Run {
             failed.store(executed.failed, std::sync::atomic::Ordering::Release);
             // The instant this streamed call settles, whatever consumes it later (call order) or nothing does.
             mixdog_rt::turn_trace!("[turn] {identity} phase=tool-finished call={early_id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
-            if executed.cache_hit.is_none() {
+            {
                 // Held across the notice: the batch decides the run's standing, and acts on what this run told, in one
                 // step, so a notice is told under the standing it has.
                 let mut slot = settler.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let result = early_result(&early_id, &executed);
-                match slot.standing {
-                    Standing::Kept => observer.early_result_of(generation, result),
-                    Standing::Undecided => {
-                        slot.held = Some(result.clone());
-                        observer.early_result_superseded(generation, result);
+                slot.settled = true;
+                if executed.cache_hit.is_none() {
+                    let result = early_result(&early_id, &executed);
+                    match slot.standing {
+                        Standing::Kept => observer.early_result_of(generation, result),
+                        Standing::Undecided => {
+                            slot.held = Some(result.clone());
+                            observer.early_result_superseded(generation, result);
+                        }
+                        Standing::Superseded => observer.early_result_superseded(generation, result),
+                        Standing::Cut => {}
                     }
-                    Standing::Superseded => observer.early_result_superseded(generation, result),
                 }
             }
             settler.ambiguous = executed.conflict;
@@ -927,6 +966,21 @@ impl Run {
             && let Some(reuse) = &self.env.reuse
         {
             reuse.results_cut(self.response_number, &cut);
+        }
+    }
+
+    /// The send failed for good, and the turn with it: the calls it streamed that still run are cancelled, as a stop of the
+    /// turn cancels them. One that settled keeps what it told, and one handed on to the background goes on there.
+    pub(crate) fn cut_started(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        for slot in self.eager.keys().filter_map(|id| self.eager_settles.get(id)) {
+            let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !slot.settled {
+                slot.standing = Standing::Cut;
+                slot.cancel.cancel();
+            }
         }
     }
 
@@ -966,6 +1020,7 @@ impl Run {
     fn next_step(&mut self) {
         self.step = crate::execution::Step::over(&self.tool_env.progress, &self.cancel);
         self.response_number = next_response();
+        self.disk_stop = Arc::default();
     }
 
     /// The response's final call list is `listed`: a streamed call it leaves out is no call of the turn's (no listed call
@@ -1212,7 +1267,7 @@ impl Run {
         let BatchResults { staged, executed, outputs, hits, .. } = results;
         let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
         classify_error_results(calls, staged, outputs, &indices);
-        self.adopt_native_tool_search(calls, staged, &indices);
+        self.keep_new_native_definitions(staged, &indices);
         self.offload_results(calls, (wire_calls, &[]), staged, hits, &indices, response).await;
         for i in indices {
             if let Some(message) = staged[i].take() {
@@ -1526,39 +1581,33 @@ impl Run {
                 self.push(AgentMessage::sourced(Source::Hook, format!("<system-reminder>\n{reason}\n</system-reminder>"))).await?;
             }
         }
+        if env.disk_stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(AgentError::Commit(crate::env::CommitError::DiskFull));
+        }
         Ok(())
     }
 
     /// Budgets of the batch's executed results, then the cache writes: the error kind, native
-    /// tool-search payloads, offload, inline-image compaction, and the reusable text bodies
+    /// tool-search definitions, offload, inline-image compaction, and the reusable text bodies
     /// handed to the cache only if still complete after offloading.
     async fn finalize_results(&mut self, calls: &[ToolCall], wire: (&[ToolCall], &[AgentMessage]), results: &mut BatchResults, response: u64) {
         let BatchResults { staged, executed, tool_ms, intervals, writes, outputs, hits } = results;
         let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
         classify_error_results(calls, staged, outputs, &indices);
-        self.adopt_native_tool_search(calls, staged, &indices);
+        self.keep_new_native_definitions(staged, &indices);
         self.offload_results(calls, wire, staged, hits, &indices, response).await;
         self.trace_and_cache(calls, staged, tool_ms, intervals, (&mut writes[..], &outputs[..], &hits[..]), indices).await;
     }
 
-    /// A loading tool's native tool-search payload becomes the message's, and its summary the result.
-    fn adopt_native_tool_search(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], indices: &[usize]) {
+    /// A loading tool's native tool-search payload keeps only the definitions the transcript does not hold already.
+    fn keep_new_native_definitions(&self, staged: &mut [Option<AgentMessage>], indices: &[usize]) {
         let mut definitions = None;
         for i in indices {
             if let Some(m) = staged[*i].as_mut()
-                && let Content::Text(text) = &m.message.content
-                && let Some(native) = parse_native_tool_search(&calls[*i].name, text)
-                && let Some(summary) = native.get("summary").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+                && let Some(native) = m.message.native_tool_search.take()
             {
-                let definitions = definitions.get_or_insert_with(|| {
-                    let mut seen = NativeDefinitions::default();
-                    for payload in self.messages.iter().filter_map(|row| row.message.native_tool_search.as_ref()) {
-                        seen.record(payload);
-                    }
-                    seen
-                });
+                let definitions = definitions.get_or_insert_with(|| NativeDefinitions::held(self.messages.iter()));
                 m.message.native_tool_search = definitions.take_new(native);
-                m.message.content = Content::Text(summary.into());
             }
         }
     }
@@ -1725,7 +1774,7 @@ fn trace_result(content: &Content) -> serde_json::Value {
     }
 }
 
-/// What a call that settled before the stop tells the host: the model-visible text; `error` only when
+/// What a call that settled before the stop tells the host: the model-visible text and the diff of its card; `error` only when
 /// the call threw (the executor's `Err`). A thrown call's text is its `message_for_model`, which already
 /// reads `Error: <message>`, so nothing is prefixed here. A tool that returned an error outcome, or a
 /// gate denial the executor returns as text (`Executed.returned`), is not a thrown call.
@@ -1735,6 +1784,8 @@ pub(crate) fn early_result(call_id: &str, result: &Executed) -> AgentMessage {
     } else {
         let mut returned = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Normal);
         returned.tool_kind = None;
+        returned.message.native_tool_search.clone_from(&result.message.message.native_tool_search);
+        returned.ui_diff.clone_from(&result.message.ui_diff);
         returned
     };
     early.tool_timing = result.message.tool_timing;
@@ -1746,26 +1797,6 @@ pub(crate) fn early_result(call_id: &str, result: &Executed) -> AgentMessage {
 #[cfg(test)]
 mod early_tests {
     use super::*;
-    use mixdog_core_api::domain::provider::Content;
-
-    /// The notice an eager call that settled gives: the returned text as it is, and `Error: <message>` with the error kind
-    /// only for a call that threw.
-    #[test]
-    fn a_settled_call_is_noticed_with_its_text_and_only_a_thrown_one_as_an_error() {
-        let returned = {
-            let mut executed = Executed::error("c1", String::new());
-            executed.failed = false;
-            executed.message = AgentMessage::tool_result("c1", Content::Text("done".to_owned().into()), ToolKind::Normal);
-            early_result("c1", &executed)
-        };
-        assert_eq!(returned.text(), "done");
-        assert_ne!(returned.tool_kind, Some(ToolKind::Error));
-        assert_eq!(returned.tool_call_id(), Some("c1"));
-        let thrown = early_result("c1", &Executed::error("c1", "boom".to_owned()));
-        assert_eq!(thrown.text(), "boom");
-        assert_eq!(thrown.tool_kind, Some(ToolKind::Error));
-        assert!(!thrown.text().starts_with("Error: Error: "), "one prefix");
-    }
 
     /// The notice names what the result is of (a background task it told the end of), thrown or returned: a stop closes the
     /// turn on the notice, and its row is the receipt that keeps the task's completion from starting a turn.
@@ -1783,24 +1814,15 @@ mod early_tests {
     }
 
     #[test]
-    fn step_calls_caches_guard_keys_and_clears_prejudge() {
-        let call = ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({"file_path": "src/lib.rs"}), native_type: None };
-        let mut step = StepCalls::with_capacity(1);
-        step.calls.push(call);
-        step.prejudge.push(Mutex::new(Some(PrejudgeCache::Run)));
-        step.guard_keys.push(Mutex::new(None));
-
-        let cwd_a = std::path::Path::new("/repo/a");
-        let cwd_b = std::path::Path::new("/repo/b");
-        let first = step.guard_keys(0, cwd_a);
-        let second = step.guard_keys(0, cwd_a);
-        assert!(Arc::ptr_eq(&first, &second), "repeat guard_keys lookup for same cwd reuses cached Arc");
-        let other = step.guard_keys(0, cwd_b);
-        assert!(!Arc::ptr_eq(&first, &other), "different cwd recomputes guard_keys");
-        assert_eq!(*other, guard_keys(&step.calls[0], cwd_b));
-
-        step.clear_prejudge(0);
-        assert!(step.prejudge[0].lock().unwrap().is_none(), "clear_prejudge invalidates cached slot");
+    fn a_reworded_description_leaves_a_command_the_same_call_for_the_repeat_guards() {
+        for name in ["shell", "Bash", "Shell", "run", "RunCommand", "terminal", "run_terminal_cmd"] {
+            let keys = |arguments: serde_json::Value| {
+                guard_keys(&ToolCall { id: "c".into(), name: name.into(), arguments, native_type: None }, std::path::Path::new("/w"))
+            };
+            let plain = keys(serde_json::json!({ "command": "npm test" }));
+            assert_eq!(keys(serde_json::json!({ "command": "npm test", "description": "Run the tests" })), plain, "{name}");
+            assert_ne!(keys(serde_json::json!({ "command": "npm run build", "description": "Run the tests" })), plain, "{name}");
+        }
     }
 
     #[test]

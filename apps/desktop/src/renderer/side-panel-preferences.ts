@@ -1,3 +1,5 @@
+import { separateSelf } from './separate/self';
+
 export type SidePanelMode = 'close-left' | 'close-right' | 'close-both' | 'keep-open';
 
 export const SIDEBAR_OPEN_KEY = 'mixdog.desktop-sidebar-open.v1';
@@ -11,8 +13,8 @@ export function readSidebarOpen(): boolean {
   }
 }
 
-const SIDE_PANEL_MODE_KEY = 'mixdog.desktop.side-panel-mode.v1';
-const CHANGE_EVENT = 'mixdog:side-panel-mode-changed';
+export const SIDE_PANEL_MODE_KEY = 'mixdog.desktop.side-panel-mode.v1';
+export const SIDE_PANEL_MODE_CHANGED = 'mixdog:side-panel-mode-changed';
 const DEFAULT_MODE: SidePanelMode = 'close-both';
 let fallbackMode: SidePanelMode = DEFAULT_MODE;
 
@@ -40,7 +42,7 @@ export function setSidePanelMode(mode: SidePanelMode): boolean {
     // The current renderer still applies the in-memory preference.
   }
   try {
-    window.dispatchEvent(new window.Event(CHANGE_EVENT));
+    window.dispatchEvent(new window.Event(SIDE_PANEL_MODE_CHANGED));
   } catch {
     // Non-browser imports keep the in-memory preference only.
   }
@@ -49,8 +51,8 @@ export function setSidePanelMode(mode: SidePanelMode): boolean {
 
 export function subscribeSidePanelMode(listener: () => void): () => void {
   const onChange = () => listener();
-  window.addEventListener(CHANGE_EVENT, onChange);
-  return () => window.removeEventListener(CHANGE_EVENT, onChange);
+  window.addEventListener(SIDE_PANEL_MODE_CHANGED, onChange);
+  return () => window.removeEventListener(SIDE_PANEL_MODE_CHANGED, onChange);
 }
 
 /** Where the per-pane side dock sits on desktop: beside the chat, below it, or
@@ -58,19 +60,19 @@ export function subscribeSidePanelMode(listener: () => void): () => void {
 export type SidePanelPosition = 'right' | 'bottom' | 'auto';
 export type SidePanelPlacement = 'right' | 'bottom';
 
-const SIDE_PANEL_POSITION_KEY = 'mixdog.desktop.side-panel-position.v1';
-const POSITION_CHANGE_EVENT = 'mixdog:side-panel-position-changed';
+export const SIDE_PANEL_POSITION_KEY = 'mixdog.desktop.side-panel-position.v1';
+export const SIDE_PANEL_POSITION_CHANGED = 'mixdog:side-panel-position-changed';
 const DEFAULT_POSITION: SidePanelPosition = 'right';
 /** Auto docks the panel BELOW the chat under this window width (CSS px), or
  *  whenever the window is portrait (taller than wide). Beside the chat the
  *  dock needs the chat's 360px floor, the 280px dock floor (500px for the
  *  browser default), the rail and the session sidebar: below ~1100px the
  *  chat is squeezed to its floor as soon as the browser opens. */
-export const SIDE_PANEL_AUTO_BOTTOM_MAX_WIDTH = 1100;
+const SIDE_PANEL_AUTO_BOTTOM_MAX_WIDTH = 1100;
 let fallbackPosition: SidePanelPosition = DEFAULT_POSITION;
 
 /** Unknown or missing stored values fall back to the right dock. */
-export function normalizeSidePanelPosition(value: unknown): SidePanelPosition {
+function normalizeSidePanelPosition(value: unknown): SidePanelPosition {
   return value === 'right' || value === 'bottom' || value === 'auto' ? value : DEFAULT_POSITION;
 }
 
@@ -93,7 +95,7 @@ export function setSidePanelPosition(position: SidePanelPosition): boolean {
     // The current renderer still applies the in-memory preference.
   }
   try {
-    window.dispatchEvent(new window.Event(POSITION_CHANGE_EVENT));
+    window.dispatchEvent(new window.Event(SIDE_PANEL_POSITION_CHANGED));
   } catch {
     // Non-browser imports keep the in-memory preference only.
   }
@@ -102,8 +104,8 @@ export function setSidePanelPosition(position: SidePanelPosition): boolean {
 
 export function subscribeSidePanelPosition(listener: () => void): () => void {
   const onChange = () => listener();
-  window.addEventListener(POSITION_CHANGE_EVENT, onChange);
-  return () => window.removeEventListener(POSITION_CHANGE_EVENT, onChange);
+  window.addEventListener(SIDE_PANEL_POSITION_CHANGED, onChange);
+  return () => window.removeEventListener(SIDE_PANEL_POSITION_CHANGED, onChange);
 }
 
 /** Whether a session's info shows in the session panel on desktop (the pane
@@ -114,6 +116,8 @@ export function subscribeSidePanelPosition(listener: () => void): () => void {
 const SESSION_INFO_DISPLAY_KEY = 'mixdog.desktop.session-info-display.v1';
 const SESSION_INFO_DISPLAY_CHANGE_EVENT = 'mixdog:session-info-display-changed';
 let fallbackSessionPanelShown = true;
+/** A separate window opens as the main one was then, and is opened and closed for itself from there on. */
+let own: { window: ReturnType<typeof separateSelf>; shown: boolean } | null = null;
 
 /** A missing or unknown stored value shows the panel. */
 function storedSessionPanelShown(value: string | null): boolean {
@@ -121,19 +125,24 @@ function storedSessionPanelShown(value: string | null): boolean {
 }
 
 export function getSessionPanelShown(): boolean {
+  const self = separateSelf();
+  if (self && own?.window === self) return own.shown;
   try {
     fallbackSessionPanelShown = storedSessionPanelShown(window.localStorage.getItem(SESSION_INFO_DISPLAY_KEY));
   } catch {
     // Desktop-local layout preferences degrade to the in-memory value.
   }
+  if (self) own = { window: self, shown: fallbackSessionPanelShown };
   return fallbackSessionPanelShown;
 }
 
 export function setSessionPanelShown(shown: boolean): boolean {
   fallbackSessionPanelShown = shown;
   let persisted = false;
+  const self = separateSelf();
   try {
-    window.localStorage.setItem(SESSION_INFO_DISPLAY_KEY, shown ? 'auto' : 'island');
+    if (self) own = { window: self, shown };
+    else window.localStorage.setItem(SESSION_INFO_DISPLAY_KEY, shown ? 'auto' : 'island');
     persisted = true;
   } catch {
     // The current renderer still applies the in-memory preference.

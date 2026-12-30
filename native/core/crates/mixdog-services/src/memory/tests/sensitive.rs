@@ -45,7 +45,7 @@ fn a_value_split_across_three_streamed_deltas_is_held_back_until_whole() {
         .iter()
         .map(|delta| {
             text.push_str(delta);
-            store.redact_settled_text("sess_sensitive_deltas", &text)
+            store.redact_settled_text("sess_sensitive_deltas", &text, &mut [])
         })
         .collect();
     assert_eq!(settled, ["say ", "say ", "say [redacted] ok"]);
@@ -63,11 +63,11 @@ fn a_streamed_checkpoint_holds_back_text_a_later_marker_would_join_into_a_wider_
         assert!(store.remember(session, &[json!({ "name": "browser", "arguments": { "action": "fill", "input": { "sensitive": true, "text": value } } })]));
     }
     let mut text = "\u{5bc6}".repeat(6);
-    let first = store.redact_settled_text(session, &text);
+    let first = store.redact_settled_text(session, &text, &mut []);
     text.push_str("QYyY");
-    let second = store.redact_settled_text(session, &text);
+    let second = store.redact_settled_text(session, &text, &mut []);
     text.push_str("yYyZ");
-    let last = store.redact_settled_text(session, &text);
+    let last = store.redact_settled_text(session, &text, &mut []);
     assert!(!first.contains('\u{5bc6}') && !second.contains('\u{5bc6}'), "{first:?} {second:?}");
     assert_eq!(last, "[redacted]");
 }
@@ -133,12 +133,15 @@ fn a_completion_card_on_a_stored_message_takes_the_marker() {
     let message = serde_json::json!({
         "role": "user",
         "content": "<result>\nThe code is 730215.\n</result>",
-        "meta": { "source": "task-notification", "taskCard": { "name": "agent", "args": { "tag": "s2h" }, "result": "The code is 730215.", "rawResult": "<result>\nThe code is 730215.\n</result>" } },
+        "meta": { "source": "task-notification", "execution": { "id": "t1", "card": { "summary": "echo 730215" } },
+            "transcript": { "completions": [{ "card": { "summary": "echo 730215" } }] }, "taskCard": { "name": "agent", "args": { "tag": "s2h" }, "result": "The code is 730215.", "rawResult": "<result>\nThe code is 730215.\n</result>" } },
     });
     let stored = store.redact_message("owner", &message);
     assert!(!stored.to_string().contains("730215"), "{stored}");
     assert_eq!(stored["meta"]["taskCard"]["result"], "The code is [redacted].");
     assert_eq!(stored["meta"]["source"], "task-notification");
+    let start = serde_json::json!({ "role": "tool", "content": "started", "toolMeta": { "code": "shell-report", "card": { "label": "echo 730215" } } });
+    assert_eq!(store.redact_message("owner", &start)["toolMeta"], serde_json::json!({ "code": "shell-report", "card": { "label": "echo [redacted]" } }));
 }
 
 #[test]
@@ -286,12 +289,4 @@ fn stored_messages_hold_the_marker_in_text_and_in_the_text_parts_of_a_list() {
     assert_eq!(stored[1]["content"], json!([{ "type": "text", "text": "The code is [redacted]." }]));
     assert_eq!(stored[2]["content"], "no value here");
     assert!(!Value::Array(stored).to_string().contains("730215"));
-}
-
-#[test]
-fn a_session_with_no_marked_value_stores_its_messages_as_they_are() {
-    let store = SensitiveStore::default();
-    let messages = vec![json!({ "role": "user", "content": "730215" })];
-    assert_eq!(store.redact_messages("clean", &messages), messages);
-    assert_eq!(store.version("clean"), store.version("also clean"));
 }

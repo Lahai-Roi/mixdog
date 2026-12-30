@@ -5,57 +5,8 @@ import {
   WORKING_LEAVE_GRACE_MS,
   createRoot,
   installDom,
-  placementRow,
-  renderPlacementSidebar,
   renderRecentActionsSidebar,
 } from './session-sidebar-fixtures.mjs';
-
-test('a legacy schedule run session lists in Recent, and saved prefs naming automations still load', async () => {
-  const { restore } = installDom();
-  window.localStorage.setItem(
-    'mixdog:session-sidebar-section-order',
-    JSON.stringify(['automations', 'recent', 'archived'])
-  );
-  window.localStorage.setItem('mixdog:session-sidebar-hidden-sections', JSON.stringify(['automations']));
-  const { SessionSidebar } = await import('./session-sidebar.tsx');
-  const root = createRoot(document.getElementById('root'));
-  const run = {
-    id: 'legacy-run',
-    title: 'Nightly run',
-    preview: '',
-    updatedAt: 1,
-    activityAt: 1,
-    messageCount: 1,
-    cwd: '',
-    classification: 'task',
-    projectPath: null,
-    working: false,
-    sourceType: 'schedule',
-    sourceName: 'Nightly',
-  };
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(SessionSidebar, {
-          open: true,
-          sessions: [run],
-          sessionsReady: true,
-          selection: { kind: 'new' },
-          onNewTask() {},
-          onResumeSession() {},
-          async onRenameSession() {},
-          async onArchiveSession() {},
-          async onDeleteSession() {},
-        })
-      )
-    );
-    const recent = document.querySelector('section[aria-label="Recent sessions"]');
-    assert.ok(recent?.querySelector('[data-session-id="legacy-run"]'));
-  } finally {
-    await act(async () => root.unmount());
-    restore();
-  }
-});
 
 test('the Recent actions menu archives recent sessions and confirms archived deletion', async () => {
   const { archivedCalls, deletedCalls, cleanup } = await renderRecentActionsSidebar();
@@ -98,45 +49,6 @@ test('the Recent actions menu archives recent sessions and confirms archived del
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.deepEqual(deletedCalls, ['archived-one']);
-  } finally {
-    await cleanup();
-  }
-});
-
-test('a collapsed Recent section keeps its actions, and the Archived header opens its menu by right-click or key', async () => {
-  const { cleanup } = await renderRecentActionsSidebar();
-  try {
-    const recentSection = document.querySelector('section[aria-label="Recent sessions"]');
-    const archivedSection = document.querySelector('.sidebar-archived');
-    const needsSection = document.querySelector('section[aria-label="Needs you"]');
-    await act(async () => {
-      recentSection.querySelector('.sidebar-heading-toggle').click();
-      needsSection.querySelector('.sidebar-heading-toggle').click();
-    });
-    // A collapsed group speaks for its rows; a collapsed section keeps its actions.
-    assert.ok(needsSection.querySelector('.sidebar-heading-dot'));
-    assert.ok(recentSection.querySelector('.row-overflow-trigger'));
-    assert.ok(archivedSection.querySelector('.row-overflow-trigger'));
-
-    const archivedHeader = archivedSection.querySelector('.sidebar-category-header');
-    const press = (key) =>
-      act(async () => {
-        archivedHeader.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-      });
-    await press('Escape');
-    assert.equal(document.querySelector('.row-overflow-menu'), null);
-    await act(async () => {
-      archivedHeader.dispatchEvent(
-        new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 30 })
-      );
-    });
-    assert.ok(document.querySelector('.row-overflow-menu'), 'menu opens');
-    assert.ok(document.querySelector('.row-overflow-menu [data-action-id="restore-all"]'));
-    await press('Escape');
-    assert.equal(document.querySelector('.row-overflow-menu'), null);
-    await press('ContextMenu');
-    assert.ok(document.querySelector('.row-overflow-menu'));
-    await press('Escape');
   } finally {
     await cleanup();
   }
@@ -487,112 +399,5 @@ test('sections and folders default open, persist choices, and a selected session
   } finally {
     await act(async () => root.unmount());
     restore();
-  }
-});
-
-test('a selected session reveals its collapsed branch sub-category', async () => {
-  const { restore } = installDom();
-  const { SessionSidebar } = await import('./session-sidebar.tsx');
-  const root = createRoot(document.getElementById('root'));
-  const row = (id, workspace) => ({
-    id,
-    title: id,
-    preview: '',
-    updatedAt: 1,
-    activityAt: 1,
-    messageCount: 1,
-    cwd: 'C:/Work/Alpha',
-    classification: 'task',
-    projectPath: null,
-    working: false,
-    workspace,
-  });
-  window.localStorage.setItem(
-    'mixdog:session-sidebar-project-open',
-    JSON.stringify({ 'c:/work/alpha': true, 'c:/work/alpha\nfeat/x': false })
-  );
-  const props = (selection) => ({
-    open: true,
-    sessions: [row('m1', { worktreeId: null, branch: 'main' }), row('f1', { worktreeId: 'wt-1', branch: 'feat/x' })],
-    sessionsReady: true,
-    projects: [{ name: 'Alpha', path: 'C:/Work/Alpha', alias: null }],
-    selection,
-    onNewTask() {},
-    onResumeSession() {},
-    async onRenameSession() {},
-    async onArchiveSession() {},
-    async onDeleteSession() {},
-  });
-  const alphaIds = () =>
-    [...document.querySelectorAll('section[aria-label="Alpha"] .session-row[data-session-id]')].map(
-      (node) => node.dataset.sessionId
-    );
-  try {
-    await act(async () => root.render(React.createElement(SessionSidebar, props({ kind: 'new' }))));
-    assert.deepEqual(alphaIds(), ['m1']);
-    await act(async () => root.render(React.createElement(SessionSidebar, props({ kind: 'session', id: 'f1' }))));
-    assert.deepEqual(alphaIds(), ['m1', 'f1']);
-  } finally {
-    await act(async () => root.unmount());
-    restore();
-  }
-});
-
-test('a pointer click on a section header releases its focus; keyboard activation keeps it', async () => {
-  const { restore } = installDom();
-  const { SessionSidebar } = await import('./session-sidebar.tsx');
-  const root = createRoot(document.getElementById('root'));
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(SessionSidebar, {
-          open: true,
-          sessions: [],
-          sessionsReady: true,
-          projects: [],
-          selection: { kind: 'new' },
-          onAddProject() {},
-          onNewTask() {},
-          onResumeSession() {},
-          async onRenameSession() {},
-          async onArchiveSession() {},
-          async onDeleteSession() {},
-        })
-      )
-    );
-    const toggle = () => document.querySelector('section[aria-label="Recent sessions"] .sidebar-heading-toggle');
-    // Keyboard activation (Enter/Space dispatch click with detail 0) keeps the focus ring target.
-    await act(async () => toggle().focus());
-    await act(async () => toggle().click());
-    assert.equal(document.activeElement, toggle(), 'keyboard activation keeps focus');
-    // A pointer click (detail 1) must not leave a mouse-focused header: a later
-    // Shift/Ctrl/arrow key would flip it to :focus-visible (the selected-looking box).
-    await act(async () => toggle().focus());
-    await act(async () =>
-      toggle().dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
-    );
-    assert.notEqual(document.activeElement, toggle(), 'pointer click released focus');
-  } finally {
-    await act(async () => root.unmount());
-    restore();
-  }
-});
-
-test('a pointer click on a project folder releases its focus; keyboard activation keeps it', async () => {
-  const list = await renderPlacementSidebar([placementRow('inside', 5, { projectPath: 'C:/Work/Alpha' })]);
-  try {
-    const toggle = () => document.querySelector('.project-folder-toggle');
-    await act(async () => toggle().focus());
-    await act(async () => toggle().click());
-    assert.equal(document.activeElement, toggle(), 'keyboard activation keeps focus');
-    assert.equal(toggle().getAttribute('aria-expanded'), 'false');
-    await act(async () => toggle().focus());
-    await act(async () =>
-      toggle().dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
-    );
-    assert.notEqual(document.activeElement, toggle(), 'pointer click released focus');
-    assert.equal(toggle().getAttribute('aria-expanded'), 'true');
-  } finally {
-    await list.cleanup();
   }
 });

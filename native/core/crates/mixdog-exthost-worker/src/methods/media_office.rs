@@ -5,6 +5,7 @@ use mixdog_ooxml_text::media::office_text_for_file;
 use serde_json::json;
 
 use super::base64_param;
+use super::office_text::try_buffer_text;
 use crate::ctx::CallCtx;
 use crate::error::CodedError;
 use crate::registry::HandlerResult;
@@ -21,5 +22,5 @@ fn office_text(ctx: CallCtx) -> HandlerResult {
     if ctx.cancel.is_cancelled() {
         return Err(CodedError::cancelled());
     }
-    Ok(Outcome::value(json!({"text": office_text_for_file(data, filename)})))
+    Ok(Outcome::value(json!({"text": office_text_for_file(data, filename, try_buffer_text)})))
 }

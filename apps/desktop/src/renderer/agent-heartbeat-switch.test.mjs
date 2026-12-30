@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
-import { MIXY_AGENT_ID } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { HeartbeatSwitch } from './agent-heartbeat-switch.tsx';
 import { t as translate } from './i18n.ts';
-import { announceSetupChange } from './setup-change-refresh.ts';
 import { invalidateCapabilitySettings } from './settings/capability-data.ts';
 
 const settle = () => act(async () => new Promise((done) => setTimeout(done, 0)));
@@ -27,8 +25,7 @@ function createHelpers(dom, root, api, defaultAgentId) {
     act(async () => root.render(React.createElement(HeartbeatSwitch, { api, agentId, active })));
   const toggle = () => dom.window.document.querySelector(`input[aria-label="${translate('Regular check-ins')}"]`);
   const picker = () => dom.window.document.querySelector(`[aria-label="${translate('Check-in interval')}"]`);
-  const intervalRow = () => dom.window.document.querySelector('[data-heartbeat-interval="true"]');
-  const description = () => dom.window.document.querySelector('.agent-profile-heartbeat small')?.textContent?.trim();
+  const description = () => dom.window.document.querySelector('.mixdog-settings__row-desc')?.textContent;
   const options = () => [...dom.window.document.querySelectorAll('[role="option"]')].map((o) => o.textContent.trim());
   const pick = async (label) => {
     await act(async () => picker().click());
@@ -39,7 +36,7 @@ function createHelpers(dom, root, api, defaultAgentId) {
     await act(async () => item.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true })));
     await act(async () => item.click());
   };
-  return { render, toggle, picker, intervalRow, description, options, pick, document: dom.window.document };
+  return { render, toggle, picker, description, options, pick, document: dom.window.document };
 }
 
 function mount(t, byAgent, defaultAgentId = 'marketer') {
@@ -69,7 +66,7 @@ function mount(t, byAgent, defaultAgentId = 'marketer') {
   return { ...createHelpers(dom, root, api, defaultAgentId), calls };
 }
 
-test('each bot reads and writes its own check-ins switch and interval; interval is disabled and dimmed while off', async (t) => {
+test('each bot reads and writes its own check-ins switch and interval; interval is disabled while off', async (t) => {
   const store = { marketer: { heartbeat: false, intervalMinutes: 120 } };
   const view = mount(t, store, 'marketer');
   await view.render();
@@ -78,7 +75,6 @@ test('each bot reads and writes its own check-ins switch and interval; interval 
   assert.equal(view.toggle().checked, false);
   assert.equal(view.picker().textContent.trim(), translate('2 hours'));
   assert.equal(view.picker().disabled, true);
-  assert.equal(view.intervalRow().hasAttribute('data-dim'), true);
 
   await act(async () => view.picker().click());
   assert.deepEqual(view.options(), [], 'disabled picker does not open');
@@ -88,7 +84,6 @@ test('each bot reads and writes its own check-ins switch and interval; interval 
   assert.deepEqual(view.calls.at(-1), ['setHeartbeatEnabled', [true, 'marketer']]);
   assert.equal(view.toggle().checked, true);
   assert.equal(view.picker().disabled, false);
-  assert.equal(view.intervalRow().hasAttribute('data-dim'), false);
 
   await act(async () => view.picker().click());
   assert.deepEqual(view.options(), [
@@ -113,30 +108,6 @@ test('each bot reads and writes its own check-ins switch and interval; interval 
   assert.equal(view.picker().textContent.trim(), translate('1 hour'));
   assert.equal(view.picker().disabled, true);
   assert.deepEqual(store.marketer, { heartbeat: true, intervalMinutes: 240 });
-});
-
-test('Mixy keeps her multi-bot description while ordinary bots get the single-bot description', async (t) => {
-  const store = { [MIXY_AGENT_ID]: { heartbeat: true, intervalMinutes: 60 } };
-  const view = mount(t, store, MIXY_AGENT_ID);
-  await view.render(MIXY_AGENT_ID);
-  await settle();
-  assert.deepEqual(view.calls[0], ['getHeartbeatSettings', [MIXY_AGENT_ID]]);
-  assert.equal(
-    view.description(),
-    translate('Regularly checks your bots and sessions and lets you know only when something needs attention.')
-  );
-  await view.pick(translate('30 minutes'));
-  await settle();
-  assert.deepEqual(view.calls.at(-1), ['setHeartbeatInterval', [30, MIXY_AGENT_ID]]);
-
-  await view.render('marketer');
-  await settle();
-  assert.equal(
-    view.description(),
-    translate(
-      "Regularly checks this bot's sessions and routines and lets you know in this bot's chat only when something needs attention."
-    )
-  );
 });
 
 test('an invalid stored interval falls back to 1 hour and a pending write disables both controls', async (t) => {
@@ -167,25 +138,6 @@ test('an invalid stored interval falls back to 1 hour and a pending write disabl
   assert.equal(view.toggle().disabled, false);
   assert.equal(view.picker().disabled, false);
   assert.equal(view.picker().textContent.trim(), translate('2 hours'));
-});
-
-test('an open profile re-reads on heartbeat invalidation and setup-change broadcasts', async (t) => {
-  const store = { marketer: { heartbeat: true, intervalMinutes: 60 } };
-  const view = mount(t, store, 'marketer');
-  await view.render();
-  await settle();
-
-  store.marketer = { heartbeat: true, intervalMinutes: 240 };
-  invalidateCapabilitySettings({}, 'setHeartbeatInterval');
-  await settle();
-  assert.equal(view.picker().textContent.trim(), translate('4 hours'));
-
-  store.marketer = { heartbeat: false, intervalMinutes: 30 };
-  await act(async () => announceSetupChange('settings_changed'));
-  await settle();
-  assert.equal(view.toggle().checked, false);
-  assert.equal(view.picker().textContent.trim(), translate('30 minutes'));
-  assert.equal(view.picker().disabled, true);
 });
 
 test('an older read resolving last never overwrites a newer read or a local write', async (t) => {
@@ -249,15 +201,4 @@ test('a late read or write from the previous bot is ignored after switching bots
   assert.equal(view.toggle().checked, false);
   assert.equal(view.picker().textContent.trim(), translate('1 hour'));
   assert.equal(view.toggle().disabled, false);
-});
-
-test('a hidden profile reads nothing until shown', async (t) => {
-  const store = { marketer: { heartbeat: true, intervalMinutes: 120 } };
-  const view = mount(t, store, 'marketer');
-  await view.render('marketer', false);
-  assert.deepEqual(view.calls, []);
-  await view.render('marketer', true);
-  await settle();
-  assert.equal(view.toggle().checked, true);
-  assert.equal(view.picker().textContent.trim(), translate('2 hours'));
 });

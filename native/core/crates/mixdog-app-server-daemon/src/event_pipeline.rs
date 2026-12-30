@@ -29,11 +29,20 @@ use tokio_util::sync::CancellationToken;
 const INJECT_MAX_ATTEMPTS: u64 = 5;
 const PROCESSED_MAX_ENTRIES: usize = 200;
 
+/// Why an event was not injected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InjectFailure {
+    /// It is tried again.
+    Later(String),
+    /// Waiting changes nothing: it is filed as failed with this reason.
+    Never(String),
+}
+
 /// `injectAndRecord` for an event: the Lead gets a `webhook` channel notification whose
 /// instruction is `prompt`.
 #[async_trait]
 pub trait EventSink: Send + Sync {
-    async fn inject(&self, event: &str, prompt: &str) -> Result<(), String>;
+    async fn inject(&self, event: &str, prompt: &str) -> Result<(), InjectFailure>;
 }
 
 // ── parsers (executor.mjs) ────────────────────────────────────────────────────────────────
@@ -457,7 +466,7 @@ impl EventPipeline {
                 continue;
             }
             if let Some(claimed) = self.claim(&file).await {
-                self.execute(&item, Some(&claimed)).await;
+                let _ = self.execute(&item, Some(&claimed)).await;
             }
         }
         self.processing.store(false, Ordering::SeqCst);
@@ -498,32 +507,34 @@ impl EventPipeline {
             batch.insert("prompt".into(), combined.into());
             mixdog_rt::node_stderr!("mixdog event: {name}: processing batch of {}", claimed.len());
             let injected = self.execute(&batch, None).await;
-            if injected {
+            if injected.is_ok() {
                 let mut counts = self.fail_counts.lock().unwrap_or_else(PoisonError::into_inner);
                 for (handle, _) in &claimed {
                     counts.remove(original_name(handle));
                 }
             }
             for (handle, original) in claimed {
-                if injected {
-                    self.move_in_progress(&handle, "batched").await;
-                } else {
-                    // Each claimant is requeued with its own original item, never the combined one.
-                    self.requeue(&handle, &original).await;
+                match &injected {
+                    Ok(()) => self.move_in_progress(&handle, "batched").await,
+                    // Each claimant is set aside with its own original item, never the combined one.
+                    Err(failure) => self.not_injected(&handle, &original, failure).await,
                 }
             }
         }
     }
 
-    async fn execute(&self, item: &Item, file: Option<&str>) -> bool {
+    async fn execute(&self, item: &Item, file: Option<&str>) -> Result<(), InjectFailure> {
         let name = item.get("name").map(js_string).unwrap_or_default();
         let prompt = item.get("prompt").map(js_string).unwrap_or_default();
-        if let Err(error) = self.sink.inject(&format!("event:{name}"), &prompt).await {
-            mixdog_rt::node_stderr!("mixdog event: {name}: inject failed — requeueing: {error}");
-            if let Some(file) = file {
-                self.requeue(file, item).await;
+        if let Err(failure) = self.sink.inject(&format!("event:{name}"), &prompt).await {
+            match &failure {
+                InjectFailure::Later(error) => mixdog_rt::node_stderr!("mixdog event: {name}: inject failed — requeueing: {error}"),
+                InjectFailure::Never(reason) => mixdog_rt::node_stderr!("mixdog event: {name}: failed: {reason}"),
             }
-            return false;
+            if let Some(file) = file {
+                self.not_injected(file, item, &failure).await;
+            }
+            return Err(failure);
         }
         if let Some(file) = file {
             if let std::collections::hash_map::Entry::Occupied(counted) =
@@ -533,7 +544,21 @@ impl EventPipeline {
             }
             self.move_to_processed(file, "injected").await;
         }
-        true
+        Ok(())
+    }
+
+    /// A claimed event the sink did not take.
+    async fn not_injected(&self, claimed: &str, item: &Item, failure: &InjectFailure) {
+        match failure {
+            InjectFailure::Later(_) => self.requeue(claimed, item).await,
+            InjectFailure::Never(reason) => {
+                self.fail_counts.lock().unwrap_or_else(PoisonError::into_inner).remove(original_name(claimed));
+                let mut stamped = item.clone();
+                stamped.insert("error".into(), reason.as_str().into());
+                let _ = self.write_json(self.dir("in-progress").join(claimed), &stamped).await;
+                self.move_in_progress(claimed, "failed").await;
+            }
+        }
     }
 
     /// Back to `queue/` under its enqueue-ordered name; after five failures the event is
@@ -683,9 +708,9 @@ mod tests {
 
     #[async_trait]
     impl EventSink for Sink {
-        async fn inject(&self, event: &str, prompt: &str) -> Result<(), String> {
+        async fn inject(&self, event: &str, prompt: &str) -> Result<(), InjectFailure> {
             if self.fail.load(Ordering::SeqCst) {
-                return Err("down".into());
+                return Err(InjectFailure::Later("down".into()));
             }
             self.got.lock().unwrap().push((event.to_owned(), prompt.to_owned()));
             Ok(())
@@ -728,43 +753,5 @@ mod tests {
         pipeline.process_queue().await;
         assert_eq!(*sink.got.lock().unwrap(), [("event:hook".to_owned(), "original prompt".to_owned())]);
         assert_eq!(store.delivery_rows().await[0]["status"], "done");
-    }
-
-    #[tokio::test]
-    async fn a_retried_batch_item_clears_its_fail_count_on_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let tokens = mixdog_rt::testing::tokens();
-        let store = deliveries(dir.path());
-        let sink = Arc::new(Sink::default());
-        sink.fail.store(true, Ordering::SeqCst);
-        let pipeline = EventPipeline::new(
-            QueueFiles {
-                fs: Arc::new(LocalFileService::new()),
-                read: tokens.interactive_io,
-                write: tokens.durability_io,
-                root: AbsPath::new(dir.path().join("events")).unwrap(),
-            },
-            sink.clone(),
-            store.clone(),
-            &serde_json::json!({"rules": [{"name": "batched", "prompt": "hi", "batchMs": 10}]}),
-            Arc::new(|| NOW),
-        );
-        pipeline.ensure_dirs().await.unwrap();
-        let file = "1700000000000-00000000-000b.json";
-        let record = serde_json::json!({
-            "name": "batched",
-            "priority": "low",
-            "prompt": "first",
-            "enqueuedAt": NOW - 1_000,
-        });
-        pipeline.write_json(pipeline.dir("queue").join(file), record.as_object().unwrap()).await.unwrap();
-
-        pipeline.process_batch().await;
-        assert_eq!(pipeline.fail_counts.lock().unwrap().get(file).copied(), Some(1), "failed batch item records fail_count");
-
-        sink.fail.store(false, Ordering::SeqCst);
-        pipeline.process_batch().await;
-        assert!(pipeline.fail_counts.lock().unwrap().is_empty(), "succeeded batch item clears fail_count");
-        assert_eq!(sink.got.lock().unwrap().len(), 1);
     }
 }

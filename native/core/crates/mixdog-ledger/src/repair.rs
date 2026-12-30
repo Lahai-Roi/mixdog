@@ -17,8 +17,10 @@ use serde_json::Value;
 
 use crate::append::DailyAmount;
 use crate::append::DailyRow;
+use crate::append::UNPRICED_FRESH;
 use crate::append::add_to_daily;
 use crate::append::intern;
+use crate::append::unpriced_key;
 use crate::db::Connection;
 use crate::db::OptionalExtension;
 use crate::db::Transaction;
@@ -35,6 +37,8 @@ use crate::measure::is_unmeasuring_provider;
 pub struct RepairOptions {
     pub through_ts: i64,
     pub since_ts: Option<i64>,
+    /// With `only_unpriced`: the records appended after this many unpriced ones too, however old their times.
+    pub appended_after: Option<i64>,
     /// `from provider -> to provider`, on operator evidence only.
     pub provider_overrides: BTreeMap<String, String>,
     pub only_unpriced: bool,
@@ -75,6 +79,8 @@ pub struct PriceRequest {
     pub ts: i64,
     /// Imports are priced at their day, live records at their exact request time.
     pub historical: bool,
+    /// The rates the record is stored with: they hold the counts it has no column for (searches, audio and picture tokens).
+    pub stored_rates: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,17 +156,28 @@ pub fn cost_source(kind: &str, cost: Option<f64>, subscription: bool) -> &'stati
 
 /// The rows a repair examines, with their route signatures.
 pub fn select_candidates(conn: &Connection, options: &RepairOptions) -> Result<Vec<Candidate>> {
+    const COLUMNS: &str = "e.id,e.ts,e.route,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,r.signature,c.tokens";
+    const UNPRICED: &str = "json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL AND e.ts<=?1";
     let since = if options.since_ts.is_some() { "AND e.ts>?2" } else { "" };
-    let sql = if options.only_unpriced {
+    let fresh = options.appended_after.filter(|_| options.only_unpriced).map(unpriced_key);
+    let sql = if fresh.is_some() {
         format!(
-            "SELECT e.id,e.ts,e.route,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,r.signature,c.tokens
+            "{UNPRICED_FRESH}
+             SELECT {COLUMNS}
+             FROM fresh f CROSS JOIN usage_events e ON e.id=f.id CROSS JOIN usage_routes r ON r.id=e.route
+             LEFT JOIN usage_event_cache_1h c ON c.id=e.id
+             WHERE {UNPRICED} ORDER BY e.ts,e.route,e.id"
+        )
+    } else if options.only_unpriced {
+        format!(
+            "SELECT {COLUMNS}
              FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id LEFT JOIN usage_event_cache_1h c ON c.id=e.id
-             WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL AND e.ts<=?1 {since}
+             WHERE {UNPRICED} {since}
              ORDER BY e.ts,e.route,e.id"
         )
     } else {
         format!(
-            "SELECT e.id,e.ts,e.route,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,r.signature,c.tokens
+            "SELECT {COLUMNS}
              FROM usage_events e JOIN usage_routes r ON r.id=e.route LEFT JOIN usage_event_cache_1h c ON c.id=e.id
              WHERE +e.ts<=?1 {}",
             since.replace("e.ts", "+e.ts")
@@ -181,9 +198,10 @@ pub fn select_candidates(conn: &Connection, options: &RepairOptions) -> Result<V
             cache_write_1h: row.get(9)?,
         })
     };
-    let rows = match options.since_ts {
-        Some(since) => stmt.query_map(params![options.through_ts, since], map)?.collect::<std::result::Result<_, _>>()?,
-        None => stmt.query_map(params![options.through_ts], map)?.collect::<std::result::Result<_, _>>()?,
+    let rows = match (options.since_ts, fresh) {
+        (since, Some(key)) => stmt.query_map(params![options.through_ts, since.unwrap_or(i64::MIN), key], map)?.collect::<std::result::Result<_, _>>()?,
+        (Some(since), None) => stmt.query_map(params![options.through_ts, since], map)?.collect::<std::result::Result<_, _>>()?,
+        (None, None) => stmt.query_map(params![options.through_ts], map)?.collect::<std::result::Result<_, _>>()?,
     };
     Ok(rows)
 }
@@ -229,6 +247,7 @@ fn reprice_signature(
             kind: kind.to_owned(),
             ts: row.ts,
             historical: text_at(signature, 6) != "live",
+            stored_rates: old_rates.cloned(),
         })?
     };
     let cost = priced.cost_usd;
@@ -307,18 +326,18 @@ pub fn plan_repair(
 
 /// What a repair must leave untouched of a record; `day` as `daily` names it.
 #[derive(PartialEq)]
-struct Kept {
-    ts: i64,
-    day: String,
-    session: i64,
-    input: f64,
-    output: f64,
-    cache_read: f64,
-    cache_write: f64,
-    duration_ms: f64,
+pub(crate) struct Kept {
+    pub ts: i64,
+    pub day: String,
+    pub session: i64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub duration_ms: f64,
 }
 
-fn kept(tx: &Transaction, id: &[u8]) -> Result<Kept> {
+pub(crate) fn kept(tx: &Transaction, id: &[u8]) -> Result<Kept> {
     let sql =
         format!("SELECT ts,{day},session,input,output,cache_read,cache_write,duration_ms FROM usage_events WHERE id=?1", day = day_text_sql("usage_events"));
     Ok(tx.prepare_cached(&sql)?.query_row([id], |r| {
@@ -336,25 +355,24 @@ fn kept(tx: &Transaction, id: &[u8]) -> Result<Kept> {
 }
 
 /// What records leave or join, by route signature and day.
-type Moved<'a> = BTreeMap<&'a str, BTreeMap<String, DailyAmount>>;
+pub(crate) type Moved<'a> = BTreeMap<&'a str, BTreeMap<String, DailyAmount>>;
 
-fn note_moved<'a>(moved: &mut Moved<'a>, change: &'a Change, record: &Kept) {
-    for (signature, cost, sign) in [(&change.row.signature, change.row.cost_usd, -1_i32), (&change.encoded, change.cost, 1)] {
-        let amount = moved.entry(signature).or_default().entry(record.day.clone()).or_default();
-        let signed = f64::from(sign);
-        amount.turns += i64::from(sign);
-        amount.input += signed * record.input;
-        amount.output += signed * record.output;
-        amount.cache_read += signed * record.cache_read;
-        amount.cache_write += signed * record.cache_write;
-        amount.cost_usd += signed * cost.unwrap_or(0.0);
-        amount.duration_ms += signed * record.duration_ms;
-    }
+/// `record` leaves (`sign` -1) or joins (1) the totals of the route `signature`.
+pub(crate) fn note_moved<'a>(moved: &mut Moved<'a>, signature: &'a str, cost: Option<f64>, sign: i32, record: &Kept) {
+    let amount = moved.entry(signature).or_default().entry(record.day.clone()).or_default();
+    let signed = f64::from(sign);
+    amount.turns += i64::from(sign);
+    amount.input += signed * record.input;
+    amount.output += signed * record.output;
+    amount.cache_read += signed * record.cache_read;
+    amount.cache_write += signed * record.cache_write;
+    amount.cost_usd += signed * cost.unwrap_or(0.0);
+    amount.duration_ms += signed * record.duration_ms;
 }
 
 /// Moves the records' share of the `daily` totals. A row's `imported` stays when its imported records leave: it is read as
 /// a fact of the day, and they stay in their day.
-fn move_daily(tx: &Transaction, moved: &Moved<'_>) -> Result<()> {
+pub(crate) fn move_daily(tx: &Transaction, moved: &Moved<'_>) -> Result<()> {
     for (signature, days) in moved {
         let signature: Vec<Value> = serde_json::from_str(signature)?;
         let [provider, model, kind, source_type, cost_source, origin] = [0, 1, 2, 3, 4, 6].map(|index| text_at(&signature, index));
@@ -395,7 +413,8 @@ fn apply_planned(tx: &Transaction, mut report: RepairReport, changes: &[Change],
         if kept(tx, &change.row.id)? != before {
             return Err(LedgerError::RepairIntegrity);
         }
-        note_moved(&mut moved, change, &before);
+        note_moved(&mut moved, &change.row.signature, change.row.cost_usd, -1, &before);
+        note_moved(&mut moved, encoded, change.cost, 1, &before);
     }
     move_daily(tx, &moved)?;
     let written = report.integrity.unwrap_or(0) + changes.len() as u64;

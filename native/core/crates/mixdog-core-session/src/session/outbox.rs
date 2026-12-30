@@ -148,8 +148,12 @@ pub(crate) enum Effect {
     /// A close's or delete's mark is durable: told as [`Effect::ItemAck`] is, but a failed save fails it rather than
     /// holding it (`closeSession` answers `false` when its tombstone does not land).
     MarkAck(oneshot::Sender<Result<(), RunError>>),
-    /// Publish the server request (its `requested` record is durable).
-    PublishApproval(PendingServerRequest),
+    /// Publish the server request (its `requested` record is durable); `question` is the card of one that asks the person.
+    PublishApproval {
+        aid: ApprovalId,
+        request: PendingServerRequest,
+        question: Option<Value>,
+    },
     /// The resolution record is durable.
     Resolved(ApprovalId, ApprovalResolution),
     /// A history mutation is durable: recompute the prompt-history session part over the
@@ -173,12 +177,6 @@ pub(crate) enum Effect {
     /// held), and no record after it is handed on before it ([`Outbox::handoff`]), so the draft and the log together hold a
     /// prefix of what the run produced, as when each waited for the one before. `Some`: the run's own step, told once written.
     Draft(super::turn_draft::DraftWrite, Option<oneshot::Sender<Result<(), RunError>>>),
-    /// A queued completion notification is durable: if a turn is still running and can take it at its next boundary,
-    /// release its passive waits so the notification reaches it now.
-    WakeNotification {
-        qid: String,
-        task_id: Option<String>,
-    },
     /// The turn's hop and bot chain moved from `before` to `after` with this unit's message: a failure that withdraws the unit
     /// puts them back.
     ChainUndo {
@@ -361,6 +359,12 @@ impl Outbox {
     /// Some entry was released unsaved and is not durable yet.
     pub fn has_unsaved(&self) -> bool {
         self.entries.iter().any(|entry| entry.held)
+    }
+
+    /// Some record a failed write left, released ([`Self::hold`]) or not ([`Self::keep`]), is not stored yet: it waits for a
+    /// retry or is handed again. An entry whose record was acknowledged no longer counts, released from here or not.
+    pub fn has_failed_writes(&self) -> bool {
+        self.entries.iter().any(|entry| entry.durable.as_ref().is_some_and(|durable| !durable.counted && !matches!(durable.stage, Stage::Acked(_))))
     }
 
     /// Accepted conversation records left by a failure, including retained units that have not been shown yet.

@@ -1167,7 +1167,10 @@ impl McpService {
                 // Only a paired phone is shown the mask; on this computer a dot is part of what was typed.
                 let whole = if req.ctx.origin == Origin::Relay { refuse_cut_masks(input) } else { Ok(()) };
                 match whole {
-                    Ok(()) => self.save_mcp_server(input, req.ctx.caller == Caller::Internal(SETUP)).await,
+                    Ok(()) => {
+                        let partial = req.ctx.caller == Caller::Internal(SETUP) || input.get(crate::mcp_server_input::PATCH) == Some(&json!(true));
+                        self.save_mcp_server(input, partial).await
+                    }
                     Err(error) => Err(error),
                 }
             }

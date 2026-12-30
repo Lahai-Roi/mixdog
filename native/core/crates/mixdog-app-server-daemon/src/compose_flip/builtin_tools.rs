@@ -24,9 +24,11 @@ pub(super) struct BuiltinToolInputs<'a> {
     pub late_workspaces: &'a Arc<crate::late_session::LateWorkspaces>,
     pub job_board: &'a mixdog_agent::agent_tool::board::JobBoard,
     pub call_board: &'a mixdog_agent::agent_tool::board::JobBoard,
+    pub thread_callers: &'a Arc<mixdog_core::run_host::tool_pool::callers::ThreadCallers>,
     pub routes: &'a Arc<mixdog_core_session::session::route_cell::SessionRoutes>,
     pub provider_facts: &'a Arc<dyn mixdog_core_domains::domains::ai_admin::chain::RouteFacts>,
     pub broker: &'a Arc<mixdog_ai::broker::ModelBroker>,
+    pub sessions: &'a Arc<dyn mixdog_core::run_host::process::SessionHeaders>,
     pub usage_sink: &'a Arc<dyn mixdog_ai::registry::accounting::UsageSink>,
     pub account_store: &'a mixdog_ai::accounts::AccountStore,
     pub agy_ephemeral_deps: crate::acp_tools::NativeAgyEphemeralDeps,
@@ -49,9 +51,11 @@ pub(super) fn push_builtin_tools(
         late_workspaces,
         job_board,
         call_board,
+        thread_callers,
         routes,
         provider_facts,
         broker,
+        sessions,
         usage_sink,
         account_store,
         agy_ephemeral_deps,
@@ -79,7 +83,10 @@ pub(super) fn push_builtin_tools(
     // `task` also lists, reads, waits for and cancels the agent tasks (the job board's rows), as Node's did, and the tool calls
     // that went on in the background.
     tool_pool.push(Arc::new(
-        mixdog_tools::exec::TaskTool::new(b.exec.clone()).with_agent_tasks(Arc::new(job_board.clone())).with_agent_tasks(Arc::new(call_board.clone())),
+        mixdog_tools::exec::TaskTool::new(b.exec.clone())
+            .with_agent_tasks(Arc::new(job_board.clone()))
+            .with_agent_tasks(Arc::new(call_board.clone()))
+            .with_leads(thread_callers.clone()),
     ));
     tool_pool.push(Arc::new(mixdog_tools::fs::GrepTool::new().with_state(read_state.clone())));
     tool_pool.push(Arc::new(mixdog_tools::fs::GlobTool::new()));
@@ -104,6 +111,10 @@ pub(super) fn push_builtin_tools(
         config: config.clone(),
         catalog: b.catalog.clone(),
         facts: provider_facts.clone(),
+        spend_owner: {
+            let sessions = sessions.clone();
+            Arc::new(move |session| mixdog_core::run_host::accounting_scope::spend_owner(sessions.as_ref(), session))
+        },
     });
     let search_usage = mixdog_tools::web::NativeSearchUsageSinks::new();
     let search_sender = mixdog_tools::web::ProviderSearchSender::with_acp(

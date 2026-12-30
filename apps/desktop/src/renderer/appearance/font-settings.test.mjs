@@ -43,15 +43,15 @@ test('the user family is prepended to the built-in stack, which stays as the fal
 
 test('stored values are clamped to the capped ranges', () => {
   assert.deepEqual(normalizeFontSettings(null), DEFAULT_FONT_SETTINGS);
-  assert.deepEqual(normalizeFontSettings({ ui: 'x;y', mono: 'Fira Code', uiScale: 9, codeSize: 2, ligatures: 0 }), {
+  assert.deepEqual(normalizeFontSettings({ ui: 'x;y', mono: 'Fira Code', uiSize: 90, codeSize: 2, ligatures: 0 }), {
     ui: '',
     mono: 'Fira Code',
-    uiScale: 1.5,
+    uiSize: 21,
     codeSize: 10,
     ligatures: true,
   });
-  assert.equal(normalizeFontSettings({ uiScale: 0.1 }).uiScale, 0.85);
-  assert.equal(normalizeFontSettings({ uiScale: 1.07 }).uiScale, 1.05);
+  assert.equal(normalizeFontSettings({ uiSize: 1 }).uiSize, 12);
+  assert.equal(normalizeFontSettings({ uiSize: 14.7 }).uiSize, 14.5);
   assert.equal(normalizeFontSettings({ codeSize: 99 }).codeSize, 20);
   assert.equal(normalizeFontSettings({ codeSize: 'big' }).codeSize, 13);
   assert.equal(normalizeFontSettings({ ligatures: false }).ligatures, false);
@@ -63,17 +63,17 @@ test('settings paint the root, persist on this device, and reset clears every pr
   const root = document.documentElement;
   let events = 0;
   const stop = fonts.subscribeFontSettings(() => events++);
-  fonts.setFontSettings({ ui: 'Inter', mono: '"Fira Code"', uiScale: 1.1, codeSize: 15, ligatures: false });
+  fonts.setFontSettings({ ui: 'Inter', mono: '"Fira Code"', uiSize: 17.5, codeSize: 15, ligatures: false });
   assert.equal(root.style.getPropertyValue('--mx-font-ui-user'), '"Inter",');
   assert.equal(root.style.getPropertyValue('--mx-font-mono-user'), '"Fira Code",');
-  assert.equal(root.style.getPropertyValue('--mx-ui-scale'), '1.1');
+  assert.equal(root.style.getPropertyValue('--mx-ui-scale'), '1.25');
   assert.equal(root.style.getPropertyValue('--mx-code-scale'), String(Math.round((15 / 13) * 1e4) / 1e4));
   assert.equal(root.dataset.mixdogMonoLigatures, 'off');
   assert.equal(events, 1);
   assert.deepEqual(JSON.parse(window.localStorage.getItem('mixdog.desktop.fonts.v1')), {
     ui: 'Inter',
     mono: 'Fira Code',
-    uiScale: 1.1,
+    uiSize: 17.5,
     codeSize: 15,
     ligatures: false,
   });
@@ -137,18 +137,21 @@ test('a full storage still applies the choice until the app closes, and the next
   assert.equal(fonts.getFontSettings().ui, '');
 });
 
-test('stepUiScale steps by 5%, resets to default and clamps at 85% and 150%', async (t) => {
-  const { document } = installTestDom(t, { actEnvironment: false });
+test('stepUiScale steps the UI size, resets to default and clamps at its range', async (t) => {
+  const { window, document } = installTestDom(t, { actEnvironment: false });
   const fonts = await import('./font-settings');
   const root = document.documentElement;
-  assert.equal(fonts.stepUiScale(1).uiScale, 1.05);
-  assert.equal(fonts.getFontSettings().uiScale, 1.05);
-  assert.equal(root.style.getPropertyValue('--mx-ui-scale'), '1.05');
-  assert.equal(fonts.stepUiScale(-1).uiScale, 1);
-  assert.equal(fonts.stepUiScale(1).uiScale, 1.05);
-  assert.equal(fonts.stepUiScale(0).uiScale, 1);
+  assert.equal(fonts.stepUiScale(1).uiSize, 14.5);
+  assert.equal(fonts.getFontSettings().uiSize, 14.5);
+  assert.equal(root.style.getPropertyValue('--mx-ui-scale'), String(Math.round((14.5 / 14) * 1e4) / 1e4));
+  assert.equal(fonts.stepUiScale(-1).uiSize, 14);
+  assert.equal(fonts.stepUiScale(1).uiSize, 14.5);
+  assert.equal(fonts.stepUiScale(0).uiSize, 14);
   for (let i = 0; i < 20; i++) fonts.stepUiScale(1);
-  assert.equal(fonts.getFontSettings().uiScale, 1.5);
+  assert.equal(fonts.getFontSettings().uiSize, 21);
   for (let i = 0; i < 20; i++) fonts.stepUiScale(-1);
-  assert.equal(fonts.getFontSettings().uiScale, 0.85);
+  assert.equal(fonts.getFontSettings().uiSize, 12);
+  // Stored through 1.5.9 as a multiple of the base size.
+  window.localStorage.setItem('mixdog.desktop.fonts.v1', JSON.stringify({ uiScale: 1.25 }));
+  assert.equal(fonts.getFontSettings().uiSize, 17.5);
 });

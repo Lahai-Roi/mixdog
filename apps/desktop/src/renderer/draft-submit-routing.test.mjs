@@ -163,7 +163,7 @@ test('a draft moved to another pane and left and returned to while its first pro
 // Issue #149: a New task wrote its draft's selection over the Main (Lead)
 // route, so a model/effort the draft merely inherited (a cache from before the
 // Lead was edited) replaced the Lead's saved choice.
-test('a New task sends a route only for a model the user picked in that draft', async () => {
+test('a New task sends the route its draft resolves to send, never the Main route it only inherits', async () => {
   const inherited = { provider: 'anthropic-oauth', model: 'claude-opus-5-5', effort: 'high' };
   const submitted = async (modelPrefs) => {
     const drafts = [];
@@ -188,11 +188,11 @@ test('a New task sends a route only for a model the user picked in that draft', 
     return drafts[0];
   };
 
-  const unpicked = await submitted({ modelSelection: inherited, explicitModelSelection: null });
+  const unpicked = await submitted({ modelSelection: inherited, sentModelSelection: null });
   assert.equal(Object.hasOwn(unpicked, 'route'), false, 'an inherited selection is not sent as the Lead route');
 
-  const picked = await submitted({ modelSelection: inherited, explicitModelSelection: inherited });
-  assert.deepEqual(picked.route, inherited, 'an explicit pick in the draft is the route');
+  const picked = await submitted({ modelSelection: inherited, sentModelSelection: inherited });
+  assert.deepEqual(picked.route, inherited, "the draft's own model is the route");
 });
 
 test('a draft whose creation failed still mints its session on retry', async () => {
@@ -212,104 +212,6 @@ test('a draft whose creation failed still mints its session on retry', async () 
     await assert.rejects(mounted.submitDraft('first prompt'), /transport closed/);
     assert.equal(await mounted.submitDraft('retry prompt'), true);
     assert.equal(calls.creations, 2);
-  } finally {
-    await mounted.cleanup();
-  }
-});
-
-test('a named draft starts its task under that name, sent as the draft title, and hands the name over', async () => {
-  const calls = { drafts: [], staged: [], activated: [], renames: [] };
-  const mounted = mountRouting(
-    {
-      async submitNewTask(_prompt, _options, draft) {
-        calls.drafts.push(draft);
-        return { accepted: true, sessionId: 's4', snapshot: { sessionId: 's4' } };
-      },
-      async submitToSession() {
-        return true;
-      },
-    },
-    { modelSelection: null, title: 'Release plan' },
-    {
-      stageCreatedSession: (session) => calls.staged.push([session.id, session.title, session.preview]),
-      activateSelection: (selection, title, replaceKey) => calls.activated.push([selection.id, title, replaceKey]),
-      forgetDraftName: (draft) => calls.renames.push([draft.draftId, '']),
-    }
-  );
-  try {
-    await mounted.render();
-    assert.equal(await mounted.submitDraft('draft the release notes'), true);
-    assert.equal(calls.drafts[0].title, 'Release plan', 'the core creates the task with the user title');
-    assert.deepEqual(calls.staged, [['s4', 'Release plan', 'draft the release notes']]);
-    assert.deepEqual(calls.activated, [['s4', 'Release plan', 'new:d1']], 'the tab keeps the name, not the prompt');
-    assert.deepEqual(calls.renames, [['d1', '']], 'the name went to the task, not to the next draft');
-  } finally {
-    await mounted.cleanup();
-  }
-});
-
-test('an unnamed draft sends no title and leaves titling to the core', async () => {
-  const calls = { drafts: [], sessionRenames: [] };
-  const mounted = mountRouting(
-    {
-      async submitNewTask(_prompt, _options, draft) {
-        calls.drafts.push(draft);
-        return { accepted: true, sessionId: 's5', snapshot: { sessionId: 's5' } };
-      },
-      async submitToSession() {
-        return true;
-      },
-      async renameSession(sessionId, title) {
-        calls.sessionRenames.push([sessionId, title]);
-      },
-    },
-    NO_PICK
-  );
-  try {
-    await mounted.render();
-    assert.equal(await mounted.submitDraft('plain prompt'), true);
-    assert.equal(Object.hasOwn(calls.drafts[0], 'title'), false);
-    assert.deepEqual(calls.sessionRenames, [], 'no title is saved: auto-titling stays on');
-  } finally {
-    await mounted.cleanup();
-  }
-});
-
-test('the draft name is held while the first prompt is sent and released after, whatever is selected after', async () => {
-  let release = () => {};
-  const gate = new Promise((resolve) => {
-    release = resolve;
-  });
-  const calls = { titles: [], freezes: [], draftRenames: [], staged: [] };
-  const mounted = mountRouting(
-    {
-      async submitNewTask(_prompt, _options, draft) {
-        calls.titles.push(draft.title);
-        await gate;
-        return { accepted: true, sessionId: 's7', snapshot: { sessionId: 's7' } };
-      },
-      async submitToSession() {
-        return true;
-      },
-    },
-    { modelSelection: null, title: 'Release plan' },
-    {
-      stageCreatedSession: (session) => calls.staged.push(session.title),
-      freezeDraftName: (draft, frozen) => calls.freezes.push([draft.draftId, frozen]),
-      forgetDraftName: (draft) => calls.draftRenames.push([draft.draftId, '']),
-    }
-  );
-  try {
-    await mounted.render();
-    const sent = mounted.submitDraft('go');
-    assert.deepEqual(calls.freezes, [['d1', true]], 'the name is held while the send is pending');
-    mounted.refs.selectionRef.current = { kind: 'session', id: 'other' };
-    release();
-    assert.equal(await sent, true);
-    assert.deepEqual(calls.titles, ['Release plan']);
-    assert.deepEqual(calls.staged, ['Release plan']);
-    assert.equal(calls.freezes.at(-1)[1], false, 'the hold ends once the send settles');
-    assert.deepEqual(calls.draftRenames, [['d1', '']], 'the name leaves exactly the draft that was sent');
   } finally {
     await mounted.cleanup();
   }

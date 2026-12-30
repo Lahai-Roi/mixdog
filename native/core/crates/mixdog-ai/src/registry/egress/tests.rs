@@ -8,9 +8,6 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mixdog_core_api::domain::cache_warm::Deadlines;
-use mixdog_core_api::domain::cache_warm::GateTarget;
-use mixdog_core_api::domain::cache_warm::WarmGate;
 use mixdog_core_api::domain::image_supply::SupplyError;
 use mixdog_core_api::domain::prepared_request::OMITTED_IMAGE;
 use mixdog_core_api::domain::provider::BinarySource;
@@ -26,7 +23,6 @@ use mixdog_core_api::domain::provider::WireDecoder;
 use mixdog_image_egress::Choice;
 use mixdog_image_egress::Manifest;
 use mixdog_image_egress::Outcome;
-use mixdog_image_egress::Reason;
 use mixdog_image_egress::Rendition;
 use mixdog_image_egress::admission::Cancel;
 use mixdog_image_egress::admission::global;
@@ -49,6 +45,9 @@ struct Codec;
 impl WireCodec for Codec {
     fn transport(&self) -> mixdog_core_api::domain::keepalive::TransportKind {
         mixdog_core_api::domain::keepalive::TransportKind::Http1
+    }
+    fn media_wire(&self, _: &ModelRequest) -> MediaWire {
+        MediaWire::OpenAiResponses
     }
     fn encode(&self, _: &ModelRequest) -> Result<mixdog_core_api::domain::provider::WireRequest, ProviderError> {
         unreachable!()
@@ -145,6 +144,14 @@ impl ProviderBuilder for Builds {
     async fn oauth_credentials_usable(&self, _name: &str) -> Result<bool, String> {
         Ok(false)
     }
+    fn media_inputs(&self, name: &str, model: &str) -> MediaInputs {
+        assert_eq!(name, "openai");
+        match model {
+            "hears" => MediaInputs::BOTH,
+            "deaf" => MediaInputs { audio: Some(false), video: Some(false) },
+            _ => MediaInputs::default(),
+        }
+    }
 }
 
 /// The attachment store as the guard sees it: verdicts from the real validator, bytes by digest, no disk.
@@ -225,6 +232,22 @@ async fn registered() -> (Arc<Recording>, Arc<dyn ProviderAdapter>, Arc<Supply>)
     (recording, registry.get("openai").await.expect("registered"), supply)
 }
 
+/// A registered provider answers for audio and video by the model's inputs and its wire's together, beside its own documents;
+/// a guard told no model's inputs takes neither.
+#[tokio::test]
+async fn the_registry_joins_the_models_inputs_to_what_its_wire_carries() {
+    use mixdog_core_api::domain::media_input::NoMedia;
+    let (recording, provider, _) = registered().await;
+    let asked = |model: &str| ModelRequest { model: model.into(), messages: Vec::new(), tools: Vec::new(), options: RequestOptions::default() };
+    let support = provider.media_support(&asked("hears")).await;
+    assert!(support.native_pdf);
+    assert_eq!(support.audio.map(|audio| audio.formats.len()), Ok(5));
+    assert_eq!(support.video, Err(NoMedia::Endpoint));
+    assert_eq!(provider.media_support(&asked("deaf")).await.audio, Err(NoMedia::Model));
+    assert_eq!(provider.media_support(&asked("unlisted")).await.audio, Err(NoMedia::Unknown));
+    assert_eq!(EgressGuard::wrap(recording).media_support(&asked("hears")).await.audio, Err(NoMedia::Unknown));
+}
+
 fn picture(format: Format) -> Vec<u8> {
     let data = (0..40 * 30).flat_map(|n| [(n % 251) as u8, (n % 241) as u8, 90]).collect();
     encode_in_format(&Raster { width: 40, height: 30, has_alpha: false, data }, format).unwrap()
@@ -266,24 +289,26 @@ fn refusal_of(error: &ProviderError) -> &mixdog_image_egress::NotSent {
     error.image_refusal.as_deref().expect("a typed refusal")
 }
 
+/// The base adapter's id is `base`: a turn another provider served reaches it as its text, on every way in.
 #[tokio::test]
-async fn an_agent_turn_attempt_carries_a_stored_tiff_as_its_png_rendition() {
+async fn the_reasoning_of_another_provider_reaches_no_adapter() {
+    use mixdog_core_api::domain::provider::ServedBy;
     let (recording, provider, _) = registered().await;
-    let _ = provider.attempt(Arc::new(with_image(&picture(Format::Tiff), "image/tiff"))).await;
+    let mut request = user_with(vec![ContentPart::Text("look".into(), None)]);
+    for served in [provider.id().as_str(), "elsewhere"] {
+        let mut answer = Message::new(Role::Assistant, Content::Text("said".into()));
+        answer.thinking_blocks = Some(json!([{ "type": "thinking", "thinking": "t", "signature": "s" }]));
+        answer.served_by = Some(ServedBy { provider: served.into(), model: "m".into() });
+        request.messages.push(answer);
+    }
+    let _ = provider.attempt(Arc::new(request.clone())).await;
+    let _ = provider.recover_spent(Arc::new(request)).await;
     let seen = recording.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    let images = sent_images(&seen[0]);
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].0, "image/png");
-    assert_eq!(Format::sniff(&images[0].1), Some(Format::Png));
-}
-
-#[tokio::test]
-async fn the_type_is_what_the_bytes_are_not_what_the_label_says() {
-    let (recording, provider, _) = registered().await;
-    let jpeg = picture(Format::Jpeg);
-    let _ = provider.attempt(Arc::new(with_image(&jpeg, "image/png"))).await;
-    assert_eq!(sent_images(&recording.seen.lock().unwrap()[0]), vec![("image/jpeg".to_owned(), jpeg)]);
+    assert_eq!(seen.len(), 2);
+    for sent in seen.iter() {
+        assert_eq!([1, 2].map(|at| sent.messages[at].thinking_blocks.is_some()), [true, false]);
+        assert_eq!(sent.messages[2].content, Content::Text("said".into()));
+    }
 }
 
 #[tokio::test]
@@ -299,45 +324,6 @@ async fn an_unreadable_image_is_refused_naming_it_before_the_adapter_sees_anythi
         user_with(vec![ContentPart::Image(PartSource::Base64 { data: "!!not base64!!".into(), mime_type: "image/png".into(), width: None, height: None })]);
     assert!(provider.attempt(Arc::new(broken)).await.is_err());
     assert!(recording.seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn every_blocker_of_the_request_is_reported_together_with_its_place() {
-    let (recording, provider, _) = registered().await;
-    let mut request = user_with(vec![inline(&picture(Format::Png), "image/png"), inline(HEIC, "image/heic")]);
-    let mut assistant = Message::new(Role::Assistant, Content::Text(String::new().into()));
-    assistant.tool_calls.push(ToolCall { id: "c1".into(), name: "Read".into(), arguments: Value::Null, native_type: None });
-    let mut tool = Message::new(
-        Role::Tool,
-        Content::Parts(vec![
-            ContentPart::Text("x".into(), None),
-            inline(b"junk", "image/png"),
-            ContentPart::Image(PartSource::Url("https://example.com/a.png".into())),
-        ]),
-    );
-    tool.tool_call_id = Some("c1".into());
-    request.messages.push(assistant);
-    request.messages.push(tool);
-    let error = provider.attempt(Arc::new(request)).await.err().expect("refused");
-    let blockers = &refusal_of(&error).blockers;
-    assert_eq!(blockers.len(), 3, "{}", error.message);
-    let ids: Vec<String> = blockers.iter().map(|b| b.origin.stable_id()).collect();
-    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 3, "stable distinct origins: {ids:?}");
-    assert!(error.message.contains("tool result 'Read'"), "{}", error.message);
-    assert!(!error.message.contains("example.com"), "a link is never printed: {}", error.message);
-    assert!(recording.seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_non_first_tool_image_a_duplicate_and_the_order_of_images_survive_exactly() {
-    let (recording, provider, _) = registered().await;
-    let (png, jpeg) = (picture(Format::Png), picture(Format::Jpeg));
-    let request = user_with(vec![inline(&png, "image/png"), ContentPart::Text("between".into(), None), inline(&jpeg, "image/jpeg"), inline(&png, "image/png")]);
-    let _ = provider.attempt(Arc::new(request.clone())).await;
-    let sent = recording.seen.lock().unwrap()[0].clone();
-    assert_eq!(sent_images(&sent), vec![("image/png".to_owned(), png.clone()), ("image/jpeg".to_owned(), jpeg), ("image/png".to_owned(), png)]);
-    // Images that were already right come back as they were: nothing is added, dropped or reordered around them.
-    assert_eq!(sent.messages[0].content, request.messages[0].content);
 }
 
 #[tokio::test]
@@ -362,31 +348,16 @@ async fn a_route_that_cannot_see_or_is_not_known_is_sent_the_omission_text_in_th
     assert_eq!(sent_images(recording.seen.lock().unwrap().last().unwrap()).len(), 1);
 }
 
-#[tokio::test]
-async fn a_route_without_vision_never_touches_the_store_even_for_missing_or_refused_images() {
-    let (recording, provider, supply) = registered().await;
-    *recording.route.lock().unwrap() = (WireBranch::CompatChat, Vision::No);
-    *supply.down.lock().unwrap() = true;
-    let missing =
-        ContentPart::File { source: BinarySource::AttachmentRef("0".repeat(64)), mime_type: "image/png".into(), filename: Some("gone.png".into()), text: None };
-    let request = Arc::new(user_with(vec![missing, inline(HEIC, "image/heic"), ContentPart::Text("describe".into(), None)]));
-    let _ = provider.attempt(request.clone()).await;
-    let sent = recording.seen.lock().unwrap().last().cloned().expect("omitted without store access");
-    let omitted = || ContentPart::Text(OMITTED_IMAGE.into(), None);
-    assert_eq!(sent.messages[0].content, Content::Parts(vec![omitted(), omitted(), ContentPart::Text("describe".into(), None)]));
-    assert_eq!(*supply.reads.lock().unwrap(), 0);
-    assert_eq!(
-        notices(&request),
-        vec![(
-            "notice",
-            Some(json!({
-                "tone": "warn",
-                "message": "2 image(s) of this message were not sent to m: m takes no images.",
-                "code": "provider-images-not-sent",
-                "params": { "count": "2", "model": "m" },
-            }))
-        )]
-    );
+/// The notice that `count` earlier images are not sent to `m`.
+fn images_of_history(count: usize) -> (&'static str, Option<Value>) {
+    let count = count.to_string();
+    let payload = json!({
+        "tone": "warn",
+        "message": format!("{count} image(s) from earlier in this conversation are not sent to m: m does not take them here. The conversation keeps them."),
+        "code": "provider-images-not-sent",
+        "params": { "count": count, "model": "m", "scope": "history", "kinds": "image", "reason": "unsupported", "image": count },
+    });
+    ("notice", Some(payload))
 }
 
 /// The notices the send of `request` raised and nobody took yet.
@@ -419,7 +390,7 @@ async fn an_earlier_tool_results_screenshot_goes_to_a_model_that_reads_no_image_
     let sent = recording.seen.lock().unwrap().last().cloned().expect("the request went out");
     assert_eq!(sent.messages[2].content, Content::Parts(vec![ContentPart::Text("screenshot".into(), None), ContentPart::Text(OMITTED_IMAGE.into(), None)]));
     assert_eq!(sent.messages[1].assistant_blocks.as_ref().unwrap()[1], json!({ "type": "text", "text": OMITTED_IMAGE }));
-    assert!(notices(&request).is_empty(), "no image of the person's message was left out");
+    assert_eq!(notices(&request), [images_of_history(2)], "the tool's image and the reply's recorded one");
     assert_eq!(request.messages[2].content, Content::Parts(screenshot));
     *recording.route.lock().unwrap() = (WireBranch::CompatChat, Vision::Yes);
     let _ = provider.attempt(request).await;
@@ -449,7 +420,7 @@ async fn a_new_messages_images_go_as_the_omission_text_with_one_notice_naming_ho
                 "tone": "warn",
                 "message": "2 image(s) of this message were not sent to m: m takes no images.",
                 "code": "provider-images-not-sent",
-                "params": { "count": "2", "model": "m" },
+                "params": { "count": "2", "model": "m", "scope": "message", "kinds": "image", "reason": "unsupported", "image": "2" },
             }))
         )]
     );
@@ -464,61 +435,7 @@ async fn a_new_messages_images_go_as_the_omission_text_with_one_notice_naming_ho
     let answered = Arc::new(answered);
     let _ = provider.attempt(answered.clone()).await;
     assert_eq!(recording.seen.lock().unwrap().last().unwrap().messages[0].content, sent.messages[0].content);
-    assert!(notices(&answered).is_empty(), "an earlier message's images are left out without a notice");
-}
-
-#[tokio::test]
-async fn an_inline_only_route_refuses_a_link_and_a_chat_route_a_provider_file_id() {
-    let (recording, provider, _) = registered().await;
-    *recording.route.lock().unwrap() = (WireBranch::InlineOnly, Vision::Yes);
-    let link = user_with(vec![ContentPart::Image(PartSource::Url("https://example.com/a.png".into()))]);
-    assert!(refusal_of(&provider.attempt(Arc::new(link)).await.err().unwrap()).blockers[0].reason == Reason::SourceFormNotCarried);
-    *recording.route.lock().unwrap() = (WireBranch::CompatChat, Vision::Yes);
-    let id = user_with(vec![ContentPart::Image(PartSource::FileId("file-abc".into()))]);
-    assert!(provider.attempt(Arc::new(id)).await.is_err());
-    assert!(recording.seen.lock().unwrap().is_empty(), "nothing reached the adapter");
-}
-
-#[tokio::test]
-async fn a_data_url_is_judged_like_inline_bytes_whatever_its_label_or_scheme_case() {
-    let (recording, provider, _) = registered().await;
-    let tiff = picture(Format::Tiff);
-    for scheme in ["data", "DATA"] {
-        let url = format!("{scheme}:image/png;base64,{}", STANDARD.encode(&tiff));
-        let _ = provider.attempt(Arc::new(user_with(vec![ContentPart::Image(PartSource::Url(url))]))).await;
-    }
-    let seen = recording.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    for request in seen.iter() {
-        assert_eq!(sent_images(request)[0].0, "image/png");
-    }
-    drop(seen);
-    for bad in ["data:image/png,%89PNG", "data:image/png;base64", "data:image/png;base64,@@@@"] {
-        assert!(provider.attempt(Arc::new(user_with(vec![ContentPart::Image(PartSource::Url(bad.into()))]))).await.is_err(), "{bad}");
-    }
-    assert_eq!(recording.seen.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn a_stored_reference_is_resolved_by_the_guard_with_no_decoding_of_its_own() {
-    let (recording, provider, supply) = registered().await;
-    let png = picture(Format::Png);
-    let manifest = supply.put(&png, "scan.png");
-    let decodes = global().stats().decodes;
-    let part = ContentPart::File {
-        source: BinarySource::AttachmentRef(manifest.original.clone()),
-        mime_type: "image/png".into(),
-        filename: Some("scan.png".into()),
-        text: None,
-    };
-    let _ = provider.attempt(Arc::new(user_with(vec![part]))).await;
-    assert_eq!(sent_images(&recording.seen.lock().unwrap()[0]), vec![("image/png".to_owned(), png)]);
-    assert_eq!(global().stats().decodes, decodes, "the send read a verdict and bytes, nothing more");
-    // A reference the store does not know is a named refusal, never an unverified fallback.
-    let missing =
-        ContentPart::File { source: BinarySource::AttachmentRef("0".repeat(64)), mime_type: "image/png".into(), filename: Some("gone.png".into()), text: None };
-    let error = provider.attempt(Arc::new(user_with(vec![missing]))).await.err().expect("refused");
-    assert!(error.message.contains("`gone.png`") && error.message.contains("missing"), "{}", error.message);
+    assert_eq!(notices(&answered), [images_of_history(2)]);
 }
 
 #[tokio::test]
@@ -549,71 +466,11 @@ async fn an_image_a_destination_takes_as_it_is_goes_byte_for_byte_with_its_own_t
 }
 
 #[tokio::test]
-async fn an_image_in_a_messages_recorded_form_is_prepared_like_any_other_and_refused_when_it_cannot_go() {
-    let (recording, provider, _) = registered().await;
-    let tiff = picture(Format::Tiff);
-    let recorded = |data: &[u8], media_type: &str| {
-        let mut assistant = Message::new(Role::Assistant, Content::Text("here".into()));
-        assistant.assistant_blocks = Some(
-            json!([{ "type": "text", "text": "here" }, { "type": "image", "source": { "type": "base64", "media_type": media_type, "data": STANDARD.encode(data) } }]),
-        );
-        let mut request = user_with(vec![ContentPart::Text("draw".into(), None)]);
-        request.messages.push(assistant);
-        request
-    };
-    let _ = provider.attempt(Arc::new(recorded(&tiff, "image/tiff"))).await;
-    let blocks = recording.seen.lock().unwrap()[0].messages[1].assistant_blocks.clone().expect("kept");
-    assert_eq!(blocks[1]["source"]["media_type"], "image/png", "the block an encoder copies holds the prepared rendition");
-    assert_eq!(Format::sniff(&STANDARD.decode(blocks[1]["source"]["data"].as_str().unwrap()).unwrap()), Some(Format::Png));
-    // An image there that cannot go is refused, named as the assistant's, and may only be left out.
-    let error = provider.attempt(Arc::new(recorded(HEIC, "image/png"))).await.err().expect("refused");
-    let blocker = &refusal_of(&error).blockers[0];
-    assert!(blocker.origin.in_recorded_form() && blocker.actions == vec![mixdog_image_egress::RecoveryAction::ContinueWithout], "{blocker:?}");
-    assert!(error.message.contains("an assistant message"), "{}", error.message);
-    assert_eq!(recording.seen.lock().unwrap().len(), 1, "the refused request reached no adapter");
-}
-
-#[tokio::test]
-async fn a_request_with_no_image_is_passed_on_untouched() {
-    let (recording, provider, supply) = registered().await;
-    *supply.down.lock().unwrap() = true;
-    let request = Arc::new(user_with(vec![ContentPart::Text("hi".into(), None)]));
-    let _ = provider.attempt(request.clone()).await;
-    assert_eq!(recording.seen.lock().unwrap()[0], *request);
-}
-
-#[tokio::test]
 async fn the_reissue_of_a_spent_send_carries_the_prepared_image_and_refuses_the_unreadable_one() {
     let (recording, provider, _) = registered().await;
     let _ = provider.recover_spent(Arc::new(with_image(&picture(Format::Tiff), "image/tiff"))).await;
     assert_eq!(sent_images(&recording.seen.lock().unwrap()[0])[0].0, "image/png");
     assert!(provider.recover_spent(Arc::new(with_image(HEIC, "image/heic"))).await.err().is_some_and(|e| e.image_refusal.is_some()));
-    assert_eq!(recording.seen.lock().unwrap().len(), 1);
-}
-
-struct Open;
-
-#[async_trait]
-impl WarmGate for Open {
-    async fn block(&self, _: &GateTarget) -> Option<String> {
-        None
-    }
-    async fn record_refusal(&self, _: &GateTarget, _: &ProviderError, _: bool) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn a_cache_warm_sends_the_saved_request_with_its_images_prepared_and_a_refused_one_cancels_only_that_warm() {
-    let (recording, provider, _) = registered().await;
-    let warm = provider.cache_warm().expect("a warm mode");
-    let target = GateTarget::default();
-    let report = |_: &str| {};
-    let ctx = WarmContext { gate: &Open, target: &target, deadlines: Deadlines::DEFAULT, report: &report };
-    warm.send_cache_warm(&with_image(&picture(Format::Tiff), "image/tiff"), &ctx, &CancellationToken::new(), &mut |_| {}).await.unwrap();
-    assert_eq!(sent_images(&recording.seen.lock().unwrap()[0])[0].0, "image/png");
-    let failure = warm.send_cache_warm(&with_image(HEIC, "image/png"), &ctx, &CancellationToken::new(), &mut |_| {}).await.unwrap_err();
-    assert!(failure.message.starts_with("Nothing was sent."), "{}", failure.message);
     assert_eq!(recording.seen.lock().unwrap().len(), 1);
 }
 

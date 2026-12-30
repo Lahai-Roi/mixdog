@@ -21,6 +21,7 @@ use mixdog_office_com::Ownership;
 use mixdog_office_com::actions::Actions;
 use mixdog_office_com::actions::OneShotEntry;
 use mixdog_office_com::actions::document::render_document;
+use mixdog_office_com::actions::document::restore_excel_checkpoint;
 use mixdog_office_com::actions::dpi::repair_excel_page_setup_dpi;
 use mixdog_office_com::actions::preview::PASSWORD_PROTECTED;
 use mixdog_office_com::actions::preview::assert_preview_not_encrypted;
@@ -83,6 +84,10 @@ fn empty() -> Json {
     json!({"t": "empty"})
 }
 
+fn missing() -> Json {
+    json!({"t": "missing"})
+}
+
 #[derive(Default)]
 struct Log {
     lines: Vec<Json>,
@@ -96,6 +101,10 @@ impl Log {
 
     fn get(&mut self, id: u64, member: &str, result: Json) {
         self.push(json!({"obj": id, "kind": "get", "member": member, "flags": 2, "args": [], "result": result}));
+    }
+
+    fn get_with(&mut self, id: u64, member: &str, args: Vec<Json>, result: Json) {
+        self.push(json!({"obj": id, "kind": "get", "member": member, "flags": 3, "args": args, "result": result}));
     }
 
     fn call(&mut self, id: u64, member: &str, args: Vec<Json>, result: Json) {
@@ -128,6 +137,23 @@ impl Log {
 
     fn fake(&self) -> Fake {
         Fake::from_lines(&self.lines.iter().map(Json::to_string).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// What an application is asked before it is taken for the host's own, and again before it is told to quit.
+    fn asked(&mut self, app: u64, collection: u64, visible: bool) {
+        self.get(app, "Documents", obj(collection));
+        self.get(collection, "Count", i4(0));
+        self.get(app, "Visible", b(visible));
+        if !visible {
+            self.get(app, "UserControl", b(false));
+        }
+    }
+
+    /// `Initialize-OwnedOfficeApplication` of a hidden Word.
+    fn initialize(&mut self, app: u64) {
+        self.put(app, "DisplayAlerts", i4(0));
+        self.put(app, "AutomationSecurity", i4(3));
+        self.put(app, "Visible", b(false));
     }
 
     /// `Find-OpenDocument` of Word: the application's documents, listed first, then each one's full name.
@@ -234,22 +260,6 @@ fn word_drivers<'a>(readers: &'a [(&'a str, &'a dyn FormatReader)], editors: &'a
 
 // ---------------------------------------------------------------------------------------------------------------------
 // detect.
-
-#[test]
-fn detect_without_a_path_says_what_is_installed_and_running() {
-    let fake = Log::default().fake();
-    let mut handler = one_shot(word_drivers(&[], &[]), Some(fake.object(1)));
-    let (mut out, _, _) = emitter();
-    let answer = handler.handle(&mut out, &request(json!({"action": "detect", "format": "docx"}))).expect("an answer");
-    assert_eq!(
-        line(&answer),
-        "{\"ok\":true,\"backend\":\"microsoft-office-com\",\"available\":true,\"applications\":[\
-         {\"format\":\"docx\",\"installed\":true,\"active\":true,\"documentOpen\":false},\
-         {\"format\":\"xlsx\",\"installed\":false,\"active\":false,\"documentOpen\":false},\
-         {\"format\":\"pptx\",\"installed\":true,\"active\":false,\"documentOpen\":false}]}"
-    );
-    fake.finish();
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Apply-Operations, through a live one-shot Word batch.
@@ -390,6 +400,315 @@ fn a_session_reports_a_workbook_it_could_not_put_back_and_keeps_its_checkpoint()
     }
 }
 
+/// A workbook (object 3 of application 1) whose sheet `Data` a failed batch deleted, so it has `Calc` (21) alone, with a table (52), and its
+/// checkpoint (11) with `Calc` (31), a very hidden sheet that reads `Data`, and `Data` (32), which has a table. What the calls
+/// answer is what Excel 16 answered: a group of sheets with a table does not copy, a very hidden sheet does not either, a sheet copied by
+/// itself links to the checkpoint, and a protected sheet refuses to have its links changed.
+struct Restore {
+    log: Log,
+    checkpoint: String,
+}
+
+/// A drop-down and two conditional formats, the second in Excel 2010's elements, each of which reads another sheet; the check without
+/// a formula reads nothing.
+const CHECKS: &str = r#"<conditionalFormatting sqref="A6"><cfRule type="expression" priority="1"><formula>Data!$B$2&gt;1</formula></cfRule></conditionalFormatting><dataValidations count="2"><dataValidation type="whole" sqref="C1"/><dataValidation type="list" sqref="A7 A9"><formula1>Data!$A$2:$A$4</formula1></dataValidation></dataValidations><extLst><ext><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="expression"><xm:f>Data!$B$3&gt;1</xm:f></x14:cfRule><xm:sqref>B8</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#;
+
+const BOOK: &str = "C:\\book.xlsx";
+const PROTECTED: &str = "the cell is on a protected sheet";
+
+fn failure(message: &str) -> Json {
+    json!({"hresult": -2146827284_i64, "inner_hresult": -2146827284_i64, "message": message, "inner_message": message, "unknown_member": false})
+}
+
+impl Restore {
+    fn opened(name: &str) -> Restore {
+        let checkpoint = scratch(name).join("cp.xlsx").to_string_lossy().into_owned();
+        let mut log = Log::default();
+        log.get(3, "Application", obj(1));
+        log.get(1, "ActiveWorkbook", obj(9));
+        log.get(1, "DisplayAlerts", b(true));
+        log.put(1, "DisplayAlerts", b(false));
+        log.get(1, "Workbooks", obj(10));
+        log.call(10, "Open", vec![s(&checkpoint), null(), b(true)], obj(11));
+        let mut restore = Restore { log, checkpoint };
+        restore.listed(11, "Sheets", 30, &[31, 32]);
+        for (sheet, name, tables, visible) in [(31, "Calc", 0, 2), (32, "Data", 1, -1)] {
+            restore.log.get(sheet, "Type", i4(-4167));
+            restore.log.get(sheet, "ListObjects", obj(sheet + 10));
+            restore.log.get(sheet + 10, "Count", i4(tables));
+            restore.log.get(sheet, "Visible", i4(visible));
+            restore.log.put(sheet, "Visible", i4(-1));
+            restore.log.get(sheet, "Name", s(name));
+        }
+        restore.listed(3, "Sheets", 20, &[21]);
+        restore.log.get(3, "ActiveSheet", obj(21));
+        restore
+    }
+
+    fn listed(&mut self, owner: u64, member: &str, list: u64, items: &[u64]) {
+        self.log.get(owner, member, obj(list));
+        self.enumerated(list, items);
+    }
+
+    fn enumerated(&mut self, list: u64, items: &[u64]) {
+        for item in items {
+            self.log.next(list, obj(*item));
+        }
+        self.log.end_of_enumeration(list);
+    }
+
+    fn deleted(&mut self, sheets: &[u64]) {
+        for sheet in sheets {
+            self.log.put(*sheet, "Visible", i4(-1));
+            self.log.call(*sheet, "Delete", vec![], empty());
+        }
+    }
+
+    /// Whether the workbook's own sheet is `protected`, and the empty sheet 24 put behind it; a protected one is first kept in a file.
+    fn begun(&mut self, protected: bool) {
+        self.log.get(21, "Type", i4(-4167));
+        self.log.get(21, "ProtectContents", b(protected));
+        if protected {
+            self.log.get(21, "ListObjects", obj(51));
+            self.log.get(51, "Count", i4(1));
+            self.log.call(3, "SaveCopyAs", vec![s(&self.beside("replaced"))], empty());
+            mixdog_fsio::write(&Unlaned, self.beside("replaced"), b"as it was").expect("a file");
+        }
+        self.log.get(3, "Sheets", obj(20));
+        self.log.get(20, "Count", i4(1));
+        self.log.get_with(20, "Item", vec![i4(1)], obj(21));
+        self.log.get(3, "Worksheets", obj(25));
+        self.log.call(25, "Add", vec![missing(), obj(21)], obj(24));
+        self.log.put(24, "Name", s("mixdog_spare"));
+    }
+
+    fn beside(&self, prefix: &str) -> String {
+        self.checkpoint.replace("cp.xlsx", &format!("{prefix}-cp.xlsx"))
+    }
+
+    /// The workbook's own sheet and its table given other names; `refusal` is what Excel says to the table's.
+    fn freed(&mut self, refusal: Option<&str>) {
+        self.begun(false);
+        self.log.get(21, "Type", i4(-4167));
+        self.listed(21, "ListObjects", 51, &[52]);
+        self.log.get(52, "Name", s("Rates"));
+        if let Some(message) = refusal {
+            self.log
+                .push(json!({"obj": 52, "kind": "put", "member": "Name", "flags": 4, "args": [], "value": s("mixdog_replaced_1"), "error": failure(message)}));
+            return;
+        }
+        self.log.put(52, "Name", s("mixdog_replaced_1"));
+        self.log.get(21, "Name", s("Calc"));
+        self.log.put(21, "Name", s("mixdog_replaced_2"));
+    }
+
+    /// The checkpoint's sheets copied before the empty sheet 24 as `copies`, behind `own` sheets of the workbook; `refusal` is what Excel
+    /// says to the links' change.
+    fn copied(&mut self, copies: [u64; 2], own: i32, refusal: Option<&str>) {
+        let (spare, before) = (24, own + 1);
+        self.log.get(3, "Sheets", obj(20));
+        self.log.get(20, "Count", i4(before));
+        self.log.get(11, "Sheets", obj(30));
+        self.log.get_with(30, "Item", vec![json!({"t": "array", "dims": [[0, 1]], "data": [s("Calc")]})], obj(33));
+        self.log.call(33, "Copy", vec![obj(spare)], empty());
+        self.log.get_with(20, "Item", vec![i4(before + 1)], obj(spare));
+        self.log.call(32, "Copy", vec![obj(spare)], empty());
+        self.log.call(3, "Activate", vec![], empty());
+        self.log.call(spare, "Select", vec![], empty());
+        self.log.get(11, "FullName", s(&self.checkpoint));
+        self.log.call(3, "LinkSources", vec![i4(1)], json!({"t": "array", "dims": [[1, 2]], "data": [s("C:\\other.xlsx"), s(&self.checkpoint)]}));
+        self.log.get(3, "FullName", s(BOOK));
+        let change = vec![s(&self.checkpoint), s(BOOK), i4(1)];
+        if let Some(message) = refusal {
+            self.log.push(json!({"obj": 3, "kind": "call", "member": "ChangeLink", "flags": 3, "args": change, "error": failure(message)}));
+            return;
+        }
+        self.log.call(3, "ChangeLink", change, empty());
+        for (sheet, copy, position) in [(31, copies[0], before), (32, copies[1], before + 1)] {
+            self.log.get_with(20, "Item", vec![i4(position)], obj(copy));
+            self.log.call(sheet, "PivotTables", vec![], obj(sheet + 20));
+            let pivots: [&[u64]; 2] = if sheet == 31 { [&[71], &[72]] } else { [&[], &[]] };
+            self.enumerated(sheet + 20, pivots[0]);
+            self.log.call(copy, "PivotTables", vec![], obj(copy + 20));
+            self.enumerated(copy + 20, pivots[1]);
+            if sheet == 31 {
+                self.log.get(71, "SourceData", s("Costs"));
+                self.log.get(72, "SourceData", s("'C:\\cp.xlsx'!Costs"));
+                self.log.put(72, "SourceData", s("Costs"));
+            }
+        }
+    }
+
+    /// `Total`, whose sheet was deleted, is given its cells again; the name the copy of `Data` brought along is deleted.
+    fn names_put_back(&mut self) {
+        self.listed(11, "Names", 80, &[81, 82]);
+        for (name, label, refers_to) in [(81, "Rate", "=0.5"), (82, "Total", "=Data!$B$2:$B$4")] {
+            self.log.get(name, "Name", s(label));
+            self.log.get(name, "RefersTo", s(refers_to));
+        }
+        self.listed(3, "Names", 85, &[86, 87, 88]);
+        for (name, label, refers_to) in [(86, "Rate", "=0.5"), (87, "Data!Total", "=Data!$B$2:$B$4"), (88, "Total", "=#REF!$B$2:$B$4")] {
+            self.log.get(name, "Name", s(label));
+            self.log.get(name, "RefersTo", s(refers_to));
+            if name == 87 {
+                self.log.call(name, "Delete", vec![], empty());
+            }
+        }
+        self.log.get(82, "Visible", b(true));
+        self.log.call(85, "Add", vec![s("Total"), s("=Data!$B$2:$B$4"), b(true)], empty());
+    }
+
+    /// The checkpoint, and the copy Excel saves of the workbook once it is put back, with `calc` as the checks of `Calc` there.
+    fn files(&self, calc: &str) {
+        for (path, checks) in [(self.checkpoint.clone(), CHECKS), (self.beside("restored"), calc)] {
+            let calc = format!("<worksheet><sheetData/>{checks}</worksheet>");
+            let bytes = package(&[
+                (
+                    "xl/workbook.xml",
+                    br#"<workbook><sheets><sheet name="Calc" sheetId="1" state="veryHidden" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    br#"<Relationships><Relationship Id="rId1" Type="t" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="t" Target="/xl/worksheets/sheet2.xml"/></Relationships>"#,
+                ),
+                ("xl/worksheets/sheet1.xml", calc.as_bytes()),
+                ("xl/worksheets/sheet2.xml", b"<worksheet><sheetData/></worksheet>"),
+            ]);
+            mixdog_fsio::write(&Unlaned, path, bytes).expect("a workbook file");
+        }
+    }
+
+    /// The copies come in, then the workbook's own sheet goes and the names are settled.
+    fn replaced(&mut self, calc: &str) {
+        self.files(calc);
+        self.freed(None);
+        self.copied([22, 23], 1, None);
+        self.deleted(&[21]);
+        self.settled([22, 23]);
+    }
+
+    /// The same for a protected sheet, whose table keeps its name while the sheet is there: a trial copy, then the sheet goes. `refusal`
+    /// is what Excel says to the copies that were to stay.
+    fn tried_and_replaced(&mut self, refusal: Option<&str>) {
+        self.begun(true);
+        self.log.get(21, "Name", s("Calc"));
+        self.log.put(21, "Name", s("mixdog_replaced_1"));
+        self.copied([22, 23], 1, None);
+        self.deleted(&[22, 23, 21]);
+        self.copied([26, 27], 0, refusal);
+    }
+
+    fn settled(&mut self, copies: [u64; 2]) {
+        self.names_put_back();
+        self.log.put(copies[0], "Visible", i4(2));
+        self.log.put(copies[1], "Visible", i4(-1));
+        self.log.call(24, "Delete", vec![], empty());
+        self.log.get(11, "ActiveSheet", obj(32));
+        self.log.get(32, "Name", s("Data"));
+        self.log.get(3, "Sheets", obj(20));
+        self.log.get_with(20, "Item", vec![s("Data")], obj(copies[1]));
+        self.log.call(copies[1], "Select", vec![], empty());
+        self.log.put(3, "Saved", b(false));
+    }
+
+    fn ended(mut self) -> ComResult<()> {
+        self.log.call(11, "Close", vec![b(false)], empty());
+        if mixdog_fsio::is_file(&Unlaned, self.beside("restored")) {
+            self.log.call(3, "SaveCopyAs", vec![s(&self.beside("restored"))], empty());
+        }
+        self.log.call(9, "Activate", vec![], empty());
+        self.log.put(1, "DisplayAlerts", b(true));
+        let fake = self.log.fake();
+        let outcome = restore_excel_checkpoint(&fake.object(3), &self.checkpoint);
+        fake.finish();
+        let _ = mixdog_fsio::remove_dir_all(&Unlaned, std::path::Path::new(&self.checkpoint).parent().expect("a folder"));
+        outcome
+    }
+}
+
+#[test]
+fn a_workbook_is_put_back_with_its_formulas_names_tables_and_hidden_sheets() {
+    let mut restore = Restore::opened("restore-whole");
+    restore.replaced(CHECKS);
+    restore.ended().expect("restored");
+}
+
+#[test]
+fn checks_that_came_back_with_other_formulas_or_not_at_all_are_named_with_their_cells() {
+    let broken = CHECKS.replace("Data!$A$2:$A$4", "#REF!").replace("Data!$B$3", "[1]Data!$B$3");
+    for (name, calc, cells) in [("restore-none", "", "Calc (A6, A7, A9, B8);"), ("restore-broken", broken.as_str(), "Calc (A7, A9, B8);")] {
+        let mut restore = Restore::opened(name);
+        restore.replaced(calc);
+        let error = restore.ended().expect_err("a loss").message().to_owned();
+        assert!(error.contains("put back, but") && error.contains(cells) && error.contains("cp.xlsx"), "{error}");
+    }
+}
+
+#[test]
+fn a_workbook_whose_checks_cannot_be_read_says_so() {
+    let mut restore = Restore::opened("restore-unread");
+    restore.replaced(CHECKS);
+    mixdog_fsio::write(&Unlaned, &restore.checkpoint, b"encrypted").expect("a file");
+    let error = restore.ended().expect_err("not known").message().to_owned();
+    assert!(error.contains("put back, but whether") && error.contains("cp.xlsx"), "{error}");
+}
+
+#[test]
+fn a_protected_sheet_that_would_be_left_linked_to_the_checkpoint_leaves_the_workbooks_own_sheets() {
+    let mut restore = Restore::opened("restore-refused");
+    restore.freed(None);
+    restore.copied([22, 23], 1, Some(PROTECTED));
+    restore.listed(3, "Sheets", 20, &[21, 22, 23, 24]);
+    restore.deleted(&[22, 23, 24]);
+    restore.log.put(21, "Name", s("Calc"));
+    restore.log.put(52, "Name", s("Rates"));
+    restore.log.call(21, "Select", vec![], empty());
+    let error = restore.ended().expect_err("refused").message().to_owned();
+    assert!(error.contains("was not put back") && error.contains("cp.xlsx") && error.contains(PROTECTED), "{error}");
+}
+
+#[test]
+fn a_protected_sheet_with_a_table_is_replaced_after_a_trial_copy() {
+    let mut restore = Restore::opened("restore-table");
+    restore.files(CHECKS);
+    restore.tried_and_replaced(None);
+    restore.settled([26, 27]);
+    restore.ended().expect("restored");
+}
+
+#[test]
+fn a_protected_sheet_deleted_before_a_failure_is_still_in_the_file_the_error_names() {
+    let mut restore = Restore::opened("restore-table-lost");
+    restore.tried_and_replaced(Some(PROTECTED));
+    restore.log.call(21, "Select", vec![], empty());
+    let kept = restore.beside("replaced");
+    let error = restore.ended().expect_err("refused").message().to_owned();
+    assert!(error.contains("was not put back") && error.contains("without its sheets Calc;") && error.contains(&kept), "{error}");
+}
+
+#[test]
+fn a_name_that_is_not_given_up_leaves_the_workbooks_own_sheets() {
+    let mut restore = Restore::opened("restore-name");
+    restore.freed(Some(PROTECTED));
+    restore.listed(3, "Sheets", 20, &[21, 24]);
+    restore.deleted(&[24]);
+    restore.log.call(21, "Select", vec![], empty());
+    let error = restore.ended().expect_err("refused").message().to_owned();
+    assert!(error.contains("was not put back") && error.contains("cp.xlsx") && error.contains(PROTECTED), "{error}");
+}
+
+#[test]
+fn a_failure_once_the_sheets_are_in_says_so_and_names_the_checkpoint() {
+    let mut restore = Restore::opened("restore-half");
+    restore.freed(None);
+    restore.copied([22, 23], 1, None);
+    restore.log.put(21, "Visible", i4(-1));
+    restore.log.push(json!({"obj": 21, "kind": "call", "member": "Delete", "flags": 3, "args": [], "error": failure("busy")}));
+    restore.log.put(3, "Saved", b(false));
+    let error = restore.ended().expect_err("not all").message().to_owned();
+    assert!(error.contains("has every sheet") && error.contains("cp.xlsx") && error.contains("busy"), "{error}");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The session actions of an owned background Word session.
 
@@ -398,7 +717,6 @@ struct World {
     apps: ScriptedApplications,
     dir: PathBuf,
     out: Emitter,
-    stdout: Shared,
 }
 
 impl Drop for World {
@@ -411,9 +729,8 @@ impl Drop for World {
 fn word_background_open(log: &mut Log, path: &str) {
     log.get(1, "Hwnd", null());
     log.get(1, "HWND", null());
-    log.put(1, "DisplayAlerts", i4(0));
-    log.put(1, "AutomationSecurity", i4(3));
-    log.put(1, "Visible", b(false));
+    log.asked(1, 2, false);
+    log.initialize(1);
     log.get(1, "Documents", obj(2));
     log.call(2, "Open", vec![s(path)], obj(3));
     log.get(3, "ActiveWindow", obj(4));
@@ -459,20 +776,6 @@ fn a_session_save_rebuilds_the_tables_of_contents_saves_and_answers_with_the_pat
 }
 
 #[test]
-fn an_unknown_session_action_and_the_background_only_actions_are_refused_with_the_scripts_texts() {
-    let (mut world, path) = word_world("session-refusals");
-    let mut log = Log::default();
-    word_background_open(&mut log, &path);
-    let (mut state, _opened) = world.word_session(&log, &path);
-    let refused = world.act(&[], &mut state, json!({"action": "frobnicate"})).unwrap_err();
-    assert_eq!(refused, "Unsupported Office session action: frobnicate");
-    let refused = world.act(&[], &mut state, json!({"action": "reload_document"})).unwrap_err();
-    assert_eq!(refused, "Document reload is available only for owned background PowerPoint sessions");
-    let refused = world.act(&[], &mut state, json!({"action": "replace_presentation_from_source", "source": "a.pptx", "checkpoint": "b.pptx"})).unwrap_err();
-    assert_eq!(refused, "PowerPoint source replacement is available only for owned background sessions");
-}
-
-#[test]
 fn a_reload_leaves_a_target_another_program_saved() {
     reload_refused(|path, _| mixdog_fsio::write(&Unlaned, path, b"saved by the user").expect("saved"));
     // While the staged deck is copied beside the target.
@@ -499,40 +802,6 @@ fn reload_refused(another_program: impl FnOnce(&str, &FakePlatform)) {
     let read = |path: &str| mixdog_fsio::read(&Unlaned, path).expect("read");
     assert_eq!((read(&path), read(&source)), (b"saved by the user".to_vec(), b"staged".to_vec()));
     assert_eq!(mixdog_fsio::read_dir(&Unlaned, &world.dir).expect("dir").count(), 2, "the copy beside the target is gone");
-}
-
-#[test]
-fn post_save_validate_reopens_an_owned_background_word_document_and_reads_it_back() {
-    let (mut world, path) = word_world("session-psv");
-    let mut log = Log::default();
-    word_background_open(&mut log, &path);
-    let (mut state, _opened) = world.word_session(&log, &path);
-    let mut more = Log::default();
-    more.get(3, "TablesOfContents", null());
-    more.call(3, "Save", vec![], empty());
-    more.call(3, "Close", vec![b(false)], empty());
-    more.get(1, "Documents", obj(2));
-    more.call(2, "Open", vec![s(&path)], obj(6));
-    more.get(6, "Saved", b(true));
-    more.get(6, "Saved", b(true));
-    more.get(6, "Saved", b(true));
-    let fake = more.fake();
-    state.document = Some(fake.object(3));
-    state.app = Some(fake.object(1));
-    let readers: [(&str, &dyn FormatReader); 1] = [("docx", &Reader)];
-    let answer = world.act(&readers, &mut state, json!({"action": "post_save_validate", "session": "s1"})).expect("an answer");
-    fake.finish();
-    assert_eq!(
-        line(&answer),
-        format!(
-            "{},\"value\":{{\"ok\":true,\"opened\":true,\"reopened\":true,\"persisted\":true,\"excelDpiRepairs\":0,\"issueCount\":0,\"issues\":[],\"documentSaved\":true}}}}",
-            session_head(&state, 1)
-        )
-    );
-    assert_eq!(
-        world.stdout.text(),
-        "{\"ok\":true,\"session\":\"s1\",\"ownership\":\"owned\",\"ownsApplication\":true,\"appPid\":500,\"lifecycle\":\"initializing\"}\r\n"
-    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -613,31 +882,10 @@ fn scratch(name: &str) -> PathBuf {
 fn full_path_in_temp(name: &str) -> String {
     std::env::temp_dir().join(name).to_string_lossy().into_owned()
 }
-#[test]
-fn detect_with_a_path_reports_the_document_open_for_that_format_only() {
-    let path = full_path_in_temp("held.docx");
-    let mut log = Log::default();
-    log.find_word_document(&path);
-    let fake = log.fake();
-    let mut handler = one_shot(word_drivers(&[], &[]), Some(fake.object(1)));
-    let (mut out, _, _) = emitter();
-    let answer = handler.handle(&mut out, &request(json!({"action": "detect", "format": "docx", "path": path}))).expect("an answer");
-    assert!(line(&answer).contains("{\"format\":\"docx\",\"installed\":true,\"active\":true,\"documentOpen\":true}"), "{}", line(&answer));
-    fake.finish();
-}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The one-shot entry.
 
-#[test]
-fn an_application_that_is_not_installed_and_one_that_is_not_running_are_refused_with_the_scripts_texts() {
-    let path = full_path_in_temp("a.docx");
-    let (mut out, _, _) = emitter();
-    let mut handler = one_shot(word_drivers(&[], &[]), None);
-    let refused = handler.handle(&mut out, &request(json!({"action": "snapshot", "format": "xlsx", "path": path}))).unwrap_err();
-    assert_eq!(refused, "Microsoft Office application for .xlsx is not installed");
-    let refused = handler.handle(&mut out, &request(json!({"action": "snapshot", "format": "docx", "path": path, "mode": "live"}))).unwrap_err();
-    assert_eq!(refused, "No running Microsoft Office application for .docx");
-}
 #[test]
 fn a_live_request_for_a_document_the_application_does_not_hold_is_refused() {
     let path = full_path_in_temp("absent.docx");
@@ -678,18 +926,6 @@ fn a_live_save_rebuilds_the_tables_of_contents_then_saves() {
     let (mut out, _, _) = emitter();
     let answer = handler.handle(&mut out, &request(json!({"action": "save", "format": "docx", "path": path, "mode": "live"}))).expect("an answer");
     assert_eq!(line(&answer), format!("{{\"ok\":true,\"backend\":\"microsoft-office-com\",\"mode\":\"live\",\"saved\":true,\"path\":{}}}", json!(path)));
-    fake.finish();
-}
-#[test]
-fn an_unknown_action_is_refused_with_the_scripts_text_after_the_document_was_found() {
-    let path = full_path_in_temp("live.docx");
-    let mut log = Log::default();
-    log.find_word_document(&path);
-    let fake = log.fake();
-    let mut handler = one_shot(word_drivers(&[], &[]), Some(fake.object(1)));
-    let (mut out, _, _) = emitter();
-    let refused = handler.handle(&mut out, &request(json!({"action": "frobnicate", "format": "docx", "path": path, "mode": "live"}))).unwrap_err();
-    assert_eq!(refused, "Unsupported Office host action: frobnicate");
     fake.finish();
 }
 #[test]
@@ -759,22 +995,6 @@ fn a_batch_that_changed_nothing_is_refused_with_the_phrase_that_matched_nothing_
     let failure = handler.handle(&mut out, &live_batch(&path, json!([{"op": "replace_text", "find": "hello"}]), json!({"requireChanges": true}))).unwrap_err();
     let expected = "replace_text produced no change (\"hello\" appears nowhere; read the wording as written with action:query and a word from it)";
     assert!(failure.starts_with("replace_text failed at apply.rs:") && failure.ends_with(&format!(": {expected}")), "{failure}");
-    fake.finish();
-}
-#[test]
-fn allow_no_change_lets_an_unchanged_operation_through_and_leaves_no_undo_unit() {
-    let path = full_path_in_temp("allow.docx");
-    let mut log = Log::default();
-    log.find_word_document(&path);
-    word_batch_start(&mut log);
-    log.call(5, "EndCustomRecord", vec![], empty());
-    let fake = log.fake();
-    let editors: [(&str, &dyn FormatEditor); 1] = [("docx", &Editor)];
-    let mut handler = one_shot(word_drivers(&[], &editors), Some(fake.object(1)));
-    let (mut out, _, _) = emitter();
-    let answer =
-        handler.handle(&mut out, &live_batch(&path, json!([{"op": "same", "allowNoChange": true}]), json!({"requireChanges": true}))).expect("an answer");
-    assert!(line(&answer).ends_with("\"results\":[{\"op\":\"same\",\"changed\":false}],\"undoUnits\":0}"), "{}", line(&answer));
     fake.finish();
 }
 #[test]
@@ -855,8 +1075,8 @@ fn a_workbook_render_fits_only_the_sheets_without_a_fit_of_their_own_and_puts_ea
 }
 impl World {
     fn new(name: &str) -> World {
-        let (out, stdout, _) = emitter();
-        World { platform: Rc::new(FakePlatform::new()), apps: ScriptedApplications::new(), dir: scratch(name), out, stdout }
+        let (out, _, _) = emitter();
+        World { platform: Rc::new(FakePlatform::new()), apps: ScriptedApplications::new(), dir: scratch(name), out }
     }
 
     fn word_session(&mut self, log: &Log, path: &str) -> (SessionState, Fake) {
@@ -914,4 +1134,93 @@ fn a_workbook_someone_else_holds_is_refused_instead_of_changed() {
     let refused = repair_excel_page_setup_dpi(&actions, &path).unwrap_err();
     assert!(refused.starts_with("Exception calling \"Open\" with \"4\" argument(s): "), "{refused}");
     let _ = mixdog_fsio::remove_dir_all(&Unlaned, &dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The one-shot host's hidden Word and the Word of the user.
+
+/// A one-shot handler whose Words are `words` in turn, each a process that appears with its creation.
+fn hidden_words<'a>(readers: &'a [(&'a str, &'a dyn FormatReader)], words: Vec<Obj>) -> OneShotEntry<'a, Unlaned> {
+    let platform = FakePlatform::new();
+    platform.install("Word.Application");
+    let apps = ScriptedApplications::new();
+    for (index, word) in (0..).zip(words) {
+        platform.add_process_after_listings(2 * index + 1, 500 + index as i32, "WINWORD", START_TICKS);
+        apps.queue_create("Word.Application", Ok(word));
+    }
+    OneShotEntry::new(&Unlaned, Box::new(platform), Box::new(apps), word_drivers(readers, &[]))
+}
+
+#[test]
+fn a_one_shot_request_refuses_the_word_the_user_started_at_the_same_instant() {
+    let path = full_path_in_temp("mine.docx");
+    let mut log = Log::default();
+    log.asked(1, 2, true);
+    let fake = log.fake();
+    let mut handler = hidden_words(&[], vec![fake.object(1)]);
+    let (mut out, _, stderr) = emitter();
+    let refused = handler.handle(&mut out, &request(json!({"action": "snapshot", "format": "docx", "path": path}))).unwrap_err();
+    handler.finish(&mut out);
+    fake.finish();
+    assert_eq!(refused, "Background Office refused a shared or unidentified application before opening the document.");
+    assert_eq!(stderr.text(), "");
+}
+
+#[test]
+fn a_one_shot_request_quits_its_hidden_word_unless_the_user_took_it_over() {
+    let path = full_path_in_temp("mine.docx");
+    for taken in [false, true] {
+        let mut log = Log::default();
+        log.asked(1, 2, false);
+        log.initialize(1);
+        log.get(1, "Documents", obj(2));
+        log.call(2, "Open", vec![s(&path)], obj(3));
+        log.call(3, "Close", vec![i4(0)], empty());
+        log.asked(1, 2, taken);
+        if !taken {
+            log.call(1, "Quit", vec![], empty());
+        }
+        let fake = log.fake();
+        let readers: [(&str, &dyn FormatReader); 1] = [("docx", &Reader)];
+        let mut handler = hidden_words(&readers, vec![fake.object(1)]);
+        let (mut out, _, stderr) = emitter();
+        handler.handle(&mut out, &request(json!({"action": "snapshot", "format": "docx", "path": path}))).expect("an answer");
+        handler.finish(&mut out);
+        fake.finish();
+        assert_eq!(stderr.text(), "");
+    }
+}
+
+#[test]
+fn a_validation_quits_its_second_word_unless_the_user_took_it_over() {
+    let path = full_path_in_temp("mine.docx");
+    for taken in [false, true] {
+        let mut log = Log::default();
+        log.asked(1, 2, false);
+        log.initialize(1);
+        log.get(1, "Documents", obj(2));
+        log.call(2, "Open", vec![s(&path)], obj(3));
+        log.asked(11, 12, false);
+        log.initialize(11);
+        log.get(11, "Documents", obj(12));
+        log.call(12, "Open", vec![s(&path), b(false), b(true), b(false)], obj(13));
+        log.call(13, "Close", vec![i4(0)], empty());
+        log.asked(11, 12, taken);
+        if !taken {
+            log.call(11, "Quit", vec![], empty());
+        }
+        log.get(3, "Saved", b(true));
+        log.call(3, "Close", vec![i4(0)], empty());
+        log.asked(1, 2, false);
+        log.call(1, "Quit", vec![], empty());
+        let fake = log.fake();
+        let readers: [(&str, &dyn FormatReader); 1] = [("docx", &Reader)];
+        let mut handler = hidden_words(&readers, vec![fake.object(1), fake.object(11)]);
+        let (mut out, _, stderr) = emitter();
+        let answer = handler.handle(&mut out, &request(json!({"action": "validate", "format": "docx", "path": path}))).expect("an answer");
+        assert!(line(&answer).contains("\"opened\":true"), "{}", line(&answer));
+        handler.finish(&mut out);
+        fake.finish();
+        assert_eq!(stderr.text(), "");
+    }
 }

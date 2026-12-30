@@ -76,6 +76,10 @@ impl Compactor for GoalReminderCompactor {
         self.inner.estimate_tokens(messages)
     }
 
+    fn held_tokens(&self, messages: &[AgentMessage]) -> u64 {
+        self.inner.held_tokens(messages)
+    }
+
     async fn prepare(&self, messages: &[AgentMessage]) {
         self.inner.prepare(messages).await;
     }
@@ -89,6 +93,10 @@ impl Compactor for GoalReminderCompactor {
         // A reminder that cannot be read prices as none (`snapshotPendingGoalReminder` returns null).
         let prefix = self.port.compaction_goal_reminder(true).await.ok().flatten().map(|reminder| reminder.content).unwrap_or_default();
         self.inner.reduces(&with_prefix(request, &prefix)).await
+    }
+
+    async fn summary_reduces(&self, request: &CompactRequest<'_>) -> bool {
+        self.inner.summary_reduces(request).await
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
@@ -130,6 +138,10 @@ impl Compactor for GoalReminderCompactor {
 
     async fn preflight_attachments(&self, messages: &[AgentMessage]) -> Option<mixdog_agent::compact::fresh::Preflight> {
         self.inner.preflight_attachments(messages).await
+    }
+
+    fn refused_for_size(&self, messages: &[AgentMessage]) -> bool {
+        self.inner.refused_for_size(messages)
     }
 
     fn request_media(&self, messages: &[AgentMessage]) -> bool {

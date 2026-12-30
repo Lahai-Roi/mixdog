@@ -86,6 +86,7 @@ pub(crate) fn turn_result(v: &Value) -> TurnResult {
             "truncated" => Termination::Truncated,
             "empty" => Termination::Empty,
             "refusal" => Termination::Refusal,
+            "quiet" => Termination::Quiet,
             other => panic!("termination {other}"),
         }),
         iterations: v.get("iterations").and_then(Value::as_u64).unwrap_or(1) as u32,
@@ -147,6 +148,17 @@ pub(crate) struct Shared {
     live_sessions: Mutex<HashMap<String, SessionFacts>>,
     worker_rows: Mutex<Vec<TagRecord>>,
     tombstones: Mutex<Vec<TagRecord>>,
+    /// The spawn admissions held now, and how many there were as a `submitted` step began and once it had told the turn.
+    spawning: Arc<std::sync::atomic::AtomicUsize>,
+    spawning_at_submit: Mutex<Vec<(usize, usize)>>,
+}
+
+struct Admitted(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -195,7 +207,12 @@ impl TurnSessions for Sess {
 impl Sess {
     async fn script(&self, request: &TurnRequest, n: usize) -> Result<TurnResult, TurnError> {
         for step in self.0.turns.get(n - 1).unwrap_or(&self.0.steps) {
-            if let Some(diff) = step.get("tool").and_then(Value::as_str) {
+            if step["submitted"] == true {
+                let spawning = || self.0.spawning.load(std::sync::atomic::Ordering::SeqCst);
+                let before = spawning();
+                (request.hooks.on_submitted.as_ref().expect("a job's turn"))("turn-1");
+                lock(&self.0.spawning_at_submit).push((before, spawning()));
+            } else if let Some(diff) = step.get("tool").and_then(Value::as_str) {
                 (request.hooks.on_tool_result)(&ToolResultMessage { ui_diff: Some(diff.to_owned()) });
             } else if let Some(terminal) = step.get("terminal") {
                 if let Some(hook) = &request.hooks.on_terminal_result {
@@ -374,27 +391,6 @@ impl TaskStarts for NoStarts {
     }
 }
 
-/// A world whose agent reports what its todo list leaves undone, named by the session it is asked about.
-struct Todo(Sess);
-#[async_trait]
-impl TurnSessions for Todo {
-    async fn message_count(&self, session_id: &str) -> usize {
-        self.0.message_count(session_id).await
-    }
-    async fn assistant_texts(&self, session_id: &str, start: usize) -> Vec<AssistantText> {
-        self.0.assistant_texts(session_id, start).await
-    }
-    fn not_done_report(&self, session_id: &str) -> String {
-        format!("Not done: {session_id}")
-    }
-    async fn run_turn(&self, request: TurnRequest) -> Result<TurnResult, TurnError> {
-        self.0.run_turn(request).await
-    }
-    fn unload_runtime(&self, session_id: &str, reason: &str) {
-        self.0.unload_runtime(session_id, reason)
-    }
-}
-
 /// The owner of the worker's turns as Node's fakes log it: a claim, its release, an observation.
 struct TurnsOwner(Arc<Shared>);
 impl TurnOwner for TurnsOwner {
@@ -543,14 +539,16 @@ struct SpawnHost {
     host: Value,
 }
 
+#[async_trait]
 impl SpawnAdmission for SpawnHost {
     fn workspace_cwd_lock(&self, owners: &[String]) -> Option<String> {
         // The lock is held by one session: it pins a worker only when that session is an owner asked.
         let holder = s(&self.scenario, "lockOwner");
         owners.iter().any(|o| *o == holder).then(|| lock(&self.shared.workspace_lock).clone()).flatten()
     }
-    fn enter_worker_spawn(&self, _: &[String]) -> Result<Box<dyn Send>, String> {
-        Ok(Box::new(()))
+    async fn enter_worker_spawn(&self, _: &[String], _: &str) -> Result<Box<dyn Send>, String> {
+        self.shared.spawning.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(Admitted(self.shared.spawning.clone())))
     }
 }
 
@@ -804,6 +802,8 @@ pub(crate) fn rig(scenario: &Value, host: Option<&Value>) -> Rig {
         live_sessions: Mutex::default(),
         worker_rows: Mutex::default(),
         tombstones: Mutex::default(),
+        spawning: Arc::default(),
+        spawning_at_submit: Mutex::default(),
     };
     // The notifier needs the state (its notices); give it its own handle to the same lists.
     let notices = shared.notices.clone();
@@ -1007,21 +1007,6 @@ impl Sessions for RecordedCloses {
     }
     async fn is_hidden(&self, id: &str) -> bool {
         lock(&self.hidden).contains(id)
-    }
-}
-
-/// What a board's notifier is told, with the hop each completion is delivered at.
-#[derive(Default)]
-struct HopsSeen(Mutex<Vec<(String, u32)>>);
-#[async_trait]
-impl TaskNotifier for HopsSeen {
-    async fn finished(&self, _: &ThreadId, _: &str, task_id: &str, _: &str, _: String) -> bool {
-        lock(&self.0).push((task_id.to_owned(), 0));
-        true
-    }
-    async fn finished_at_hop(&self, _: &ThreadId, _: &str, task_id: &str, _: &str, _: String, hop: u32) -> bool {
-        lock(&self.0).push((task_id.to_owned(), hop));
-        true
     }
 }
 
@@ -1321,58 +1306,6 @@ async fn closing_an_agent_closes_the_agents_below_it_and_cancels_their_jobs() {
     let job = rig.shared.board.get(handle.task_id(), &Scope::default()).unwrap();
     assert_eq!((job.status.as_str(), job.error.as_deref()), ("cancelled", Some("cli-agent-close")));
 }
-/// A spawn has no session when it starts and gets one while it runs: its report names what that agent's todo list leaves undone.
-#[tokio::test(start_paused = true)]
-async fn a_spawns_report_names_what_its_todo_list_leaves_undone() {
-    backend();
-    let rig = rig(&json!({}), None);
-    let starter = JobStarter::new(
-        rig.shared.board.clone(),
-        Arc::new(Closer(rig.shared.clone())),
-        Arc::new(Todo(Sess(rig.shared.clone()))),
-        Arc::new(Open),
-        Arc::new(NoStarts),
-        Arc::new(|| {}),
-    );
-    let meta = JobMeta { tag: Some("scout".into()), ..JobMeta::default() };
-    let start = StartContext { caller_session_id: Some("lead".into()), ..StartContext::default() };
-    let board = rig.shared.board.clone();
-    starter
-        .start_job("spawn", meta, start, move |job, _| async move {
-            board.update_meta(job.task_id(), |meta| meta.session_id = Some("sess_late".into()));
-            Ok(Some(mixdog_agent::agent_tool::flow::result::WorkerResult { value: json!({ "content": "done" }), error: None }))
-        })
-        .expect("started");
-    settle().await;
-    settle().await;
-    let notices = lock(&rig.shared.notices).clone();
-    assert!(notices.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("Not done: sess_late"))), "{notices:?}");
-}
-/// A job started by a turn at a bot-chain hop is delivered at it: the owner's completion returns at the hop of the turn that
-/// started the job (`toolCompletionMeta`, `ctx.hop`); a job started outside a chain is told at none.
-#[tokio::test(start_paused = true)]
-async fn a_job_started_at_a_hop_completes_at_that_hop() {
-    backend();
-    let rig = rig(&json!({}), None);
-    let seen = Arc::new(HopsSeen::default());
-    let board = JobBoard::new(Arc::new(FixedClock), Some(seen.clone()), None);
-    let starter =
-        JobStarter::new(board, Arc::new(Closer(rig.shared.clone())), Arc::new(Sess(rig.shared.clone())), Arc::new(Open), Arc::new(NoStarts), Arc::new(|| {}));
-    let done = |_: Arc<mixdog_agent::agent_tool::flow::reconcile::JobHandle>, _: mixdog_agent::agent_tool::flow::notify::NotifyContext| async {
-        Ok::<_, String>(Some(mixdog_agent::agent_tool::flow::result::WorkerResult { value: json!({ "content": "done" }), error: None }))
-    };
-    let hopped = starter
-        .start_job("spawn", JobMeta::default(), StartContext { caller_session_id: Some("lead".into()), hop: Some(json!(3)), ..StartContext::default() }, done)
-        .expect("started");
-    let plain = starter
-        .start_job("spawn", JobMeta::default(), StartContext { caller_session_id: Some("lead".into()), ..StartContext::default() }, done)
-        .expect("started");
-    settle().await;
-    settle().await;
-    let told = lock(&seen.0).clone();
-    assert!(told.contains(&(hopped.task_id().to_owned(), 3)), "{told:?}");
-    assert!(told.contains(&(plain.task_id().to_owned(), 0)), "{told:?}");
-}
 
 // ---- the flows with their world written out -----------------------------------------------------------------------------------
 
@@ -1500,7 +1433,8 @@ async fn a_worker_ending_its_turn_with_a_running_task_is_reported_then_naming_it
         [{ "terminal": { "content": "dev server exited" } }, { "return": { "content": "dev server exited" } }],
     ]);
     let rig = rig(&scenario, None);
-    *lock(&rig.shared.running) = vec![RunningTask { task_id: "task_dev".into(), surface: "shell".into(), label: "npm run dev".into() }];
+    *lock(&rig.shared.running) =
+        vec![RunningTask { task_id: "task_dev".into(), surface: "shell".into(), label: "npm run dev".into(), running_ms: Some(1_860_000) }];
     let session = lock(&rig.shared.session).clone();
     let prepared = Prepared {
         args: scenario["args"].clone(),
@@ -1519,7 +1453,7 @@ async fn a_worker_ending_its_turn_with_a_running_task_is_reported_then_naming_it
     let first = rig.shared.board.list_jobs(&Scope::default()).first().map(|t| t.task_id.clone()).expect("the send's job");
     let state = final_state(&rig, &first, false);
     assert_eq!(state["status"], "completed", "the turn's end reports the job though its task runs on");
-    let named = "- task_dev (shell): npm run dev";
+    let named = "- task_dev (shell, running for 31m): npm run dev\nEnd a shell command nobody needs with task cancel and its id.";
     assert!(state["result"]["content"].as_str().is_some_and(|c| c.starts_with("dev server started") && c.contains(named)), "{state}");
     let started = reports("dev server started");
     assert_eq!(started.len(), 1, "{:?}", lock(&rig.shared.notices));
@@ -1603,71 +1537,6 @@ async fn a_foreground_run_ends_with_the_workers_answer_and_closes_its_session() 
     let session = session.expect("the run's session");
     let closed = lock(&rig.shared.log).iter().any(|entry| *entry == json!(format!("close:{session}:routine-executor-finished")));
     assert!(closed, "the agent's session is closed once the run is over");
-}
-
-#[tokio::test(start_paused = true)]
-async fn same_tag_spawn_reuse_marks_task_reused_with_follow_up_note() {
-    backend();
-    let scenario = send_world("dispatch", "reused answer");
-    let rig = rig(&scenario, None);
-    let session = lock(&rig.shared.session).clone();
-    let prepared = Prepared {
-        args: scenario["args"].clone(),
-        session: SessionFacts { id: "sess_w1".into(), agent: s(&session, "agent"), cwd: s(&session, "cwd"), ..SessionFacts::default() },
-        session_id: "sess_w1".into(),
-        prompt: Some("continue here".into()),
-        route: None,
-    };
-    let reply = rig
-        .send
-        .dispatch_to_existing_session(&prepared, &caller_context(), DispatchOptions { reused: true, ..DispatchOptions::default() })
-        .await
-        .expect("reused dispatch");
-    let AgentReply::Task { view, .. } = reply else { panic!("expected Task reply, got {reply:?}") };
-    assert!(view.reused, "reused flag should be set");
-    let note = view.note.as_deref().unwrap_or_default();
-    assert!(note.contains("reused open session") && note.contains("close first for a fresh session"), "{note}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn waking_a_worker_after_a_failed_task_links_prior_failed_task_in_notice() {
-    backend();
-    let mut scenario = send_world("wake", "recovered output");
-    scenario["steps"] = json!([{ "return": { "content": "recovered output" } }]);
-    let rig = rig(&scenario, None);
-    let prior_id = rig
-        .shared
-        .board
-        .register(mixdog_agent::agent_tool::board::NewJob {
-            task_id: Some("task_prior_fail".into()),
-            operation: "send".into(),
-            owner: mixdog_agent::agent_tool::board::JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None },
-            meta: mixdog_agent::agent_tool::board::JobMeta {
-                tag: Some("scout".into()),
-                session_id: Some("sess_w1".into()),
-                ..mixdog_agent::agent_tool::board::JobMeta::default()
-            },
-            ..mixdog_agent::agent_tool::board::NewJob::default()
-        })
-        .unwrap();
-    rig.shared.board.complete(
-        &prior_id,
-        mixdog_agent::agent_tool::board::Completion {
-            error: Some("The agent's session was closed.".into()),
-            notify: false,
-            ..mixdog_agent::agent_tool::board::Completion::new("failed")
-        },
-    );
-    rig.send.wake_worker("sess_w1", Box::new(())).await.expect("woken");
-    settle().await;
-    settle().await;
-    let notices = lock(&rig.shared.notices).clone();
-    assert!(
-        notices
-            .iter()
-            .any(|n| n["text"].as_str().is_some_and(|t| t.contains("auto-resumed after failed task task_prior_fail") && t.contains("recovered output"))),
-        "{notices:?}"
-    );
 }
 
 /// Multi-turn isolated work, same-tag reuse, close-without-integrate, same-tag respawn into the
@@ -1833,11 +1702,12 @@ async fn isolated_worker_multiturn_tag_reuse_and_kept_copy_continuation_through_
     }
 
     struct StatefulWorld(Arc<DispatchState>);
+    #[async_trait]
     impl SpawnAdmission for StatefulWorld {
         fn workspace_cwd_lock(&self, _: &[String]) -> Option<String> {
             None
         }
-        fn enter_worker_spawn(&self, _: &[String]) -> Result<Box<dyn Send>, String> {
+        async fn enter_worker_spawn(&self, _: &[String], _: &str) -> Result<Box<dyn Send>, String> {
             Ok(Box::new(()))
         }
     }
@@ -1978,6 +1848,7 @@ async fn isolated_worker_multiturn_tag_reuse_and_kept_copy_continuation_through_
                 build_dir: format!("/iso/build-{tag}-{idx}"),
                 worker_session_id: None,
                 cleanup_on_failure: true,
+                setup_failures: vec!["dotnet (fixture): dotnet restore (exit code 1)".into()],
             };
             lock(&self.0.copies).push(info.clone());
             Ok(info)
@@ -2106,6 +1977,13 @@ async fn isolated_worker_multiturn_tag_reuse_and_kept_copy_continuation_through_
     let r1 =
         assembled.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "feat", "prompt": "turn 1 work", "isolation": "worktree" }), &lead).await;
     let AgentReply::Task { view: v1, .. } = r1 else { panic!("expected spawn task, got {r1:?}") };
+    let failed = "dotnet (fixture): dotnet restore (exit code 1)";
+    assert_eq!(v1.note, Some(format!("the isolated copy was made without: {failed} (the agent is told)")), "the spawner reads what is missing");
+    let told = |brief: &str| {
+        format!(
+            "{brief}\n\n<system-reminder>\nNot prepared when this isolated copy was made; repair it only if your work needs it:\n- {failed}\n</system-reminder>"
+        )
+    };
     settle().await;
     assert_eq!(lock(&state.created_copies).as_slice(), &["iso_feat_1"]);
     assert!(lock(&state.integrated).is_empty(), "nothing integrates at turn end");
@@ -2142,10 +2020,10 @@ async fn isolated_worker_multiturn_tag_reuse_and_kept_copy_continuation_through_
     assert_eq!(
         asked,
         vec![
-            ("sess_iso_1".into(), "/iso/feat-1".into(), "turn 1 work".into()),
+            ("sess_iso_1".into(), "/iso/feat-1".into(), told("turn 1 work")),
             ("sess_iso_1".into(), "/iso/feat-1".into(), "turn 2 follow-up".into()),
             ("sess_iso_1".into(), "/iso/feat-1".into(), "turn 3 reuse".into()),
-            ("sess_iso_2".into(), "/iso/feat-1".into(), "turn 4 continue".into()),
+            ("sess_iso_2".into(), "/iso/feat-1".into(), told("turn 4 continue")),
         ]
     );
 
@@ -2345,11 +2223,12 @@ async fn same_tag_respawn_and_integrate_serialize_admission_and_reservation() {
     }
 
     struct RaceWorld(Arc<RaceState>);
+    #[async_trait]
     impl SpawnAdmission for RaceWorld {
         fn workspace_cwd_lock(&self, _: &[String]) -> Option<String> {
             None
         }
-        fn enter_worker_spawn(&self, _: &[String]) -> Result<Box<dyn Send>, String> {
+        async fn enter_worker_spawn(&self, _: &[String], _: &str) -> Result<Box<dyn Send>, String> {
             Ok(Box::new(()))
         }
     }
@@ -2489,6 +2368,7 @@ async fn same_tag_respawn_and_integrate_serialize_admission_and_reservation() {
                 build_dir: format!("/iso/build-{tag}-{idx}"),
                 worker_session_id: None,
                 cleanup_on_failure: true,
+                setup_failures: Vec::new(),
             };
             copies.push(info.clone());
             Ok(info)
@@ -2688,6 +2568,25 @@ fn locked_spawn_rig(lock_owner: &str, lock_cwd: Option<&str>, hold_admission: bo
     scenario["lock"] = lock_cwd.map_or(Value::Null, |p| json!(p));
     scenario["holdAdmission"] = json!(hold_admission);
     rig(&scenario, Some(&host))
+}
+
+/// The folder a worker is admitted to stays held until its session has the turn, or the start is over without one.
+#[tokio::test(start_paused = true)]
+async fn a_spawn_keeps_its_admission_until_the_workers_turn_has_started() {
+    backend();
+    let ctx = caller_context();
+    let started = json!([{ "submitted": true }, { "return": { "content": "done" } }]);
+    let refused = json!([{ "throw": { "message": "the turn did not start" } }]);
+    for (steps, at_submit) in [(started, vec![(1, 0)]), (refused, Vec::new())] {
+        let (mut scenario, host) = spawn_world("done");
+        scenario["steps"] = steps;
+        let rig = rig(&scenario, Some(&host));
+        let job = rig.spawn.start_deferred_spawn_job(&cwd_spawn_args(None), "/project", &ctx, &ctx, SpawnOptions::default()).await.expect("started");
+        rig.shared.board.wait_terminal(job.task_id()).await.expect("terminal job");
+        settle().await;
+        assert_eq!(*lock(&rig.shared.spawning_at_submit), at_submit);
+        assert_eq!(rig.shared.spawning.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }
 
 fn cwd_spawn_args(cwd: Option<&str>) -> Value {

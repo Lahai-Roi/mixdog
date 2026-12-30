@@ -1,20 +1,4 @@
-import {
-  AppWindow,
-  Bot,
-  Brain,
-  Brush,
-  ChevronRight,
-  Code2,
-  FileSpreadsheet,
-  GitBranch,
-  Globe,
-  Layers3,
-  Monitor,
-  PackageOpen,
-  Plug,
-  Settings2,
-  Sparkles,
-} from 'lucide-react';
+import { ChevronRight, Globe } from 'lucide-react';
 import React, {
   Suspense,
   lazy,
@@ -24,12 +8,13 @@ import React, {
   useLayoutEffect,
   useMemo,
   useRef,
+  useReducer,
   useContext,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import type { LiveShellOutput } from './desktop-snapshot-store';
+import { callShellOutputs, type LiveShellOutput } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { BrowserPeekLine, SavedSignInLines, browserOpenedPage } from './browser-peek-line';
 import {
@@ -47,14 +32,10 @@ import {
   terminalRunsVersion,
   type TerminalRunState,
 } from './terminal-run-status';
-import {
-  desktopToolActivityTerminalRuns,
-  toolActivitySummaryParts,
-  type ToolActivityTerminalRun,
-} from './transcript-tool-core';
+import { desktopToolActivityTerminalRuns, toolWorkSummary, type ToolActivityTerminalRun } from './transcript-tool-core';
+import { thinkingLabel } from './activity-verbs';
 import { t } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
-import { localizeToolHeaderFailure } from './transcript-tool-result';
 import { preloadMarkdownBody } from './markdown-body-loader';
 import { LocalPathMention, openWebLinkInSystemBrowser, webLinkMenu } from './MarkdownLink';
 import {
@@ -82,13 +63,12 @@ import {
   visualizeCallTabTitle,
 } from './visualize-card-bridge';
 import { useToolOutcomeUnknown } from './connection-link-store';
-import { MxIcon } from './MxIcon';
-import { formatElapsed } from './text-format';
-import { useClock } from './use-clock';
+import { lineCountsOf, ToolDiffCounts } from './tool-line-counts';
 import { CodeDiff } from './transcript-diff';
 import { TurnChangesContext, useToolTurn } from './turn-changes-context';
 import { requestSessionDiffTurn } from './session-diff-focus';
 import { CopyControl, TextShimmer } from './transcript-primitives';
+import { ChangingSlot } from './transcript-changing-slot';
 import { StreamingMarkdownFallbackContext } from './StreamingMarkdownBody';
 import {
   capPresentation,
@@ -110,12 +90,29 @@ function TranscriptArtifacts({ items }: { items: readonly TranscriptItem[] }) {
   return <LazyTranscriptArtifacts items={items} />;
 }
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
+import { END_TOLERANCE_PX, scrollMetrics, standsAtEnd } from './transcript-follow-rules';
+import { endingThought, isThought } from './transcript-rows';
+import { transcriptRowNamespace } from './transcript-virtual-cache';
+import { lastTitle, thoughtReader, type ThoughtPart } from './thought-text';
+import {
+  callsMade,
+  thoughtSummary,
+  toolItemStartedAt,
+  useLiveThought,
+  useModelThinks,
+  useRunningSince,
+  useThoughtTitle,
+} from './working-line';
+import { forgetChosenWork } from './chosen-work';
+import { useElapsed, workingTime, WorkStatus, WorkTitle } from './turn-work-line';
 import { HeightSeat, type HeightSeatProps } from './transcript-height-motion';
 import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page-request';
 import { useBrowserPageIdentity } from './browser-page-identity';
 import { useLoadableFavicon } from './link-kind-icon';
+import { useLinkOpenPress } from './link-open-question';
 import { linkOpenTarget } from './link-open-target';
-import { toolActivityCallExpands, useToolActivityView, type ToolActivityExpansion } from './tool-activity-expansion';
+import { webLinkOpensEitherWay } from './web-link-open';
+import { toolActivityGroupExpands, useToolActivityView } from './tool-activity-expansion';
 import {
   ToolCode,
   ToolCommand,
@@ -129,23 +126,21 @@ import {
   desktopToolActivityBrowserPage,
   desktopToolActivityCategory,
   desktopToolActivityItemPresentation,
+  announceStartedTasks,
+  rememberStartedTasks,
+  startedTask,
+  subscribeStartedTasks,
   diffTargetPath,
   flattenedToolActivityItems,
-  isHookApprovalDenialToolItem,
   shortMachineId,
   TOOL_DETAIL_LABELS,
   toolActivityIsCompleted,
   toolItemDone,
-  toolItemHasDiff,
   type ToolActivityBrowserPage,
-  type ToolCardModel,
 } from './transcript-tool-model';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { classifyToolCategory, formatToolSurface } from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { deriveToolCardModel, deriveToolOutcomeTone, splitLineDeltaTokens } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import { splitLineDeltaTokens } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 
 interface DetailLinePart {
   text: string;
@@ -154,11 +149,6 @@ interface DetailLinePart {
 
 const TOOL_DISCLOSURE_LIMIT = 1_000;
 const toolDisclosureStates = new Map<string, boolean>();
-
-function toolDisclosureKey(item: TranscriptItem, scope: string): string {
-  const id = String(item.id ?? '').trim();
-  return id ? `${scope}:${id}` : '';
-}
 
 function rememberToolDisclosure(key: string, open: boolean): void {
   if (!key) return;
@@ -180,10 +170,36 @@ export function resetToolDisclosureScope(scope: string): void {
   }
 }
 
+/** The name what the reader opened and closed goes by between windows (conversation-handed-over.ts). */
+export const TOOL_DISCLOSURES = 'disclosures';
+
+/** Of a group's key, the part its row's key begins with: another window may key the rows otherwise. */
+const groupsOf = (scope: string): string => `:tool-activity:${transcriptRowNamespace(scope)}:`;
+const LENT_GROUPS = ':tool-activity::';
+
+export function toolDisclosuresOf(scope: string): [string, boolean][] {
+  return [...toolDisclosureStates]
+    .filter(([key]) => key.startsWith(`${scope}:`))
+    .map(([key, open]) => [key.replace(groupsOf(scope), LENT_GROUPS), open]);
+}
+
+export function adoptToolDisclosures(scope: string, entries: readonly (readonly [string, boolean])[]): void {
+  for (const [key, open] of entries)
+    rememberToolDisclosure(
+      key.replace(LENT_GROUPS, () => groupsOf(scope)),
+      open
+    );
+}
+
 // The expansion view is part of the key: switching it starts from its own
 // defaults, and switching back to a saved mode finds the rows as they were left.
-function toolActivityDisclosureKey(items: readonly TranscriptItem[], scope: string, viewKey: string): string {
-  const id = String(items[0]?.id ?? '').trim();
+function toolActivityDisclosureKey(
+  items: readonly TranscriptItem[],
+  scope: string,
+  viewKey: string,
+  groupKey?: string
+): string {
+  const id = groupKey || String(items[0]?.id ?? '').trim();
   return id ? `${scope}:${viewKey}:tool-activity:${id}` : '';
 }
 
@@ -206,13 +222,12 @@ export function holdToolDisclosureScope(scope: string): () => void {
 }
 
 registerIdleReclaim(() => {
-  for (const scope of leftDisclosureScopes) resetToolDisclosureScope(scope);
+  for (const scope of leftDisclosureScopes) {
+    resetToolDisclosureScope(scope);
+    forgetChosenWork(scope);
+  }
   leftDisclosureScopes.clear();
 });
-
-export function toolDisclosureCount(): number {
-  return toolDisclosureStates.size;
-}
 
 /** Open state remembered per disclosure key across virtualized remounts. The
  *  transcript row's ResizeObserver picks up the height a flip changes.
@@ -304,13 +319,29 @@ function useToolActivityDisclosure(
 }
 
 interface ToolActivityGroupProps {
+  /** The group's calls, and the model's thoughts among them, in the order they happened. */
   items: readonly TranscriptItem[];
+  /** What the group goes by whichever call it begins with: a call drawn before the others would shut what is open. */
+  groupKey?: string;
   disclosureScope?: string;
   /** The turn the group belongs to; scopes what is asked once per task. */
   turnKey?: string;
   /** Live trailing output reported by the currently running shell call: its row alone hears it. */
   liveOutput?: LiveShellOutput;
+  /** The turn is at work in this group. */
+  running?: boolean;
+  /** Its turn's work is folded: only what its calls made for the person shows. */
+  made?: boolean;
+  /** What it holds stands open with no header, under its turn's line. */
+  bare?: boolean;
+  /** That line tells of the one thought it holds alone, whose words stand open. */
+  alone?: boolean;
+  /** What its calls made for the person stands in a row of its own. */
+  cardless?: boolean;
 }
+
+/** The arrow of a group's or a row's own header. */
+const HEADER_ARROW = ':scope > .tool-header > .tool-chevron > svg';
 
 const NO_OUTPUT: LiveShellOutput = { get: () => '', subscribe: () => () => undefined };
 
@@ -340,193 +371,109 @@ export function liveTailLines(text: string | undefined, maxLines = 5): string {
 function sameToolActivityGroupProps(previous: ToolActivityGroupProps, next: ToolActivityGroupProps): boolean {
   if ((previous.disclosureScope ?? '') !== (next.disclosureScope ?? '')) return false;
   if ((previous.turnKey ?? '') !== (next.turnKey ?? '')) return false;
+  if (previous.groupKey !== next.groupKey) return false;
   if (previous.liveOutput !== next.liveOutput) return false;
+  if (previous.running !== next.running) return false;
+  if (previous.made !== next.made || previous.bare !== next.bare || previous.alone !== next.alone) return false;
+  if (previous.cardless !== next.cardless) return false;
   if (previous.items === next.items) return true;
   return (
     previous.items.length === next.items.length && previous.items.every((item, index) => item === next.items[index])
   );
 }
 
-/** When a tool call started (epoch ms). Transcript items carry their start as
- *  `at`; `startedAt` wins where a projection provides one. */
-function toolItemStartedAt(item: TranscriptItem): number {
-  const ready = desktopToolActivityCategory(item.name, item.args) === 'Patch' && item.inputReadyAt;
-  const value = Number(ready || item.startedAt || item.at || 0);
-  return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function ToolSummaryTitle({ summary }: { summary: ReturnType<typeof toolActivitySummaryParts> }) {
-  const title = useRef<HTMLElement>(null);
-  const previous = useRef<Set<string> | null>(null);
-  useLayoutEffect(() => {
-    if (previous.current) {
-      for (const [index, { key }] of summary.phrases.entries()) {
-        if (!previous.current.has(key)) title.current?.children[index]?.classList.add('tool-summary-arrival');
-      }
-    }
-    previous.current = new Set(summary.phrases.map(({ key }) => key));
-  }, [summary.phrases]);
-  const label = summary.label || t('Tool use');
+/** What stands after a row's words: how long the call has run, then how it ended. */
+function ToolRowTail({ startedAt, children }: { startedAt: number; children: ReactNode }) {
+  const elapsed = useElapsed(startedAt);
   return (
-    <span className="tool-title tool-activity-title" title={label}>
-      <b ref={title}>
-        {summary.phrases.length ? summary.phrases.map(({ key, text }) => <span key={key}>{text}</span>) : label}
-      </b>
-    </span>
+    <ChangingSlot of={elapsed ? 'time' : startedAt ? '' : 'end'}>
+      {children}
+      {workingTime(elapsed)}
+    </ChangingSlot>
   );
-}
-
-/** Elapsed (from 5s) while the work is pending, so the one-second tick stops
- *  with it. */
-function ToolWorkingStatus({ startedAt, counts }: { startedAt: number; counts?: LineCounts }) {
-  const now = useClock(startedAt > 0);
-  const elapsedMs = startedAt ? now - startedAt : 0;
-  const elapsed = elapsedMs >= 5_000 ? formatElapsed(elapsedMs) : '';
-  const timer = elapsed ? (
-    <span className="tool-working">
-      <span className="tool-working-elapsed">{elapsed}</span>
-    </span>
-  ) : null;
-  if (!counts) return timer;
-  return (
-    <ToolSummaryTail hasDiff={Boolean(counts.additions || counts.deletions)} hasTime={Boolean(elapsed)}>
-      <ToolDiffCounts counts={counts} />
-      {timer}
-    </ToolSummaryTail>
-  );
-}
-
-type ToolSummaryTailProps = { hasDiff: boolean; hasTime: boolean; children: ReactNode };
-
-/** The timer can leave in the same commit that the diff arrives. Ease their combined width once. */
-class ToolSummaryTail extends React.Component<ToolSummaryTailProps> {
-  private readonly box = React.createRef<HTMLSpanElement>();
-  private motion?: Animation;
-
-  override getSnapshotBeforeUpdate(before: ToolSummaryTailProps) {
-    if (before.hasDiff === this.props.hasDiff && before.hasTime === this.props.hasTime) return null;
-    return this.box.current?.getBoundingClientRect().width ?? null;
-  }
-
-  override componentDidUpdate(_before: ToolSummaryTailProps, _state: unknown, width: number | null) {
-    const box = this.box.current;
-    if (width === null || !box) return;
-    this.motion?.cancel();
-    const end = box.getBoundingClientRect().width;
-    if (width === end || box.ownerDocument.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-      return;
-    this.motion = box.animate([{ width: `${width}px` }, { width: `${end}px` }], {
-      duration: 180,
-      easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-    });
-  }
-
-  override render() {
-    return (
-      <span ref={this.box} className="tool-summary-tail">
-        {this.props.children}
-      </span>
-    );
-  }
-}
-
-/** Live elapsed text since `startedAt` (from `minMs`), ticking on its own so
- *  only this leaf re-renders each second. */
-const Elapsed = React.memo(function Elapsed({
-  startedAt,
-  prefix = '',
-  minMs = 1_000,
-}: {
-  startedAt: number;
-  prefix?: string;
-  minMs?: number;
-}) {
-  const elapsedMs = Math.max(0, useClock(true) - startedAt);
-  return elapsedMs >= minMs ? (
-    <>
-      {prefix}
-      {formatElapsed(elapsedMs)}
-    </>
-  ) : null;
-});
-
-type LineCounts = { additions: number; deletions: number };
-
-/** Lines a change adds and removes as one split pill ("+12 −3"). Both halves
- *  show once either is non-zero, so a row of pills lines up; nothing changed
- *  draws nothing. */
-function ToolDiffCounts({ counts }: { counts: LineCounts | null }) {
-  if (!counts || (counts.additions === 0 && counts.deletions === 0)) return null;
-  return (
-    <span
-      className="tool-diff-counts"
-      role="img"
-      aria-label={t('Lines changed: +{{additions}} −{{deletions}}', counts)}
-    >
-      <i aria-hidden="true">+{counts.additions}</i>
-      <em aria-hidden="true">−{counts.deletions}</em>
-    </span>
-  );
-}
-
-/** The lines every file change of a group adds and removes. */
-function groupLineCounts(calls: readonly TranscriptItem[]): LineCounts {
-  const total: LineCounts = { additions: 0, deletions: 0 };
-  for (const item of calls) {
-    if (desktopToolActivityCategory(item.name, item.args) !== 'Patch') continue;
-    const counts = desktopToolActivityItemPresentation(item).diffCounts;
-    if (!counts) continue;
-    total.additions += counts.additions;
-    total.deletions += counts.deletions;
-  }
-  return total;
 }
 
 /** Memoized: every TranscriptList render re-invokes renderRow for each row. */
 export const ToolActivityGroup = React.memo(function ToolActivityGroup({
-  items,
+  items: steps,
+  groupKey,
   disclosureScope = '',
   turnKey = '',
   liveOutput,
+  running = false,
+  made = false,
+  bare = false,
+  alone = false,
+  cardless = false,
 }: ToolActivityGroupProps) {
   const { mode, key: viewKey } = useToolActivityView();
   void warmToolMarkdownBody();
-  const disclosureKey = toolActivityDisclosureKey(items, disclosureScope, viewKey);
+  const disclosureKey = toolActivityDisclosureKey(steps, disclosureScope, viewKey, groupKey);
+  const items = useMemo(() => (steps.some(isThought) ? steps.filter((item) => !isThought(item)) : steps), [steps]);
   const calls = useMemo(() => flattenedToolActivityItems(items), [items]);
-  const lastCall = calls.at(-1);
+  const shown = useMemo(() => (items === steps ? calls : flattenedToolActivityItems(steps)), [items, steps, calls]);
+  const lastShown = shown.at(-1);
   const visualizeCardVersion = useVisualizeCardBridgeVersion();
   // Before the rows render: they name a visualize tab by the title it opened with.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the version is what brings the card model in
   useMemo(() => rememberVisualizeTabTitles(disclosureScope, items), [disclosureScope, items, visualizeCardVersion]);
-  const [open, toggleOpen] = useRememberedDisclosure(
-    disclosureKey,
-    calls.some((item) => toolActivityCallExpands(item, mode))
-  );
+  // And a completion or a `task` call its command, as the call that started it gave it.
+  useMemo(() => rememberStartedTasks(disclosureScope, items), [disclosureScope, items]);
+  useLayoutEffect(announceStartedTasks);
+  const [chosenOpen, toggleOpen] = useRememberedDisclosure(disclosureKey, toolActivityGroupExpands(calls, mode));
   const groupRef = useRef<HTMLElement | null>(null);
+  const open = chosenOpen || bare;
   const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(open, groupRef);
   const handleToggleOpen = () => {
     announce();
     toggleOpen();
   };
+  const arrow = () => groupRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null;
   const contentId = useId();
-  const outcomeUnknown = useToolOutcomeUnknown();
-  let pending = false;
-  let startedAt = 0;
-  for (const item of calls) {
-    if (toolItemDone(item) || outcomeUnknown(item.id)) continue;
-    pending = true;
-    const start = toolItemStartedAt(item);
-    if (start && (!startedAt || start < startedAt)) startedAt = start;
-  }
-  const summary = useMemo(() => toolActivitySummaryParts(items), [items]);
-  // Settled changes count as soon as they land; a call still running (or
-  // failed) has no counts yet, and the running readout stays its own.
-  const lineCounts = useMemo(() => groupLineCounts(calls), [calls]);
+  // The words of the line of folded work (turn-work-line.tsx), of this group alone.
+  const own = callsMade(items);
+  const thinksOnly = items.length === 0;
+  const works = running && !made && !bare;
+  const thought = works ? endingThought(shown) : undefined;
+  const title = useThoughtTitle(disclosureScope, thought);
+  const tells = works && (thinksOnly || (title !== '' && !open));
+  const rests = own.length === 0 && !thinksOnly;
+  const thinks = useModelThinks(disclosureScope, { tells, stretch: groupKey, calls: own, thought, rests });
+  const now = thinks ? title || thinkingLabel() : '';
+  const label = useMemo(() => (items.length > 0 ? toolWorkSummary(items) : thoughtSummary(steps)), [items, steps]);
+  const counts = useMemo(() => lineCountsOf(own), [own]);
+  const since = useRunningSince(own);
   const browserPage = useMemo(() => desktopToolActivityBrowserPage(items), [items]);
   const openedPage = useMemo(() => browserOpenedPage(items), [items]);
   // An older group on a phone holds cut outputs: read them while the reader
   // rests nearby, so opening a call shows its whole output at once.
   useToolOutputPrefetch(groupRef, disclosureScope, calls);
+  const lastKey = lastShown ? activityItemKey(lastShown, shown.length - 1) : '';
+  const at = running && !bare && isThought(lastShown) ? lastKey : '';
+  const listKey = `${lastKey}\0${at}`;
+  // What the round's calls leave under it (a page, a sign-in, a readiness card, artifacts) eases the row as its calls
+  // change it.
+  const leaves = (
+    <HeightSeat motionKey={items}>
+      {/* A page the agent opened shows its own tab; only a navigation left
+          without one gets the address card. */}
+      {openedPage ? (
+        <BrowserPeekLine sessionId={disclosureScope} page={openedPage} />
+      ) : (
+        browserPage && <ToolBrowserPageCard page={browserPage} sessionId={disclosureScope} />
+      )}
+      <SavedSignInLines items={items} />
+      <LazyToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
+      <TranscriptArtifacts items={items} />
+    </HeightSeat>
+  );
+  if (made) {
+    return (
+      <article ref={groupRef} className="tool-activity" data-surface="desktop" data-made="true">
+        {leaves}
+      </article>
+    );
+  }
 
   return (
     <article
@@ -535,73 +482,69 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
       data-surface="desktop"
       data-open={open ? 'true' : 'false'}
       data-rendered={rendered ? 'true' : 'false'}
-      // A call the model is still writing grows its row with each preview, as a streaming reply does: not announced
-      // until it is committed.
-      aria-live={calls.some(isProvisionalCall) ? 'off' : undefined}
+      // A call the model is still writing, or a thought it is still at, grows its row as a streaming reply does: not
+      // announced until it is whole.
+      aria-live={calls.some(isProvisionalCall) || lastShown?.streaming === true ? 'off' : undefined}
     >
-      <button
-        type="button"
-        className="tool-header tool-activity-header"
-        onPointerDown={(event) => event.stopPropagation()}
-        onClick={handleToggleOpen}
-        aria-expanded={open}
-        aria-controls={contentId}
-      >
-        {/* History can prepend calls without changing the row key. Only additions after the same first call animate. */}
-        <React.Fragment key={calls[0] && activityItemKey(calls[0], 0)}>
-          <ToolSummaryTitle summary={summary} />
-          {pending && (
-            <span className="sr-only" role="status">
-              {t('Running')}
+      {!bare && (
+        <>
+          {running && <WorkStatus label={label} counts={counts} />}
+          <button
+            type="button"
+            className="tool-header tool-activity-header"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={handleToggleOpen}
+            aria-expanded={open}
+            aria-controls={contentId}
+          >
+            {/* History can prepend calls without changing the row key: what those did joins the words at once. */}
+            <WorkTitle
+              key={calls[0] && activityItemKey(calls[0], 0)}
+              label={label}
+              counts={counts}
+              now={now}
+              since={thinks || (open ? 0 : since)}
+            />
+            <span className="tool-chevron" aria-hidden="true">
+              <ChevronRight size={16} />
             </span>
-          )}
-          <ToolWorkingStatus startedAt={startedAt} counts={lineCounts} />
-        </React.Fragment>
-        <span className="tool-chevron" aria-hidden="true">
-          <ChevronRight size={16} />
-        </span>
-      </button>
+          </button>
+        </>
+      )}
       {rendered && (
-        // Easing a page added above the same last call would clip that call until the list catches up.
+        // Easing a page added above the same last step would clip that step until the list catches up.
         <HeightSeat
           className="tool-activity-reveal"
           contentClassName="tool-activity-reveal-clip"
-          motionKey={lastCall && activityItemKey(lastCall, calls.length - 1)}
+          motionKey={listKey}
           collapsed={!open}
           appear={appear}
+          arrow={arrow}
+          lastPart=".tool-activity-details > .tool-activity-item:last-child"
           onLanded={onLanded}
         >
           <div className="tool-activity-content" id={contentId}>
             <ToolActivityDetails
-              items={calls}
+              items={shown}
               disclosureKey={disclosureKey}
-              mode={mode}
+              whole={mode === 'whole'}
               scope={disclosureScope}
               liveOutput={liveOutput}
+              at={at}
+              alone={alone || (!bare && shown.length === 1)}
+              shuts={!open}
             />
           </div>
         </HeightSeat>
       )}
-      {/* What the round's calls leave under it (a page, a sign-in, a readiness card, artifacts) eases the row as its
-          calls change it. */}
-      <HeightSeat motionKey={items}>
-        {/* A page the agent opened shows its own tab; only a navigation left
-            without one gets the address card. */}
-        {openedPage ? (
-          <BrowserPeekLine sessionId={disclosureScope} page={openedPage} />
-        ) : (
-          browserPage && <ToolBrowserPageCard page={browserPage} sessionId={disclosureScope} />
-        )}
-        <SavedSignInLines items={items} />
-        <LazyToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
-        <TranscriptArtifacts items={items} />
-      </HeightSeat>
+      {!cardless && leaves}
     </article>
   );
 }, sameToolActivityGroupProps);
 
 function ToolBrowserPageCard({ page, sessionId }: { page: ToolActivityBrowserPage; sessionId: string }) {
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
+  const { question, press } = useLinkOpenPress();
   // What the in-app browser saw there: a screenshot leads the card (its slot
   // is reserved meanwhile); the site icon and title stand in beside it,
   // else a globe and the address.
@@ -644,29 +587,36 @@ function ToolBrowserPageCard({ page, sessionId }: { page: ToolActivityBrowserPag
       </span>
     </>
   );
+  const pageMenu = (point: { x: number; y: number }) =>
+    setMenu(webLinkMenu(sessionId, page.url, identity?.title || page.host, point, 'inside'));
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: wrapper only catches context-menu requests (right-click / menu key) bubbling from its child controls.
     <div
       className="transcript-browser-page"
       onContextMenu={(event) => {
         event.preventDefault();
-        setMenu(webLinkMenu(sessionId, page.url, pointerMenuPoint(event)));
+        pageMenu(pointerMenuPoint(event));
       }}
       onKeyDown={(event) => {
         if (!isContextMenuKey(event)) return;
         event.preventDefault();
-        setMenu(webLinkMenu(sessionId, page.url, elementMenuPoint(event.currentTarget)));
+        pageMenu(elementMenuPoint(event.currentTarget));
       }}
     >
       {menu && <ScmContextMenu state={menu} onClose={() => setMenu(null)} />}
+      {question}
       {body}
       <button
         type="button"
         className="transcript-browser-page-open"
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
-          if (event.ctrlKey || event.metaKey) openWebLinkInSystemBrowser(sessionId, page.url);
-          else requestBrowserPage(sessionId, page.url);
+          const other = event.ctrlKey || event.metaKey;
+          const inside = () => requestBrowserPage(sessionId, page.url);
+          const defaultApp = () => openWebLinkInSystemBrowser(sessionId, page.url);
+          if (webLinkOpensEitherWay(sessionId, page.url)) press({ inside, defaultApp }, event.currentTarget, other);
+          else if (other) defaultApp();
+          else inside();
         }}
         // Windows middle-click autoscroll swallows auxclick unless the press is cancelled.
         onMouseDown={(event) => {
@@ -699,47 +649,57 @@ function disclosureChildKey(parent: string, id: string): string {
   return parent ? `${parent}:item:${id}` : '';
 }
 
-/** One row per call, in call order: the group summary above is the only
- *  roll-up, so every row below it is the same kind of thing. */
+/** One row per call, in call order, the model's thoughts where they came: the group
+ *  summary above is the only roll-up. */
 function ToolActivityDetails({
   items,
   disclosureKey,
-  mode,
+  whole,
   scope,
   liveOutput,
+  at,
+  alone,
+  shuts,
 }: {
   items: readonly TranscriptItem[];
   disclosureKey: string;
-  mode: ToolActivityExpansion;
+  /** Each of them starts open. */
+  whole: boolean;
   scope: string;
   liveOutput?: LiveShellOutput;
+  /** The key of the thought the turn is at here; '' for none. */
+  at: string;
+  /** What stands over the list tells of all it holds, one thought or call. */
+  alone: boolean;
+  /** The list is easing shut. */
+  shuts: boolean;
 }) {
   const contentId = useId();
-  // Match the group's live shell tail to the latest running shell call when the item carries no per-call tail of its own.
-  let liveShellIndex = -1;
-  if (liveOutput) {
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const candidate = items[i];
-      if (!toolItemDone(candidate) && desktopToolActivityCategory(candidate.name, candidate.args) === 'Shell') {
-        liveShellIndex = i;
-        break;
-      }
-    }
-  }
+  const outputs = useMemo(() => liveOutput && callShellOutputs(liveOutput), [liveOutput]);
+  useEffect(() => outputs?.follow(), [outputs]);
+  const running = (outputs ? items : []).flatMap((item, index) =>
+    !isThought(item) && !toolItemDone(item) && desktopToolActivityCategory(item.name, item.args) === 'Shell'
+      ? [activityItemKey(item, index)]
+      : []
+  );
+  const runningKey = running.join('\0');
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `runningKey` says which calls run
+  const outputOf = useMemo(() => outputs?.run(running), [outputs, runningKey]);
   return (
     <div className="tool-activity-details">
       {items.map((item, index) => {
         const key = activityItemKey(item, index);
-        return (
-          <ToolActivityItem
-            key={key}
-            item={item}
-            disclosureKey={disclosureChildKey(disclosureKey, key)}
-            defaultOpen={toolActivityCallExpands(item, mode)}
-            contentId={`${contentId}-item-${index}`}
-            scope={scope}
-            liveOutput={index === liveShellIndex ? liveOutput : undefined}
-          />
+        const row = {
+          item,
+          disclosureKey: disclosureChildKey(disclosureKey, key),
+          defaultOpen: whole,
+          contentId: `${contentId}-item-${index}`,
+          scope,
+        };
+        return isThought(item) ? (
+          <ThoughtItem key={key} {...row} at={key === at} alone={alone} shuts={shuts} />
+        ) : (
+          <ToolActivityItem key={key} {...row} liveOutput={outputOf?.get(key)} />
         );
       })}
     </div>
@@ -753,7 +713,7 @@ let toolMarkdownWarm: Promise<void> | null = null;
 /** Loads the rich renderer once, when a transcript starts, and keeps the
  *  component: a body mounted afterwards draws rendered at once instead of
  *  showing its raw text for the first time and swapping. */
-export function warmToolMarkdownBody(): Promise<void> {
+function warmToolMarkdownBody(): Promise<void> {
   toolMarkdownWarm ||= preloadMarkdownBody().then(
     (module) => {
       loadedToolMarkdownBody = module.default;
@@ -775,7 +735,7 @@ function structuredKindLabel(kind: string): string {
   return kind === 'todos' ? TOOL_DETAIL_LABELS.todos : TOOL_DETAIL_LABELS.plan;
 }
 
-export function ToolActivityRichBody({ text, fallbackClassName }: { text: string; fallbackClassName: string }) {
+function ToolActivityRichBody({ text, fallbackClassName }: { text: string; fallbackClassName: string }) {
   const fallback = (
     <pre className={fallbackClassName} data-transcript-pending="">
       {text}
@@ -797,9 +757,12 @@ function ToolActivityBody({ text, className }: { text: string; className: string
   return <ToolActivityRichBody text={text} fallbackClassName={className} />;
 }
 
-/** The closed row already carries this outcome as +/- chips. */
+/** The closed row already carries this outcome: what a search found, or +/- chips. */
 function rowShowsOutcome(presentation: ToolActivityPresentation): boolean {
-  return (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).some((part) => part.delta);
+  return (
+    presentation.category === 'Search' ||
+    (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).some((part) => part.delta)
+  );
 }
 
 function verbMetaLine(presentation: ToolActivityPresentation): string {
@@ -814,7 +777,7 @@ export function toolActivityMetaLine(presentation: ToolActivityPresentation): st
     const text = part.toLocaleLowerCase();
     return Boolean(verb) && (text === verb || text.startsWith(`${verb} `));
   };
-  // A non-neutral outcome carries the meta's status and id itself
+  // A non-neutral outcome carries the meta's status itself
   // (toolActivityOutcomeText); the meta line keeps only what is left.
   const outcomeShown = presentation.tone !== 'neutral' && Boolean(presentation.resultLabel);
   const parts = [
@@ -824,13 +787,13 @@ export function toolActivityMetaLine(presentation: ToolActivityPresentation): st
   ]
     .filter(Boolean)
     .map(shortMachineId);
-  // The subject already says what a part repeats ("대기 · 971b88" + "971b88").
+  // The subject already says what a part repeats.
   const subject = shortMachineId(presentation.subject).toLocaleLowerCase();
   const inSubject = new Set([subject, ...subject.split(' · ')]);
   return [...new Set(parts)].filter((part) => !inSubject.has(part.toLocaleLowerCase())).join(' · ');
 }
 
-/** A failed row reads outcome first, then the id: "실패 · 종료 1 · 711cd8". */
+/** A failed row reads outcome first, then the time it took: "실패 · 종료 1 · 4.6초". */
 export function toolActivityOutcomeText(presentation: ToolActivityPresentation): string {
   const outcome = shortMachineId(presentation.resultLabel);
   const verb = presentation.verb.trim().toLocaleLowerCase();
@@ -851,8 +814,8 @@ export function ToolRowOutcome({
   metaBesideVerb?: boolean;
 }) {
   // A row that cannot open, or names no subject, has nowhere else to keep its
-  // status and id: they ride here, beside the verb ("실행 · 완료 · 971b88").
-  if (metaBesideVerb && presentation.tone === 'neutral' && presentation.metaText) {
+  // status: it rides here, beside the verb ("실행 · 완료").
+  if ((metaBesideVerb || presentation.metaOnRow) && presentation.tone === 'neutral' && presentation.metaText) {
     const meta = verbMetaLine(presentation);
     if (meta) return <span className="tool-activity-item-result">{meta}</span>;
   }
@@ -862,14 +825,14 @@ export function ToolRowOutcome({
   // A failed command's row stays one short line: its red verb already says it
   // failed, so the row adds only the exit ("종료 코드 2"); the error itself
   // (often a long interpreter path) is in the output below.
-  if (presentation.command && presentation.tone === 'error') {
+  if (presentation.command && presentation.tone === 'error' && !presentation.metaOnRow) {
     return <span className="tool-activity-item-result">{presentation.outputNote || t('Failed')}</span>;
   }
   if (presentation.tone !== 'neutral') {
     const text = toolActivityOutcomeText(presentation);
     const reason = presentation.outcomeReason;
     const at = reason ? text.indexOf(reason) : -1;
-    // The status, exit and id stay whole; only the reason gives way.
+    // The status, exit and time stay whole; only the reason gives way.
     if (at < 0) return <span className="tool-activity-item-result">{text}</span>;
     return (
       <span className="tool-activity-item-result" data-reason="true">
@@ -879,6 +842,8 @@ export function ToolRowOutcome({
       </span>
     );
   }
+  if (presentation.category === 'Search')
+    return <span className="tool-activity-item-result">{presentation.resultLabel}</span>;
   const deltas = (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).filter((part) => part.delta);
   if (!deltas.length) return null;
   return (
@@ -893,9 +858,9 @@ export function ToolRowOutcome({
   );
 }
 
-/** A `terminal` run's row (option A of the terminal mockup): the verb shines
- *  while the command runs, "Done" once it ended, and the row ends with the
- *  state's dot and "View", which opens the dock on the run's tab. */
+/** A `terminal` run's row: the verb shines while the command runs, "Done"
+ *  once it ended, and the row ends with the state's dot and "View", which
+ *  opens the dock on the run's tab. */
 function TerminalRunHeader({
   terminalRun: run,
   sessionId,
@@ -949,6 +914,63 @@ function TerminalRunHeader({
   });
 }
 
+/** The header of a row: a plain container, whose disclosure is a stretched sibling button and whose file link a button of
+ *  its own, so controls never nest. Clicks on its text reach the container and toggle. */
+function ToolRowHeader({
+  title,
+  label,
+  opens = true,
+  open,
+  onToggle,
+  contentId,
+  children,
+  end,
+}: {
+  title: string;
+  /** The disclosure's name. */
+  label: string;
+  opens?: boolean;
+  open: boolean;
+  onToggle: () => void;
+  contentId: string;
+  children: ReactNode;
+  /** What ends the row, after its arrow. */
+  end?: ReactNode;
+}) {
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the stretched sibling button is the keyboard path; this click only widens the target.
+    // biome-ignore lint/a11y/useKeyWithClickEvents: same as above.
+    <div
+      className="tool-header tool-activity-item-header"
+      title={title}
+      data-disclosure={opens ? 'true' : 'false'}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={opens ? onToggle : undefined}
+    >
+      {opens && (
+        <button
+          type="button"
+          className="tool-activity-item-toggle"
+          aria-label={label}
+          aria-expanded={open}
+          aria-controls={contentId}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggle();
+          }}
+        />
+      )}
+      {children}
+      {opens && (
+        <span className="tool-chevron" aria-hidden="true">
+          <ChevronRight size={16} />
+        </span>
+      )}
+      {end}
+    </div>
+  );
+}
+
 function renderToolActivityHeader({
   presentation,
   open,
@@ -965,14 +987,10 @@ function renderToolActivityHeader({
   /** A terminal run's live state and the controls ending its row. */
   run?: { state: TerminalRunState | null; end: ReactNode };
 }) {
-  // The row is a plain container: the disclosure is a stretched sibling
-  // button and the file link a separate button, so controls never nest.
-  // Clicks on the row's text reach the container and toggle like before.
   const metaLine = presentation.hasDetails ? toolActivityMetaLine(presentation) : '';
   let outcome: ReactNode;
   if (run?.state === 'finished') outcome = <span className="tool-activity-item-result">{t('Done')}</span>;
-  else if (run?.state === 'running') outcome = <ToolWorkingStatus startedAt={startedAt} />;
-  else {
+  else if (run?.state !== 'running') {
     outcome = (
       <ToolRowOutcome
         presentation={presentation}
@@ -981,32 +999,19 @@ function renderToolActivityHeader({
     );
   }
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: the stretched sibling button is the keyboard path; this click only widens the target.
-    // biome-ignore lint/a11y/useKeyWithClickEvents: same as above.
-    <div
-      className="tool-header tool-activity-item-header"
+    <ToolRowHeader
       title={[presentation.title, presentation.subject, presentation.resultLabel, metaLine].filter(Boolean).join(' · ')}
-      data-disclosure={presentation.hasDetails ? 'true' : 'false'}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={presentation.hasDetails ? onToggle : undefined}
+      label={[presentation.verb, presentation.headerSubject].filter(Boolean).join(' ')}
+      opens={presentation.hasDetails}
+      open={open}
+      onToggle={onToggle}
+      contentId={contentId}
+      end={run?.end}
     >
-      {presentation.hasDetails && (
-        <button
-          type="button"
-          className="tool-activity-item-toggle"
-          aria-label={[presentation.verb, presentation.headerSubject].filter(Boolean).join(' ')}
-          aria-expanded={open}
-          aria-controls={contentId}
-          onClick={(event) => {
-            event.stopPropagation();
-            onToggle();
-          }}
-        />
-      )}
       <span className="tool-title tool-activity-item-title">
         <b>{run?.state === 'running' ? <TextShimmer text={presentation.verb} /> : presentation.verb}</b>
         {presentation.headerSubject && (
-          <small data-kind={presentation.subjectKind}>
+          <small>
             {presentation.subjectIsTarget ? (
               <LocalPathMention path={presentation.targetPath} line={presentation.targetLine}>
                 {presentation.headerSubject}
@@ -1017,21 +1022,16 @@ function renderToolActivityHeader({
           </small>
         )}
       </span>
-      <ToolDiffCounts counts={presentation.diffCounts} />
-      {outcome}
-      {presentation.pending && <ToolWorkingStatus startedAt={startedAt} />}
+      <ToolRowTail startedAt={presentation.pending || run?.state === 'running' ? startedAt : 0}>
+        <ToolDiffCounts counts={presentation.diffCounts} />
+        {outcome}
+      </ToolRowTail>
       {presentation.pending && (
         <span className="sr-only" role="status">
           {t('Running')}
         </span>
       )}
-      {presentation.hasDetails && (
-        <span className="tool-chevron" aria-hidden="true">
-          <ChevronRight size={16} />
-        </span>
-      )}
-      {run?.end}
-    </div>
+    </ToolRowHeader>
   );
 }
 
@@ -1073,6 +1073,9 @@ function renderToolActivityTerminal(
             {shownOutput}
           </pre>
         ))}
+      {!shownOutput && !presentation.pending && presentation.tone === 'neutral' && !presentation.taskId && (
+        <p className="tool-activity-item-note">{t('No output')}</p>
+      )}
     </section>
   );
 }
@@ -1186,8 +1189,8 @@ function renderToolActivityFields(presentation: ToolActivityPresentation) {
 }
 
 /** A file change: its full path on one quiet line (copy at the far right; the
- *  path opens the side diff pane where there is one), then the diff in its
- *  own outlined frame that scrolls under the fixed path line. */
+ *  path opens the side diff pane where there is one), then the diff, edge to
+ *  edge, scrolling under the fixed path line. */
 function renderToolActivityDiff(patch: string, full: ToolActivityPresentation, onOpenDiff: (() => void) | null) {
   const path = full.targetPath || diffTargetPath(full.diffPatch);
   return (
@@ -1226,15 +1229,21 @@ function renderToolActivityDetails(
   richOutput: boolean,
   liveTail: string,
   /** How the body's height eases: opened or closed in place, and as what it shows changes. */
-  seat: Pick<HeightSeatProps, 'motionKey' | 'collapsed' | 'appear' | 'onLanded'>
+  seat: Pick<HeightSeatProps, 'motionKey' | 'collapsed' | 'appear' | 'arrow' | 'onLanded'>
 ) {
   const capped = mode === 'height' ? capPresentation(full) : null;
   const presentation = capped ? capped.view : full;
   const output = mode === 'lines' ? previewOutputLines(full.outputText) : { text: presentation.outputText, hidden: 0 };
-  const rawMetaLine = toolActivityMetaLine(full);
+  // What a command printed stands right under it: the row's outcome only repeats a line of that.
+  const repeated =
+    full.command && full.tone === 'neutral' && full.outputText.replace(/\s+/g, ' ').includes(full.resultLabel);
+  const rawMetaLine = toolActivityMetaLine(repeated ? { ...full, resultLabel: '' } : full);
   const headerAlreadyShowsMeta =
-    !full.headerSubject && full.tone === 'neutral' && Boolean(full.metaText) && rawMetaLine === verbMetaLine(full);
-  const metaLine = headerAlreadyShowsMeta ? '' : rawMetaLine;
+    (full.metaOnRow || !full.headerSubject) &&
+    full.tone === 'neutral' &&
+    Boolean(full.metaText) &&
+    rawMetaLine === verbMetaLine(full);
+  const metaLine = [headerAlreadyShowsMeta ? '' : rawMetaLine, full.taskId].filter(Boolean).join(' · ');
   return (
     <HeightSeat
       className="tool-activity-item-body"
@@ -1376,12 +1385,215 @@ function ToolActivityPreview({
 /** A call a server window lost the result of with its link: it says so
  *  instead of running forever, and is never run again. Unknown is not failed:
  *  the row takes the warning tone. */
-export function outcomeUnknownPresentation(base: ToolActivityPresentation): ToolActivityPresentation {
+function outcomeUnknownPresentation(base: ToolActivityPresentation): ToolActivityPresentation {
   return { ...base, pending: false, tone: 'warning', resultLabel: t('Interrupted'), outcomeReason: '' };
+}
+
+/** Whether the reader has text selected in `steps`, or is back in words that keep their end in view. */
+function readsIn(steps: HTMLElement | null): boolean {
+  if (!steps) return false;
+  const selection = document.getSelection();
+  if (selection && !selection.isCollapsed && selection.containsNode(steps, true)) return true;
+  return steps.querySelector('.thought-words[data-left]') !== null;
+}
+
+/** Whether the reader is at something in `steps`: text selected, the focus, words they scrolled back in, or a transcript
+ *  scrolled up to them. */
+function inUse(steps: HTMLElement | null): boolean {
+  if (!steps?.isConnected) return false;
+  if (readsIn(steps) || steps.contains(document.activeElement)) return true;
+  const view = steps.closest<HTMLElement>('.transcript');
+  if (!view || standsAtEnd(scrollMetrics(view))) return false;
+  const { top, bottom } = steps.getBoundingClientRect();
+  const port = view.getBoundingClientRect();
+  return bottom > port.top && top < port.bottom;
 }
 
 /** Memoized: a group draws its calls again whenever one of them changes, and a call whose row did not change keeps it. */
 const ToolActivityItem = React.memo(ToolActivityItemRow);
+
+/** One of the model's thoughts among its calls: a row that says how long it took and opens its words. The one the turn is
+ *  `at` shows them as they come with no row over them, and so does one `alone` under a header that says the same. */
+const ThoughtItem = React.memo(function ThoughtItem({
+  item,
+  disclosureKey,
+  defaultOpen,
+  contentId,
+  scope,
+  at,
+  alone,
+  shuts,
+}: {
+  item: TranscriptItem;
+  disclosureKey: string;
+  defaultOpen: boolean;
+  contentId: string;
+  scope: string;
+  at: boolean;
+  alone: boolean;
+  shuts: boolean;
+}) {
+  const itemRef = useRef<HTMLElement | null>(null);
+  const heard = useLiveThought(scope, item, wholeThought) ?? item;
+  const live = heard.streaming === true;
+  const [chosenOpen, toggle, , keepOpen] = useRememberedDisclosure(disclosureKey, defaultOpen);
+  const wasAt = useRef(at);
+  // Words the reader is at as the turn goes on from them stay open.
+  const keeps = !chosenOpen && wasAt.current && !at && inUse(itemRef.current);
+  const open = at || alone || chosenOpen || keeps;
+  useLayoutEffect(() => {
+    wasAt.current = at;
+    if (keeps) keepOpen();
+  });
+  const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(open, itemRef);
+  // What the turn was at keeps its few lines while the reader is at them, and until it or its list has shut: whole, it would
+  // show another end of the words on its way.
+  const short = useRef(at);
+  if (at) short.current = true;
+  else if (short.current && (!rendered || (open && !shuts && !readsIn(itemRef.current)))) short.current = false;
+  const held = short.current && !at;
+  const [, look] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    if (!held) return;
+    const onSelection = () => {
+      if (!readsIn(itemRef.current)) look();
+    };
+    document.addEventListener('selectionchange', onSelection);
+    return () => document.removeEventListener('selectionchange', onSelection);
+  }, [held]);
+  const press = () => {
+    announce();
+    if (open === chosenOpen) toggle();
+  };
+  const whole = useFullToolOutput(scope, heard, open && !live);
+  const text = String((typeof whole.item.result === 'string' ? whole.item.result : heard.text) ?? '');
+  const [read] = useState(thoughtReader);
+  const parts = useMemo(() => read(text, live), [read, text, live]);
+  if (!text.trim()) return null;
+  const title = lastTitle(parts);
+  const took = thoughtSummary([heard]);
+  const label = title ? `${took} ${title}` : took;
+  return (
+    <article
+      ref={itemRef}
+      className={`tool-activity-item neutral${short.current ? ' thought-live' : ''}`}
+      data-open={open ? 'true' : 'false'}
+      data-rendered={rendered ? 'true' : 'false'}
+    >
+      {!at && !alone && (
+        <ToolRowHeader title={label} label={label} open={open} onToggle={press} contentId={contentId}>
+          <span className="tool-title tool-activity-item-title">
+            <b>{took}</b>
+            {title && <small>{title}</small>}
+          </span>
+        </ToolRowHeader>
+      )}
+      {rendered && (
+        <HeightSeat
+          className="tool-activity-item-body"
+          contentClassName="tool-activity-item-body-inner"
+          id={contentId}
+          motionKey={`${short.current}|${live}|${text.length}`}
+          collapsed={!open}
+          appear={appear}
+          arrow={() => itemRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null}
+          onLanded={onLanded}
+        >
+          {parts.map((part, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a part's place is its identity.
+            <section key={index} className="thought-part">
+              {part.title && <p className="thought-title">{part.title}</p>}
+              {part.paragraphs.length > 0 && <ThoughtWords part={part} short={short.current} onEnd={look} />}
+            </section>
+          ))}
+          {!live && <FullToolOutputButton output={whole} />}
+        </HeightSeat>
+      )}
+    </article>
+  );
+});
+
+const wholeThought = (item: TranscriptItem): TranscriptItem => item;
+
+/** The words under a thought's heading: all of them, or eight lines (`short`) with the end in view and the words before it
+ *  a scroll away. */
+const ThoughtWords = React.memo(function ThoughtWords({
+  part,
+  short,
+  onEnd,
+}: {
+  part: ThoughtPart;
+  short: boolean;
+  /** The reader who had scrolled back in the lines is at their end again. */
+  onEnd: () => void;
+}) {
+  const ref = useClampedWords(short, part, onEnd);
+  return (
+    <div ref={ref} className="tool-activity-item-prompt thought-words">
+      {part.paragraphs.map((paragraph, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a paragraph's place is its identity.
+        <ThoughtParagraph key={index} text={paragraph} />
+      ))}
+    </div>
+  );
+});
+
+/** A paragraph that grows at its end: what is there already is left alone, so a selection in it holds. */
+function ThoughtParagraph({ text }: { text: string }) {
+  const ref = useRef<HTMLParagraphElement | null>(null);
+  const [first] = useState(text);
+  useLayoutEffect(() => {
+    const words = ref.current?.firstChild as Text | null | undefined;
+    if (!words || words.data === text) return;
+    const same = text.startsWith(words.data) ? words.length : words.data.startsWith(text) ? text.length : 0;
+    words.replaceData(same, words.length - same, text.slice(same));
+  }, [text]);
+  return <p ref={ref}>{first}</p>;
+}
+
+/** Marks a box of words that is cut short (`data-cut`: the sides that are). It keeps their end in view until the reader
+ *  scrolls back in it (`data-left`), and again once they are at the end (`onEnd`). Marked in the page itself, before it is
+ *  painted. */
+function useClampedWords(short: boolean, part: ThoughtPart, onEnd: () => void) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const atEnd = useRef(true);
+  const top = useRef(0);
+  const measure = useCallback(() => {
+    const box = ref.current;
+    if (!box) return;
+    const cut = short && box.scrollHeight > box.clientHeight + 1;
+    if (cut && atEnd.current) box.scrollTop = box.scrollHeight;
+    const above = box.scrollTop > END_TOLERANCE_PX;
+    const below = box.scrollHeight - box.clientHeight - box.scrollTop > END_TOLERANCE_PX;
+    if (cut) box.dataset.cut = above && below ? 'both' : above ? 'start' : 'end';
+    else delete box.dataset.cut;
+    box.toggleAttribute('data-left', cut && !atEnd.current);
+  }, [short]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `part` is the words measured
+  useLayoutEffect(measure, [measure, part]);
+  useEffect(() => {
+    const box = ref.current;
+    if (!box || !short) return;
+    const onScroll = () => {
+      const left = !atEnd.current;
+      if (box.scrollHeight - box.clientHeight - box.scrollTop <= END_TOLERANCE_PX) atEnd.current = true;
+      else if (box.scrollTop < top.current) atEnd.current = false;
+      top.current = box.scrollTop;
+      measure();
+      if (left && atEnd.current) onEnd();
+    };
+    box.addEventListener('scroll', onScroll, { passive: true });
+    return () => box.removeEventListener('scroll', onScroll);
+  }, [short, measure, onEnd]);
+  useEffect(() => {
+    const box = ref.current;
+    if (!box || !short || typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [short, measure]);
+  return ref;
+}
 
 function ToolActivityItemRow({
   item: shownItem,
@@ -1405,10 +1617,12 @@ function ToolActivityItemRow({
   const visualizeCardVersion = useVisualizeCardBridgeVersion();
   // biome-ignore lint/correctness/useExhaustiveDependencies: the version is what brings the card model in
   const visualizeTabTitle = useMemo(() => visualizeCallTabTitle(scope, item), [scope, item, visualizeCardVersion]);
+  const readStarted = () => startedTask(scope, item);
+  const started = useSyncExternalStore(subscribeStartedTasks, readStarted, readStarted);
   const presentation = useMemo(() => {
-    const base = desktopToolActivityItemPresentation(item, undefined, { visualizeTabTitle });
+    const base = desktopToolActivityItemPresentation(item, undefined, { visualizeTabTitle, startedTask: started });
     return outcomeUnknown && base.pending ? outcomeUnknownPresentation(base) : base;
-  }, [item, outcomeUnknown, visualizeTabTitle]);
+  }, [item, outcomeUnknown, visualizeTabTitle, started]);
   // A settled file change opens in place; its path line also opens the side
   // diff pane on that file (with the way back to the list), where a session
   // has that pane: on that turn's own changes, once the turn has recorded them
@@ -1501,169 +1715,15 @@ function ToolActivityItemRow({
             resolvedPreview.mode,
             resolvedPreview.richOutput,
             liveTail,
-            { motionKey: bodyKey, collapsed: !panelOpen, appear, onLanded }
+            {
+              motionKey: bodyKey,
+              collapsed: !panelOpen,
+              appear,
+              arrow: () => itemRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null,
+              onLanded,
+            }
           )}
       </ToolCopyGateContext.Provider>
     </article>
   );
-}
-
-export function ToolCard({ item, disclosureScope = '' }: { item: TranscriptItem; disclosureScope?: string }) {
-  const disclosureKey = toolDisclosureKey(item, disclosureScope);
-  const [open, toggleOpen] = useRememberedDisclosure(disclosureKey);
-  const contentId = useId();
-  const done = toolItemDone(item);
-  const startedAt = Number(item.startedAt || 0);
-  const callFailedCount = Math.max(0, Number(item.callErrorCount || 0));
-  const exitFailedCount = Math.max(0, Number(item.exitErrorCount || 0));
-  const denied = isHookApprovalDenialToolItem(item);
-  const surface = formatToolSurface(item.name, item.args);
-  const category = classifyToolCategory(item.name, surface.args);
-  const rawResult = item.result ?? item.rawResult;
-  const count = Math.max(1, Math.round(Number(item.count || 1)));
-  const model = useMemo(
-    () =>
-      deriveToolCardModel(
-        {
-          name: item.name,
-          args: item.args,
-          result: item.result,
-          rawResult: item.rawResult,
-          isError: item.isError,
-          errorCount: item.errorCount,
-          callErrorCount: item.callErrorCount,
-          exitErrorCount: item.exitErrorCount,
-          count: item.count,
-          completedCount: done ? count : 0,
-          startedAt: item.startedAt,
-          completedAt: item.completedAt,
-          aggregate: Boolean(item.aggregate),
-          categories: item.categories,
-          doneCategories: item.doneCategories,
-          headerFinalized: item.headerFinalized,
-          // A pending card is derived at zero elapsed ("Running"); the ticking
-          // `<Elapsed>` leaf appends the live time, so the card never re-renders
-          // per second.
-          nowMs: done ? undefined : startedAt || undefined,
-        },
-        { formatElapsed }
-      ) as ToolCardModel,
-    [item, done, startedAt, count]
-  );
-  const hasResult = typeof rawResult === 'string' ? Boolean(rawResult.trim()) : rawResult != null;
-  const hasDetails = Boolean(model.detailLine);
-  const partialMutation = callFailedCount > 0 && toolItemHasDiff(item);
-  const outcomeTone = deriveToolOutcomeTone({
-    pending: model.pending,
-    groupCount: count,
-    callFailedCount,
-    exitFailedCount,
-    terminalStatus: denied ? 'denied' : model.terminalStatus,
-    partialMutation,
-  });
-  const failure = outcomeTone === 'error';
-  const warning = outcomeTone === 'warning';
-  const previousFailure = useRef(failure);
-  const failureArrived = failure && !previousFailure.current;
-  useEffect(() => {
-    previousFailure.current = failure;
-  }, [failure]);
-  const errorCard = (failure || warning) && hasResult;
-  const detailRowVisible = Boolean(model.detailLine) && open;
-  const localizedFailure = model.headerFailureText ? localizeToolHeaderFailure(model.headerFailure) || t('Failed') : '';
-  return (
-    <article
-      className={`tool-card ${failure ? 'failed' : ''} ${warning ? 'warning' : ''} ${failureArrived ? 'failure-arrived' : ''} ${done ? 'settled' : ''}`}
-      data-category={category}
-      data-kind={errorCard ? 'tool-error-card' : undefined}
-      data-open={open ? 'true' : 'false'}
-      aria-live={isProvisionalCall(item) ? 'off' : undefined}
-    >
-      <button
-        type="button"
-        className="tool-header"
-        disabled={!hasDetails}
-        onPointerDown={(event) => event.stopPropagation()}
-        onClick={toggleOpen}
-        aria-expanded={hasDetails ? open : undefined}
-        aria-controls={hasDetails ? contentId : undefined}
-      >
-        <span className="tool-icon">{toolIcon(category)}</span>
-        <span
-          className="tool-title"
-          title={[model.labelText, model.summaryText ? `(${model.summaryText})` : ''].filter(Boolean).join(' ')}
-        >
-          <b
-            data-component={item.aggregate ? 'tool-count-summary' : 'tool-status-title'}
-            data-active={!done ? 'true' : 'false'}
-          >
-            {model.labelText}
-          </b>
-        </span>
-        {model.headerFailureText && (
-          <span
-            className={`tool-state ${warning ? 'warning' : 'failed'}`}
-            role="status"
-            title={localizedFailure !== model.headerFailureText ? model.headerFailureText : undefined}
-          >
-            {localizedFailure}
-          </span>
-        )}
-        {!done && (
-          <span className="sr-only" role="status">
-            {t('Running')}
-          </span>
-        )}
-        {hasDetails && (
-          <span className="tool-chevron" aria-hidden="true">
-            <ChevronRight size={16} />
-          </span>
-        )}
-      </button>
-      {detailRowVisible && (
-        <div className="tool-detail-line" id={contentId} data-component="tool-collapsed-summary">
-          <span className="tool-detail-text" data-placeholder={model.detailIsPlaceholder || undefined}>
-            {(splitLineDeltaTokens(model.detailLine) as DetailLinePart[]).map((part, index) =>
-              part.delta ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: tokens of one detail line; the position is the identity.
-                <em key={index} data-delta={part.delta}>
-                  {part.text}
-                </em>
-              ) : (
-                // biome-ignore lint/suspicious/noArrayIndexKey: tokens of one detail line; the position is the identity.
-                <React.Fragment key={index}>{part.text}</React.Fragment>
-              )
-            )}
-            {model.detailIsPlaceholder && !done && startedAt > 0 && <Elapsed startedAt={startedAt} prefix=" · " />}
-          </span>
-        </div>
-      )}
-      <TranscriptArtifacts items={[item]} />
-    </article>
-  );
-}
-
-const TOOL_CATEGORY_ICONS: Record<string, React.ReactNode> = {
-  Patch: <Code2 size={16} />,
-  Read: <MxIcon name="open-file" size={16} />,
-  Search: <MxIcon name="magnifying-glass" size={16} />,
-  'Web Research': <Globe size={16} />,
-  Shell: <MxIcon name="terminal" size={16} />,
-  Git: <GitBranch size={16} />,
-  Agent: <Bot size={16} />,
-  Task: <MxIcon name="tasks" size={16} />,
-  Memory: <Brain size={16} />,
-  MCP: <Plug size={16} />,
-  Skill: <Sparkles size={16} />,
-  Load: <PackageOpen size={16} />,
-  Setup: <Settings2 size={16} />,
-  Browser: <AppWindow size={16} />,
-  Computer: <Monitor size={16} />,
-  Office: <FileSpreadsheet size={16} />,
-  Media: <MxIcon name="photo" size={16} />,
-  Tidy: <Brush size={16} />,
-};
-
-function toolIcon(category: unknown) {
-  return TOOL_CATEGORY_ICONS[String(category)] ?? <Layers3 size={16} />;
 }

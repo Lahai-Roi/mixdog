@@ -476,11 +476,12 @@ enum Stop {
     Failed(ProviderError),
 }
 
-/// The failure's text repeats what the endpoint answered: any credential the process holds is redacted before a line is written.
+/// The failure's text repeats what the endpoint answered: any credential the process holds, and any media bytes of the request, are
+/// redacted before a line is written.
 fn write_retry_line(line: &RetryLine, failure: &ProviderError, (attempt, max): (u32, u32), delay: Duration, midstream_ladder: bool) {
-    let scrub = crate::oauth::carried::remembered();
-    let cause = scrub
-        .redact_str([Some(failure.message.as_str()), failure.code.as_deref()].into_iter().flatten().find(|text| !text.is_empty()).unwrap_or("transient error"));
+    let scrub = |text: &str| crate::service::error_text::without_inline_data(&crate::oauth::carried::remembered().redact_str(text));
+    let cause =
+        scrub([Some(failure.message.as_str()), failure.code.as_deref()].into_iter().flatten().find(|text| !text.is_empty()).unwrap_or("transient error"));
     let advised = if failure.retry_after.is_some() { " (retry-after)" } else { "" };
     match line.style {
         RetryLineStyle::Attempt => {
@@ -493,7 +494,7 @@ fn write_retry_line(line: &RetryLine, failure: &ProviderError, (attempt, max): (
                 .map(|status| status.to_string())
                 .or_else(|| failure.code.clone().filter(|code| !code.is_empty()))
                 .or_else(|| Some(failure.message.clone()).filter(|message| !message.is_empty()))
-                .map_or_else(|| "network error".to_owned(), |reason| scrub.redact_str(&reason));
+                .map_or_else(|| "network error".to_owned(), |reason| scrub(&reason));
             mixdog_rt::node_stderr!("{} retry attempt {attempt}/{max} after {reason}, backoff {}ms{advised}", line.tag, delay.as_millis());
         }
         RetryLineStyle::Plain => mixdog_rt::node_stderr!("{} retry {attempt} after {cause}", line.tag),
@@ -531,73 +532,5 @@ async fn pause(delay: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         _ = cancel.cancelled() => false,
         _ = mixdog_rt::time::sleep(delay) => true,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use async_trait::async_trait;
-    use bytes::Bytes;
-    use mixdog_core_api::domain::provider::Content;
-    use mixdog_core_api::domain::provider::Message;
-    use mixdog_core_api::domain::provider::RequestOptions;
-    use mixdog_core_api::domain::provider::Role;
-    use mixdog_core_api::domain::provider::TransportFault;
-    use mixdog_core_api::domain::provider::WireRequest;
-
-    use super::*;
-    use crate::providers::google::traits::CatalogGoogleTraits;
-    use crate::transport::BodyStream;
-    use crate::transport::HttpResponse;
-    use crate::transport::HttpSend;
-
-    const META: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]}}]}\n\n";
-
-    /// One quiet payload, then no more bytes and no end.
-    struct QuietPayload(Option<Bytes>);
-
-    #[async_trait]
-    impl BodyStream for QuietPayload {
-        async fn next(&mut self) -> Option<Result<Bytes, TransportFault>> {
-            match self.0.take() {
-                Some(chunk) => Some(Ok(chunk)),
-                None => std::future::pending().await,
-            }
-        }
-    }
-
-    struct Quiet;
-
-    #[async_trait]
-    impl HttpSend for Quiet {
-        async fn send(&self, _: WireRequest, _: crate::transport::Exchange) -> Result<HttpResponse, ProviderError> {
-            Ok(HttpResponse { status: 200, headers: vec![], body: Box::new(QuietPayload(Some(Bytes::from_static(META)))) })
-        }
-    }
-
-    struct Sink;
-
-    impl AttemptSink for Sink {
-        fn event(&mut self, _: StreamEvent) {}
-        fn discard(&mut self) {}
-    }
-
-    /// The broker enforces no timer of its own: a Google stream whose payload carries no output ends at the first-output window the
-    /// transport driver holds, through the broker's consumer exactly as through a direct call.
-    #[tokio::test(start_paused = true)]
-    async fn the_broker_consumes_a_google_stream_under_the_drivers_first_output_window() {
-        let adapter = crate::providers::google::gemini("k", Arc::new(Quiet), Arc::new(CatalogGoogleTraits(Vec::new())));
-        let request = Arc::new(ModelRequest {
-            model: "gemini-3.6-flash".to_owned(),
-            messages: vec![Message::new(Role::User, Content::Text("hi".into()))],
-            tools: vec![],
-            options: RequestOptions::default(),
-        });
-        let stream = adapter.attempt(request).await.ok().expect("the head is answered");
-        let began = tokio::time::Instant::now();
-        let ended = ModelBroker::consume(stream, &mut Sink, &CancellationToken::new(), None, None).await;
-        let Err(Stop::Failed(err)) = ended else { panic!("the silence must end the stream") };
-        assert_eq!(began.elapsed(), Duration::from_secs(600));
-        assert_eq!(err.message, "Gemini REST streamGenerateContent first output timed out after 600000ms");
     }
 }

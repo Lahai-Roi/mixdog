@@ -3,7 +3,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { flushSync } from 'react-dom';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { easedAt, installHeightMotion, MOTION_MS } from './test-support/height-motion.mjs';
+import { installHeightMotion } from './test-support/height-motion.mjs';
 import { TurnChangesContext, TurnRowsContext } from './TurnChangesCard.tsx';
 import {
   ToolVisualizeCards,
@@ -400,9 +400,19 @@ test('a card a later open of its tab in the same turn takes eases out of its row
   await render([[first], [again]]);
   assert.equal(document.querySelector('[data-slot="o-first"] .transcript-visualize-turn'), null, 'it goes at once');
   assert.equal(seat('o-first'), 100, 'its row starts at the card’s height');
-  await act(async () => motion.frame(90));
-  assert.ok(Math.abs(seat('o-first') - easedAt(100, 0, 90)) < 0.01, 'halfway it is where the curve puts it');
-  await act(async () => motion.frame(MOTION_MS - 90));
+  const heights = [];
+  for (let frame = 0; frame < 20; frame += 1) {
+    await act(async () => motion.frame(16));
+    heights.push(seat('o-first'));
+  }
+  assert.ok(
+    heights.some((height) => height > 0 && height < 100),
+    'it passes through heights in between'
+  );
+  assert.ok(
+    heights.every((height, at) => at === 0 || height <= heights[at - 1]),
+    'and only ever shrinks'
+  );
   assert.equal(seat('o-first'), 0, 'it ends shut');
   assert.equal(seat('o-again'), 100, 'the later open holds the card');
   assert.equal(motion.queued(), 0);

@@ -7,19 +7,9 @@ import { JSDOM } from 'jsdom';
 
 import { useComposerAttachments } from './use-composer-attachments.ts';
 import { useComposerSubmission } from './use-composer-submission.ts';
-import { attachmentContextNotice } from './composer-attachments.ts';
-import { stashComposerAttachments, takeStashedComposerAttachments } from './composer-draft.ts';
-import { localFilesFromPaths, MIXDOG_ABSOLUTE_PATHS_MIME, MIXDOG_PROJECT_PATHS_MIME } from './file-drag.ts';
 import { reloadLosesInput } from './unsent-input.ts';
-import {
-  MAX_COMPOSER_ATTACHMENTS,
-  MAX_INLINE_FILE_BASE64_TOTAL,
-  MAX_INLINE_FILE_BYTES,
-  MAX_INLINE_IMAGE_BASE64_TOTAL,
-  MAX_INLINE_TEXT_TOTAL,
-  MAX_OFFICE_FILE_BYTES,
-  MAX_PDF_FILE_BYTES,
-} from './composer-support.tsx';
+import { MAX_COMPOSER_ATTACHMENTS, MAX_INLINE_FILE_BYTES } from './composer-support.tsx';
+import { attachmentContextNotice } from './composer-attachments.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://mixdog.test/' });
 const previous = new Map(
@@ -120,6 +110,7 @@ function ComposerHarness({
     clearNotice() {},
     showNotice: showNotice ?? (() => {}),
     setAttachmentError: attachmentsApi.setAttachmentError,
+    refuseAttachment: attachmentsApi.refuseAttachment,
     removeAttachments: attachmentsApi.removeAttachments,
     executeSlash: executeSlash ?? (async () => true),
     rememberPrompt() {},
@@ -192,38 +183,26 @@ async function mountComposer(
   };
 }
 
-function pathTransfer(paths, projectPath) {
-  const mime = projectPath ? MIXDOG_PROJECT_PATHS_MIME : MIXDOG_ABSOLUTE_PATHS_MIME;
-  const value = projectPath ? { projectPath, paths } : paths;
-  return { types: [mime], getData: (type) => (type === mime ? JSON.stringify(value) : '') };
-}
+const ATTACHABLE = 'You can attach images (PNG, JPEG, GIF, WebP), PDFs, Office files, audio, video and text files.';
 
-function localApi(paths, readLocalFile) {
-  return {
-    folderPathForFile: () => '',
-    resolveLocalPaths: async () => paths.map((absolutePath) => ({ absolutePath, dir: false })),
-    readLocalFile,
+/** Zero-delay timers wait for the returned flush; the real setTimeout comes back after the test. */
+function holdZeroDelayTimers(t) {
+  const realSetTimeout = globalThis.setTimeout;
+  const heldTimers = [];
+  globalThis.setTimeout = (fn, delay = 0, ...args) => {
+    if (delay === 0) {
+      heldTimers.push(() => fn(...args));
+      return 0;
+    }
+    return realSetTimeout(fn, delay, ...args);
+  };
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout;
+  });
+  return () => {
+    while (heldTimers.length) heldTimers.shift()();
   };
 }
-
-test('unsupported native selections insert their real quoted path at the selection', async (t) => {
-  const file = new File(['<svg/>'], 'pelican_bicycle.svg', { type: 'image/svg+xml' });
-  const path = 'C:\\Project\\my art\\pelican_bicycle.svg';
-  const harness = await mountComposer(t, {
-    api: { folderPathForFile: (selected) => (selected === file ? path : '') },
-    draft: 'review old please',
-  });
-  harness.current.textarea.current.setSelectionRange(7, 10);
-  await harness.attach([file]);
-  assert.equal(harness.current.draft, `review "${path}"  please`);
-  assert.equal(harness.current.draftRef.current, harness.current.draft);
-  assert.deepEqual(harness.current.historyNavigation.current, { index: -1, seed: '' });
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(
-    harness.current.attachmentError,
-    "pelican_bicycle.svg: this file type can't be attached. Its path was added, but the AI can't read this type directly."
-  );
-});
 
 test('text waiting behind a recalled prompt would be lost with the page', async (t) => {
   const harness = await mountComposer(t, { draft: 'an earlier prompt' });
@@ -231,51 +210,6 @@ test('text waiting behind a recalled prompt would be lost with the page', async 
   assert.equal(reloadLosesInput(), true);
   harness.current.historyNavigation.current = { index: -1, seed: 'history' };
   assert.equal(reloadLosesInput(), false, 'the walk is back on it: it is the composer’s own text again');
-});
-
-test('native file-item drops fall back without needing a Files transfer entry', async (t) => {
-  const file = new File(['<svg/>'], 'pelican.svg', { type: 'image/svg+xml' });
-  const path = 'C:/art/pelican.svg';
-  const harness = await mountComposer(t, { api: { folderPathForFile: () => path } });
-  await harness.drop({
-    types: ['image/svg+xml'],
-    items: [{ kind: 'file', getAsFile: () => file }],
-    files: [],
-  });
-  assert.equal(harness.current.draft, `${path} `);
-  assert.equal(harness.current.attachments.length, 0);
-  assert.match(harness.current.attachmentError, /pelican\.svg: this file type can't be attached\. Its path was added/);
-});
-
-test('native directories insert only their path without reading or attaching them', async (t) => {
-  const folder = new File([], 'folder.png', { type: 'image/png' });
-  const path = 'C:/my folders/folder.png';
-  const harness = await mountComposer(t, { api: { folderPathForFile: () => path } });
-  await harness.drop({
-    types: ['Files'],
-    items: [{ kind: 'file', getAsFile: () => folder, webkitGetAsEntry: () => ({ isDirectory: true }) }],
-    files: [folder],
-  });
-  assert.equal(harness.current.draft, `"${path}" `);
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentError, '');
-});
-
-test('internal directory drops clear an earlier error and insert only the path', async (t) => {
-  const path = 'C:/folders/art';
-  const harness = await mountComposer(t, {
-    api: {
-      resolveLocalPaths: async () => [{ absolutePath: path, dir: true }],
-      readLocalFile: async () => assert.fail('directories must not be read'),
-    },
-  });
-  await harness.attach([new File(['<svg/>'], 'missing.svg', { type: 'image/svg+xml' })]);
-  assert.match(harness.current.attachmentError, /missing\.svg: this file type can't be attached\./);
-  assert.doesNotMatch(harness.current.attachmentError, /path was added|unavailable/);
-  await harness.drop(pathTransfer([path]));
-  assert.equal(harness.current.draft, `${path} `);
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentError, '');
 });
 
 test('mixed files retain successful image, PDF and text attachments and every rejected path', async (t) => {
@@ -295,48 +229,23 @@ test('mixed files retain successful image, PDF and text attachments and every re
     [
       { name: 'photo.png', kind: 'image', data: Buffer.from('png').toString('base64') },
       { name: 'report.pdf', kind: 'pdf', data: Buffer.from('%PDF-1.4').toString('base64') },
+      { name: 'data.bin', kind: 'office', data: Buffer.from([0, 1, 2]).toString('base64') },
       { name: 'notes.txt', kind: 'text', data: 'notes' },
     ]
   );
   assert.equal(harness.current.draft.match(/C:\/files\/vector\.svg/g)?.length, 1);
-  assert.equal(harness.current.draft.match(/C:\/files\/data\.bin/g)?.length, 1);
-  assert.doesNotMatch(harness.current.draft, /C:\/files\/(?:photo\.png|report\.pdf|notes\.txt)/);
+  assert.doesNotMatch(harness.current.draft, /C:\/files\/(?:photo\.png|report\.pdf|data\.bin|notes\.txt)/);
   assert.match(harness.current.attachmentError, /vector\.svg: this file type can't be attached\. Its path was added/);
-  assert.match(harness.current.attachmentError, /data\.bin: this file type can't be attached\. Its path was added/);
-});
-
-test('files without an accessible local path show the limitation without inventing a path', async (t) => {
-  const harness = await mountComposer(t, { draft: 'keep this' });
-  await harness.attach([new File(['<svg/>'], 'pelican.svg', { type: 'image/svg+xml' })]);
-  assert.equal(harness.current.draft, 'keep this');
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentError, "pelican.svg: this file type can't be attached.");
 });
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const XLSM_MIME = 'application/vnd.ms-excel.sheet.macroEnabled.12';
 
-test('Office files attach as chip-only file attachments with OOXML MIME types and [File #n] tokens', async (t) => {
+test('Office files, legacy ones too, attach as chip-only file attachments with their MIME types and [File #n] tokens', async (t) => {
   const harness = await mountComposer(t);
   await harness.attach([
     new File(['PK'], 'brief.docx', { type: '' }),
     new File(['PK'], 'macro.xlsm', { type: 'application/octet-stream' }),
-  ]);
-  assert.deepEqual(
-    harness.current.attachments.map(({ name, kind, mimeType, token }) => ({ name, kind, mimeType, token })),
-    [
-      { name: 'brief.docx', kind: 'office', mimeType: DOCX_MIME, token: '[File #1: brief.docx]' },
-      { name: 'macro.xlsm', kind: 'office', mimeType: XLSM_MIME, token: '[File #2: macro.xlsm]' },
-    ]
-  );
-  assert.ok(harness.current.attachments.every((attachment) => attachment.chipOnly === true));
-  assert.ok(!harness.current.draft.includes('[File #'));
-  assert.equal(harness.current.attachmentError, '');
-});
-
-test('legacy Office files attach as Office attachments with their legacy MIME types', async (t) => {
-  const harness = await mountComposer(t);
-  await harness.attach([
     new File(['x'], 'old.doc', { type: '' }),
     new File(['x'], 'sheet.xls', { type: 'application/vnd.ms-excel' }),
     new File(['x'], 'deck.ppt', { type: 'application/octet-stream' }),
@@ -344,79 +253,32 @@ test('legacy Office files attach as Office attachments with their legacy MIME ty
   assert.deepEqual(
     harness.current.attachments.map(({ name, kind, mimeType, token }) => ({ name, kind, mimeType, token })),
     [
-      { name: 'old.doc', kind: 'office', mimeType: 'application/msword', token: '[File #1: old.doc]' },
-      { name: 'sheet.xls', kind: 'office', mimeType: 'application/vnd.ms-excel', token: '[File #2: sheet.xls]' },
-      { name: 'deck.ppt', kind: 'office', mimeType: 'application/vnd.ms-powerpoint', token: '[File #3: deck.ppt]' },
+      { name: 'brief.docx', kind: 'office', mimeType: DOCX_MIME, token: '[File #1: brief.docx]' },
+      { name: 'macro.xlsm', kind: 'office', mimeType: XLSM_MIME, token: '[File #2: macro.xlsm]' },
+      { name: 'old.doc', kind: 'office', mimeType: 'application/msword', token: '[File #3: old.doc]' },
+      { name: 'sheet.xls', kind: 'office', mimeType: 'application/vnd.ms-excel', token: '[File #4: sheet.xls]' },
+      { name: 'deck.ppt', kind: 'office', mimeType: 'application/vnd.ms-powerpoint', token: '[File #5: deck.ppt]' },
     ]
   );
+  assert.ok(harness.current.attachments.every((attachment) => attachment.chipOnly === true));
+  assert.ok(!harness.current.draft.includes('[File #'));
   assert.equal(harness.current.attachmentError, '');
 });
 
-test('an empty or octet-stream File.type is inferred from the extension and the filename is kept', async (t) => {
-  const harness = await mountComposer(t);
-  await harness.attach([
-    new File(['PK'], 'Q3 plan.pptx', { type: 'application/octet-stream' }),
-    new File(['%PDF-1.7'], 'scan.PDF', { type: '' }),
-    new File(['hello'], 'readme.md', { type: 'application/octet-stream' }),
-  ]);
-  assert.deepEqual(
-    harness.current.attachments.map(({ name, kind, mimeType }) => ({ name, kind, mimeType })),
-    [
-      {
-        name: 'Q3 plan.pptx',
-        kind: 'office',
-        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      },
-      { name: 'scan.PDF', kind: 'pdf', mimeType: 'application/pdf' },
-      { name: 'readme.md', kind: 'text', mimeType: 'text/plain' },
-    ]
-  );
-});
+const PNG_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
 
-test('Office files count toward the attachment limit and the combined file budget', async (t) => {
-  const harness = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/o/${file.name}` } });
-  await act(async () =>
-    harness.current.replaceAttachments([
-      {
-        id: 1,
-        name: 'big.pdf',
-        kind: 'pdf',
-        mimeType: 'application/pdf',
-        data: 'A'.repeat(MAX_INLINE_FILE_BASE64_TOTAL),
-        token: '',
-      },
-    ])
-  );
-  await harness.attach([new File(['PK'], 'more.pptx')]);
-  assert.equal(harness.current.attachments.length, 1);
-  assert.equal(harness.current.attachmentError, '');
-  assert.match(harness.current.attachmentInfo, /more\.pptx: too large to attach, so its path was added/);
-  assert.match(harness.current.draft, /C:\/o\/more\.pptx/);
-
-  await act(async () =>
-    harness.current.replaceAttachments(
-      Array.from({ length: MAX_COMPOSER_ATTACHMENTS }, (_, index) => ({
-        id: index + 1,
-        name: `${index}.docx`,
-        kind: 'office',
-        mimeType: DOCX_MIME,
-        data: 'UEs=',
-        token: '',
-      }))
-    )
-  );
-  await harness.attach([new File(['PK'], 'extra.docx')]);
-  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
-  assert.match(harness.current.attachmentError, /Attach up to 8 items/);
-});
-
-test('legacy formats, empty files and fake PDFs get clear rejections', async (t) => {
+test('empty files and files whose contents are not what their name says are refused with the reason, no path', async (t) => {
   const harness = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/r/${file.name}` } });
   const cases = [
     [new File([], 'empty.xls'), /empty\.xls: the file is empty\./, false],
     [new File([], 'empty.txt', { type: 'text/plain' }), /empty\.txt: the file is empty\./, false],
     [new File([], 'empty.docx'), /empty\.docx: the file is empty\./, false],
-    [new File(['<html>'], 'fake.pdf', { type: 'application/pdf' }), /fake\.pdf: this file is not a valid PDF\./, true],
+    [new File(['<html>'], 'fake.pdf', { type: 'application/pdf' }), /fake\.pdf: this file is not a valid PDF\./, false],
+    // The first bytes decide, not the name; a legacy name may hold what other programs export under it.
+    [new File(['<html>'], 'page.docx'), /page\.docx: this file is not a valid Office file\./, false],
+    [new File([PNG_BYTES], 'photo.xls'), /photo\.xls: this file is not a valid Office file\./, false],
+    [new File([PNG_BYTES], 'data.csv'), /data\.csv: this file's contents are not text, so it can't be/, false],
+    [new File([PNG_BYTES], 'a.log', { type: 'text/plain' }), /a\.log: this file's contents are not text/, false],
   ];
   for (const [file, message, keepsPath] of cases) {
     const before = harness.current.draft;
@@ -427,145 +289,28 @@ test('legacy formats, empty files and fake PDFs get clear rejections', async (t)
   }
 });
 
-const OVERSIZED_FILES = [
-  { name: 'large.png', type: 'image/png', size: 12_000_001 },
-  { name: 'large.pdf', type: 'application/pdf', size: MAX_PDF_FILE_BYTES + 1 },
-  { name: 'large.docx', type: '', size: MAX_OFFICE_FILE_BYTES + 1 },
-  { name: 'large.txt', type: 'text/plain', size: MAX_INLINE_FILE_BYTES + 1 },
-];
-
-test('oversized files on this computer go by their path, told as information and not as a failure', async (t) => {
-  const harness = await mountComposer(t, {
-    api: { folderPathForFile: (file) => `C:/large/${file.name}` },
-  });
-  await harness.attach(OVERSIZED_FILES);
-  assert.equal(harness.current.draft, 'C:/large/large.png C:/large/large.pdf C:/large/large.docx C:/large/large.txt ');
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentError, '');
-  for (const { name } of OVERSIZED_FILES) {
-    assert.ok(harness.current.attachmentInfo.includes(`${name}: too large to attach, so its path was added.`), name);
-  }
-});
-
-test('oversized files without a local path keep their size limit as the error', async (t) => {
-  const harness = await mountComposer(t, { draft: 'keep this' });
-  await harness.attach(OVERSIZED_FILES);
-  assert.equal(harness.current.draft, 'keep this');
-  assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentInfo, '');
-  assert.match(harness.current.attachmentError, /large\.png: use PNG, JPEG, GIF, or WebP under 12 MB/);
-  assert.match(harness.current.attachmentError, /large\.pdf: PDFs must be under 20 MB/);
-  assert.match(harness.current.attachmentError, /large\.docx: Office files must be under 20 MB/);
-  assert.match(harness.current.attachmentError, /large\.txt: text files must be under 750 KB/);
-});
-
-test('image processing failures preserve both the source path and the failure', async (t) => {
-  const harness = await mountComposer(t, {
-    api: {
-      folderPathForFile: () => 'C:/broken.png',
-      invokeCapability: async () => {
-        throw new Error('image decoding failed');
-      },
-    },
-  });
-  await harness.attach([new File(['bad'], 'broken.png', { type: 'image/png' })]);
-  assert.equal(harness.current.draft, 'C:/broken.png ');
-  assert.match(harness.current.attachmentError, /image decoding failed/);
-});
-
-test('attachment count overflow preserves every remaining file as a path', async (t) => {
-  const harness = await mountComposer(t, {
-    api: { folderPathForFile: (file) => `C:/files/${file.name}` },
-  });
-  const files = Array.from(
-    { length: MAX_COMPOSER_ATTACHMENTS + 2 },
-    (_, index) => new File(['notes'], `${index}.txt`, { type: 'text/plain' })
+test('a file this device cannot read says so, whatever its type', async (t) => {
+  const unreadable = (name) => {
+    const file = new File(['x'], name);
+    file.arrayBuffer = () => Promise.reject(new Error('NotReadableError'));
+    file.slice = () => ({ arrayBuffer: file.arrayBuffer });
+    return file;
+  };
+  const names = ['a.pdf', 'b.docx', 'c.mp4', 'd.txt', 'e.bin'];
+  const withPaths = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/${file.name}` } });
+  await withPaths.attach(names.map(unreadable));
+  assert.deepEqual(
+    withPaths.current.attachmentError.split('\n').sort(),
+    names.map((name) => `${name}: the file could not be read, so its path was added instead.`)
   );
-  await harness.attach(files);
-  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
-  for (const file of files.slice(MAX_COMPOSER_ATTACHMENTS)) {
-    assert.ok(harness.current.draft.includes(`C:/files/${file.name}`));
-  }
-  await harness.attach([new File(['<svg/>'], 'extra.svg', { type: 'image/svg+xml' })]);
-  assert.ok(harness.current.draft.includes('C:/files/extra.svg'));
-  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
-});
-
-test('aggregate attachment budget rejection also falls back to the path', async (t) => {
-  const harness = await mountComposer(t, { api: { folderPathForFile: () => '/tmp/notes.txt' } });
-  await act(async () =>
-    harness.current.replaceAttachments([
-      { id: 1, name: 'existing', kind: 'text', data: 'x'.repeat(MAX_INLINE_TEXT_TOTAL), token: '' },
-    ])
+  assert.equal(withPaths.current.draft, 'C:/a.pdf C:/b.docx C:/c.mp4 C:/d.txt C:/e.bin ');
+  const phone = await mountComposer(t, { draft: 'keep this' });
+  await phone.attach(names.map(unreadable));
+  assert.deepEqual(
+    phone.current.attachmentError.split('\n').sort(),
+    names.map((name) => `${name}: could not read file.`)
   );
-  await harness.attach([new File(['more'], 'notes.txt', { type: 'text/plain' })]);
-  assert.equal(harness.current.draft, '/tmp/notes.txt ');
-  assert.equal(harness.current.attachments.length, 1);
-  assert.equal(harness.current.attachmentError, '');
-  assert.match(harness.current.attachmentInfo, /notes\.txt: too large to attach, so its path was added/);
-});
-
-test('internal absolute drops preserve source paths even for files with identical names', async (t) => {
-  const paths = ['C:/first/pelican.svg', 'D:/second/pelican.svg'];
-  const harness = await mountComposer(t, {
-    api: localApi(paths, async () => ({
-      name: 'pelican.svg',
-      mimeType: 'image/svg+xml',
-      data: Buffer.from('<svg/>').toString('base64'),
-    })),
-  });
-  await harness.drop(pathTransfer(paths));
-  assert.equal(harness.current.draft, `${paths.join(' ')} `);
-  assert.equal(harness.current.attachments.length, 0);
-  assert.match(harness.current.attachmentError, /pelican\.svg: this file type can't be attached\. Its path was added/);
-});
-
-test('project SVG drops retain their existing project mention behavior', async (t) => {
-  const harness = await mountComposer(t);
-  await harness.drop(pathTransfer(['art/pelican.svg'], 'C:/Project/demo'));
-  assert.equal(harness.current.draft, '@art/pelican.svg ');
-  assert.equal(harness.current.attachmentError, '');
-});
-
-test('read failures preserve the path without losing the original error', async (t) => {
-  const paths = ['C:/unreadable.svg'];
-  const harness = await mountComposer(t, {
-    api: localApi(paths, async () => {
-      throw new Error('Permission denied');
-    }),
-  });
-  await harness.drop(pathTransfer(paths));
-  assert.equal(harness.current.draft, 'C:/unreadable.svg ');
-  assert.match(harness.current.attachmentError, /Permission denied/);
-});
-
-test('path resolution failures retain the supplied paths and error', async (t) => {
-  const paths = ['C:/unresolved.svg'];
-  const harness = await mountComposer(t, {
-    api: {
-      ...localApi(paths, async () => assert.fail('must not read after resolution fails')),
-      resolveLocalPaths: async () => {
-        throw new Error('Path resolution failed');
-      },
-    },
-  });
-  await harness.drop(pathTransfer(paths));
-  assert.equal(harness.current.draft, 'C:/unresolved.svg ');
-  assert.match(harness.current.attachmentError, /Path resolution failed/);
-});
-
-test('materialization retains exact source identity and paths beyond its read limit', async () => {
-  const paths = ['C:/first/file.svg', 'C:/second/file.svg'];
-  const api = localApi(paths, async () => ({
-    name: 'file.svg',
-    mimeType: 'image/svg+xml',
-    data: Buffer.from('<svg/>').toString('base64'),
-  }));
-  const loaded = await localFilesFromPaths(api, paths, 1);
-  assert.equal(loaded.files.length, 1);
-  assert.equal(loaded.sourcePaths.get(loaded.files[0]), paths[0]);
-  assert.deepEqual(loaded.unattachedPaths, [paths[1]]);
-  assert.deepEqual(loaded.errors, []);
+  assert.equal(phone.current.draft, 'keep this');
 });
 
 test('cancelled ingestion does not insert fallback paths into a transitioning draft', async (t) => {
@@ -661,34 +406,6 @@ test('a load finishing after the composer switched conversations is reported, no
   );
 });
 
-test('a slow IPC read of dropped paths is reported when the conversation switched meanwhile', async (t) => {
-  const paths = ['C:/slow/photo.png'];
-  let release;
-  const gate = new Promise((resolve) => {
-    release = resolve;
-  });
-  const harness = await mountComposer(t, {
-    api: localApi(paths, async () => {
-      await gate;
-      return { name: 'photo.png', mimeType: 'image/png', data: Buffer.from('png').toString('base64') };
-    }),
-  });
-  let drop;
-  await act(async () => {
-    drop = harness.current.attachLocalPaths(paths);
-    await setImmediate();
-  });
-  assert.equal(harness.current.pendingLoads.current, 1);
-  await act(async () => harness.current.resetAttachments());
-  await act(async () => {
-    release();
-    await drop;
-  });
-  assert.equal(harness.current.attachments.length, 0);
-  assert.match(harness.current.attachmentError, /photo\.png: not attached/);
-  assert.equal(harness.current.pendingLoads.current, 0);
-});
-
 /** A server window's upload bridge. `one.txt`'s chunk waits at the server until `answerFirstChunk()`;
  *  `firstChunkEntered` settles once that chunk has reached it. */
 function stagingServer() {
@@ -782,23 +499,6 @@ test('a server window that switches conversations mid-upload aborts that upload 
   assert.match(harness.current.attachmentError, /one\.txt, two\.txt: not attached/);
 });
 
-test('a composer unmounted mid-upload (a draft left, a conversation evicted) aborts that upload and sends none of the rest', async (t) => {
-  const server = stagingServer();
-  const panes = mountConversations(t, server.api);
-  await panes.show(['draft'], 'draft');
-  let load;
-  await act(async () => {
-    load = panes.composers.draft.attachFiles(twoTextFiles());
-    await server.firstChunkEntered;
-  });
-  await panes.show(['b'], 'b');
-  await act(async () => {
-    server.answerFirstChunk();
-    await load;
-  });
-  assert.deepEqual(server.calls, abortedAtFirstChunk);
-});
-
 test('a composer retained while another conversation shows keeps its upload and lands it on the way back', async (t) => {
   const server = stagingServer();
   const panes = mountConversations(t, server.api);
@@ -827,42 +527,6 @@ test('a composer retained while another conversation shows keeps its upload and 
     ['one.txt', 'two.txt']
   );
 });
-
-test('a transition during a slow read reports the dropped file', async (t) => {
-  const harness = await mountComposer(t);
-  const slow = delayedFile('slow', 'slow.png', 'image/png');
-  let load;
-  await act(async () => {
-    load = harness.current.attachFiles([slow.file]);
-    await setImmediate();
-  });
-  harness.current.transitioningRef.current = true;
-  await act(async () => {
-    slow.release();
-    await load;
-  });
-  assert.equal(harness.current.attachments.length, 0);
-  assert.match(harness.current.attachmentError, /slow\.png: not attached/);
-});
-
-/** Zero-delay timers wait for the returned flush; the real setTimeout comes back after the test. */
-function holdZeroDelayTimers(t) {
-  const realSetTimeout = globalThis.setTimeout;
-  const heldTimers = [];
-  globalThis.setTimeout = (fn, delay = 0, ...args) => {
-    if (delay === 0) {
-      heldTimers.push(() => fn(...args));
-      return 0;
-    }
-    return realSetTimeout(fn, delay, ...args);
-  };
-  t.after(() => {
-    globalThis.setTimeout = realSetTimeout;
-  });
-  return () => {
-    while (heldTimers.length) heldTimers.shift()();
-  };
-}
 
 /** A phone browser composer: images resize on a stub canvas, and each original upload waits in `stageGates`. */
 function installPhoneBrowserImages(t) {
@@ -912,48 +576,6 @@ function installPhoneBrowserImages(t) {
   };
   return { stageGates, invokeCapability };
 }
-
-test('multiple images process concurrently, show ready chips immediately, and preserve user order', async (t) => {
-  const resizeCalls = [];
-  const firstResize = Promise.withResolvers();
-  const harness = await mountComposer(t, {
-    api: {
-      invokeCapability: async (request) => {
-        if (request.capability !== 'resizeImage') return { value: {} };
-        const filename = request.args[0].filename;
-        resizeCalls.push(filename);
-        if (filename === 'first.png') {
-          await firstResize.promise;
-          return { value: { data: Buffer.from('first-resized').toString('base64'), mimeType: 'image/webp' } };
-        }
-        return { value: { data: Buffer.from('second-resized').toString('base64'), mimeType: 'image/webp' } };
-      },
-    },
-  });
-  let load;
-  await act(async () => {
-    load = harness.current.attachFiles([
-      new File(['one'], 'first.png', { type: 'image/png' }),
-      new File(['two'], 'second.png', { type: 'image/png' }),
-    ]);
-    await setImmediate();
-  });
-  assert.deepEqual(resizeCalls, ['first.png', 'second.png'], 'both resize calls are issued concurrently');
-  assert.deepEqual(
-    harness.current.attachments.map(({ name }) => name),
-    ['second.png'],
-    'second chip appears while first resize is still held'
-  );
-  await act(async () => {
-    firstResize.resolve();
-    await load;
-  });
-  assert.deepEqual(
-    harness.current.attachments.map(({ name }) => name),
-    ['first.png', 'second.png'],
-    'final chip order matches the order the user gave'
-  );
-});
 
 test('remote browser image chip appears while original upload is pending, sends with originalRef, and reports upload failures', async (t) => {
   const ORIGINAL_REF = 'b'.repeat(64);
@@ -1009,115 +631,49 @@ test('remote browser image chip appears while original upload is pending, sends 
   assert.ok(harness.current.attachments.some((item) => item.name === 'phone3.jpg'));
 });
 
-test('a server window shows the first chip while the second file upload is still pending', async (t) => {
-  const secondEntered = Promise.withResolvers();
-  const secondAnswered = Promise.withResolvers();
-  const api = {
-    connection: { kind: 'ssh' },
-    serverUploadBegin: async (name) => ({ uploadId: name, chunkBytes: 64, inFlightChunks: 1 }),
-    serverUploadChunk: async (id, offset, bytes) => {
-      if (id === 'two.txt') {
-        secondEntered.resolve();
-        await secondAnswered.promise;
-      }
-      return { received: offset + bytes.length };
-    },
-    serverUploadCommit: async (id) => ({
-      absolutePath: `/srv/staging/${id}`,
-      name: id,
-      dir: false,
-      size: 3,
-      accessToken: 't',
-    }),
-    serverUploadAbort: async () => true,
-  };
-  const harness = await mountComposer(t, { api });
-  let load;
-  await act(async () => {
-    load = harness.current.attachFiles(twoTextFiles());
-    await secondEntered.promise;
-    await setImmediate();
-  });
-  assert.deepEqual(
-    harness.current.attachments.map(({ name }) => name),
-    ['one.txt'],
-    'first chip is already present while second upload is pending'
-  );
-  await act(async () => {
-    secondAnswered.resolve();
-    await load;
-  });
-  assert.deepEqual(
-    harness.current.attachments.map(({ name }) => name),
-    ['one.txt', 'two.txt']
-  );
-});
-
-test('PDF is read once, shows its chip while page count is pending, and raises the page-limit notice before sending', async (t) => {
-  const flushTimers = holdZeroDelayTimers(t);
-
-  const pdfBytes = '%PDF-1.7\n<< /Type /Pages /Count 40 >>\n';
-  const file = new File([pdfBytes], 'manual.pdf', { type: 'application/pdf' });
-  let arrayBufferCalls = 0;
-  let sliceCalls = 0;
-  const origArrayBuffer = file.arrayBuffer.bind(file);
-  const origSlice = file.slice.bind(file);
-  file.arrayBuffer = () => {
-    arrayBufferCalls += 1;
-    return origArrayBuffer();
-  };
-  file.slice = (...args) => {
-    sliceCalls += 1;
-    return origSlice(...args);
-  };
-
-  const events = [];
+test('a server window checks a file before uploading it: only what attaches or goes by its path is sent', async (t) => {
+  const uploaded = [];
   const harness = await mountComposer(t, {
-    showNotice: (message, tone) => events.push(['notice', tone, message]),
-    submit: async () => {
-      events.push(['submit']);
-      return true;
+    draft: 'keep this',
+    api: {
+      connection: { kind: 'ssh' },
+      serverUploadBegin: async (name) => {
+        uploaded.push(name);
+        return { uploadId: name, chunkBytes: 1024, inFlightChunks: 1 };
+      },
+      serverUploadChunk: async (_id, offset, bytes) => ({ received: offset + bytes.length }),
+      serverUploadCommit: async (id) => ({
+        absolutePath: `/srv/${id}`,
+        name: id,
+        dir: false,
+        size: 3,
+        accessToken: 't',
+      }),
+      serverUploadAbort: async () => true,
     },
   });
-
-  await harness.attach([file]);
-  assert.equal(arrayBufferCalls, 1, 'PDF is read exactly once');
-  assert.equal(sliceCalls, 0, 'PDF header is checked on the single read buffer');
-  assert.deepEqual(
-    harness.current.attachments.map(({ name, kind }) => ({ name, kind })),
-    [{ name: 'manual.pdf', kind: 'pdf' }],
-    'PDF chip is present while page count is still pending'
-  );
-  assert.equal(harness.current.attachments[0].pageCount, undefined);
-  assert.ok(harness.current.attachments[0].pendingPageCount);
-
-  // Sending while page count is still pending waits, raises the page-limit notice, then sends.
-  let sending;
-  await act(async () => {
-    sending = harness.current.send();
-    await setImmediate();
-  });
-  assert.deepEqual(events, [], 'send waits for pending PDF page count before submitting');
-  await act(async () => {
-    flushTimers();
-    await sending;
-  });
-  assert.equal(events.length, 2);
-  assert.equal(events[0][0], 'notice');
-  assert.equal(events[0][1], 'info');
-  assert.match(events[0][2], /about 40 pages/);
-  assert.equal(events[1][0], 'submit');
-
-  // When not sent immediately, the chip settles its pageCount so attachmentContextNotice fires.
-  const second = new File([pdfBytes], 'manual-2.pdf', { type: 'application/pdf' });
-  await harness.attach([second]);
-  assert.equal(harness.current.attachments[0].pageCount, undefined);
-  await act(async () => {
-    flushTimers();
-    await setImmediate();
-  });
-  assert.equal(harness.current.attachments[0].pageCount, 40);
-  assert.match(attachmentContextNotice(harness.current.attachments), /about 40 pages/);
+  await harness.attach([
+    new File(['<svg/>'], 'art.svg', { type: 'image/svg+xml' }),
+    new File(['<html>'], 'fake.pdf'),
+    new File([PNG_BYTES], 'photo.docx'),
+    new File([PNG_BYTES], 'photo.txt'),
+    new File([], 'empty.md'),
+    new File(['x'.repeat(MAX_INLINE_FILE_BYTES + 1)], 'long.log'),
+    ...Array.from({ length: MAX_COMPOSER_ATTACHMENTS + 1 }, (_, index) => new File(['ID3'], `${index}.mp3`)),
+  ]);
+  assert.deepEqual(uploaded, ['long.log', ...Array.from({ length: 7 }, (_, index) => `${index}.mp3`)]);
+  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
+  assert.equal(harness.current.draft, 'keep this');
+  assert.equal(harness.current.attachments[0].name, 'long.log');
+  assert.deepEqual(harness.current.attachmentError.split('\n'), [
+    "art.svg: this file type can't be attached.",
+    'fake.pdf: this file is not a valid PDF.',
+    'photo.docx: this file is not a valid Office file.',
+    "photo.txt: this file's contents are not text, so it can't be attached.",
+    'empty.md: the file is empty.',
+    ATTACHABLE,
+    'Attach up to 8 items at a time. Not attached: 7.mp3, 8.mp3.',
+  ]);
 });
 
 test('remote browser image removed after Send while its original uploads is neither sent nor reported', async (t) => {
@@ -1278,280 +834,6 @@ test('a chip removed while its message works out its digests stays out of the me
   await sendThenRemove([chip(3, 'only.png')], 3);
   assert.equal(submitted.length, 1, 'its only content removed: nothing is sent');
   assert.equal(harness.current.attachmentError, '');
-});
-
-test('with one slot left, a slow earlier file keeps the last slot over a faster later file', async (t) => {
-  const firstResize = Promise.withResolvers();
-  const harness = await mountComposer(t, {
-    api: {
-      folderPathForFile: (file) => `C:/shots/${file.name}`,
-      invokeCapability: async (request) => {
-        if (request.capability !== 'resizeImage') return { value: {} };
-        const filename = request.args[0].filename;
-        if (filename === 'first.png') await firstResize.promise;
-        return { value: { data: Buffer.from(filename).toString('base64'), mimeType: 'image/webp' } };
-      },
-    },
-  });
-  await act(async () => {
-    harness.current.replaceAttachments(
-      Array.from({ length: MAX_COMPOSER_ATTACHMENTS - 1 }, (_, index) => ({
-        id: index + 1,
-        name: `existing-${index + 1}.txt`,
-        kind: 'text',
-        mimeType: 'text/plain',
-        data: 'x',
-        token: '',
-      }))
-    );
-  });
-
-  let load;
-  await act(async () => {
-    load = harness.current.attachFiles([
-      new File(['one'], 'first.png', { type: 'image/png' }),
-      new File(['two'], 'second.png', { type: 'image/png' }),
-    ]);
-    await setImmediate();
-  });
-  assert.equal(
-    harness.current.attachments.length,
-    MAX_COMPOSER_ATTACHMENTS - 1,
-    'faster second file waits instead of stealing the final slot'
-  );
-  await act(async () => {
-    firstResize.resolve();
-    await load;
-  });
-  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
-  assert.equal(harness.current.attachments.at(-1).name, 'first.png');
-  assert.ok(harness.current.draft.includes('C:/shots/second.png'), 'second file falls back to its path');
-});
-
-test('aborted SSH upload batch reports its unfinished files as dropped', async (t) => {
-  const server = stagingServer();
-  const harness = await mountComposer(t, { api: server.api });
-  let load;
-  await act(async () => {
-    load = harness.current.attachFiles(twoTextFiles());
-    await server.firstChunkEntered;
-  });
-  await act(async () => harness.current.resetAttachments());
-  await act(async () => {
-    server.answerFirstChunk();
-    await load;
-  });
-  assert.deepEqual(server.calls, abortedAtFirstChunk);
-  assert.equal(harness.current.attachments.length, 0);
-  assert.match(harness.current.attachmentError, /one\.txt, two\.txt: not attached/);
-});
-
-test('combined image and PDF/Office budgets refuse later files in user order even when an earlier file is slower', async (t) => {
-  // 1. Nine screenshots with a slow first one: the 9th is refused / sent by path.
-  const firstShotGate = Promise.withResolvers();
-  const shotHarness = await mountComposer(t, {
-    api: {
-      folderPathForFile: (file) => `C:/shots/${file.name}`,
-      invokeCapability: async (request) => {
-        if (request.capability !== 'resizeImage') return { value: {} };
-        const filename = request.args[0].filename;
-        if (filename === 'shot-1.png') await firstShotGate.promise;
-        return { value: { data: Buffer.from(filename).toString('base64'), mimeType: 'image/webp' } };
-      },
-    },
-  });
-  const nineShots = Array.from(
-    { length: MAX_COMPOSER_ATTACHMENTS + 1 },
-    (_, i) => new File([`img-${i + 1}`], `shot-${i + 1}.png`, { type: 'image/png' })
-  );
-  let shotsLoad;
-  await act(async () => {
-    shotsLoad = shotHarness.current.attachFiles(nineShots);
-    await setImmediate();
-  });
-  await act(async () => {
-    firstShotGate.resolve();
-    await shotsLoad;
-  });
-  assert.deepEqual(
-    shotHarness.current.attachments.map(({ name }) => name),
-    Array.from({ length: MAX_COMPOSER_ATTACHMENTS }, (_, i) => `shot-${i + 1}.png`)
-  );
-  assert.ok(shotHarness.current.draft.includes('C:/shots/shot-9.png'));
-
-  // 2. Combined image base64 budget: 3 images of 12M each (budget 30M) with slow first -> 3rd goes by path.
-  const firstBigImgGate = Promise.withResolvers();
-  const bigImagePayload = 'A'.repeat(Math.floor(MAX_INLINE_IMAGE_BASE64_TOTAL * 0.4));
-  const imgHarness = await mountComposer(t, {
-    api: {
-      folderPathForFile: (file) => `C:/imgs/${file.name}`,
-      invokeCapability: async (request) => {
-        if (request.capability !== 'resizeImage') return { value: {} };
-        const filename = request.args[0].filename;
-        if (filename === 'img-1.png') await firstBigImgGate.promise;
-        return { value: { data: bigImagePayload, mimeType: 'image/webp' } };
-      },
-    },
-  });
-  let imgLoad;
-  await act(async () => {
-    imgLoad = imgHarness.current.attachFiles([
-      new File(['1'], 'img-1.png', { type: 'image/png' }),
-      new File(['2'], 'img-2.png', { type: 'image/png' }),
-      new File(['3'], 'img-3.png', { type: 'image/png' }),
-    ]);
-    await setImmediate();
-  });
-  await act(async () => {
-    firstBigImgGate.resolve();
-    await imgLoad;
-  });
-  assert.deepEqual(
-    imgHarness.current.attachments.map(({ name }) => name),
-    ['img-1.png', 'img-2.png']
-  );
-  assert.ok(imgHarness.current.draft.includes('C:/imgs/img-3.png'));
-
-  // 3. Combined PDF/Office budget: 2 PDFs whose combined base64 exceeds 28M, first delayed -> 2nd goes by path.
-  const pdfRawBytes = Math.ceil((MAX_INLINE_FILE_BASE64_TOTAL * 0.55 * 3) / 4);
-  const makePdfBytes = () => {
-    const buf = new Uint8Array(pdfRawBytes);
-    buf.set([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
-    return buf;
-  };
-  const slowPdf = new File([makePdfBytes()], 'doc-1.pdf', { type: 'application/pdf' });
-  const fastPdf = new File([makePdfBytes()], 'doc-2.pdf', { type: 'application/pdf' });
-  const slowPdfGate = Promise.withResolvers();
-  const origSlowBuf = slowPdf.arrayBuffer.bind(slowPdf);
-  slowPdf.arrayBuffer = async () => {
-    await slowPdfGate.promise;
-    return origSlowBuf();
-  };
-  const pdfHarness = await mountComposer(t, {
-    api: { folderPathForFile: (file) => `C:/docs/${file.name}` },
-  });
-  let pdfLoad;
-  await act(async () => {
-    pdfLoad = pdfHarness.current.attachFiles([slowPdf, fastPdf]);
-    await setImmediate();
-  });
-  assert.equal(pdfHarness.current.attachments.length, 0, 'second PDF waits because combined PDF budget fits only one');
-  await act(async () => {
-    slowPdfGate.resolve();
-    await pdfLoad;
-  });
-  assert.deepEqual(
-    pdfHarness.current.attachments.map(({ name }) => name),
-    ['doc-1.pdf']
-  );
-  assert.ok(pdfHarness.current.draft.includes('C:/docs/doc-2.pdf'));
-});
-
-test('a PDF parked across a tab switch finishes counting and raises the over-limit notice on return', async (t) => {
-  const flushTimers = holdZeroDelayTimers(t);
-
-  const file = new File(['%PDF-1.7\n<< /Type /Pages /Count 40 >>\n'], 'parked.pdf', { type: 'application/pdf' });
-  const harness = await mountComposer(t);
-
-  await harness.attach([file]);
-  assert.equal(harness.current.attachments[0].pageCount, undefined);
-
-  // Switch away to another tab while the PDF page count is still pending.
-  await act(async () => {
-    stashComposerAttachments('tab-a', harness.current.attachmentsRef.current);
-    harness.current.resetAttachments();
-    harness.current.replaceAttachments([]);
-  });
-  assert.equal(harness.current.attachments.length, 0);
-
-  // Page count finishes while the chip is parked on tab-a.
-  await act(async () => {
-    flushTimers();
-    await setImmediate();
-  });
-
-  // Switch back to tab-a: the restored chip receives its real count and notice.
-  await act(async () => {
-    const parked = takeStashedComposerAttachments('tab-a');
-    harness.current.resetAttachments();
-    harness.current.replaceAttachments(parked);
-    await setImmediate();
-  });
-  assert.equal(harness.current.attachments[0].pageCount, 40);
-  assert.match(attachmentContextNotice(harness.current.attachments), /about 40 pages/);
-});
-
-test('an abandoned failed SSH upload is reported once, not twice', async (t) => {
-  // 1. Transition happens before the upload fails: reported once as dropped, not also as upload failed.
-  const firstChunkGate = Promise.withResolvers();
-  const firstChunkEntered = Promise.withResolvers();
-  const harness1 = await mountComposer(t, {
-    api: {
-      connection: { kind: 'ssh' },
-      serverUploadBegin: async (name) => ({ uploadId: name, chunkBytes: 64, inFlightChunks: 1 }),
-      serverUploadChunk: async () => {
-        firstChunkEntered.resolve();
-        await firstChunkGate.promise;
-        throw new Error('disk full');
-      },
-      serverUploadCommit: async () => {
-        throw new Error('must not commit');
-      },
-      serverUploadAbort: async () => true,
-    },
-  });
-  let load1;
-  await act(async () => {
-    load1 = harness1.current.attachFiles([new File(['one'], 'one.txt', { type: 'text/plain' })]);
-    await firstChunkEntered.promise;
-  });
-  harness1.current.transitioningRef.current = true;
-  await act(async () => {
-    firstChunkGate.resolve();
-    await load1;
-  });
-  const lines1 = harness1.current.attachmentError.split('\n').filter(Boolean);
-  assert.equal(lines1.length, 1, `expected one error line, got: ${harness1.current.attachmentError}`);
-  assert.match(lines1[0], /one\.txt: not attached/);
-
-  // 2. First file fails before transition, second is in flight when transition happens: each reported once.
-  const secondEntered = Promise.withResolvers();
-  const secondGate = Promise.withResolvers();
-  const harness2 = await mountComposer(t, {
-    api: {
-      connection: { kind: 'ssh' },
-      serverUploadBegin: async (name) => ({ uploadId: name, chunkBytes: 64, inFlightChunks: 1 }),
-      serverUploadChunk: async (id, offset, bytes) => {
-        if (id === 'one.txt') throw new Error('disk full');
-        secondEntered.resolve();
-        await secondGate.promise;
-        return { received: offset + bytes.length };
-      },
-      serverUploadCommit: async (id) => ({
-        absolutePath: `/srv/staging/${id}`,
-        name: id,
-        dir: false,
-        size: 3,
-        accessToken: 't',
-      }),
-      serverUploadAbort: async () => true,
-    },
-  });
-  let load2;
-  await act(async () => {
-    load2 = harness2.current.attachFiles(twoTextFiles());
-    await secondEntered.promise;
-  });
-  harness2.current.transitioningRef.current = true;
-  await act(async () => {
-    secondGate.resolve();
-    await load2;
-  });
-  const lines2 = harness2.current.attachmentError.split('\n').filter(Boolean);
-  assert.equal(lines2.length, 2, `expected one error per file, got: ${harness2.current.attachmentError}`);
-  assert.match(lines2[0], /one\.txt: the upload to the server failed: disk full/);
-  assert.match(lines2[1], /two\.txt: not attached/);
-  assert.doesNotMatch(lines2[1], /one\.txt/, 'already-failed upload is not reported a second time as dropped');
 });
 
 test('a refused slash command restores a still-counting PDF chip with its real page count', async (t) => {

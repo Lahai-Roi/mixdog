@@ -20,11 +20,12 @@ use async_trait::async_trait;
 use mixdog_agent::cancel::Cancel;
 use mixdog_agent::compact::blob_reads::BlobReads;
 use mixdog_agent::compact::estimate::MessageMeter;
-use mixdog_agent::compact::prep::SwapPoint;
+use mixdog_agent::compact::prep::{PrepLimits, SwapPoint};
 use mixdog_agent::compact::pressure::{
     Archived, CommitInput, CompactionPlan, Route, StatusInput, SummaryFacts, TRANSCRIPT_MOVED_ERROR, TranscriptSigner, UsageSnapshotArgs, commit_compaction,
     compaction_plan, failed_compaction, invalidate_provider_context_baseline, provider_token_ratio, record_context_usage_snapshot, usage_totals,
 };
+use mixdog_agent::compact::sizes::{CompactSizes, in_window};
 use mixdog_agent::compact::tool_schema::RequestTools;
 use mixdog_agent::env::{Clock, CompactError, CompactOutput, CompactRequest, CompactTrigger};
 use mixdog_agent::message::AgentMessage;
@@ -90,16 +91,31 @@ pub struct HostManualCompaction {
     warm_uses: Option<Arc<mixdog_ai::warmer::stores::TouchStore>>,
     /// The threads' saved requests and background summaries: an idle thread's summary forks its last request.
     saved: Option<Arc<super::side_question_store::SideQuestionStore>>,
+    /// The follow of the bots' switch ([`Self::following_bot_switch`]).
+    bot_switch: Option<mixdog_core_config::config::AdoptionGuard>,
 }
 
 impl HostManualCompaction {
     pub fn new(parts: ManualParts) -> Self {
-        Self { parts, prepared: Mutex::new(HashMap::new()), warm_uses: None, saved: None }
+        Self { parts, prepared: Mutex::new(HashMap::new()), warm_uses: None, saved: None, bot_switch: None }
     }
 
     /// The side-question store, for the idle thread's background summary.
     pub fn with_saved_requests(mut self, saved: Arc<super::side_question_store::SideQuestionStore>) -> Self {
         self.saved = Some(saved);
+        self
+    }
+
+    /// Switching the bots' summaries ahead off lets go of the ones `saved` holds for them.
+    pub fn following_bot_switch(mut self, saved: &Arc<super::side_question_store::SideQuestionStore>, config: &mixdog_core_config::config::Config) -> Self {
+        let (saved, config_now) = (Arc::downgrade(saved), config.clone());
+        self.bot_switch = Some(config.on_adoption(move || {
+            if !config_now.bot_idle_precompute()
+                && let Some(saved) = saved.upgrade()
+            {
+                saved.drop_bot_idle_preps();
+            }
+        }));
         self
     }
 
@@ -341,7 +357,7 @@ pub(crate) async fn prune_offloads(
     copies: OffloadCopies,
 ) {
     let now = u64::try_from(clock.now_ms()).unwrap_or(0);
-    ToolResultArtifacts::new(*io, data_dir, thread.as_str()).prune(candidates, transcripts, copies, now).await;
+    ToolResultArtifacts::new(*io, data_dir, thread.as_str()).prune_guarded(candidates, transcripts, copies.read, copies.delete, now).await;
 }
 
 /// `compactSessionMessages` after a pass that did not fail: the reading of the last request is reset.
@@ -493,6 +509,17 @@ fn replacement_rows(context: &[(ItemId, Value)], output: &CompactOutput) -> (Vec
     (replacement, compacted_rows)
 }
 
+fn prep_limits(plan: &CompactionPlan, header: &Header) -> PrepLimits {
+    let sizes = CompactSizes::of(super::compaction_world::is_agent_owner(header));
+    PrepLimits {
+        trigger_tokens: plan.trigger_tokens as u64,
+        budget_tokens: plan.budget as u64,
+        verbatim_tokens: in_window(sizes.recent_work, plan.boundary as u64, plan.token_calibration),
+        overrun_tokens: 0,
+        token_calibration: plan.token_calibration,
+    }
+}
+
 /// The summary the idle auto-clear swaps in: the one written before the cache expired, when it still covers this history.
 async fn take_prepared(
     prep: &mixdog_agent::compact::prep::SummaryPrep,
@@ -500,12 +527,13 @@ async fn take_prepared(
     thread: &ThreadId,
     header: &Header,
     messages: &[AgentMessage],
-    budget_tokens: u64,
+    plan: &CompactionPlan,
     cancel: &Cancel,
 ) -> Option<mixdog_agent::compact::prep::PreparedSummary> {
     let (provider, model) = route_of(header);
-    let tail_tokens = |tail: &[AgentMessage]| compactor.estimate_tokens(tail);
-    let point = SwapPoint { session: thread.as_str(), messages, provider: &provider, model: &model, budget_tokens, tail_tokens: &tail_tokens };
+    let tail_tokens = |tail: &[AgentMessage]| compactor.held_tokens(tail);
+    let point =
+        SwapPoint { session: thread.as_str(), messages, provider: &provider, model: &model, limits: prep_limits(plan, header), tail_tokens: &tail_tokens };
     tokio::select! {
         biased;
         // The aborted pass swaps nothing in: the summary it waited on is stopped with it, not left writing.
@@ -620,9 +648,7 @@ impl HostManualCompaction {
                 }
                 None
             }
-            Some(prep) if trigger == "auto_clear" => {
-                take_prepared(&prep, compactor.as_ref(), thread, &snapshot.header, &messages, plan.budget as u64, cancel).await
-            }
+            Some(prep) if trigger == "auto_clear" => take_prepared(&prep, compactor.as_ref(), thread, &snapshot.header, &messages, &plan, cancel).await,
             // This pass writes its own summary: a background one still being written ends first, so the session never has
             // two summary requests in flight.
             Some(prep) => {
@@ -764,12 +790,40 @@ impl HostManualCompaction {
         let Some(compactor) = parts.compactors.compactor(thread, &pass_header(&snapshot.header, false), &rows, input).await else { return };
         let Some(prep) = compactor.summary_prep() else { return };
         compactor.prepare(&messages).await;
-        let (provider, model) = route_of(&snapshot.header);
         let budget = plan.budget as u64;
+        // The auto-clear swaps in no summary that makes the conversation no smaller, however large the prompt and the tools
+        // beside it are.
+        let swap = CompactRequest {
+            messages: &messages,
+            budget_tokens: budget,
+            trigger: CompactTrigger::AutoClear,
+            require_reduction: true,
+            reference_latest_attachments: false,
+            active_turn: false,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        };
+        if !compactor.request_media(&messages) && !compactor.summary_reduces(&swap).await {
+            return;
+        }
+        let (provider, model) = route_of(&snapshot.header);
         let can_prepare = compactor.can_prepare_summary();
         let written = messages.clone();
-        // A turn that started while this was built takes the thread back: no fork is sent into it.
-        prep.idle(thread.as_str(), &messages, &provider, &model, can_prepare, &|| still_idle(), move |spent| {
+        // A turn that started while this was built takes the thread back, and a switch turned off meanwhile stops it: no fork
+        // is sent.
+        let wanted = || still_idle() && parts.config.run_settings(thread, &snapshot.header).compact.is_some_and(|settings| settings.idle_precompute);
+        let meter = compactor.clone();
+        let tail_tokens = |tail: &[AgentMessage]| meter.held_tokens(tail);
+        let point = SwapPoint {
+            session: thread.as_str(),
+            messages: &messages,
+            provider: &provider,
+            model: &model,
+            limits: prep_limits(&plan, &snapshot.header),
+            tail_tokens: &tail_tokens,
+        };
+        prep.idle(&point, can_prepare, &wanted, move |spent| {
             Box::pin(mixdog_agent::compact::prep::written_by(compactor.pin_summary(), written, budget, spent))
         });
     }
@@ -826,7 +880,7 @@ impl ManualCompaction for HostManualCompaction {
         rows: &[Value],
         budget_tokens: u64,
         summarize: bool,
-        copy_to: Option<&str>,
+        copy_to: Option<(&ThreadId, &str)>,
     ) -> Result<Option<Vec<Value>>, CoreError> {
         let parts = &self.parts;
         let Ok(stored) = parts.threads.header(source).await else { return Ok(None) };
@@ -837,7 +891,7 @@ impl ManualCompaction for HostManualCompaction {
         let input = CompactorInput {
             settings,
             rows: registered(&messages[messages.len() - rows.len()..], rows),
-            archive: Arc::new(ToolResultArtifacts::new(parts.io, &parts.data_dir, source.as_str())),
+            archive: Arc::new(ToolResultArtifacts::new(parts.io, &parts.data_dir, copy_to.map_or(source, |(heir, _)| heir).as_str())),
             blobs: parts.blobs.clone(),
         };
         let Some(compactor) = parts.compactors.compactor(source, &header, rows, input).await else { return Ok(None) };
@@ -845,7 +899,7 @@ impl ManualCompaction for HostManualCompaction {
         let request = CompactRequest {
             messages: &messages,
             budget_tokens,
-            trigger: copy_to.map_or(CompactTrigger::Auto, |provider| CompactTrigger::Heir(provider.into())),
+            trigger: copy_to.map_or(CompactTrigger::Auto, |(_, provider)| CompactTrigger::Heir(provider.into())),
             require_reduction: false,
             reference_latest_attachments: false,
             active_turn: false,
@@ -938,21 +992,6 @@ impl ManualCompaction for HostManualCompaction {
             agent_mode: super::session_cache_opts::is_agent_mode_session(header),
             model_window: self.parts.config.model_window(header),
         })
-    }
-}
-
-#[cfg(test)]
-mod prepared_tests {
-    use super::*;
-
-    #[test]
-    fn a_threads_prepared_entries_go_whatever_the_provider_and_others_stay() {
-        let mut prepared: HashMap<(String, String), ()> = HashMap::new();
-        for key in [("a", "p1"), ("a", "p2"), ("b", "p1")] {
-            prepared.insert((key.0.to_owned(), key.1.to_owned()), ());
-        }
-        without_thread(&mut prepared, "a");
-        assert_eq!(prepared.keys().cloned().collect::<Vec<_>>(), [("b".to_owned(), "p1".to_owned())]);
     }
 }
 

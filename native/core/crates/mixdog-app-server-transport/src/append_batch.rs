@@ -1,8 +1,9 @@
 //! A thread's text appends coalesced on the writer, for a peer that announced `feedRanges` (a phone, on the native client or the
-//! web one). An append is an `item/agentMessage/delta` frame, and the `thread/frame` the core publishes behind it (9 ms later) is
-//! what lets the phone show it: the run of consecutive appends of one item on one lane, with the frame marks between them, is one
-//! append and the last of those marks. The first append after a quiet spell is written at once, with its mark, and opens a window
-//! of [`BATCH_MS`]; what follows of that item within the window is held and leaves when the window ends as one append
+//! web one). An append is an `item/agentMessage/delta` or `item/reasoning/textDelta` frame, and the `thread/frame` the core
+//! publishes behind it (9 ms later) is what lets the phone show it: the run of consecutive appends of one item on one lane, with
+//! the frame marks between them, is one append and the last of those marks. The first append after a quiet spell is written at
+//! once, with its mark, and opens a window of [`BATCH_MS`]; what follows of that item within the window is held and leaves when
+//! the window ends as one append
 //! (`feed.from..=feed.seq`, the deltas joined) and one mark, which opens the next window. Any other frame (a different item's
 //! append, a completion, a tool, an approval, a mark that shows such a frame, a frame of no feed) is never held: what is held
 //! leaves before it, in order, and the window starts again. The writer writes one frame at a time and waits for the socket to take
@@ -16,7 +17,7 @@ use tokio::time::Instant;
 /// `REMOTE_STREAM_BATCH_MS`.
 pub const BATCH_MS: u64 = 90;
 
-const DELTA: &str = "item/agentMessage/delta";
+const DELTAS: [&str; 2] = ["item/agentMessage/delta", "item/reasoning/textDelta"];
 const MARK: &[u8] = b"thread/frame";
 
 /// A frame for the socket and what it holds until the socket has taken it.
@@ -80,12 +81,13 @@ fn mark_of(frame: &[u8]) -> Option<Kind> {
 }
 
 fn append_of(frame: &[u8]) -> Option<Kind> {
-    // Only a frame that names the method is parsed.
-    if !frame.windows(DELTA.len()).any(|window| window == DELTA.as_bytes()) {
+    // Only a frame that names an append is parsed.
+    let named = method_of(frame)?;
+    if !DELTAS.iter().any(|delta| delta.as_bytes() == named) {
         return None;
     }
     let value: Value = serde_json::from_slice(frame).ok()?;
-    if value.get("method").and_then(Value::as_str) != Some(DELTA) || value.get("id").is_some() {
+    if value.get("id").is_some() {
         return None;
     }
     let params = value.get("params")?;
@@ -246,7 +248,7 @@ mod tests {
     }
 
     fn delta(item: &str, seq: u64, text: &str) -> Bytes {
-        frame(DELTA, json!({ "threadId": "t", "turnId": "u", "itemId": item, "delta": text }), seq)
+        frame(DELTAS[0], json!({ "threadId": "t", "turnId": "u", "itemId": item, "delta": text }), seq)
     }
 
     fn mark(seq: u64) -> Bytes {
@@ -296,21 +298,6 @@ mod tests {
         assert_eq!(appends.due(), None, "nothing is held after the last text: nothing wakes the writer");
         assert!(appends.fire(t + ms(450)).is_empty());
         assert_eq!(told(&appends.admit(Some(1), delta("a", 21, "x"), 21, t + ms(450))), ["21 x"], "the window ended: the next text leaves at once");
-    }
-
-    /// The mark of a text that left goes at once, with what was held meanwhile: a text sent is a text shown.
-    #[test]
-    fn a_mark_that_shows_a_text_already_sent_is_not_held() {
-        let t = Instant::now();
-        let mut appends = Appends::<u64>::default();
-        assert_eq!(told(&appends.admit(Some(1), delta("a", 1, "x"), 1, t)), ["1 x"]);
-        assert!(appends.admit(Some(1), delta("a", 2, "y"), 2, t + ms(4)).is_empty());
-        assert_eq!(told(&appends.admit(Some(1), mark(3), 3, t + ms(9))), ["2 y", "3 thread/frame"]);
-        // A window that ends between a text and its mark lets the text go; the mark follows it at once.
-        assert!(appends.admit(Some(1), delta("a", 4, "z"), 4, t + ms(95)).is_empty());
-        assert_eq!(appends.due(), Some(t + ms(99)), "the window started again at what left");
-        assert_eq!(told(&appends.fire(t + ms(99))), ["4 z"]);
-        assert_eq!(told(&appends.admit(Some(1), mark(5), 5, t + ms(104))), ["5 thread/frame"]);
     }
 
     /// The end of the reply, a tool, an approval on no feed, an error, a mark that shows a change of the rows, another item's text:

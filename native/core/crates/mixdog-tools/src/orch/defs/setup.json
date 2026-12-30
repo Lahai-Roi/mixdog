@@ -1012,6 +1012,15 @@
             "type": "string",
             "description": "One-shot datetime (not with time)."
           },
+          "everyMinutes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Fixed interval in minutes (305 = every 5h 5m), instead of time/at; a cron cannot do one that does not divide the day."
+          },
+          "firstAt": {
+            "type": "string",
+            "description": "First run of everyMinutes (datetime); default one interval from now."
+          },
           "timezone": {
             "type": "string"
           },
@@ -1044,7 +1053,10 @@
                   "enum": [
                     "image",
                     "text",
-                    "pdf"
+                    "pdf",
+                    "office",
+                    "audio",
+                    "video"
                   ]
                 },
                 "name": {
@@ -1056,7 +1068,7 @@
                 },
                 "data": {
                   "type": "string",
-                  "description": "Plain text or base64 (image/PDF)."
+                  "description": "Plain text, or base64 for every other kind."
                 }
               },
               "required": [
@@ -1269,10 +1281,10 @@
               "24h"
             ]
           },
-          "uiScale": {
+          "uiSize": {
             "type": "number",
-            "minimum": 0.85,
-            "maximum": 1.5
+            "minimum": 12,
+            "maximum": 21
           },
           "codeSize": {
             "type": "integer",
@@ -1310,12 +1322,20 @@
               "all"
             ]
           },
+          "replyStyle": {
+            "type": "string",
+            "enum": [
+              "concise",
+              "full"
+            ]
+          },
           "composerStyle": {
             "type": "string",
             "enum": [
               "simple",
               "basic",
-              "detail"
+              "detail",
+              "two"
             ]
           },
           "questionAnswerConfirm": {

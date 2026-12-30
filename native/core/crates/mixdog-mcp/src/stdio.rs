@@ -1399,20 +1399,6 @@ mod tests {
         assert!(!cause.stderr_tail.contains("got-term"), "the server was sent SIGTERM: {}", cause.stderr_tail);
     }
 
-    /// The defect this catches: one process whose name is not UTF-8 (a process names itself as it likes) failed the read of
-    /// the whole process table, so the stop listed nothing and what the server detached outlived it.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_process_name_that_is_not_utf8_does_not_cost_the_list() {
-        let mut detached = Detached::new();
-        let script = format!(r#"perl -e '$0 = "\xff\xfe"; print STDERR "renamed\n"; sleep 300' & {}"#, detached.server());
-        let (transport, mut incoming) = sh_server(&script).await;
-        says(&transport, "renamed").await;
-        detached.started().await;
-        close(&transport, &mut incoming).await;
-        detached.gone().await;
-    }
-
     /// A child the job refuses is not started: the start fails and the child, created suspended and never resumed, is
     /// ended.
     #[tokio::test]

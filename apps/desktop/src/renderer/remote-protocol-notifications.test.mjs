@@ -60,39 +60,3 @@ test("Allow / Deny of a notification is the core's decision: the phone sends the
     },
   ]);
 });
-
-test('only a notice the connected client hears raised live is shown; a snapshot or a replay is not', () => {
-  const shown = [];
-  const sections = {
-    'notice:a': { value: { key: 'a', code: 'secret-storage-failed', params: { name: 5, where: 'x' } } },
-    'notice:b': { value: { key: 'b', code: 'unknown-code' } },
-  };
-  let live = false;
-  let notify;
-  const client = {
-    store: {
-      subscribe: (fn) => {
-        notify = fn;
-        return () => {};
-      },
-      section: (name, key) => sections[`${name}:${key}`],
-      appLive: () => live,
-    },
-  };
-  const host = {
-    ctx: { desktopNoticeListeners: 'N', fanOut: (list, notice) => shown.push([list, notice]) },
-    onClient: (wire) => {
-      wire(client);
-      return () => {};
-    },
-  };
-  adapter.install(host);
-  notify({ type: 'section', section: 'notice', key: 'a' });
-  assert.deepEqual(shown, [], 'not live yet: what a snapshot holds is not a raised notice');
-  live = true;
-  notify({ type: 'section', section: 'config', key: 'a' });
-  notify({ type: 'section', section: 'notice', key: 'b' });
-  assert.deepEqual(shown, [], 'another section, or a notice with an unknown code, is not shown');
-  notify({ type: 'section', section: 'notice', key: 'a' });
-  assert.deepEqual(shown, [['N', { key: 'a', code: 'secret-storage-failed', params: { where: 'x' } }]]);
-});

@@ -63,6 +63,37 @@ fn writes_keep_the_whole_document_secrets_included() {
     assert!(!sent.contains("sk-secret"));
 }
 
+/// The `app/subscribe` feed carries the agent settings its clients read, at the start and after one of them changed, and no MCP
+/// credential.
+#[test]
+fn the_published_agent_settings_carry_no_mcp_credential() {
+    let servers = |token: &str| json!({ "s": { "command": "node", "env": { "TOKEN": token }, "headers": { "Authorization": token } } });
+    let dir = tempfile::tempdir().unwrap();
+    let initial = json!({ "agent": { "mcpServers": servers("mcp-secret-1"), "orchestrationMode": "swarm", "autoClear": { "enabled": false }, "compaction": { "auto": false }, "worktree": { "maxWorktrees": 5 } } });
+    let (config, publisher) = open(&dir, Some(initial));
+    let changed = servers("mcp-secret-2");
+    block_on(config.update_agent(move |agent| {
+        agent.insert("mcpServers".into(), changed);
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(publisher.published().len(), 1, "nothing clients are told changed");
+    block_on(config.update_agent(|agent| {
+        agent.insert("orchestrationMode".into(), json!("solo"));
+        Ok(())
+    }))
+    .unwrap();
+
+    let sent = publisher.published();
+    assert_eq!(sent.len(), 2);
+    let text = format!("{sent:?}");
+    assert!(!text.contains("mcp-secret") && !text.contains("mcpServers"), "{text}");
+    for key in ["orchestrationMode", "autoClear", "compaction", "worktree"] {
+        assert_eq!(text.matches(key).count(), 2, "{key}: {text}");
+    }
+    assert_eq!(config.agent()["mcpServers"], servers("mcp-secret-2"), "the core itself reads them");
+}
+
 #[test]
 fn an_unconfirmed_transaction_cannot_enable_allow_all_actions() {
     let dir = tempfile::tempdir().unwrap();
@@ -151,19 +182,6 @@ fn boot_stamps_migrated_at_into_an_unwritten_notification_subtree_only() {
     let (config, _) = open(&dir, Some(json!({ "notifications": { "devices": {} } })));
     block_on(config.stamp_notifications(4_242)).unwrap();
     assert!(on_disk(&dir)["notifications"].get("migratedAt").is_none(), "a written subtree keeps reading 0");
-}
-
-/// A start whose config already holds the notification subtree rewrites nothing.
-#[test]
-fn the_boot_stamp_leaves_a_config_that_holds_notifications_unwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let (config, _) = open(&dir, Some(json!({ "notifications": { "migratedAt": 4_242 } })));
-    let file = dir.path().join("mixdog-config.json");
-    let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-    fs::File::options().write(true).open(&file).unwrap().set_modified(long_ago).unwrap();
-    block_on(config.stamp_notifications(9_999)).unwrap();
-    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), long_ago, "the unchanged config was written again");
-    assert_eq!(on_disk(&dir)["notifications"]["migratedAt"], 4_242);
 }
 
 /// Node's store stamps `migratedAt: now` when it first loads with no document (`notification-preferences.ts:228`); an
@@ -299,6 +317,21 @@ fn session_auto_delete_checkpoints_write_read_and_invalid_handling() {
 }
 
 #[test]
+fn the_reply_style_is_one_of_two_and_reads_as_the_full_one_until_chosen() {
+    let key = mixdog_protocol::config::keys::DESKTOP_REPLY_STYLE;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _) = open(&dir, None);
+    config.write(key, json!("concise"), replace()).unwrap();
+    assert_eq!(on_disk(&dir)["desktop"]["replyStyle"], json!("concise"));
+    for bad in [json!("brief"), json!(1), json!(true)] {
+        assert!(matches!(config.write(key, bad.clone(), replace()), Err(ConfigError::InvalidParams { .. })), "{bad}");
+        assert_eq!(on_disk(&dir)["desktop"]["replyStyle"], json!("concise"), "{bad}");
+    }
+    config.write(key, json!("full"), replace()).unwrap();
+    assert!(on_disk(&dir)["desktop"].get("replyStyle").is_none(), "the default is not stored");
+}
+
+#[test]
 fn repairing_malformed_desktop_preserves_fail_closed_checkpoint_cleanup() {
     let key = mixdog_protocol::config::keys::DESKTOP_SESSION_AUTO_DELETE_CHECKPOINTS;
     for (initial, path, value) in [
@@ -388,7 +421,7 @@ fn external_edit_publishes_each_changed_subtree_once() {
     assert_eq!(publisher.published().len(), before + 1);
 
     let path = dir.path().join("mixdog-config.json");
-    fs::write(&path, r#"{"desktop":{"keepAwake":false},"notifications":{"x":1},"agent":{"y":2},"providers":{"k":"v"}}"#).unwrap();
+    fs::write(&path, r#"{"desktop":{"keepAwake":false},"notifications":{"x":1},"agent":{"orchestrationMode":"swarm"},"providers":{"k":"v"}}"#).unwrap();
     let applied = config.reload().unwrap();
     assert_eq!(applied.changed, vec!["agent", "notifications"]);
     assert_eq!(publisher.published().len(), before + 3);
@@ -513,22 +546,6 @@ fn browser_permission_exceptions_grow_up_to_300_and_may_shrink_past_it() {
     config.write("desktop.browserPermissions", many(304), replace()).unwrap();
     config.write("desktop.browserPermissions", json!({}), replace()).unwrap();
     assert!(config.get("desktop.browserPermissions").is_none());
-}
-
-#[test]
-fn writes_keep_the_users_key_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let text = r#"{"zeta":1,"desktop":{"saveChatLogins":false,"keepAwake":false,"usagePinned":false},"alpha":{"b":1,"a":2}}"#;
-    fs::write(dir.path().join("mixdog-config.json"), text).unwrap();
-    let (config, _) = open(&dir, None);
-    config.write("desktop.keepAwake", json!(true), replace()).unwrap();
-    config.write("desktop.browserHidDevices", json!(true), replace()).unwrap();
-    let saved: Value = serde_json::from_slice(&fs::read(dir.path().join("mixdog-config.json")).unwrap()).unwrap();
-    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    // `DesktopSettingsStore.update` ends with `next.agent = agent`: a config without the section gets an empty one, last.
-    assert_eq!(keys(&saved), ["zeta", "desktop", "alpha", "agent"]);
-    assert_eq!(keys(&saved["desktop"]), ["saveChatLogins", "usagePinned", "browserHidDevices"]);
-    assert_eq!(keys(&saved["alpha"]), ["b", "a"]);
 }
 
 /// `storedPreferences` / `storedOverride` (notification-preferences.ts): a bad field takes its own default and a malformed

@@ -58,6 +58,7 @@ impl AgentClock for FixedClock {
 }
 
 struct DummySyntax;
+
 #[async_trait]
 impl ScriptSyntax for DummySyntax {
     async fn compiles_as_commonjs(&self, _thread: &ThreadId, _script: &str) -> Result<bool, mixdog_core_api::domain::ext::ExtError> {
@@ -66,6 +67,7 @@ impl ScriptSyntax for DummySyntax {
 }
 
 struct NoopStrips;
+
 impl mixdog_spawn::tasks::TaskPublisher for NoopStrips {
     fn thread_updated(&self, _: &str, _: &mixdog_spawn::tasks::ShellJobsState) {}
     fn host_updated(&self, _: &mixdog_spawn::tasks::HostShellJobs) {}
@@ -152,6 +154,7 @@ impl ProcessManager for ControlledProcesses {
 }
 
 struct NoopYielder;
+
 #[async_trait]
 impl Yielder for NoopYielder {
     async fn run_yielded(&self, task: futures::future::BoxFuture<'_, bool>, _cancel: Option<&mixdog_agent::cancel::Cancel>) -> Result<(), String> {
@@ -161,6 +164,7 @@ impl Yielder for NoopYielder {
 }
 
 struct NoopLease;
+
 #[async_trait]
 impl Lease for NoopLease {
     fn yielder(&self) -> Arc<dyn Yielder> {
@@ -170,6 +174,7 @@ impl Lease for NoopLease {
 }
 
 struct ImmediateAdmission;
+
 #[async_trait]
 impl Admission for ImmediateAdmission {
     async fn acquire(&self, _label: &str, _owner: Option<&str>, _cancel: &mixdog_agent::cancel::Cancel) -> Result<Box<dyn Lease>, String> {
@@ -178,6 +183,7 @@ impl Admission for ImmediateAdmission {
 }
 
 struct NoopStarts;
+
 impl TaskStarts for NoopStarts {
     fn record(&self, _call_id: &str, _task_id: &str) {}
 }
@@ -254,6 +260,7 @@ impl Sessions for RecordingSessions {
 }
 
 struct NoopTurnSessions;
+
 #[async_trait]
 impl TurnSessions for NoopTurnSessions {
     fn take_stopped_shell_jobs(&self, _session_id: &str) -> mixdog_agent::agent_tool::flow::seams::StoppedShellJobs {
@@ -279,6 +286,37 @@ impl TurnSessions for NoopTurnSessions {
     fn running_tasks(&self, _session_id: &str) -> Vec<mixdog_agent::agent_tool::flow::seams::RunningTask> {
         Vec::new()
     }
+}
+
+pub(super) fn exec_runtime(dir: &std::path::Path, notifier: Option<Arc<dyn mixdog_tools::exec::TaskNotifier>>) -> Arc<ExecRuntime> {
+    let tokens = mixdog_rt::testing::tokens();
+    ExecRuntime::new(ExecConfig {
+        tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(NoopStrips), || 1_700_000_000_000)),
+        lanes: IoLanes {
+            interactive: tokens.interactive_io,
+            durability: tokens.durability_io,
+            maintenance: tokens.maintenance_io,
+            spawn: tokens.spawn_io,
+            pty: tokens.pty_io,
+        },
+        spill_dir: dir.join("spill"),
+        data_dir: Some(dir.join("data")),
+        skill_launcher_dir: None,
+        notifier,
+        survivors: None,
+        wake: WakeHub::new(),
+        policy: Arc::new(mixdog_tools::policy::exec::NodeCommandPolicy),
+        elevation: Arc::new(OsPromptElevation),
+        oem: None,
+        skill_runtime: None,
+        shell: Arc::new(FixedShell("/bin/sh".into())),
+        script_syntax: Arc::new(DummySyntax),
+        windows: false,
+        powershell: false,
+        warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
+        now_ms: Arc::new(|| 1_700_000_000_000),
+    })
 }
 
 struct UndoHarness {
@@ -317,33 +355,7 @@ impl UndoHarness {
             JobStarter::new(board.clone(), sessions.clone(), Arc::new(NoopTurnSessions), Arc::new(ImmediateAdmission), Arc::new(NoopStarts), Arc::new(|| {}));
 
         let processes = Arc::new(ControlledProcesses::default());
-        let exec_runtime = ExecRuntime::new(ExecConfig {
-            tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(NoopStrips), || 1_700_000_000_000)),
-            lanes: IoLanes {
-                interactive: tokens.interactive_io,
-                durability: tokens.durability_io,
-                maintenance: tokens.maintenance_io,
-                spawn: tokens.spawn_io,
-                pty: tokens.pty_io,
-            },
-            spill_dir: dir.path().join("spill"),
-            data_dir: Some(dir.path().join("data")),
-            skill_launcher_dir: None,
-            notifier: Some(directory.clone()),
-            survivors: None,
-            wake: WakeHub::new(),
-            policy: Arc::new(mixdog_tools::policy::exec::NodeCommandPolicy),
-            elevation: Arc::new(OsPromptElevation),
-            oem: None,
-            skill_runtime: None,
-            shell: Arc::new(FixedShell("/bin/sh".into())),
-            script_syntax: Arc::new(DummySyntax),
-            windows: false,
-            powershell: false,
-            warm_standby: false,
-            task_id: |_, call| format!("task-{call}"),
-            now_ms: Arc::new(|| 1_700_000_000_000),
-        });
+        let exec_runtime = exec_runtime(dir.path(), Some(directory.clone()));
         exec_runtime.set_provenance(provenance.clone());
         let shells = Arc::new(ShellControl::new(exec_runtime.clone(), processes.clone()));
         let shell_tool = ShellTool::new(exec_runtime.clone());

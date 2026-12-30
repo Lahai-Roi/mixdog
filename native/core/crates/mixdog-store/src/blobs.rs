@@ -56,6 +56,9 @@ fn digest_text(hash: impl IntoIterator<Item = u8>) -> String {
     text
 }
 
+const ATTACHMENTS_DIR: &str = "prompt-attachments";
+const COPIES_DIR: &str = "files";
+
 /// The blob store's directory under data dir `data_dir`. One component at a time: the paths a failed read names carry
 /// the platform's separator, as Node's `path.join` writes them.
 pub(crate) fn blob_root(data_dir: &Path) -> PathBuf {
@@ -70,6 +73,27 @@ pub fn hex(digest: &Digest) -> &str {
 /// The digest an attachment reference names (`/^[a-f0-9]{64}$/`, `attachmentPath`); `None` for anything else.
 pub fn digest_of_reference(reference: &str) -> Option<Digest> {
     Digest::try_from(format!("{DIGEST_PREFIX}{reference}")).ok()
+}
+
+/// The copies made of one attachment, under the names it was attached by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copies {
+    pub reference: String,
+    /// Name, size and last change of each.
+    pub files: Vec<(String, u64, std::time::SystemTime)>,
+    pub folder: PathBuf,
+    /// The attachment itself is gone, or one of them is not of its size: something here is nowhere else.
+    pub only: bool,
+}
+
+/// What came of [`BlobStore::remove_copies`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopiesRemoved {
+    Gone,
+    /// Something else is there now.
+    Changed,
+    /// One of them is not what was attached, or that is gone: they stay.
+    Only,
 }
 
 /// Handle to the blob store; cheap to clone.
@@ -91,6 +115,96 @@ impl BlobStore {
     pub fn path(&self, digest: &Digest) -> PathBuf {
         let h = hex(digest);
         self.root.join(&h[..2]).join(h)
+    }
+
+    /// Where copies of attachments under their own names live: `<D>/prompt-attachments/files/<reference>/<name>`.
+    pub fn copies_dir(&self) -> PathBuf {
+        let data_dir = self.root.ancestors().nth(BLOB_DIR.split('/').count()).unwrap_or(&self.root);
+        data_dir.join(ATTACHMENTS_DIR).join(COPIES_DIR)
+    }
+
+    /// Every folder of [`Self::copies_dir`]: the copies made of one attachment.
+    pub fn copies(&self, proof: &impl mixdog_fsio::ReadProof) -> std::io::Result<Vec<Copies>> {
+        match mixdog_statefile::list_dir(proof, &self.copies_dir()) {
+            Ok(names) => Ok(names.iter().filter_map(|name| self.copies_of(proof, name)).collect()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The copies of attachment `reference`; `None` where there are none, or its folder is reached through a link.
+    pub fn copies_of(&self, proof: &impl mixdog_fsio::ReadProof, reference: &str) -> Option<Copies> {
+        let digest = digest_of_reference(reference)?;
+        let (all, folder) = (self.copies_dir(), self.copies_dir().join(reference));
+        if mixdog_statefile::link_below(proof, all.parent()?.parent()?, &folder).is_some() {
+            return None;
+        }
+        let mut names = mixdog_statefile::list_dir(proof, &folder).ok()?;
+        names.sort();
+        let files = names.into_iter().map(|name| {
+            let meta = mixdog_fsio::symlink_metadata(proof, folder.join(&name)).ok();
+            let changed = meta.as_ref().and_then(|meta| meta.modified().ok()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (name, meta.map_or(0, |meta| meta.len()), changed)
+        });
+        let files: Vec<_> = files.collect();
+        let attached = mixdog_fsio::symlink_metadata(proof, self.path(&digest)).ok().map(|meta| meta.len());
+        let only = attached.is_none_or(|attached| files.iter().any(|(_, bytes, _)| *bytes != attached));
+        Some(Copies { reference: reference.to_owned(), files, folder, only })
+    }
+
+    /// Removes `copies` as long as they are what was found: the attachment itself stays, and a copy is made again when its
+    /// path is read ([`Self::kept_copy`]). One somebody worked in stays, and one whose attachment is not there whole.
+    pub fn remove_copies(&self, proof: &impl mixdog_fsio::WriteProof, copies: &Copies) -> std::io::Result<CopiesRemoved> {
+        match self.copies_of(proof, &copies.reference) {
+            Some(found) if found == *copies => {}
+            Some(_) => return Ok(CopiesRemoved::Changed),
+            None => return Ok(CopiesRemoved::Gone),
+        }
+        let Some(digest) = digest_of_reference(&copies.reference) else { return Ok(CopiesRemoved::Only) };
+        let attached = |path: PathBuf| mixdog_fsio::read(proof, path).is_ok_and(|bytes| digest_of(&bytes) == digest);
+        if copies.only || !attached(self.path(&digest)) || !copies.files.iter().all(|(name, ..)| attached(copies.folder.join(name))) {
+            return Ok(CopiesRemoved::Only);
+        }
+        let data = self.root.ancestors().nth(BLOB_DIR.split('/').count()).unwrap_or(&self.root);
+        let last = mixdog_statefile::Last { unused: true, unchanged: true, allowed: true };
+        let copy = copies.folder.join("copy");
+        mixdog_statefile::last_check(proof, &mixdog_statefile::kind_root(data, &copy), &copy, last).map_err(std::io::Error::other)?;
+        for (name, ..) in &copies.files {
+            mixdog_fsio::remove_file(proof, copies.folder.join(name))?;
+        }
+        mixdog_fsio::remove_dir(proof, &copies.folder)?;
+        Ok(CopiesRemoved::Gone)
+    }
+
+    /// The file `path` names when it is a copy under [`Self::copies_dir`], made again from its blob when it is gone; `None`
+    /// when the blob is gone too. A copy that is there keeps what was done to it, and any other path is answered as it is.
+    pub fn kept_copy<L: IoLane>(&self, lane: &InLane<L>, path: &str) -> Option<String> {
+        let own = || Some(path.to_owned());
+        let parts: Vec<&str> = path.rsplitn(5, ['/', '\\']).collect();
+        let [name, reference, COPIES_DIR, ATTACHMENTS_DIR, _] = parts[..] else { return own() };
+        let Some(digest) = digest_of_reference(reference) else { return own() };
+        let target = self.copies_dir().join(reference).join(name);
+        if Path::new(path).is_file() {
+            return own();
+        }
+        if !target.is_file() {
+            match self.read(lane, &digest) {
+                // A copy that cannot be written leaves the path as it is: reading it says what is wrong.
+                Ok(bytes) if crate::fsio::publish_file_with(&target, &bytes, Access::Inherit).is_err() => return own(),
+                Ok(_) => {}
+                Err(BlobError::Missing { .. } | BlobError::Corrupt { .. }) => return None,
+                Err(_) => return own(),
+            }
+        }
+        Some(target.to_string_lossy().into_owned())
+    }
+
+    /// [`Self::kept_copy`] for the store's own files alone, its blobs and their copies; `None` for any other path.
+    pub fn own_file<L: IoLane>(&self, lane: &InLane<L>, path: &str) -> Option<String> {
+        let kept = self.kept_copy(lane, path)?;
+        let copies = self.copies_dir();
+        let within = [copies.as_path(), &self.root].into_iter().find_map(|dir| Path::new(&kept).strip_prefix(dir).ok())?;
+        within.components().all(|part| matches!(part, std::path::Component::Normal(_))).then_some(kept)
     }
 
     /// [`Self::put_unlaned`] creating the file with `access` ([`crate::fsio::publish_file_with`], which needs no write

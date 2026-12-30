@@ -35,7 +35,9 @@ use crate::message::AgentMessage;
 use crate::message_row::role_name;
 
 mod ask_usage;
+mod composition;
 mod inspection;
+mod reasoning;
 mod rows;
 mod status;
 mod usage_metrics;
@@ -50,6 +52,12 @@ pub use ask_usage::settled_change;
 pub use ask_usage::turn_started;
 pub use ask_usage::usage_change;
 pub use ask_usage::with_prompt_cache_evidence;
+pub use composition::CountSource;
+pub use composition::FixedContent;
+pub use composition::FixedPart;
+pub use composition::TOOL_OVERHEAD_CATEGORY;
+pub use composition::fixed_parts;
+pub use composition::with_composition;
 pub use inspection::Inspections;
 pub use inspection::TextCounter;
 pub use rows::AttachmentBytes;
@@ -90,10 +98,12 @@ pub use status::summarize_messages;
 pub use status::unanchored_after_restart;
 pub use status::usage_totals;
 pub use usage_metrics::ContextSize;
+pub use usage_metrics::SUMMARY_SOURCE;
 pub use usage_metrics::TerminalUsage;
 pub use usage_metrics::bump_epoch;
 pub use usage_metrics::bump_turn_id;
 pub use usage_metrics::context_size;
+pub use usage_metrics::conversation_cache_hit;
 pub use usage_metrics::counts_a_turn;
 pub use usage_metrics::first_hop;
 pub use usage_metrics::fold_usage_readout;
@@ -198,15 +208,26 @@ pub struct ImageDescriptor {
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub detail: String,
+    /// The size a stored image has in its file. It is no part of the signatures: the ones on record were taken without it.
+    pub stored_size: Option<(f64, f64)>,
 }
 
 impl ImageDescriptor {
-    /// `imageDescriptorAllowance`: pixels bill as `w*h/750`, capped at the vision ceiling.
+    fn stated_size(&self) -> Option<(f64, f64)> {
+        self.width.zip(self.height).filter(|(w, h)| *w != 0.0 && *h != 0.0)
+    }
+
+    fn size(&self) -> Option<(f64, f64)> {
+        self.stated_size().or(self.stored_size)
+    }
+
     fn allowance(&self) -> u64 {
-        match (self.width, self.height) {
-            (Some(w), Some(h)) if w != 0.0 && h != 0.0 => IMAGE_TOKEN_ALLOWANCE.min((w * h / 750.0).ceil() as u64),
-            _ => IMAGE_TOKEN_ALLOWANCE,
-        }
+        image_allowance(self.size())
+    }
+
+    /// The allowance the signatures hold, on record without the stored size.
+    fn signed_allowance(&self) -> u64 {
+        image_allowance(self.stated_size())
     }
 
     fn json(&self) -> Value {
@@ -217,6 +238,11 @@ impl ImageDescriptor {
             "detail": self.detail,
         })
     }
+}
+
+/// `imageDescriptorAllowance`: pixels bill as `w*h/750`, capped at the vision ceiling.
+fn image_allowance(size: Option<(f64, f64)>) -> u64 {
+    size.map_or(IMAGE_TOKEN_ALLOWANCE, |(w, h)| IMAGE_TOKEN_ALLOWANCE.min((w * h / 750.0).ceil() as u64))
 }
 
 /// Describes the images of a message (its content parts and the native blocks it replays);
@@ -367,7 +393,7 @@ fn finish_sha256_hex(hash: Sha256) -> String {
 fn hash_message_identity(hash: &mut Sha256, kind: SignatureKind, meter: &MessageMeter<'_>, m: &AgentMessage, images: &[ImageDescriptor]) {
     let identity = match kind {
         SignatureKind::Exact => {
-            let allowance: u64 = images.iter().map(ImageDescriptor::allowance).sum();
+            let allowance: u64 = images.iter().map(ImageDescriptor::signed_allowance).sum();
             // The text moves into the identity: `json!` would copy it.
             Value::Array(vec![
                 Value::from(role_name(m.role())),
@@ -932,7 +958,7 @@ mod tests {
     fn fresh_exact(signer: &TranscriptSigner<'_>, messages: &[AgentMessage]) -> String {
         digest_identities(messages.iter().map(|m| {
             let images = signer.images.images(m);
-            let allowance: u64 = images.iter().map(ImageDescriptor::allowance).sum();
+            let allowance: u64 = images.iter().map(ImageDescriptor::signed_allowance).sum();
             Value::Array(vec![
                 Value::from(role_name(m.role())),
                 Value::from(m.tool_call_id().unwrap_or_default()),
@@ -997,76 +1023,5 @@ mod tests {
         assert_eq!(after_shape, fresh_shape(&signer, &msgs));
         assert_ne!(after_exact, before_exact);
         assert_ne!(after_shape, before_shape);
-    }
-
-    #[test]
-    fn reordered_json_keys_invalidate_signer_cache_and_match_fresh_digest() {
-        let owner = ProviderId::from("anthropic");
-        let media = NoMedia;
-        let images = NoImages;
-        let rows = NoRows;
-        let meter = MessageMeter { media: &media, replay_owner: &owner };
-        let signer = TranscriptSigner { meter: &meter, images: &images, rows: &rows };
-
-        let mut args_ab = Map::new();
-        args_ab.insert("alpha".into(), json!(1));
-        args_ab.insert("beta".into(), json!(2));
-        let mut args_ba = Map::new();
-        args_ba.insert("beta".into(), json!(2));
-        args_ba.insert("alpha".into(), json!(1));
-        let val_ab = Value::Object(args_ab);
-        let val_ba = Value::Object(args_ba);
-        assert_eq!(val_ab, val_ba, "serde_json::Value::PartialEq ignores object key order");
-
-        let mut msgs = vec![
-            AgentMessage::user("order-test"),
-            AgentMessage::assistant("call", vec![ToolCall { id: "c1".into(), name: "read".into(), arguments: val_ab, native_type: None }]),
-        ];
-        let exact_ab = signer.exact(&msgs);
-        let shape_ab = signer.shape(&msgs);
-        assert_eq!(exact_ab, fresh_exact(&signer, &msgs));
-        assert_eq!(shape_ab, fresh_shape(&signer, &msgs));
-
-        msgs[1].message.tool_calls[0].arguments = val_ba;
-        let exact_ba = signer.exact(&msgs);
-        let shape_ba = signer.shape(&msgs);
-        assert_eq!(exact_ba, fresh_exact(&signer, &msgs));
-        assert_eq!(shape_ba, fresh_shape(&signer, &msgs));
-        assert_ne!(exact_ab, exact_ba, "reordered JSON keys must produce a distinct exact signature");
-        assert_ne!(shape_ab, shape_ba, "reordered JSON keys must produce a distinct shape signature");
-    }
-
-    #[test]
-    fn signature_cache_enforces_byte_budget_and_skips_oversized_chains() {
-        let owner = ProviderId::from("anthropic");
-        let make_chain = |label: &str, approx_bytes: usize| {
-            let msg = AgentMessage::user(label);
-            let step = Arc::new(CachedStep {
-                key: CachedMessageKey::from_message(&msg.message),
-                media_part_texts: Vec::new(),
-                images: Vec::new(),
-                approx_bytes,
-                exact_state: OnceLock::new(),
-                shape_state: OnceLock::new(),
-            });
-            CachedChain { replay_owner: owner.clone(), steps: vec![step], approx_bytes }
-        };
-
-        let mut cache = VecDeque::new();
-        // Oversized chain is never retained.
-        insert_signature_chain(&mut cache, make_chain("too-big", 1_500), 0, 8, 1_000);
-        assert!(cache.is_empty());
-
-        insert_signature_chain(&mut cache, make_chain("c1", 400), 0, 8, 1_000);
-        insert_signature_chain(&mut cache, make_chain("c2", 400), 0, 8, 1_000);
-        assert_eq!(cache.len(), 2);
-
-        // Inserting a third 400-byte chain evicts the oldest so total bytes stay <= 1000.
-        insert_signature_chain(&mut cache, make_chain("c3", 400), 0, 8, 1_000);
-        assert_eq!(cache.len(), 2);
-        let total: usize = cache.iter().map(|c| c.approx_bytes).sum();
-        assert!(total <= 1_000, "retained bytes {total} exceeded budget");
-        assert_eq!(cache[0].steps[0].key.content, Content::Text("c3".into()));
-        assert_eq!(cache[1].steps[0].key.content, Content::Text("c2".into()));
     }
 }

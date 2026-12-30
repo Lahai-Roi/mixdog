@@ -264,6 +264,9 @@ pub struct ProxyOptions {
     /// releases it when the request ends.
     #[serde(default)]
     pub forked_transport_scope: bool,
+    /// Nobody waits for an answer: an empty one is not asked for again. A peer that predates this field asks again.
+    #[serde(default)]
+    pub may_end_empty: bool,
     /// The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_pin: Option<String>,
@@ -310,11 +313,14 @@ pub enum ProxyCall {
         provider: String,
         request: Box<ProxyRequest>,
     },
-    /// `listModels`; `refresh` re-reads the provider first (`_refreshModelCache`).
+    /// `listModels`; `refresh` re-reads the provider first (`_refreshModelCache`). `learnMedia` names the model whose `mediaWire`
+    /// was `unlearned` and that a file goes to now: the PC learns it before it lists. Only a PC that said so is sent it.
     #[serde(rename_all = "camelCase")]
     ListModels {
         provider: String,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        learn_media: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     QuotaUsable {
@@ -511,6 +517,8 @@ pub struct ProxyModel {
     pub reasoning_levels: Vec<String>,
     pub default_reasoning_level: Option<String>,
     pub supports_images: Option<bool>,
+    pub supports_audio_input: Option<bool>,
+    pub supports_video_input: Option<bool>,
     pub hidden: bool,
     pub raw: Option<JsonValue>,
     /// The kind of model the listing states (`chat`, `embedding`, ...).
@@ -526,6 +534,9 @@ pub struct ProxyModel {
     pub wire: Option<ProxyWireIds>,
     pub picker: ProxyPicker,
     pub first_response_budget: Option<ProxyBudget>,
+    /// The form the PC's endpoint takes the model's audio and video in; none from a PC that sends neither, `unlearned` while the PC
+    /// does not know it yet.
+    pub media_wire: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,6 +744,12 @@ pub enum ProxyEvent {
     #[serde(rename_all = "camelCase")]
     ProgressDelta {
         text: String,
+    },
+    /// The provider's live count of the attempt's thinking no text shows, a running total (`StreamEvent::ThinkingTokens`).
+    #[serde(rename_all = "camelCase")]
+    ThinkingTokens {
+        #[cfg_attr(feature = "codegen", ts(type = "number"))]
+        tokens: u64,
     },
     #[serde(rename_all = "camelCase")]
     ReasoningReplay {

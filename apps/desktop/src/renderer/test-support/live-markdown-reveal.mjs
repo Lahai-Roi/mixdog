@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
+import { LiveParseBudget } from '../live-parse-budget';
 import { parseMarkdownToHast } from '../markdown-ast';
 import { LiveMarkdownDocument } from '../markdown-document';
 import { MarkdownDocumentView } from '../MarkdownDocumentView';
@@ -234,7 +235,7 @@ function discardedCell(before, after, match, index) {
 }
 
 /** Where in `before` (shownOf) a character goes from `after` other than as allowed; -1: none. */
-export function lostFrom(before, after) {
+function lostFrom(before, after) {
   const match = new Array(before.length).fill(-1);
   const same = (a, b) => a.ch === b.ch && a.object === b.object;
   // What stayed as it was at either end matches as it stands.
@@ -400,7 +401,7 @@ function openLinkAt(block) {
  *  - a last word (after an open code span's or link's opener) the path grammar reads as a path still being written
  *    (`s://e`): it may yet become a file link.
  *  Everything before it is owed: no other text waits. */
-export function waitingFrom(text) {
+function waitingFrom(text) {
   if (endsInFence(text)) return text.length;
   let blank = 0;
   for (const gap of text.matchAll(/\n[ \t]*\n/g)) blank = gap.index + gap[0].length;
@@ -441,10 +442,23 @@ export function owedLetters(text) {
   return owedCache.get(owed);
 }
 
+/** A parse budget whose frames a test draws: `frame` starts the next one. */
+export function drawnBudget() {
+  let next = [];
+  const budget = new LiveParseBudget((run) => next.push(run));
+  const frame = () => {
+    const due = next;
+    next = [];
+    for (const run of due) run();
+  };
+  return { budget, frame };
+}
+
 /** A live reply driven by hand: its parses off the render wait in `pending` until a test answers them, in any order
  *  (`kind`: of a completed `block`, or of the `open` one).
+ *  Each delivery and each answer comes in a frame of its own, but for a `shared` budget (drawnBudget), its test's.
  *  `onParse` runs inside each main-thread parse; `shape`: what each parse gives, of its tree. */
-export function heldLiveDocument(onParse = () => {}, shape = (root) => root) {
+export function heldLiveDocument(onParse = () => {}, shape = (root) => root, shared = null) {
   const pending = [];
   const parsedNow = [];
   const hold = (kind) => (text) => new Promise((resolve) => pending.push({ kind, text, resolve }));
@@ -459,13 +473,21 @@ export function heldLiveDocument(onParse = () => {}, shape = (root) => root) {
       })
     );
   };
-  const doc = new LiveMarkdownDocument(() => {}, { block: hold('block'), open: hold('open'), sync });
+  const { budget, frame } = shared ?? drawnBudget();
+  const doc = new LiveMarkdownDocument(() => {}, { block: hold('block'), open: hold('open'), sync, budget });
+  const nextFrame = shared ? () => {} : frame;
+  const update = doc.update.bind(doc);
+  doc.update = (...delivered) => {
+    nextFrame();
+    return update(...delivered);
+  };
   const answer = async (entry) => {
     pending.splice(pending.indexOf(entry), 1);
     entry.resolve(shape(parseMarkdownToHast(entry.text)));
     await act(async () => {
       await new Promise((resolve) => setImmediate(resolve));
     });
+    nextFrame();
   };
   return { doc, pending, parsedNow, answer };
 }

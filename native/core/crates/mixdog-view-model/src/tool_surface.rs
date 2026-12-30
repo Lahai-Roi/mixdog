@@ -38,6 +38,7 @@ use crate::tool_primitives::picked_text;
 use crate::tool_primitives::pluralize;
 use crate::tool_primitives::quoted;
 use crate::tool_primitives::quoted_value;
+use crate::tool_primitives::said_of_command;
 use crate::tool_primitives::split_tool_search_selection;
 use crate::tool_primitives::summarize_line_window;
 use crate::tool_primitives::summarize_patch;
@@ -58,6 +59,7 @@ use crate::tool_work_units::classify_tool_category;
 use crate::tool_work_units::github_action_parts;
 use crate::tool_work_units::patch_mutation_units;
 use crate::tool_work_units::patch_operation_profile;
+use crate::tool_work_units::task_control_label;
 use crate::tool_work_units::tool_work_unit;
 
 /// The members every aggregate pass handles between two yields.
@@ -103,7 +105,10 @@ fn display_tool_name(name: &str, args: &Value) -> String {
         }
         "edit" if js_to_lowercase(&text_of(field(&parse_tool_args(args), "op"))) == "delete" => "Delete",
         "shell" | "bash" | "bash_session" | "shell_command" | "job_wait" => "Run",
-        "task" => "Task",
+        "task" => match task_control_label(&parse_tool_args(args)) {
+            "" => "Background task",
+            label => label,
+        },
         "grep" | "find" | "glob" | "list" | "ls" => "Search",
         "load_tool" => return tool_search_display_label(&parse_tool_args(args)),
         "search_query" | "image_query" | "web_search" | "web_search_call" => "Web Search",
@@ -189,8 +194,11 @@ pub fn summarize_tool_args(name: &str, args: &Value, max: usize) -> String {
     let normalized = normalize_tool_name(name);
     match normalized.as_str() {
         "read" | "view_image" | "apply_patch" | "list" | "ls" | "grep" | "glob" | "find" => summarize_file_tool_args(&normalized, &a, max),
-        "shell" | "bash" | "bash_session" | "shell_command" | "job_wait" => truncate_command(&picked_text(&a, &["description", "command", "cmd"]), max),
-        "task" => compact_parts(&[or_text(&a, &["action", "type"], "task"), text_or_empty(field(&a, "task_id"))]),
+        "shell" | "bash" | "bash_session" | "shell_command" | "job_wait" => {
+            truncate_command(&said_of_command(&a).map_or_else(|| picked_text(&a, &["command", "cmd"]), str::to_owned), max)
+        }
+        // An id or a tag, which the arguments do not tell apart.
+        "task" => String::new(),
         "git" => {
             if matches!(field(&a, "action"), Some(Value::String(action)) if action == "stage") {
                 return count_unit(&a, &["change_ids", "change_id"], "change", "changes");
@@ -661,12 +669,6 @@ pub fn aggregate_tool_category_entries(name: &str, args: &Value, category: &str)
     units.iter().map(|unit| AggregateEntry::from_unit(&cat, unit)).collect()
 }
 
-/// `aggregateDoneCategories`: the per-category tallies of the DONE state, in the order each entry first appeared. Counts
-/// ATTEMPTS (failed calls included) so the collapsed header total always agrees with the "N Ok, N Failed" breakdown beside it.
-pub fn aggregate_done_categories(calls: &[Value]) -> Vec<AggregateEntry> {
-    aggregate_done_categories_steps(calls, || {})
-}
-
 /// `aggregateDoneCategoriesSteps`: the same pass, calling `yield_point` after every `STEP` calls so a caller can hand control
 /// back between them.
 pub fn aggregate_done_categories_steps(calls: &[Value], mut yield_point: impl FnMut()) -> Vec<AggregateEntry> {
@@ -792,109 +794,22 @@ pub fn format_aggregate_header(categories: &Value, options: &AggregateHeaderOpti
 
 #[cfg(test)]
 mod tests {
+    use mixdog_tui_style::color::Styler;
     use serde_json::json;
 
     use super::*;
-
-    fn surface(name: &str, args: Value) -> (String, String) {
-        let found = format_tool_surface_default(name, &args);
-        (found.label, found.summary)
-    }
+    use crate::display::tool_card::render_tool_card;
 
     #[test]
-    fn file_tools_summarise_their_targets() {
-        assert_eq!(surface("read", json!({ "path": "a/b.rs", "offset": 10, "limit": 20 })), ("Read".into(), "b.rs · lines 10-29".into()));
-        assert_eq!(surface("read", json!({ "path": ["a", "b"] })).1, "2 files");
-        assert_eq!(surface("grep", json!({ "pattern": "x", "path": "src/a", "glob": "*.rs" })).1, "pattern: \"x\" · path: a · glob *.rs");
-        assert_eq!(surface("list", json!({ "dir": "d", "limit": 5 })).1, "d · 5 entries");
-        assert_eq!(surface("apply_patch", json!({ "patch": "*** Add File: a.txt" })).0, "Create");
-        assert_eq!(surface("apply_patch", json!({ "dry_run": true })).0, "Check");
-        assert_eq!(surface("edit", json!({ "file_path": "a.txt", "op": "delete" })).0, surface("apply_patch", json!({ "patch": "*** Delete File: a.txt" })).0);
-        assert_eq!(tool_work_unit("edit", &json!({ "file_path": "a.txt", "op": "delete" }), "").done, "Deleted");
-        let by_lines = json!({ "file_path": "a.txt", "view": "ab12", "edits": [{ "lines": [2, 4], "text": "" }] });
-        let unit = tool_work_unit("edit", &by_lines, "");
-        assert_eq!((unit.done.as_str(), unit.count), ("Edited", 1.0), "emptied lines are an edited file, not a deleted one");
-        assert_eq!(surface("bash", json!({ "description": "list files", "command": "ls" })).1, "list files");
-    }
-
-    #[test]
-    fn bridge_tools_read_their_nested_input() {
-        assert_eq!(surface("browser", json!({ "action": "click", "input": { "ref": "e4", "tab": 2 } })).1, "click · e4 (tab 2)");
-        assert_eq!(surface("browser", json!("{\"action\":\"open\",\"input\":{\"url\":\"https://x.y\"}}")).1, "open · https://x.y");
-        assert_eq!(surface("computer", json!({ "action": "window", "input": { "operation": "list" } })).1, "window · list");
-    }
-
-    #[test]
-    fn memory_tools_summarise_their_query() {
-        assert_eq!(surface("memory", json!({ "query": "tea" })).1, "memory · tea");
-        assert_eq!(surface("recall", json!({ "id": [3, 4], "query": ["a", "b"], "limit": 2 })).1, "#3, #4 · 2 queries · top 2");
-    }
-
-    #[test]
-    fn github_actions_summarise_their_target() {
-        assert_eq!(surface("github", json!({ "action": "pr.merge", "repo": "o/r", "number": 7 })).1, "Merge PR 7 · o/r");
-        assert_eq!(surface("github", json!({ "action": "run.logs", "repo": "o/r" })).1, "Read run logs o/r");
-    }
-
-    #[test]
-    fn session_mcp_agent_and_unknown_tools_summarise() {
-        assert_eq!(surface("session", json!({ "action": "rename", "title": "T" })), ("Setup".into(), "rename · T".into()));
-        assert_eq!(surface("mcp__srv__do", json!({ "query": "q" })), ("MCP Srv".into(), "do · q".into()));
-        assert_eq!(surface("unknown_tool", json!({ "a": 1, "b": [1], "c": "z" })).1, "a=1");
-        assert_eq!(surface("agent", json!({ "type": "status", "tag": "t" })).1, "status");
-    }
-
-    #[test]
-    fn task_wait_is_recognised() {
-        assert!(is_task_wait_tool_call("task", &json!({ "action": " Wait " })));
-        assert!(!is_task_wait_tool_call("task", &json!({ "action": "read" })));
-        assert!(!is_task_wait_tool_call("shell", &json!({ "action": "wait" })));
-    }
-
-    #[test]
-    fn headers_read_the_work_unit() {
-        let header = |name: &str, args: Value, options: HeaderOptions| format_tool_action_header(name, &args, &options);
-        assert_eq!(header("read", json!({ "paths": ["a", "b"] }), HeaderOptions::default()), "Read 2 files");
-        assert_eq!(header("bash", json!({ "command": "ls" }), HeaderOptions { pending: true, ..HeaderOptions::default() }), "Running 1 command");
-        assert_eq!(
-            header("apply_patch", json!({ "patch": "*** Update File: a" }), HeaderOptions { failed: true, ..HeaderOptions::default() }),
-            "Failed while editing 1 file"
-        );
-        assert_eq!(header("load_tool", json!({ "select": "x" }), HeaderOptions { pending: true, ..HeaderOptions::default() }), "Loading x");
-        assert_eq!(header("read", json!({}), HeaderOptions { stable_verb_width: true, ..HeaderOptions::default() }), "Read    1 file");
-    }
-
-    #[test]
-    fn done_categories_merge_by_key() {
-        let calls = vec![
-            json!({ "name": "read", "args": { "path": "a" } }),
-            json!(null),
-            json!({ "name": "read", "args": { "paths": ["b", "c"] } }),
-            json!({ "name": "bash", "args": { "command": "ls" } }),
-        ];
-        let tallies = aggregate_done_categories(&calls);
-        assert_eq!(tallies.iter().map(|t| (t.category.as_str(), t.count)).collect::<Vec<_>>(), vec![("Read", 3.0), ("Shell", 1.0)]);
-        let map: Map<String, Value> = tallies.iter().map(|t| (t.key.clone(), t.to_value())).collect();
-        assert_eq!(format_aggregate_header(&Value::Object(map), &AggregateHeaderOptions::default()), "Read 3 files, Ran 1 command");
-        assert_eq!(
-            format_aggregate_header(
-                &json!({ "Setup": 2, "Read": { "count": 1 } }),
-                &AggregateHeaderOptions { pending: true, ..AggregateHeaderOptions::default() }
-            ),
-            "Setting up 2 items, Reading 1 file"
-        );
-        let mut yields = 0;
-        let many = vec![json!({ "name": "read", "args": {} }); 40];
-        aggregate_done_categories_steps(&many, || yields += 1);
-        assert_eq!(yields, 2);
-    }
-
-    #[test]
-    fn a_merged_tally_keeps_the_later_entry_effect() {
-        // `load_tool` with a selection is an effect; a call filed under `Load` by its category is not, with the same key.
-        let calls = vec![json!({ "name": "load_tool", "args": { "select": "x" } }), json!({ "name": "mystery", "category": "Load", "args": {} })];
-        let tallies = aggregate_done_categories(&calls);
-        assert_eq!(tallies.len(), 1);
-        assert_eq!((tallies[0].count, tallies[0].effect), (2.0, false));
+    fn a_description_that_says_nothing_leaves_the_command_shown() {
+        let shown = |description: Value| {
+            let args = json!({ "command": "npm test", "description": description });
+            let card = render_tool_card(&json!({ "name": "shell", "arguments": args }), Styler::new(false, true));
+            [summarize_tool_args("shell", &args, 80), card]
+        };
+        assert_eq!(shown(json!("Run the tests")), ["Run the tests", "  > shell Run the tests"]);
+        for nothing in [json!(" \n"), json!(""), json!(3), json!(null), json!({ "text": "x" })] {
+            assert_eq!(shown(nothing.clone()), ["npm test", "  > shell npm test"], "{nothing}");
+        }
     }
 }

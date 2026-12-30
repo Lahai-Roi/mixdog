@@ -1,4 +1,4 @@
-import { type CSSProperties, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DesktopCapability } from '../../shared/contract';
 
@@ -6,6 +6,7 @@ import { PaneSurfaceGate } from '../PaneSurfaceGate';
 import { showDesktopToast, showErrorToast, useErrorToast } from '../notifications';
 import { ErrorNotice, errorMessageText, errorSummary } from '../ErrorNotice';
 import { t } from '../i18n';
+import { createKeyedReadCache } from '../keyed-read-cache';
 import { record } from '../record-utils';
 import { REMOTE_CONNECTION_READY_EVENT } from '../remote-connection-state';
 import { invalidateSidebarReferenceForMutation } from '../sidebar-reference-cache';
@@ -25,9 +26,10 @@ import {
   refreshCapabilitySections,
   invalidateCapabilitySettings,
   preloadCapabilitySettings,
+  outdatedSweepEnded,
 } from './capability-data';
 import { CategoryPanel } from './capability-panels';
-import { useDrawnPanelHeight, useSettingsFeeds } from './capability-settings-hooks';
+import { useSettingsFeeds } from './capability-settings-hooks';
 import { friendlyCapabilityError } from './remote-capability-guard';
 import { isHarnessCategory } from './settings-items';
 import { errorMessage } from '../editor-pane-session-errors';
@@ -104,7 +106,6 @@ export const CapabilitySettings = memo(function CapabilitySettings({
   onOpenCategory,
   createOpen = false,
   onCreateOpenChange,
-  portalConfirm = false,
 }: CapabilitySettingsProps) {
   const initialCache = getCachedCapabilitySettings(api);
   const [data, setData] = useState<Record<string, unknown>>(() => initialCache?.data || {});
@@ -119,44 +120,43 @@ export const CapabilitySettings = memo(function CapabilitySettings({
   categoryRef.current = category;
   const suppressSetupEcho = useRef(false);
   const previousCategoryRef = useRef<CapabilityCategory | null>(null);
-  const [revision, setRevision] = useState(0);
   const loadSequence = useRef(0);
+  const reading = useRef<Promise<void>>(Promise.resolve());
   // Tail of the in-flight mutation chain: capability calls run one after the
   // other so a burst of clicks lands in order instead of being dropped.
   const mutationChain = useRef<Promise<void>>(Promise.resolve());
   useErrorToast(error.summary, 'settings', error.raw);
 
-  // Saves waiting for the read of the stored settings that follows them.
-  const rereads = useRef<{ after: number; resolve(): void }[]>([]);
   const load = useCallback(
-    async (force = false) => {
-      const sequence = ++loadSequence.current;
-      const startedAt = performance.now();
-      const cached = getCachedCapabilitySettings(api);
-      if (cached) {
-        setData(cached.data);
-        setLoadError(cached.error);
+    (force = false): Promise<void> => {
+      const read = async () => {
+        const sequence = ++loadSequence.current;
+        const startedAt = performance.now();
+        const cached = getCachedCapabilitySettings(api);
+        if (cached) {
+          setData(cached.data);
+          setLoadError(cached.error);
+          setHydrating(false);
+        } else {
+          setLoadError('');
+          setHydrating(true);
+        }
+        // Cold settings stay behind one spinner until the complete snapshot lands.
+        // A warm refresh keeps the cached panel intact and adopts the final sweep
+        // in one React commit instead of inserting rows batch by batch.
+        const next = await preloadCapabilitySettings(api, force);
+        if (sequence !== loadSequence.current) return;
+        setData(next.data);
+        setLoadError(next.error);
         setHydrating(false);
-      } else {
-        setLoadError('');
-        setHydrating(true);
-      }
-      // Cold settings stay behind one spinner until the complete snapshot lands.
-      // A warm refresh keeps the cached panel intact and adopts the final sweep
-      // in one React commit instead of inserting rows batch by batch.
-      const next = await preloadCapabilitySettings(api, force);
-      if (sequence !== loadSequence.current) return;
-      setData(next.data);
-      setLoadError(next.error);
-      setHydrating(false);
-      const landed = rereads.current.filter((reread) => reread.after < sequence);
-      rereads.current = rereads.current.filter((reread) => reread.after >= sequence);
-      for (const reread of landed) reread.resolve();
-      // Perf diagnostics (dropped unless MIXDOG_DESKTOP_PERF=1): how long the
-      // panel showed skeleton/stale values before real data landed.
-      if (!cached) {
-        window.mixdogDesktop?.perfLog?.(`settings-hydrate ms=${(performance.now() - startedAt).toFixed(0)}`);
-      }
+        // Perf diagnostics (dropped unless MIXDOG_DESKTOP_PERF=1): how long the
+        // panel showed skeleton/stale values before real data landed.
+        if (!cached) {
+          window.mixdogDesktop?.perfLog?.(`settings-hydrate ms=${(performance.now() - startedAt).toFixed(0)}`);
+        }
+      };
+      reading.current = read();
+      return reading.current;
     },
     [api]
   );
@@ -166,8 +166,9 @@ export const CapabilitySettings = memo(function CapabilitySettings({
     const sections = await refreshCapabilitySections(api, HARNESS_SECTIONS);
     if (Object.keys(sections).length) setData((previous) => applySectionRefresh(previous, sections));
   }, [api]);
+  const [harnessReads] = useState(() => createKeyedReadCache<void>());
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: api, refreshNonce and revision are re-read triggers; load itself only reads api.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: api and refreshNonce are re-read triggers; load itself only reads api.
   useEffect(() => {
     // Idle warmup mounts hidden panels even with a cold cache. Only an
     // active panel requests data; reopening paints cached data then refreshes.
@@ -176,7 +177,7 @@ export const CapabilitySettings = memo(function CapabilitySettings({
     return () => {
       loadSequence.current += 1;
     };
-  }, [active, api, load, refreshNonce, revision]);
+  }, [active, api, load, refreshNonce]);
   useEffect(() => {
     if (!active || (category !== 'plugins' && category !== 'builtins' && category !== 'git')) return;
     const refresh = () => void load(true);
@@ -185,16 +186,22 @@ export const CapabilitySettings = memo(function CapabilitySettings({
   }, [active, category, load]);
   // A setup-tool change rewrites settings outside this panel: re-read now
   // while visible; a hidden panel refreshes on its next opening.
-  useEffect(
-    () =>
-      subscribeSetupChanges(() => {
-        if (suppressSetupEcho.current) return;
-        invalidateCapabilitySettings(api);
-        if (activeRef.current && isHarnessCategory(categoryRef.current)) void refreshHarness();
-        setRevision((value) => value + 1);
-      }),
-    [api, refreshHarness]
-  );
+  useEffect(() => {
+    let mounted = true;
+    const stop = subscribeSetupChanges(() => {
+      if (suppressSetupEcho.current) return;
+      invalidateCapabilitySettings(api);
+      if (!activeRef.current) return;
+      if (isHarnessCategory(categoryRef.current)) void harnessReads.refresh('harness', refreshHarness);
+      void outdatedSweepEnded(api).then(() => {
+        if (mounted && activeRef.current) void load(true);
+      });
+    });
+    return () => {
+      mounted = false;
+      stop();
+    };
+  }, [api, harnessReads, load, refreshHarness]);
   useEffect(() => {
     const previous = previousCategoryRef.current;
     previousCategoryRef.current = category;
@@ -229,6 +236,14 @@ export const CapabilitySettings = memo(function CapabilitySettings({
     };
   }, [active, extensionCategory, refreshExtensions]);
 
+  /** Ends with the newest read of the stored settings: one overtaken by a later read shows nothing. */
+  const settledRead = useCallback(async () => {
+    let read: Promise<void>;
+    do {
+      read = reading.current;
+      await read;
+    } while (read !== reading.current);
+  }, []);
   const run = useCallback(
     async <T,>(
       capability: DesktopCapability,
@@ -241,7 +256,6 @@ export const CapabilitySettings = memo(function CapabilitySettings({
       if (!api.invokeCapability || hydrating) return undefined;
       const probe = UNQUEUED_PROBES.has(capability);
       const previous = probe ? undefined : mutationChain.current;
-      let reread = Promise.resolve();
       const task = (async (): Promise<T | undefined> => {
         try {
           await previous;
@@ -269,9 +283,7 @@ export const CapabilitySettings = memo(function CapabilitySettings({
             // the full sweep below only reconciles the rest.
             if (extensionCategory) await refreshExtensions();
             if (harnessCategory) await refreshHarness();
-            const after = loadSequence.current;
-            reread = new Promise((resolve) => rereads.current.push({ after, resolve }));
-            setRevision((value) => value + 1);
+            if (activeRef.current) void load(true);
           }
           if (capability === 'updatePlugin' || capability === 'addPlugin') {
             showPluginResultToast(capability, result.value, args);
@@ -297,15 +309,18 @@ export const CapabilitySettings = memo(function CapabilitySettings({
           () => undefined
         );
       }
-      void trackSwitchSave(
-        task.then(
-          () => reread,
-          () => undefined
-        )
-      );
+      void trackSwitchSave(task.then(settledRead, () => undefined));
       return task;
     },
-    [api, extensionCategory, harnessCategory, hydrating, refreshExtensions, refreshHarness]
+    [api, extensionCategory, harnessCategory, hydrating, load, refreshExtensions, refreshHarness, settledRead]
+  );
+  const save = useCallback(
+    async <T,>(capability: DesktopCapability, args: unknown[]): Promise<T | undefined> => {
+      const saved = await run<T>(capability, args);
+      if (saved !== undefined) await settledRead();
+      return saved;
+    },
+    [run, settledRead]
   );
 
   /** Runs a host call under a pending key and shows its failure. */
@@ -350,6 +365,7 @@ export const CapabilitySettings = memo(function CapabilitySettings({
       snapshot: liveSnapshot,
       pending: effectivePending,
       run,
+      save,
       refreshExtensions,
       refreshHarness,
       confirm,
@@ -380,21 +396,14 @@ export const CapabilitySettings = memo(function CapabilitySettings({
       refreshExtensions,
       refreshHarness,
       run,
+      save,
       updaterState,
     ]
   );
 
-  const { contentRef, reservedHeight } = useDrawnPanelHeight(category);
-
   return (
     <PaneSurfaceGate ready label={t('Loading settings…')}>
-      <div
-        className="capability-settings-content"
-        ref={contentRef}
-        style={
-          reservedHeight ? ({ '--settings-panel-reserved-height': `${reservedHeight}px` } as CSSProperties) : undefined
-        }
-      >
+      <div className="capability-settings-content">
         {loadError && (
           <ErrorNotice
             failed={t("Couldn't load some settings.")}
@@ -404,9 +413,7 @@ export const CapabilitySettings = memo(function CapabilitySettings({
           />
         )}
         <CategoryPanel category={category} context={context} />
-        {confirmation && (
-          <SettingsConfirmDialog options={confirmation} portal={portalConfirm} onClose={() => setConfirmation(null)} />
-        )}
+        {confirmation && <SettingsConfirmDialog options={confirmation} onClose={() => setConfirmation(null)} />}
       </div>
     </PaneSurfaceGate>
   );

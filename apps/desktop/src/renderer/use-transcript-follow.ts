@@ -46,7 +46,7 @@ import { type TouchContacts, useFollowTouch } from './use-follow-touch';
 export {
   registerTranscriptScrollGeometry,
   transcriptScrollExtent,
-  transcriptScrollPosition,
+  scrollMetrics,
 } from './transcript-follow-rules';
 export {
   TRANSCRIPT_OVERFLOW_ANCHOR,
@@ -94,8 +94,9 @@ interface TranscriptFollow {
   arm(): void;
   /** Whether newer history rows lie below the rendered stretch (its bottom is not the live end). */
   setHasNewer(hasNewer: boolean): void;
-  /** Reported by the virtual timeline for every offset IT writes. */
-  markProgrammaticScroll(top: number, intended?: number): void;
+  /** Reported by the virtual timeline for every offset IT writes. `from`: the offset before it, for one that keeps the
+   *  reader's rows where they are. */
+  markProgrammaticScroll(top: number, intended?: number, from?: number): void;
 }
 
 /** A row's laid-out height; nothing once it left the page. */
@@ -215,8 +216,8 @@ export function useTranscriptFollow({
    *  inside the core's end band was reversed before the release could land. */
   setAnchorBottomRef?: MutableRefObject<(bottom: boolean, held?: boolean) => void>;
   /** Bottom correction requests cross this boundary; the hook never writes
-   *  scrollTop itself. TranscriptList resolves them through virtual-core. */
-  scrollToEndRef?: MutableRefObject<(behavior?: ScrollBehavior) => void>;
+   *  scrollTop itself. TranscriptList pins the end. */
+  scrollToEndRef?: MutableRefObject<() => void>;
 }): TranscriptFollow {
   const [following, setFollowing] = useState(true);
   const followingRef = useRef(true);
@@ -231,15 +232,16 @@ export function useTranscriptFollow({
     forgetWrites,
   } = useProgrammaticWrites();
   // A write while following is where follow holds the view from now on: what the reader moves before the write's
-  // own scroll event is judged from there, its direction too.
+  // own scroll event is judged from there, its direction too. One that keeps the reader's rows takes the place follow
+  // holds along: how far the reader has gone from it stays what it was.
   const markProgrammaticScroll = useCallback(
-    (top: number, intended?: number) => {
+    (top: number, intended?: number, from?: number) => {
       markWrite(top, intended);
       if (!followingRef.current) return;
       const element = viewport.current;
+      keptTop.current = from === undefined ? top : (keptTop.current ?? lastNativeTop.current) + top - from;
       lastNativeTop.current = top;
       lastTop.current = top + (element ? transcriptScrollDeviation(element) : 0);
-      keptTop.current = lastTop.current;
     },
     [keptTop, lastNativeTop, lastTop, markWrite, viewport]
   );
@@ -264,6 +266,9 @@ export function useTranscriptFollow({
   const session = useCallback(() => sessionKeyRef.current, []);
   const pane = useReaderPane();
   const opening = useCallback(() => pendingReaderPlace(pane, sessionKeyRef.current) !== null, [pane]);
+  const active = useSurfaceActive();
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const { showJump, scheduleScrollState, forgetOffEnd } = useJumpButtonState({
     followingRef,
     holds: endHeld,
@@ -272,6 +277,7 @@ export function useTranscriptFollow({
     opening,
     atEnd: settleAtEnd,
     hasNewer,
+    shown: activeRef,
   });
   const setHasNewer = useCallback(
     (next: boolean) => {
@@ -350,7 +356,7 @@ export function useTranscriptFollow({
       if (force && !followingRef.current) publish(true);
       if (!force && (!followingRef.current || endHeld())) return;
       const metrics = scrollMetrics(element);
-      if (distanceFromBottom(metrics) < 2) return;
+      if (distanceFromBottom(metrics) < END_TOLERANCE_PX) return;
       if (transcriptScrollDiagnosticsEnabled()) {
         logTranscriptScroll('follow-request', {
           force,
@@ -358,7 +364,7 @@ export function useTranscriptFollow({
           distance: distanceFromBottom(metrics),
         });
       }
-      scrollToEndRef?.current?.('auto');
+      scrollToEndRef?.current?.();
     },
     [endHeld, publish, scrollToEndRef, viewport]
   );
@@ -371,7 +377,9 @@ export function useTranscriptFollow({
     // A new press takes the place of one whose release never came.
     forgetPress.current();
     const wasHeld = endHeld();
+    const element = viewport.current;
     barPressed.current = true;
+    element?.setAttribute('data-bar-held', '');
     nativeAt.current = Date.now();
     nativeMotionAt.current = 0;
     if (followingRef.current && !wasHeld) {
@@ -381,6 +389,7 @@ export function useTranscriptFollow({
     }
     const forget = (): void => {
       unlisten();
+      element?.removeAttribute('data-bar-held');
       releasePress.current = () => undefined;
       forgetPress.current = () => undefined;
     };
@@ -720,9 +729,6 @@ export function useTranscriptFollow({
   // Standing at the end is following: with nothing of the reader's in flight (a gesture, a press, a place the pane is
   // being opened at or still owes), a view with follow off that stands at the end takes follow back. A surface off
   // screen waits.
-  const active = useSurfaceActive();
-  const activeRef = useRef(active);
-  activeRef.current = active;
   settleAtEnd.current = () => {
     if (!activeRef.current || hasNewerRef.current) return false;
     if (

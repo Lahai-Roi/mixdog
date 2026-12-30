@@ -8,6 +8,8 @@ export type JobRow = {
   kind: 'shell';
   /** The shell command. */
   label: string;
+  /** The command that does its work, as the core names it (`row_label`); the whole command where it names none. */
+  title: string;
   startedAt: number;
   /** A shell job that already exited and stays listed until dismissed. */
   finished?: boolean;
@@ -75,25 +77,6 @@ export function concludedShellRows(rows: readonly JobRow[]): JobRow[] {
   return rows.filter((row) => row.finished === true && (row.delivered === true || row.undeliverable === true));
 }
 
-/** A shell command's title for its row: the first command, without what it is
- *  piped, chained or redirected into. Quoted text is never cut. */
-export function shellCommandTitle(command: string): string {
-  let quote = '';
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index];
-    if (quote) {
-      if (char === quote) quote = '';
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    } else if (char === '|' || char === ';' || char === '>' || char === '\n' || command.startsWith('&&', index)) {
-      // A redirect names its stream just before the mark (2>&1).
-      const end = char === '>' && /\s\d$/.test(command.slice(0, index)) ? index - 1 : index;
-      return command.slice(0, end).trim() || command;
-    }
-  }
-  return command;
-}
-
 /** The shell row keys a dismissal may prune against: only a real lane's shell
  *  status is authoritative, never a stored transcript preview or no lane. */
 export function listedShellKeys(
@@ -103,6 +86,8 @@ export function listedShellKeys(
   return lane && lane.transcriptPreview !== true ? new Set(rows.map((row) => row.key)) : null;
 }
 
+const titleOf = (job: { label?: unknown; command?: unknown }): string => String(job.label || job.command || '').trim();
+
 /** Running shell jobs newest first, then finished shells (not in `dismissed`,
  *  newest finish first). Agents are listed from the agent pool instead. */
 export function backgroundJobRows(snapshot: Snapshot, dismissed: ReadonlySet<string> = new Set()): JobRow[] {
@@ -111,6 +96,7 @@ export function backgroundJobRows(snapshot: Snapshot, dismissed: ReadonlySet<str
       key: `shell:${String(job.taskId || job.task_id || index)}`,
       kind: 'shell' as const,
       label: String(job.command || '').trim(),
+      title: titleOf(job),
       startedAt: timeMs(job.startedAt),
       finished: true,
       exitCode: Number.isInteger(job.exitCode) ? (job.exitCode as number) : null,
@@ -128,6 +114,7 @@ export function backgroundJobRows(snapshot: Snapshot, dismissed: ReadonlySet<str
       key: `shell:${String(job.taskId || job.task_id || index)}`,
       kind: 'shell' as const,
       label: String(job.command || '').trim(),
+      title: titleOf(job),
       startedAt: timeMs(job.startedAt),
       taskId: String(job.taskId || job.task_id || ''),
       cwd: String(job.cwd || ''),
@@ -135,6 +122,20 @@ export function backgroundJobRows(snapshot: Snapshot, dismissed: ReadonlySet<str
     }))
     .sort((a, b) => b.startedAt - a.startedAt);
   return [...shell, ...finishedShell];
+}
+
+/** Half of the commands that move to the background on their own end within three seconds: a shell is listed once its
+ *  command has run this long, so those do not appear only to vanish. */
+export const SHELL_LISTED_AFTER_MS = 5000;
+
+/** The rows to list, and when the next one joins them (0 when none will): a command that ended sooner never does. A held
+ *  folder is always listed: only the user can release it. */
+export function listedShellRows(rows: JobRow[], now: number): { rows: JobRow[]; nextAt: number } {
+  const listedAt = (row: JobRow) => (row.terminationUnconfirmed ? 0 : row.startedAt + SHELL_LISTED_AFTER_MS);
+  const listed = rows.filter((row) => listedAt(row) <= (row.finishedAt || now));
+  if (listed.length === rows.length) return { rows, nextAt: 0 };
+  const waiting = rows.filter((row) => !row.finishedAt && listedAt(row) > now);
+  return { rows: listed, nextAt: waiting.length ? Math.min(...waiting.map(listedAt)) : 0 };
 }
 
 /** How long a running shell that left the host's running list may wait for its

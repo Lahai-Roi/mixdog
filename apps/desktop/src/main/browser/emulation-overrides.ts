@@ -7,9 +7,14 @@ import type { BrowserCdpPort } from './cdp';
 import type { BrowserCommand } from './host-types';
 import { type NetworkProfile, UNTHROTTLED_NETWORK } from './emulation-validation';
 
-export async function resetEmulation(cdp: BrowserCdpPort, guest: WebContents, signal?: AbortSignal): Promise<void> {
+export async function resetEmulation(
+  cdp: BrowserCdpPort,
+  guest: WebContents,
+  signal?: AbortSignal,
+  metricsSent?: () => void
+): Promise<void> {
   await Promise.all([
-    cdp.call(guest, 'Emulation.clearDeviceMetricsOverride', {}, signal),
+    cdp.call(guest, 'Emulation.clearDeviceMetricsOverride', {}, signal, { beforeDispatch: metricsSent }),
     cdp.call(guest, 'Emulation.setTouchEmulationEnabled', { enabled: false }, signal),
     // Back to the partition's own identity, which is itself an override.
     cdp.call(guest, 'Network.setUserAgentOverride', browserUserAgentOverride(guest.getUserAgent()), signal),
@@ -27,12 +32,11 @@ export function screenOrientation(landscape: boolean): BrowserDeviceMetrics['scr
   return landscape ? { type: 'landscapePrimary', angle: 90 } : { type: 'portraitPrimary', angle: 0 };
 }
 
-export async function applyViewportOverride(
-  cdp: BrowserCdpPort,
-  guest: WebContents,
-  command: BrowserCommand,
-  signal?: AbortSignal
-): Promise<{ label: string; viewport: { width: number; height: number }; metrics: BrowserDeviceMetrics }> {
+export function viewportOverride(command: BrowserCommand): {
+  label: string;
+  viewport: { width: number; height: number };
+  metrics: BrowserDeviceMetrics;
+} {
   const width = Math.min(3840, Math.max(200, Math.trunc(command.width as number)));
   const height = Math.min(3840, Math.max(200, Math.trunc(command.height as number)));
   const deviceScaleFactor = Math.min(
@@ -48,7 +52,6 @@ export async function applyViewportOverride(
     screenHeight: height,
     screenOrientation: screenOrientation(command.orientation === 'landscape'),
   };
-  await cdp.call(guest, 'Emulation.setDeviceMetricsOverride', metrics, signal);
   return {
     label: `${width}x${height}@${deviceScaleFactor}${command.mobile ? ' mobile' : ''}`,
     viewport: { width, height },

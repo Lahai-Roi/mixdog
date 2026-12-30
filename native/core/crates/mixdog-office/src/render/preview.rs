@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use mixdog_fsio::Unlaned;
@@ -51,6 +52,8 @@ pub struct View {
     pub cacheable: bool,
     /// Set by the drawing, whether it then succeeds or not.
     pub rewritten: Mutex<Option<Rewritten>>,
+    /// Set by the drawing when Microsoft Office saved the document for it.
+    pub office_wrote: AtomicBool,
 }
 
 impl View {
@@ -71,6 +74,7 @@ impl View {
                 && session.com.ownership.as_deref() == Some("owned")
                 && session.com.visible != Some(true),
             rewritten: Mutex::default(),
+            office_wrote: AtomicBool::default(),
         }
     }
 
@@ -344,8 +348,12 @@ async fn export_if_stale<E: RenderEngine>(engine: &E, handle: &SessionHandle, vi
     let office_own = view.backend == Backend::MicrosoftOfficeCom && view.cacheable && holds_own_file(&Unlaned, handle);
     let exported = engine.export_document(view, asked).await;
     let rewritten = view.rewritten.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if view.office_wrote.load(Ordering::Relaxed) {
+        lock(handle).wrote_document = true;
+    }
     if let Some(Rewritten { before, after }) = rewritten {
         let mut session = lock(handle);
+        session.wrote_document = true;
         // The session's own file is so still; one somebody saved while the document was drawn is theirs.
         session.written = if session.written == before { session.written.as_ref().map(|_| after) } else { None };
     }

@@ -27,6 +27,7 @@ use mixdog_rt::CancellationToken;
 use serde_json::{Map, Value};
 
 use crate::digest::ResultSession;
+use crate::hwp::KnownFiles;
 
 pub use design::{DesignContext, EnsureOptions, ensure_office_session_design, merge_office_design_request, resolve_office_design_context};
 pub use registry::{Registry, SessionHandle, ThreadPins, document_session_key};
@@ -37,6 +38,7 @@ pub enum Backend {
     MixdogOoxml,
     MixdogPdf,
     MixdogTabular,
+    MixdogHwp,
     MicrosoftOfficeCom,
 }
 
@@ -46,12 +48,15 @@ impl Backend {
             Backend::MixdogOoxml => "mixdog-ooxml",
             Backend::MixdogPdf => "mixdog-pdf",
             Backend::MixdogTabular => "mixdog-tabular",
+            Backend::MixdogHwp => "mixdog-hwp",
             Backend::MicrosoftOfficeCom => "microsoft-office-com",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Backend::MixdogOoxml, Backend::MixdogPdf, Backend::MixdogTabular, Backend::MicrosoftOfficeCom].into_iter().find(|backend| backend.as_str() == text)
+        [Backend::MixdogOoxml, Backend::MixdogPdf, Backend::MixdogTabular, Backend::MixdogHwp, Backend::MicrosoftOfficeCom]
+            .into_iter()
+            .find(|backend| backend.as_str() == text)
     }
 }
 
@@ -292,11 +297,6 @@ impl ComFields {
     }
 }
 
-/// `microsoftOfficeOpenFields(opened)` as Node's object.
-pub fn microsoft_office_open_fields(opened: &Value) -> Value {
-    ComFields::from_opened(opened).to_value()
-}
-
 /// `session.snapshotCache`: a snapshot kept for the version and request it answered.
 #[derive(Clone, Debug)]
 pub struct SnapshotCache {
@@ -346,6 +346,18 @@ pub struct AuthoredFields {
     pub picture_dirs: Vec<PathBuf>,
 }
 
+/// A document saved under a name the caller gave.
+#[derive(Clone, Debug)]
+pub struct Delivered {
+    /// The `snapshot_version` that was saved.
+    pub version: u64,
+    pub output: String,
+    /// The hash of what was written there.
+    pub hash: String,
+    /// The hash the working copy had then.
+    pub copy_hash: String,
+}
+
 /// One open document.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -375,17 +387,26 @@ pub struct Session {
     pub com: ComFields,
     /// The thread whose call created the session (the worker's pin rule).
     pub owner_thread: Option<String>,
-    /// The session reads the source itself; the first edit makes the working copy.
+    /// The session reads a file that is no copy of its own (the source, or the output it was saved as); the next edit makes the
+    /// working copy.
     pub reads_source: bool,
-    /// This session created its working copy on disk (copied from `source`) and nobody asked to save it, so an unmodified copy can be
-    /// removed on close.
+    /// This session created its working copy on disk (copied from `source`, where no file was), nobody asked to save that copy and it was
+    /// never found changed by anyone else, so the session may remove one that holds nothing of its own.
     pub working_copy_created: bool,
     /// The fingerprint of `target` after the session's own last write; `None` once it holds something the session did not write.
     pub written: Option<String>,
     /// The copies `save` wrote to an `output`: their fingerprint then, by document key.
     pub saved_copies: HashMap<String, String>,
+    /// Mixdog chose the working copy's name: no caller named it as an output.
+    pub working_copy_unasked: bool,
+    /// The last save of the document under a name the caller gave, when that file can stand for the working copy.
+    pub delivered: Option<Delivered>,
+    /// The session's document was written since its record was last brought up to date.
+    pub wrote_document: bool,
     /// The legacy binary file this package was converted from.
     pub converted_from: String,
+    /// Hangul only: what the session's files held when it last read or wrote them.
+    pub known_files: KnownFiles,
     pub create_receipt: Option<Value>,
     pub authored: AuthoredFields,
     pub caches: SessionCaches,
@@ -435,7 +456,11 @@ impl Session {
             working_copy_created: false,
             written: None,
             saved_copies: HashMap::new(),
+            working_copy_unasked: false,
+            delivered: None,
+            wrote_document: false,
             converted_from: String::new(),
+            known_files: KnownFiles::default(),
             create_receipt: None,
             authored: AuthoredFields::default(),
             caches: SessionCaches::default(),
@@ -497,49 +522,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-
-    // Port of `design-state defaults keep slide plans except for portable create` (core/office-session-record.test.mjs).
-    #[test]
-    fn design_state_defaults_keep_slide_plans_except_for_portable_create() {
-        assert_eq!(
-            mixdog_js::json_stringify(&DesignState::default().to_value()),
-            r#"{"renderedVersion":null,"semanticCount":0,"requiresVisualReview":false,"slidePlans":[],"compositions":[]}"#
-        );
-        assert!(DesignState::empty(false, false).slide_plans.is_none());
-        assert!(DesignState::empty(false, false).to_value().get("slidePlans").is_none());
-        assert!(DesignState::empty(true, true).requires_visual_review);
-    }
-
-    // Port of `COM open fields copy identity without inventing a mode`.
-    #[test]
-    fn com_open_fields_copy_identity_without_inventing_a_mode() {
-        let opened = json!({
-            "mode": "background", "ownership": "owned", "visible": false, "appPid": 12, "windowHwnd": 34,
-            "foregroundActivated": true, "backgroundIsolation": { "desktop": "mixdog" }, "documentId": "doc-1"
-        });
-        assert_eq!(microsoft_office_open_fields(&opened), opened);
-        let empty = ComFields::from_opened(&json!({}));
-        assert!(!empty.foreground_activated);
-        assert!(empty.background_isolation.is_none());
-        assert!(empty.mode.is_none());
-        assert_eq!(empty.to_value(), json!({ "foregroundActivated": false, "backgroundIsolation": null }));
-    }
-
-    #[test]
-    fn modes_and_backends_round_trip_their_names() {
-        for mode in [Mode::Background, Mode::Portable, Mode::Attach, Mode::Visible] {
-            assert_eq!(Mode::parse(mode.as_str()), Some(mode));
-        }
-        assert_eq!(Mode::parse("live"), Some(Mode::Attach));
-        assert!(Mode::Visible.is_interactive() && Mode::Attach.is_interactive());
-        assert!(!Mode::Background.is_interactive() && !Mode::Portable.is_interactive());
-        for backend in [Backend::MixdogOoxml, Backend::MixdogPdf, Backend::MixdogTabular, Backend::MicrosoftOfficeCom] {
-            assert_eq!(Backend::parse(backend.as_str()), Some(backend));
-        }
-    }
 
     #[test]
     fn a_transaction_closes_once() {

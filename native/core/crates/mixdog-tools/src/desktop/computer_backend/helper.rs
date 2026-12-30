@@ -44,6 +44,7 @@ use super::bridge_unavailable;
 use super::computer_env;
 use super::is_lifecycle;
 use super::locked;
+use super::name_secrets;
 use super::reply::HOST_EXITED_TEXT;
 use super::reply::LineSplitter;
 use super::reply::Waiter;
@@ -627,6 +628,7 @@ impl ProcessComputerBackend {
             computer_feedback::mark(&mut command, self.desktop.as_ref());
         }
         let lifecycle = is_lifecycle(text(&command, "action"));
+        name_secrets(&mut command, &self.shared.secrets, &self.config.session_id);
         let act = act_of(&command).map(str::to_owned);
         let press = Press::of(&command);
         let line = Value::Object(command).to_string();

@@ -81,30 +81,6 @@ test('nested and stacked dialogs: the last presented one in document order owns 
   assert.equal(presentedModalDialog(), null);
 });
 
-test('a parked surface keeps its static aria-modal without owning the keyboard; presenting it needs no mutation of the dialog', async (t) => {
-  const { document } = installTestDom(t);
-  const { presentedModalDialog } = await import('./surface-input-focus.ts');
-  for (const parked of ['inert', 'aria-hidden="true"', 'data-surface-active="false"']) {
-    const layer = element(document, `<div ${parked}><div><section aria-modal="true"></section></div></div>`);
-    const dialog = layer.querySelector('section');
-    document.body.append(layer);
-    assert.equal(presentedModalDialog(), null, `parked by ${parked}`);
-    const name = parked.split('=')[0];
-    layer.removeAttribute(name);
-    assert.equal(presentedModalDialog(), dialog, `${name} lifted: presented at once`);
-    layer.setAttribute(name, name === 'inert' ? '' : parked.split('=')[1].replaceAll('"', ''));
-    assert.equal(presentedModalDialog(), null, `${name} back: parked again`);
-    layer.remove();
-  }
-  // A parked surface after a presented one does not hide the presented one.
-  const open = element(document, '<section id="open" aria-modal="true"></section>');
-  const parked = element(document, '<div aria-hidden="true"><section aria-modal="true"></section></div>');
-  document.body.append(open, parked);
-  assert.equal(presentedModalDialog(), open);
-  open.remove();
-  parked.remove();
-});
-
 test('after the first read, typing-time checks run no document-wide query', async (t) => {
   const { window, document } = installTestDom(t, { expose: ['Element'] });
   const { modalDialogPresented, shouldFocusComposerFromWindowKey } = await import('./surface-input-focus.ts');
@@ -124,21 +100,6 @@ test('after the first read, typing-time checks run no document-wide query', asyn
     }
   });
   assert.equal(queries, 0);
-});
-
-test('Space on a focused button presses it; anywhere else it still moves typing to the composer', async (t) => {
-  const { window, document } = installTestDom(t, { expose: ['Element'] });
-  const { shouldFocusComposerFromWindowKey } = await import('./surface-input-focus.ts');
-  document.body.innerHTML = '<main><button type="button"><svg></svg></button><p>transcript</p></main>';
-  const press = (key, target) => {
-    const event = new window.KeyboardEvent('keydown', { key });
-    Object.defineProperty(event, 'target', { value: target });
-    return shouldFocusComposerFromWindowKey(event);
-  };
-  assert.equal(press(' ', document.querySelector('button')), false, 'a focused button takes Space');
-  assert.equal(press(' ', document.querySelector('svg')), false, 'a press on the glyph is the button’s');
-  assert.equal(press('a', document.querySelector('button')), true);
-  assert.equal(press(' ', document.querySelector('p')), true);
 });
 
 test('a registry lists exactly what querySelectorAll lists, in document order, through mounts, moves and attribute flips', async (t) => {

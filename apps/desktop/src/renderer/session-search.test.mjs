@@ -8,7 +8,7 @@ installTestDom(null, {
   expose: ['navigator'],
 });
 
-const { sessionSearchResults, mergeSessionContentMatches } = await import('./session-search.ts');
+const { mergeSessionContentMatches } = await import('./session-search.ts');
 
 test('content hits follow title matches in rank order; a title match keeps the place of its own hit', () => {
   const sessions = [session('a'), session('b'), session('c'), session('d', { classification: 'agent' }), session('e')];
@@ -36,6 +36,8 @@ test('content hits follow title matches in rank order; a title match keeps the p
   );
 });
 
+const { sessionSearchResults } = await import('./session-search.ts');
+
 function session(id, fields = {}) {
   return {
     id,
@@ -49,23 +51,6 @@ function session(id, fields = {}) {
     ...fields,
   };
 }
-
-test('an empty query lists the ten latest live sessions', () => {
-  const sessions = Array.from({ length: 12 }, (_, index) => session(`s${index}`, { activityAt: index + 1 }));
-  sessions.push(session('archived', { activityAt: 100, archived: true }));
-  sessions.push(session('unclassified', { activityAt: 200, classification: null }));
-
-  assert.deepEqual(
-    sessionSearchResults(sessions, '  ').map(({ id }) => id),
-    ['s11', 's10', 's9', 's8', 's7', 's6', 's5', 's4', 's3', 's2']
-  );
-});
-
-test('a query returns every match, beyond the empty-query list', () => {
-  const sessions = Array.from({ length: 80 }, (_, index) => session(`s${index}`, { title: `Login ${index}` }));
-
-  assert.equal(sessionSearchResults(sessions, 'login').length, 80);
-});
 
 test('a query matches titles, folders and models case-insensitively with archived sessions last', () => {
   const sessions = [

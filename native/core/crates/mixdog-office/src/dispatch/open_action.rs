@@ -11,11 +11,12 @@ use serde_json::{Map, Value};
 
 use crate::actions::{ComSessions, Host, Machine};
 use crate::batch::{BatchHost, apply_batch};
+use crate::hwp;
 use crate::render::RenderEngine;
 use crate::session::create::{create_session, initial_office_operations, remove_failed_create};
 use crate::session::open::{OpenedSession, SessionCloser, SessionEnv, open_session};
 use crate::session::registry::lock;
-use crate::session::working_copy::OwnCopy;
+use crate::session::working_copy::{bring_back, note_earlier_edits, remember_edit, remove_unedited_copy};
 use crate::session::{EnsureOptions, Session, SessionHandle, ensure_office_session_design};
 use crate::snapshot::snapshot;
 use crate::transactions::TransactionError;
@@ -99,9 +100,13 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         if action == "create" {
             remove_failed_create(self.design().lane, opened, initial_edit_settled);
         } else {
-            let unedited = OwnCopy::unedited(&lock(&opened.handle));
-            if let Some(copy) = unedited {
-                copy.remove(self.design().lane);
+            let (lane, env) = (self.design().lane, self.environment());
+            if remove_unedited_copy(lane, env, &opened.handle) {
+                let session = lock(&opened.handle);
+                // The earlier copy that made way for the failed call has its name again.
+                if let Some(aside) = session.create_receipt.as_ref().and_then(|receipt| receipt.get("setAside")).and_then(Value::as_str) {
+                    bring_back(lane, env, &session.data_dir, &session.source, aside, &session.target);
+                }
             }
         }
     }
@@ -131,7 +136,12 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             _ => {
                 let operations = initial_office_operations(args);
                 let read_only = operations.is_empty() && !args.get("output").is_some_and(truthy);
-                (open_session(&env, args, read_only).await?, operations, args.clone())
+                let opened = open_session(&env, args, read_only).await?;
+                // Operations of this same call were written without seeing the file as it is now: they meet the refusal.
+                if opened.reused && operations.is_empty() {
+                    hwp::reopen(self.design().lane, &mut lock(&opened.handle))?;
+                }
+                (opened, operations, args.clone())
             }
         };
         let handle = opened.handle.clone();
@@ -144,6 +154,9 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             ensured
         };
         let mut settled = false;
+        if ensured.is_ok() && (!opened.reused || !lock(&handle).has_working_copy()) {
+            note_earlier_edits(self.design().lane, self.environment(), self.data_dir(), &handle);
+        }
         let outcome = match ensured {
             Ok(_) => self.open_flow(&opened, action, &args, operations, cwd, started, &mut settled).await,
             Err(error) => Err(error.into()),
@@ -151,6 +164,8 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         lock(&handle).active_signal = None;
         if outcome.is_err() {
             self.discard_failed_session(&opened, action, settled).await;
+        } else {
+            remember_edit(self.design().lane, self.environment(), &handle);
         }
         self.settle_replaced(&opened, outcome).await
     }

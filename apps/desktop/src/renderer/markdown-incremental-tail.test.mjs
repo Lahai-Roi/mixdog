@@ -5,6 +5,7 @@ import { installTestDom } from './test-support/test-dom.mjs';
 import { loadMarkdownMathSupport, parseMarkdownToHast } from './markdown-ast';
 import { finishDocument, LiveMarkdownDocument } from './markdown-document';
 import { markdownElements } from './markdown-held-elements';
+import { LiveParseBudget } from './live-parse-budget';
 import { MarkdownDocumentView } from './MarkdownDocumentView';
 import { MarkdownResponse } from './MarkdownResponse';
 import { MarkdownSessionContext } from './MarkdownLink';
@@ -51,6 +52,7 @@ function makeCountingParsers() {
   };
   return {
     parsers: {
+      budget: new LiveParseBudget(queueMicrotask),
       sync: () => sync,
       block: async (source) => parseMarkdownToHast(source),
       open: async (source) => parseMarkdownToHast(source),

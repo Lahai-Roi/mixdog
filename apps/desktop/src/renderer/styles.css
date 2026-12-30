@@ -103,8 +103,7 @@ button {
   white-space: nowrap;
 }
 .workspace-tab-close,
-.icon-button,
-.toolbar-sidebar {
+.icon-button {
   display: grid;
   place-items: center;
   padding: 0;
@@ -342,11 +341,6 @@ button {
 .progress-spinner-turn > .progress-spinner {
   animation: none !important;
 }
-/* The 24px loader takes the same turn in 44 steps: 22 move its arc 2.6px at a
-   time, which reads as jumps at this size. */
-.progress-spinner-turn:has(> .progress-spinner[width="24"]) {
-  animation-timing-function: steps(44, end);
-}
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -389,9 +383,6 @@ button {
   animation-play-state: paused !important;
 }
 
-.tool-card {
-  overflow: hidden;
-}
 .tool-header {
   width: 100%;
   display: flex;
@@ -400,18 +391,9 @@ button {
   background: transparent;
   text-align: left;
 }
-.tool-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-}
 .tool-title {
   min-width: 0;
   flex: 1;
-}
-.tool-state {
-  display: flex;
-  align-items: center;
 }
 .turn-status,
 .live-activity {
@@ -422,7 +404,6 @@ button {
 .composer-region {
   margin: 0 auto;
 }
-.composer-context-bar,
 .composer-project-context,
 .composer-workflow-context {
   display: flex;

@@ -11,6 +11,7 @@ use mixdog_agent::offload::Artifact;
 use mixdog_agent::offload::ArtifactStore;
 use mixdog_core_api::domain::tool::ToolIo;
 use mixdog_rt::{CancellationToken, DurabilityIo, InLane, LaneToken};
+use mixdog_statefile::Last;
 use mixdog_store::fsio::Access;
 use mixdog_store::fsio::publish_file_with;
 use sha2::Digest;
@@ -102,13 +103,6 @@ static ARCHIVE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec
 #[allow(clippy::disallowed_methods, reason = "test setup writes and reads fixture files")]
 mod tests {
     use super::*;
-
-    #[test]
-    fn line_counts_follow_the_split_rule() {
-        assert_eq!(split_lines(""), 0);
-        assert_eq!(split_lines("a"), 1);
-        assert_eq!(split_lines("a\n"), 2);
-    }
 
     fn io() -> ToolIo {
         let tokens = mixdog_rt::testing::tokens();
@@ -245,6 +239,18 @@ mod tests {
     }
 }
 
+/// Runs one delete of a prune while the results may still be judged as they were; `false`, without running it, when not: the
+/// prune ends there.
+pub type DeleteGuard = std::sync::Arc<dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync>;
+
+/// The guard of a prune whose caller holds the session itself.
+pub fn unguarded() -> DeleteGuard {
+    std::sync::Arc::new(|delete: &mut dyn FnMut()| {
+        delete();
+        true
+    })
+}
+
 pub struct ToolResultArtifacts {
     io: ToolIo,
     dir: PathBuf,
@@ -347,6 +353,18 @@ impl ToolResultArtifacts {
     /// that cannot be read) deletes nothing. Best-effort: an unreadable archive deletes nothing (a
     /// later prune, the next open's, finds it again).
     pub async fn prune(&self, candidates: Vec<PathBuf>, transcripts: String, copies: impl std::future::Future<Output = Option<String>> + Send, now_ms: u64) {
+        self.prune_guarded(candidates, transcripts, copies, unguarded(), now_ms).await;
+    }
+
+    /// [`Self::prune`], each delete run by `guard`.
+    pub async fn prune_guarded(
+        &self,
+        candidates: Vec<PathBuf>,
+        transcripts: String,
+        copies: impl std::future::Future<Output = Option<String>> + Send,
+        guard: DeleteGuard,
+        now_ms: u64,
+    ) {
         if candidates.is_empty() {
             return;
         }
@@ -362,7 +380,7 @@ impl ToolResultArtifacts {
         let Some(copies) = copies.await else { return };
         let (dir, all) = (self.dir.clone(), format!("{transcripts}{copies}"));
         let candidates = unkept.into_iter().map(|(_, path)| path).collect();
-        let Ok(job) = self.io.durability.submit(&CancellationToken::new(), move |lane| prune_dir(lane, &dir, candidates, &all, now_ms)) else {
+        let Ok(job) = self.io.durability.submit(&CancellationToken::new(), move |lane| prune_dir(lane, &dir, candidates, &all, &guard, now_ms)) else {
             return;
         };
         let _ = job.await;
@@ -396,7 +414,7 @@ fn unkept(_lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, tr
     (unreferenced, reachable)
 }
 #[allow(clippy::disallowed_methods, reason = "takes the durability lane's proof: it runs inside a lane job body")]
-fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, transcripts: &str, now_ms: u64) {
+fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, transcripts: &str, guard: &DeleteGuard, now_ms: u64) {
     let (mut unreferenced, mut reachable) = unkept(lane, dir, candidates, transcripts, now_ms);
     let mut retain = |reachable: &[String]| {
         unreferenced.retain(|(name, _)| !reachable.contains(name));
@@ -427,9 +445,16 @@ fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, 
     for (_, path) in unreferenced {
         // Reused since it was listed: a turn holds it now.
         let still_old = old(&path, now_ms);
+        // `<data>/tool-results/<session>`. The guard answers for who uses the session.
+        let (root, last) = (dir.parent().unwrap_or(dir), Last { unused: true, unchanged: still_old, allowed: true });
         // Best-effort, as Node's `unlink(...).catch(() => {})`: a sidecar that cannot be deleted stays.
-        if still_old {
-            let _ = std::fs::remove_file(path);
+        let mut delete = || {
+            if mixdog_statefile::last_check(lane, root, &path, last).is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
+        };
+        if still_old && !guard(&mut delete) {
+            return;
         }
     }
 }

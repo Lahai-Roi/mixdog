@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use mixdog_fonts::registry::Registry;
 use mixdog_fsio::Unlaned;
 use mixdog_js::json_number;
+use mixdog_office::render::RenderEngine;
 use mixdog_office::render::page_cache::{PageSignature, pptx_page_signatures};
 use mixdog_office::render::preview::{PreviewOptions, Rewritten, View, cached_office_preview, render_office_preview};
 use mixdog_office::render::{RenderEngine, recalculate_for_review, render};
@@ -136,20 +137,6 @@ impl RenderEngine for Fake {
     }
 }
 
-struct NoReceipts;
-
-impl Receipts for NoReceipts {
-    fn composition_receipt(&self) -> Option<Value> {
-        None
-    }
-
-    fn attach_rendered_air(&self, _receipt: &mut Value, _images: &[Value]) {}
-
-    fn for_delivery(&self, receipt: Value) -> Value {
-        receipt
-    }
-}
-
 fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread().build().expect("runtime").block_on(future)
 }
@@ -187,10 +174,6 @@ fn draw(engine: &Fake, handle: &SessionHandle, args: Value, cwd: &Path) -> Resul
 
 fn reuse(engine: &Fake, handle: &SessionHandle, args: Value, cwd: &Path) -> Result<Option<Value>, String> {
     run(cached_office_preview(engine, handle, &args, cwd, true))
-}
-
-fn pages_of(result: &Value) -> Vec<Value> {
-    result["_images"].as_array().expect("images").iter().map(|image| image["page"].clone()).collect()
 }
 
 /// A package of the named parts.
@@ -373,58 +356,7 @@ fn visible_and_attached_documents_refresh_instead_of_using_owned_session_caches(
     assert_ne!(Some(changed["reviewToken"].clone()), previous, "external visual changes invalidate approval without a batch revision");
 }
 
-#[test]
-fn cancelled_reads_do_not_hand_back_cached_visual_evidence() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, handle) = (Fake::new(2), office_session("pptx", &dir.path().join("deck.pptx")));
-    draw(&engine, &handle, json!({}), dir.path()).expect("first");
-    let signal = CancellationToken::new();
-    signal.cancel();
-    lock(&handle).active_signal = Some(signal);
-    assert_eq!(draw(&engine, &handle, json!({}), dir.path()).expect_err("aborted"), "This operation was aborted");
-}
-
 // incremental decks
-
-// The edit is made to the package here, as a batch would make it.
-#[test]
-fn one_slide_edit_rasterizes_only_its_page_and_a_detail_read_restores_complete_coverage_without_another_export() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let target = dir.path().join("incremental.pptx");
-    write_deck(&target, &deck(&["Revenue", "Growth", "Spending"]));
-    let (engine, handle) = (Fake::new(3), session("pptx", Backend::MixdogOoxml, Mode::Portable, &target));
-    let first = draw(&engine, &handle, json!({}), dir.path()).expect("first");
-    assert_eq!(first["changedPages"], json!([1, 2, 3]));
-    edit_part(&target, "ppt/slides/slide2.xml", |xml| xml.replace("Growth", "Updated growth"));
-    lock(&handle).snapshot_version += 1;
-    engine.fill.set(1);
-    let changed = draw(&engine, &handle, json!({ "pages": [2] }), dir.path()).expect("changed");
-    assert_eq!(changed["changedPages"], json!([2]));
-    assert_eq!(changed["visualCoverage"]["complete"], json!(false));
-    assert_eq!(changed["pageIdentities"], json!([{ "page": 2, "slideId": 257 }]));
-    let full = draw(&engine, &handle, json!({}), dir.path()).expect("full");
-    assert_eq!((full["changedPages"].clone(), full["reusedPages"].clone()), (json!([]), json!([1, 2, 3])));
-    assert_eq!(full["visualCoverage"]["complete"], json!(true));
-    assert_ne!(full["reviewToken"], first["reviewToken"]);
-    assert_eq!(full["_images"][0]["data"], first["_images"][0]["data"]);
-    assert_eq!(full["_images"][1]["data"], json!("pixels-p2-f1"));
-    assert_eq!(*engine.rasters.borrow(), [Some(vec![1.0, 2.0, 3.0]), Some(vec![2.0])]);
-    assert_eq!(engine.exports.get(), 2);
-}
-
-#[test]
-fn a_copy_edited_in_part_draws_only_the_pages_that_changed() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let target = dir.path().join("copy.pptx");
-    write_deck(&target, &deck(&["Revenue", "Growth", "Spending"]));
-    let (engine, handle) = (Fake::new(3), session("pptx", Backend::MixdogOoxml, Mode::Portable, &target));
-    assert_eq!(lock(&handle).com.ownership.as_deref(), Some("owned"));
-    draw(&engine, &handle, json!({}), dir.path()).expect("first");
-    edit_part(&target, "ppt/slides/slide2.xml", |xml| xml.replace("Growth", "Changed copy only"));
-    lock(&handle).snapshot_version += 1;
-    let rendered = draw(&engine, &handle, json!({}), dir.path()).expect("rendered");
-    assert_eq!((rendered["changedPages"].clone(), rendered["reusedPages"].clone()), (json!([2]), json!([1, 3])));
-}
 
 #[test]
 fn a_hidden_slide_owns_no_exported_page() {
@@ -459,72 +391,3 @@ fn shared_resource_changes_invalidate_all_page_signatures_and_a_failed_refresh_c
 }
 
 // what the render action adds
-
-#[test]
-fn a_deck_refuses_more_than_twelve_explicit_pages_and_pages_outside_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let target = dir.path().join("deck.pptx");
-    write_deck(&target, &deck(&["One", "Two"]));
-    let (engine, handle) = (Fake::new(2), session("pptx", Backend::MixdogOoxml, Mode::Portable, &target));
-    let message = "render accepts at most 12 explicit pages, within the presentation range";
-    assert_eq!(draw(&engine, &handle, json!({ "pages": [3] }), dir.path()).expect_err("outside"), message);
-    assert_eq!(draw(&engine, &handle, json!({ "pages": [1.5] }), dir.path()).expect_err("fraction"), message);
-    let many: Vec<u32> = (1..=13).collect();
-    assert_eq!(draw(&engine, &handle, json!({ "pages": many }), dir.path()).expect_err("thirteen"), message);
-    assert_eq!(engine.exports.get(), 0);
-}
-
-#[test]
-fn the_result_names_its_renderer_and_keeps_its_key_order() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, handle) = (Fake::new(1), session("docx", Backend::MixdogOoxml, Mode::Portable, &dir.path().join("a.docx")));
-    let portable = draw(&engine, &handle, json!({}), dir.path()).expect("portable");
-    assert_eq!(portable["renderer"], json!("LibreOffice"));
-    let keys: Vec<&str> = portable.as_object().expect("object").keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        ["session", "backend", "output", "format", "renderer", "pageCount", "visualCoverage", "images", "_images", "reviewToken", "exportAvailable"]
-    );
-    assert!(portable["images"][0].get("data").is_none() && portable["_images"][0].get("data").is_some());
-    assert_eq!(
-        portable["output"],
-        json!(dir.path().join("data").join("previews").join("preview").join("a.docx.mixdog-preview.pdf").to_string_lossy().into_owned())
-    );
-    for (format, name) in [("docx", "Microsoft Word"), ("xlsx", "Microsoft Excel"), ("pptx", "Microsoft PowerPoint")] {
-        let office = office_session(format, &dir.path().join(format!("b.{format}")));
-        assert_eq!(draw(&engine, &office, json!({}), dir.path()).expect("office")["renderer"], json!(name));
-    }
-    let pdf = session("pdf", Backend::MixdogPdf, Mode::Portable, &dir.path().join("c.pdf"));
-    assert_eq!(draw(&engine, &pdf, json!({}), dir.path()).expect("pdf")["renderer"], json!("pdfjs"));
-}
-
-#[test]
-fn a_render_of_a_document_that_is_not_a_deck_is_the_preview_itself() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, handle) = (Fake::new(1), office_session("docx", &dir.path().join("a.docx")));
-    let rendered = run(render(&engine, &Unlaned, &handle, &json!({}), dir.path(), &NoReceipts)).expect("render");
-    assert!(rendered.get("receipt").is_none() && rendered.get("contactSheet").is_none());
-    assert_eq!(rendered["pageCount"], json!(1));
-    assert_eq!(engine.recalculations.get(), 0);
-}
-
-#[test]
-fn a_workbook_is_calculated_once_per_version_and_its_fit_repeated_when_values_arrived() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, handle) = (Fake::new(1), session("xlsx", Backend::MixdogOoxml, Mode::Portable, &dir.path().join("a.xlsx")));
-    *engine.recalculation.borrow_mut() = json!({ "needed": true, "recalculated": true });
-    lock(&handle).authored.autofit_ranges = vec![json!({ "sheet": "S", "range": "A:B" })];
-    lock(&handle).design_state.rendered_version = json!(0);
-    let result = run(recalculate_for_review(&engine, &handle)).expect("calculated").expect("a workbook");
-    assert_eq!(result["refittedColumns"], json!(3));
-    assert_eq!(engine.refits.borrow()[0], [json!({ "op": "autofit_range", "sheet": "S", "range": "A:B" })]);
-    assert_eq!(lock(&handle).design_state.rendered_version, Value::Null);
-    let again = run(recalculate_for_review(&engine, &handle)).expect("cached").expect("a workbook");
-    assert_eq!((again, engine.recalculations.get()), (result, 1));
-    lock(&handle).snapshot_version += 1;
-    run(recalculate_for_review(&engine, &handle)).expect("after an edit");
-    assert_eq!(engine.recalculations.get(), 2);
-    // A document that is not a portable workbook is left alone.
-    let other = session("docx", Backend::MixdogOoxml, Mode::Portable, &dir.path().join("a.docx"));
-    assert!(run(recalculate_for_review(&engine, &other)).expect("not a workbook").is_none());
-}

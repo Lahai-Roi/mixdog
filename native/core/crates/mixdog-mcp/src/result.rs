@@ -1,10 +1,10 @@
-//! `tools/call` results as typed tool output (T §4 target 5), mapped exactly as the Node client
-//! maps them (`normalizeMcpToolResult` + `capMcpResult`; goldens in `tests/golden/node.json`):
-//! only `content` is read (`structuredContent` is not), text blocks join with newlines, media
-//! becomes parts, and `isError` is a failure that carries Node's `Error:` message. Output over the
-//! cap keeps its first 1200 and last 400 lines; the full text is saved as an artifact in the data
-//! dir and the note names its path.
+//! `tools/call` results as typed tool output (T §4 target 5): text blocks join with newlines, media
+//! becomes parts, and `isError` is a failure that carries Node's `Error:` message. What a success says
+//! in `structuredContent` and not in `content` follows as compact JSON. Output over the cap keeps its
+//! first 1200 and last 400 lines, or as large a share of the byte cap where that leaves no line out;
+//! the full text is saved as an artifact in the data dir and the note names its path.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -24,8 +24,11 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
-/// Default byte cap of one result's text.
-pub const DEFAULT_OUTPUT_MAX_BYTES: usize = 50 * 1024;
+/// Default byte cap of one result's text: the longest the agent keeps inline. A byte is never less than a UTF-16 unit, which
+/// that limit counts.
+pub const DEFAULT_OUTPUT_MAX_BYTES: usize = mixdog_tools::fs::RESULT_INLINE_MAX;
+/// The room a cut leaves under the byte cap for its marker and the note naming the file.
+const CUT_NOTE_ROOM: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ATTACHMENT_BLOB_BYTES: usize = 64 * 1024 * 1024;
 const SUPPORTED_IMAGE_MIME: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -216,7 +219,7 @@ async fn file_part(blob: &str, raw_mime: Option<&str>, uri: &str, spiller: &Spil
         Canon::Bytes(bytes) => bytes,
     };
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    if inline_file_kind(&mime, &data, &filename) == FileKind::Binary {
+    if matches!(inline_file_kind(&mime, &data, &filename), FileKind::Binary | FileKind::Audio | FileKind::Video) {
         let extension = filename
             .rsplit_once('.')
             .map(|(_, e)| e)
@@ -287,9 +290,10 @@ struct Plan {
     marker: String,
     head: String,
     tail: String,
+    next_offset: Option<u64>,
 }
 
-/// The head/tail cut of `text`, or `None` when it fits (or has no line to elide).
+/// The head/tail cut of `text`, or `None` when it fits.
 fn plan_cut(text: &str, policy: OutputPolicy) -> Option<Plan> {
     let bytes = text.len();
     let lines = count_lines(text);
@@ -300,14 +304,32 @@ fn plan_cut(text: &str, policy: OutputPolicy) -> Option<Plan> {
     let rows: Vec<&str> = text.split('\n').collect();
     let head_count = policy.head_lines.min(rows.len());
     let tail_start = head_count.max(rows.len().saturating_sub(policy.tail_lines));
+    let kb = ((bytes as f64) / 1024.0).round().max(1.0) as u64;
     if tail_start - head_count == 0 {
-        return None;
+        return if over_bytes { plan_byte_cut(text, policy, kb) } else { None };
     }
     let limit = if over_bytes { format_cap_size(policy.max_bytes) } else { format!("{} lines", policy.max_lines) };
     let from = head_count + 1;
-    let kb = ((bytes as f64) / 1024.0).round().max(1.0) as u64;
     let marker = format!("[output capped at {limit}; lines {from}-{tail_start} of {lines} omitted ({kb} KB file); offset:{from} for more]");
-    Some(Plan { marker, head: rows[..head_count].join("\n"), tail: rows[tail_start..].join("\n") })
+    let plan = Plan { marker, head: rows[..head_count].join("\n"), tail: rows[tail_start..].join("\n"), next_offset: Some(from as u64) };
+    if plan.head.len() + plan.tail.len() + CUT_NOTE_ROOM > policy.max_bytes {
+        return plan_byte_cut(text, policy, kb).or(Some(plan));
+    }
+    Some(plan)
+}
+
+/// The cut of a text whose lines leave nothing out or keep too much: head and tail take the share of the byte cap that the
+/// policy's head and tail lines take of its line cap.
+fn plan_byte_cut(text: &str, policy: OutputPolicy, kb: u64) -> Option<Plan> {
+    let share = |lines: usize| policy.max_bytes * lines / policy.max_lines.max(1);
+    let head_end = text.floor_char_boundary(share(policy.head_lines));
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(share(policy.tail_lines)));
+    if tail_start <= head_end {
+        return None;
+    }
+    let marker =
+        format!("[output capped at {}; bytes {}-{tail_start} of {} omitted ({kb} KB file)]", format_cap_size(policy.max_bytes), head_end + 1, text.len());
+    Some(Plan { marker, head: text[..head_end].to_owned(), tail: text[tail_start..].to_owned(), next_offset: None })
 }
 
 /// Applies the cut across the text parts (one budget over their joined text; media parts pass
@@ -371,7 +393,7 @@ pub async fn cap_parts(parts: Vec<Part>, policy: OutputPolicy, spiller: &Spiller
     let note = TruncationNote {
         shown: (plan.head.len() + plan.tail.len()) as u64,
         total: joined.len() as u64,
-        next_offset: Some(plan.head.matches('\n').count() as u64 + 2),
+        next_offset: plan.next_offset,
         kind: mixdog_core_api::domain::tool::TruncationKind::Cap,
         unit: "bytes".to_owned(),
         limit: None,
@@ -397,10 +419,8 @@ fn error_parts(mut parts: Vec<Part>) -> Vec<Part> {
     parts
 }
 
-/// The parts of a result's `content` as Node normalizes them: without media, one text (the text
-/// blocks joined by newlines); with media, every part in order.
-pub async fn normalize_parts(result: &Value, spiller: &Spiller) -> Vec<Part> {
-    let parts = match result.get("content") {
+async fn content_parts(result: &Value, spiller: &Spiller) -> Vec<Part> {
+    match result.get("content") {
         Some(Value::Array(items)) => {
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
@@ -411,12 +431,113 @@ pub async fn normalize_parts(result: &Value, spiller: &Spiller) -> Vec<Part> {
         Some(Value::String(text)) => vec![Part::Text(text.clone())],
         Some(other) => vec![Part::Text(other.to_string())],
         None => Vec::new(),
-    };
+    }
+}
+
+fn join_text(parts: Vec<Part>) -> Vec<Part> {
     if parts.iter().any(Part::is_media) {
         return parts;
     }
     let joined = parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
     vec![Part::Text(joined)]
+}
+
+/// Whether `whole` holds everything `part` says, each value in the same place.
+fn covers(whole: &Value, part: &Value) -> bool {
+    match (whole, part) {
+        (Value::Object(whole), Value::Object(part)) => part.iter().all(|(key, value)| whole.get(key).is_some_and(|w| covers(w, value))),
+        (Value::Array(whole), Value::Array(part)) => whole.len() == part.len() && whole.iter().zip(part).all(|(w, p)| covers(w, p)),
+        _ => whole == part,
+    }
+}
+
+/// Whether `text` is `value`: a string as it stands, anything else as JSON.
+fn states(text: &str, value: &Value) -> bool {
+    value.as_str() == Some(text) || serde_json::from_str::<Value>(text).is_ok_and(|parsed| parsed == *value)
+}
+
+/// A length no JSON text of `value` is shorter than.
+fn least_json_len(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(least_json_len).sum::<usize>(),
+        Value::Object(members) => 2 + members.iter().map(|(key, value)| key.len() + 2 + least_json_len(value)).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// The bytes of `text` a parse read before `error`.
+fn read_before(text: &str, error: &serde_json::Error) -> usize {
+    text.split_inclusive('\n').take(error.line().saturating_sub(1)).map(str::len).sum::<usize>() + error.column()
+}
+
+/// Whether JSON standing anywhere in `text` holds all of `data`, whose JSON takes `least` bytes or more. Pieces that parse are
+/// read once; those that do not are read again from their next bracket, and `rereads` is how many bytes that may take. With none
+/// left the answer is no: a repeat is better than a loss.
+fn embeds(text: &str, data: &Value, least: usize, rereads: &mut usize) -> bool {
+    let mut at = 0;
+    while let Some(found) = text[at..].find(['{', '[']) {
+        at += found;
+        let rest = &text[at..];
+        if rest.len() < least || *rereads == 0 {
+            return false;
+        }
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value)) => {
+                let len = values.byte_offset();
+                if len >= least && covers(&value, data) {
+                    return true;
+                }
+                at += len;
+            }
+            Some(Err(error)) => {
+                *rereads = rereads.saturating_sub(read_before(rest, &error));
+                at += 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+fn content_says(texts: &[&str], data: &Value) -> bool {
+    let least = least_json_len(data);
+    let mut rereads = 64 * 1024 + 4 * texts.iter().map(|text| text.len()).sum::<usize>();
+    if texts.iter().any(|text| states(text, data) || embeds(text, data, least, &mut rereads)) {
+        return true;
+    }
+    // The Python SDK wraps a tool's plain return value as `{"result": value}` and puts the value itself in `content`, a list as
+    // one block per item. The text is the readable form of it.
+    let Some(value) = data.as_object().filter(|members| members.len() == 1).and_then(|members| members.get("result")) else { return false };
+    match (texts, value) {
+        ([text], value) if states(text, value) => true,
+        (texts, Value::Array(items)) => !items.is_empty() && texts.len() == items.len() && texts.iter().zip(items).all(|(text, item)| states(text, item)),
+        _ => false,
+    }
+}
+
+/// Whether `data`, whose top-level values are `members`, already says all that the block `text` does.
+fn data_says(data: &Value, members: &HashSet<&Value>, text: &str) -> bool {
+    if js_trim(text).is_empty() {
+        return true;
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => covers(data, &value) || members.contains(&value),
+        _ => members.contains(&Value::String(text.to_owned())),
+    }
+}
+
+/// `parts` with what only `structuredContent` says after them, nothing said twice.
+fn with_structured(mut parts: Vec<Part>, data: &Value) -> Vec<Part> {
+    let texts: Vec<&str> = parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+    if content_says(&texts, data) {
+        return parts;
+    }
+    let members: HashSet<&Value> = data.as_object().into_iter().flat_map(|members| members.values()).collect();
+    parts.retain(|part| !matches!(part, Part::Text(text) if data_says(data, &members, text)));
+    parts.push(Part::Text(data.to_string()));
+    parts
 }
 
 fn tool_part(part: Part) -> ToolPart {
@@ -435,52 +556,27 @@ fn tool_part(part: Part) -> ToolPart {
 
 /// Maps a `tools/call` result. `Err` carries the server's own error text.
 pub async fn map_call_result(result: &Value, policy: OutputPolicy, spiller: &Spiller) -> Result<ToolOutput, ReportedError> {
-    let mut parts = normalize_parts(result, spiller).await;
+    let structured = result.get("structuredContent").filter(|v| !v.is_null());
+    let mut parts = content_parts(result, spiller).await;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        parts = join_text(parts);
         // Without media Node returns the `Error: …` text (classified an error by the loop); with media it returns the parts as a
         // structured result, which the loop does not classify (execute-call.mjs classifyToolReturn: a non-string is normal).
         if !parts.iter().any(Part::is_media) {
-            return Err(ReportedError { text: error_text(&parts), data: result.get("structuredContent").filter(|v| !v.is_null()).cloned() });
+            return Err(ReportedError { text: error_text(&parts), data: structured.cloned() });
         }
         parts = error_parts(parts);
+    } else {
+        if let Some(data) = structured {
+            parts = with_structured(parts, data);
+        }
+        parts = join_text(parts);
     }
     let (parts, truncation) = cap_parts(parts, policy, spiller).await;
     // A result the server did not mark `isError` is the server's own word that the call succeeded (`mcp/client.mjs`
     // wraps it `explicitSuccess`), whatever its text starts with.
     let explicit_success = result.get("isError").and_then(Value::as_bool) != Some(true);
     Ok(ToolOutput { parts: parts.into_iter().map(tool_part).collect(), truncation, explicit_success, ..ToolOutput::default() })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cap_size_labels_match_node() {
-        assert_eq!(format_cap_size(51_200), "50 KB");
-        assert_eq!(format_cap_size(1536), "1.5 KB");
-        assert_eq!(format_cap_size(10), "10 bytes");
-    }
-
-    #[test]
-    fn a_single_long_line_is_never_cut() {
-        let policy = OutputPolicy::default();
-        assert!(plan_cut(&"x".repeat(200 * 1024), policy).is_none());
-    }
-
-    #[test]
-    fn filenames_follow_the_uri_tail() {
-        assert_eq!(resource_filename("file:///a/b%20c.txt?x=1"), "b c.txt");
-        assert_eq!(resource_filename(""), "resource");
-        assert_eq!(resource_filename("http://h/"), "h");
-    }
-
-    #[test]
-    fn lenient_base64_matches_buffer_from() {
-        assert_eq!(lenient_base64("aGk="), b"hi");
-        assert_eq!(lenient_base64("aGk"), b"hi");
-        assert_eq!(lenient_base64("a G-k_"), lenient_base64("aG+k"));
-    }
 }
 
 impl Spiller {

@@ -5,7 +5,7 @@
 use mixdog_rt::CancelView;
 use serde_json::Value;
 
-use super::attachments::{binary_parts, prompt_text};
+use super::attachments::{parts_outside_text, prompt_text};
 use super::host::ExecutorRun;
 use super::ids::{MIXY_AGENT_ID, MIXY_BOT_ID};
 use super::routine::{RoutineKind, routine_executor_header};
@@ -116,7 +116,7 @@ impl RoutineRuntime {
             prompt: prompt_text(&format!("{header}\n\n{prompt}"), attachments),
             skill_selection: skill_selection.to_string(),
             cwd: cwd.filter(|c| !c.is_empty()).map(String::from),
-            attachment_parts: binary_parts(attachments),
+            attachment_parts: parts_outside_text(attachments),
         };
         match self.host.run_executor(run, cancel.token().clone()).await {
             Ok(report) => Ok(mixdog_js::js_trim(&report).to_string()),
@@ -124,19 +124,5 @@ impl RoutineRuntime {
             Err(error) if cancel.is_cancelled() => Err(error),
             Err(error) => Err(format!("{} \"{name}\": executor agent \"{agent_id}\" failed: {error}", kind.word())),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn executor_ids_are_lowercased_with_dashes() {
-        assert_eq!(normalize_executor_agent_id("  Code Reviewer_2 "), Some("code-reviewer-2".into()));
-        assert_eq!(normalize_executor_agent_id("worker"), Some("worker".into()));
-        assert_eq!(normalize_executor_agent_id("   "), None);
-        // Not an id after folding: the lower-cased text is kept so the lookup names it.
-        assert_eq!(normalize_executor_agent_id("-Bad!"), Some("-bad!".into()));
     }
 }

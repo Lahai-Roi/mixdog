@@ -34,10 +34,12 @@ use super::Settings;
 use super::save_and_adopt;
 use crate::tool_modules::ToolModules;
 use crate::tool_modules::ToolModulesError;
+use mixdog_core_base::support::coded;
 use mixdog_core_base::support::failed;
 use mixdog_core_base::support::wrong_method;
+use mixdog_services::local_provider::provider::ProviderError;
 
-/// What [`ConfigService`] serves: `dispatch` handles the first twelve, `settings_call` the rest.
+/// What [`ConfigService`] serves: `dispatch` handles the first thirteen, `settings_call` the rest.
 /// The compaction and network-proxy methods are their services' own.
 const METHODS: &[&str] = &[
     "config/read",
@@ -46,6 +48,7 @@ const METHODS: &[&str] = &[
     "config/getToolModuleSettings",
     "config/setWebSearchEnabled",
     "config/setAutoEffortBase",
+    "config/setAutoEffortJudge",
     "config/setRecapEnabled",
     "config/setMemoryToolsEnabled",
     "config/setBuiltinToolEnabled",
@@ -129,7 +132,7 @@ impl ConfigService {
     /// `relay`: a paired phone's call (see [`settings_call`]).
     async fn dispatch(&self, method: &str, params: &Value, relay: bool) -> Result<Value, CoreError> {
         match method {
-            "config/read" => self.read(params),
+            "config/read" => read(&self.config, params),
             "config/value/write" => value_write(&self.config, params, relay).await,
             "config/batchWrite" => {
                 let edits = params
@@ -155,6 +158,11 @@ impl ConfigService {
             "config/setAutoEffortBase" => {
                 let level = text(params, "level")?;
                 tool(self.tool_modules.set_auto_effort_base(level).await)
+            }
+            "config/setAutoEffortJudge" => {
+                let judge = params.get("judge").ok_or_else(|| invalid("params.judge", "object"))?;
+                let key = params.get("secret").and_then(Value::as_str);
+                tool(self.tool_modules.set_auto_effort_judge(judge, key).await)
             }
             "config/setRecapEnabled" => {
                 let enabled = flag(params, "enabled")?;
@@ -186,33 +194,33 @@ impl ConfigService {
             other => settings_call(&self.settings, other, params, relay).await,
         }
     }
+}
 
-    /// The published subtrees, or the requested paths inside them.
-    fn read(&self, params: &Value) -> Result<Value, CoreError> {
-        let mut config = Map::new();
-        match params.get("keys").filter(|keys| !keys.is_null()) {
-            None => {
-                for name in PUBLISHED_SUBTREES {
-                    if let Some(value) = self.config.get_shown(name) {
-                        config.insert((*name).to_owned(), value);
-                    }
-                }
-            }
-            Some(keys) => {
-                for key in keys.as_array().ok_or_else(|| invalid("params.keys", "array of paths"))? {
-                    let path = key.as_str().ok_or_else(|| invalid("params.keys", "array of paths"))?;
-                    let top = path.split('.').next().unwrap_or_default();
-                    if !PUBLISHED_SUBTREES.contains(&top) {
-                        return Err(invalid("params.keys", "a path inside a published subtree"));
-                    }
-                    if let Some(value) = self.config.get_shown(path) {
-                        config.insert(path.to_owned(), value);
-                    }
+/// The published subtrees, or the requested paths inside them.
+fn read(config_of: &Config, params: &Value) -> Result<Value, CoreError> {
+    let mut config = Map::new();
+    match params.get("keys").filter(|keys| !keys.is_null()) {
+        None => {
+            for name in PUBLISHED_SUBTREES {
+                if let Some(value) = config_of.get_shown(name) {
+                    config.insert((*name).to_owned(), value);
                 }
             }
         }
-        Ok(json!({ "config": config }))
+        Some(keys) => {
+            for key in keys.as_array().ok_or_else(|| invalid("params.keys", "array of paths"))? {
+                let path = key.as_str().ok_or_else(|| invalid("params.keys", "array of paths"))?;
+                let top = path.split('.').next().unwrap_or_default();
+                if !PUBLISHED_SUBTREES.contains(&top) {
+                    return Err(invalid("params.keys", "a path inside a published subtree"));
+                }
+                if let Some(value) = config_of.get_shown(path) {
+                    config.insert(path.to_owned(), value);
+                }
+            }
+        }
     }
+    Ok(json!({ "config": config }))
 }
 
 /// `config/value/write`. A paired phone (`relay`) writes only what Node's relay methods wrote for it ([`relay_may_write`]);
@@ -220,7 +228,7 @@ impl ConfigService {
 async fn value_write(config: &Config, params: &Value, relay: bool) -> Result<Value, CoreError> {
     let edit = edit_of(params)?;
     let announce = scope_of(params, "announce")?;
-    // A phone announced only what Node's relay `updateSetting` announced: `desktop`, after one of its keys.
+    // A phone announces only `desktop`, after a setting it may change (`relay_setting_allowed`).
     let announce_allowed = announce.is_none_or(|scope| scope == "desktop" && relay_setting_allowed(edit.path.as_str()));
     if relay && !(relay_may_write(&edit) && announce_allowed) {
         return Err(CoreError::DomainError {
@@ -236,8 +244,8 @@ async fn value_write(config: &Config, params: &Value, relay: bool) -> Result<Val
         if edit.value.as_f64() != Some(1.0) {
             return Err(invalid(&edit.path, "Desktop zoom is fixed at 100%."));
         }
-        let saved: Map<String, Value> = SAVED_SUBTREES.iter().filter_map(|name| config.get_shown(name).map(|value| ((*name).to_owned(), value))).collect();
-        return Ok(json!({ "revision": config.revision(), "values": [1], "config": saved }));
+        let mut saved = read(config, &json!({ "keys": SAVED_SUBTREES }))?;
+        return Ok(json!({ "revision": config.revision(), "values": [1], "config": saved["config"].take() }));
     }
     write(config, vec![edit], announce).await
 }
@@ -250,20 +258,36 @@ const RELAY_SETTING_PATHS: &[&str] = super::schema::SETTING_UPDATE_PATHS;
 /// Retention flags in `SETTING_UPDATE_PATHS` stay desktop-only and are refused over relay.
 const RELAY_DENIED_SETTING_PATHS: &[&str] = &[mixdog_protocol::config::keys::DESKTOP_SESSION_AUTO_DELETE_CHECKPOINTS];
 
+/// The view Markdown files open in and how much of a turn stays on the screen: settings of the PC's that a phone's Settings
+/// shows and changes as the desktop's own do.
+const SHARED_VIEW_PATHS: &[&str] = &[mixdog_protocol::config::keys::DESKTOP_MARKDOWN_DEFAULT_VIEW, mixdog_protocol::config::keys::DESKTOP_REPLY_STYLE];
+
 pub(super) fn relay_setting_allowed(path: &str) -> bool {
-    RELAY_SETTING_PATHS.contains(&path) && !RELAY_DENIED_SETTING_PATHS.contains(&path)
+    SHARED_VIEW_PATHS.contains(&path) || (RELAY_SETTING_PATHS.contains(&path) && !RELAY_DENIED_SETTING_PATHS.contains(&path))
 }
 
-/// Whether a paired phone may make `edit`: exactly the config writes of Node's relay method table (b6f10295a
+/// Whether a paired phone may make `edit`: the config writes of Node's relay method table (b6f10295a
 /// remote-methods.ts `createRemoteMethods`): `updateSetting` ([`RELAY_SETTING_PATHS`], excluding desktop-only
-/// retention flags), `updateActivityRailPins` (:915, whole pins only, never `initializeIfMissing`),
+/// retention flags), `updateActivityRailPins` (:915, whole pins only, never `initializeIfMissing`) and the layout beside them,
 /// `setNotificationPreferences` (:1116, one device's merge), `setConversationNotification` (:1126) and
-/// `setQuotaAutoResume` (remote-session-methods.ts:89-92, a boolean). Remote access, browser site permissions,
-/// cookie auto-import, retention, volume and every other key were the desktop's alone.
+/// `setQuotaAutoResume` (remote-session-methods.ts:89-92, a boolean); [`SHARED_VIEW_PATHS`]; and
+/// `diskNoticeDismissedAt`, `statsAsked` and `releaseSeen`, since a phone shows those notices too. Remote access,
+/// browser site permissions, cookie auto-import, retention, volume and every other key were the desktop's alone.
 fn relay_may_write(edit: &ConfigEdit) -> bool {
     let path = edit.path.as_str();
     match edit.mode {
-        ConfigWriteMode::Replace => relay_setting_allowed(path) || path == "desktop.activityRailPins" || (path == "quotaAutoResume" && edit.value.is_boolean()),
+        ConfigWriteMode::Replace => {
+            relay_setting_allowed(path)
+                || path == "desktop.activityRailPins"
+                || path == mixdog_protocol::config::keys::DESKTOP_ACTIVITY_RAIL_LAYOUT
+                || [
+                    mixdog_protocol::config::keys::DESKTOP_DISK_NOTICE_DISMISSED_AT,
+                    mixdog_protocol::config::keys::DESKTOP_STATS_ASKED,
+                    mixdog_protocol::config::keys::DESKTOP_RELEASE_SEEN,
+                ]
+                .contains(&path)
+                || (path == "quotaAutoResume" && edit.value.is_boolean())
+        }
         ConfigWriteMode::MergePatch | ConfigWriteMode::MergePatchBots => {
             path.strip_prefix("notifications.devices.").is_some_and(|id| !id.is_empty() && !id.contains('.'))
         }
@@ -273,11 +297,11 @@ fn relay_may_write(edit: &ConfigEdit) -> bool {
 }
 
 /// The write, answering the stored value of each edit and the `agent` and `desktop` subtrees of the saved config (Node's
-/// `updateConfigAsync` result).
+/// `updateConfigAsync` result). A value is answered as stored: the schema accepts no path that holds a credential.
 /// `announce`: the scope the writer announces once it is saved ([`Config::batch_write_saved`]).
 async fn write(config: &Config, edits: Vec<ConfigEdit>, announce: Option<&'static str>) -> Result<Value, CoreError> {
     let (_, saved) = config.batch_write_saved(&edits, SAVED_SUBTREES, announce).await.map_err(core_error)?;
-    let values: Vec<Value> = edits.iter().map(|edit| config.get_shown(&edit.path).unwrap_or(Value::Null)).collect();
+    let values: Vec<Value> = edits.iter().map(|edit| config.get(&edit.path).unwrap_or(Value::Null)).collect();
     Ok(json!({ "revision": config.revision(), "values": values, "config": saved }))
 }
 
@@ -395,6 +419,8 @@ pub(super) fn core_error(error: ConfigError) -> CoreError {
 fn tool(result: Result<Value, ToolModulesError>) -> Result<Value, CoreError> {
     result.map_err(|error| match error {
         ToolModulesError::InvalidArgument(message) | ToolModulesError::Failed(message) => failed("config", message),
+        ToolModulesError::Refused { code, message } => coded("config", code, message),
+        ToolModulesError::LocalProviderDiskCritical(free) => ProviderError::DiskCritical(free).into(),
         ToolModulesError::Config(error) => core_error(error),
     })
 }

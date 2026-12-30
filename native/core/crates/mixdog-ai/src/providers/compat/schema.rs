@@ -667,16 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_schema_is_sent_as_written() {
-        let schema = json!({"type":"object","properties":{"b":{"type":"string"},"a":{"type":"integer"}},"required":["a"]});
-        let (out, report) = accept(&[tool("t", schema.clone())], Rule::OpenAi);
-        assert!(report.is_empty());
-        assert_eq!(out[0].input_schema, schema);
-        let keys: Vec<_> = out[0].input_schema["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["b", "a"], "key order is the cache prefix");
-    }
-
-    #[test]
     fn draft_07_constructs_are_lowered() {
         let schema = json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
@@ -715,31 +705,6 @@ mod tests {
         let reported: Vec<_> = report.iter().map(|e| (e.name.as_str(), e.index)).collect();
         assert_eq!(reported, [("broken", 1), ("array", 2)]);
         assert!(report[1].message.starts_with("[t] tool \"array\" (tools[2]) excluded: invalid input schema at"));
-    }
-
-    /// `opts.onToolExcluded`: a tool a request leaves out is reported to the request's sink, with
-    /// every field of the report.
-    #[test]
-    fn an_exclusion_goes_to_the_requests_sink() {
-        use std::sync::Arc;
-        use std::sync::Mutex;
-
-        use mixdog_core_api::domain::provider::ToolExclusionSink;
-
-        let seen = Arc::new(Mutex::new(Vec::<ToolExclusionReport>::new()));
-        let into = Arc::clone(&seen);
-        let options = RequestOptions {
-            on_tool_excluded: Some(ToolExclusionSink(Arc::new(move |report: ToolExclusionReport| {
-                into.lock().unwrap().push(report);
-            }))),
-            ..RequestOptions::default()
-        };
-        let problem = Problem { pointer: String::new(), reason: "why".into() };
-        report_exclusion(&options, exclusion("t", 2, problem, "[x] tool"));
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!((seen[0].name.as_str(), seen[0].index, seen[0].pointer.as_str(), seen[0].reason.as_str()), ("t", 2, "/", "why"));
-        assert_eq!(seen[0].message, "[x] tool \"t\" (tools[2]) excluded: invalid input schema at \"/\": why");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from './test-support/cached-build.mjs';
+import { build, noPaneChunks } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 
 test('project memory opens from one catalog, survives tabs and refreshes all scopes after writes', async (t) => {
@@ -15,30 +15,37 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
       // output gives it.
       contents: `
         import './process-shim';
-        import React, { useState } from 'react';
+        import React, { useRef, useState } from 'react';
         import { createRoot } from 'react-dom/client';
         import { flushSync } from 'react-dom';
         import { ProjectsPane } from './ProjectsView';
         import { WorkflowsPane } from './WorkflowsView';
+        import { activityRailPinsOf } from '../shared/activity-rail-layout';
         import { ActivityRailNavigation } from './activity-rail-navigation';
+        import { railItems } from './activity-rail-places';
+        import { useActivityRailLayout } from './use-activity-rail-layout';
         import { Folder, Layers3 } from 'lucide-react';
         const requests = [];
         const reads = [];
         const writes = [];
         window.fixture = { requests, reads, writes };
-        let railPins = { pins: ['sessions', 'agents', 'schedules'], revision: 1 };
-        const railPinListeners = new Set();
+        let rail = { pins: ['sessions', 'agents', 'schedules'], revision: 1 };
+        const railListeners = new Set();
+        const saveRail = change => {
+          rail = { ...rail, ...change, revision: rail.revision + 1 };
+          for (const listener of railListeners) listener(rail);
+          return rail;
+        };
         window.mixdogDesktop = {
           rendererDiagnostic() {}, setTitleBarDimmed() {},
-          readActivityRailPins: async () => railPins,
-          updateActivityRailPins: async pins => {
-            railPins = { pins, revision: railPins.revision + 1 };
-            for (const listener of railPinListeners) listener(railPins);
-            return railPins;
-          },
+          readActivityRailPins: async () => rail,
+          updateActivityRailPins: async pins => saveRail({ pins }),
+          activityRailMovesAll: async () => true,
+          updateActivityRailLayout: async layout =>
+            ({ saved: true, state: saveRail({ layout, pins: activityRailPinsOf(layout) }) }),
           subscribeActivityRailPins: listener => {
-            railPinListeners.add(listener);
-            return () => railPinListeners.delete(listener);
+            railListeners.add(listener);
+            return () => railListeners.delete(listener);
           },
           invokeCapability: async ({ capability, args } = {}) =>
             capability === 'getProjectUndoSnapshots'
@@ -56,17 +63,26 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
         };
         const root = createRoot(document.getElementById('root'));
         window.localStorage.setItem('mixdog.desktop.activity-rail-pins.v1', JSON.stringify(['sessions', 'agents', 'schedules']));
+        function Rail({ section, onSelect }) {
+          const ref = useRef(null);
+          const layout = useActivityRailLayout();
+          const destinations = [
+            { id: 'projects', label: 'Projects', Icon: Folder },
+            { id: 'workflows', label: 'Workflow', Icon: Layers3 },
+          ].map(({ id, label, Icon }) => ({
+            id, label, view: id, icon: size => <Icon size={size} />,
+            active: id === section, button: { 'data-side-view': id }, onSelect: () => onSelect(id),
+          }));
+          return <aside ref={ref}><ActivityRailNavigation
+            rail={ref} room={900} destinations={destinations} layout={layout} usageHeight={44} news={null} update={null}
+            items={railItems(layout.layout, new Set(destinations.map(({ id }) => id)))}
+          /></aside>;
+        }
         function Fixture() {
           const [section, setSection] = useState('projects');
           return <>
           <style>{'.activity-rail-navigation { display:flex; flex-direction:column; width:48px } .activity-rail-navigation > button { width:48px; height:44px; flex-shrink:0 }'}</style>
-          <ActivityRailNavigation
-            entries={[
-              { id: 'projects', label: 'Projects', icon: Folder },
-              { id: 'workflows', label: 'Workflow', icon: Layers3 },
-            ]}
-            activeId={section} onSelect={setSection}
-          />
+          <Rail section={section} onSelect={setSection} />
           <div hidden={section !== 'projects'}><ProjectsPane
             active={section === 'projects'}
             projects={[{ path: 'a', name: 'Alpha' }, { path: 'b', name: 'Beta' }, { path: 'empty', name: 'Empty' }]}
@@ -100,25 +116,8 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
       'process.env.NODE_ENV': '"production"',
       'import.meta.url': '"http://mixdog.test/assets/index.js"',
     },
-    plugins: [
-      {
-        // The project list reaches transcript rows (through the session-open intent)
-        // and so MarkdownLink, whose lazy pane chunks pull in Monaco and its
-        // `?worker` imports; the fixture renders no pane, so the chunks are stubbed.
-        name: 'isolated-lazy-widgets',
-        setup(builder) {
-          builder.onResolve({ filter: /^\.\/lazy-widgets$/ }, () => ({ path: 'lazy-widgets', namespace: 'fixture' }));
-          builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
-            contents: [
-              'const pane = () => null;',
-              'const prefetch = async () => {};',
-              'export const DiffView = pane, prefetchEditorPane = prefetch;',
-              'export const scheduleEditorPanePrefetch = () => {}, cancelEditorPanePrefetch = () => {};',
-            ].join('\n'),
-          }));
-        },
-      },
-    ],
+    // The project list reaches the panes' chunks.
+    plugins: [noPaneChunks],
   });
   const browser = await puppeteer.launch({
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
@@ -168,11 +167,18 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
       });
     }
   });
-  const source = await page.$eval('[data-side-view="workflows"]', (button) => {
+  // The button just added pushes the other down.
+  await page.waitForFunction(() => {
+    const [added, pushed] = ['workflows', 'projects'].map((id) =>
+      document.querySelector(`.activity-rail-navigation > [data-side-view="${id}"]`)?.getBoundingClientRect()
+    );
+    return added && pushed && pushed.top >= added.bottom - 0.5;
+  });
+  const source = await page.$eval('[data-side-view="projects"]', (button) => {
     const rect = button.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   });
-  const target = await page.$eval('[data-side-view="projects"]', (button) => {
+  const target = await page.$eval('[data-side-view="workflows"]', (button) => {
     const rect = button.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + 4 };
   });
@@ -181,7 +187,7 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
   await page.setDragInterception(false);
   await page
     .waitForFunction(
-      () => document.querySelector('.activity-rail-navigation > button')?.dataset.sideView === 'workflows'
+      () => document.querySelector('.activity-rail-navigation > button')?.dataset.sideView === 'projects'
     )
     .catch(async (error) => {
       const state = await page.evaluate(() => ({
@@ -192,16 +198,21 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
       }));
       throw new Error(`${error.message}; drag state: ${JSON.stringify(state)}`, { cause: error });
     });
+  // The card glides to its place, with a copy of the button in it.
+  await page.waitForFunction(() => !document.querySelector('.drag-lift'));
   assert.deepEqual(
     await page.$$eval('.activity-rail-navigation > [data-side-view]', (buttons) =>
       buttons.map((button) => button.dataset.sideView)
     ),
-    ['workflows', 'projects']
+    ['projects', 'workflows']
   );
-  assert.deepEqual(
-    await page.evaluate(() => JSON.parse(localStorage.getItem('mixdog.desktop.activity-rail-pins.v1'))),
-    ['sessions', 'agents', 'schedules', 'workflows', 'projects']
-  );
+  assert.deepEqual(await page.evaluate(async () => (await window.mixdogDesktop.readActivityRailPins()).pins), [
+    'sessions',
+    'agents',
+    'schedules',
+    'projects',
+    'workflows',
+  ]);
   assert.equal(
     await page.$eval('[data-activity-more]', (button) => button === button.parentElement.lastElementChild),
     true
@@ -214,15 +225,23 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
     await page.evaluate((name) => {
       [...document.querySelectorAll('.projects-row')].find((row) => row.textContent.includes(name)).click();
     }, name);
-    await page.waitForSelector('.projects-edit-dialog');
+    await page.waitForSelector('.mx-dialog-card');
   };
   const close = async () => {
-    await page.waitForFunction(() => {
-      const button = document.querySelector('.projects-edit-dialog button.secondary');
-      return button && !button.disabled;
-    });
-    await page.click('.projects-edit-dialog button.secondary');
-    await page.waitForSelector('.projects-edit-dialog', { hidden: true });
+    await page.waitForSelector('.mx-dialog-foot .is-quiet:not(:disabled)');
+    await page.click('.mx-dialog-foot .is-quiet');
+    await page.waitForSelector('.mx-dialog-card', { hidden: true });
+  };
+  const TEXT = '.mx-dialog-card div[aria-busy] textarea';
+  const SAVE = '.projects-memory-actions button:not(.is-quiet-danger)';
+  const DELETE = '.projects-memory-actions .is-quiet-danger';
+  /** The first row's scope. */
+  const pickScope = async (name) => {
+    await page.click('[aria-label="Memory scope"]');
+    await page.waitForSelector('[role="option"]');
+    await page.evaluate((name) => {
+      [...document.querySelectorAll('[role="option"]')].find((option) => option.textContent === name).click();
+    }, name);
   };
   const settle = async (index, entries) => {
     await page.evaluate(
@@ -245,7 +264,7 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
   const alpha = { id: 1, summary: 'Alpha memory', project_id: 'alpha-scope', index_revision: 'alpha-v1' };
   const beta = { id: 1, summary: 'Beta memory', project_id: 'beta-scope', index_revision: 'beta-v1' };
   await open('Alpha');
-  assert.equal(await page.$eval('.projects-edit-dialog', (el) => /Loading|로딩/.test(el.textContent)), true);
+  assert.equal(await page.$eval('.mx-dialog-card', (el) => /Loading|로딩/.test(el.textContent)), true);
   assert.equal(await page.$('[aria-label="Instructions markdown"]'), null);
   await close();
   await open('Beta');
@@ -260,41 +279,43 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
     { scope: '*', paths: ['a', 'b', 'empty'] }
   );
   await settle(0, [alpha, beta]);
-  await page.waitForFunction(() => document.querySelector('.core-memory-edit textarea')?.value === 'Alpha memory');
+  await page.waitForFunction((text) => document.querySelector(text)?.value === 'Alpha memory', {}, TEXT);
   // Saving an unchanged cached form must not overwrite newer disk content.
-  await page.click('.projects-edit-dialog button[type="submit"]');
-  await page.waitForSelector('.projects-edit-dialog', { hidden: true });
+  await page.click('.mx-dialog-card button[type="submit"]');
+  await page.waitForSelector('.mx-dialog-card', { hidden: true });
   assert.equal(await page.evaluate(() => window.fixture.writes.length), 0);
   await open('Beta');
-  assert.equal(await page.$eval('.core-memory-edit textarea', (el) => el.value), 'Beta memory');
+  assert.equal(await page.$eval(TEXT, (el) => el.value), 'Beta memory');
   await close();
   await open('Empty');
-  assert.equal(await page.$eval('.projects-memory-editor', (el) => el.getAttribute('aria-busy')), 'false');
-  assert.equal(await page.$('.core-memory-edit'), null);
+  assert.equal(await page.$eval('.mx-dialog-card div[aria-busy]', (el) => el.getAttribute('aria-busy')), 'false');
+  assert.equal(await page.$(TEXT), null);
   await close();
   await open('Alpha');
   assert.equal(await page.evaluate(() => window.fixture.reads.length), 1);
   // Switching destinations closes the portal but retains the warmed catalog.
-  await page.click('[data-activity-more]');
-  await page.click('[data-action-id="workflows"]');
-  await page.waitForSelector('.projects-edit-dialog', { hidden: true });
+  // The open editor keeps presses off the page behind it, so the page is told, as by a shortcut.
+  await page.$eval('[data-activity-more]', (button) => button.click());
+  await page.waitForSelector('[data-action-id="workflows"]');
+  await page.$eval('[data-action-id="workflows"]', (button) => button.click());
+  await page.waitForSelector('.mx-dialog-card', { hidden: true });
   await page.waitForSelector('.projects-pane[data-surface-active="false"]');
   await page.click('[data-side-view="projects"]');
   await page.waitForFunction(() => window.fixture.reads.length === 2);
   await open('Alpha');
   assert.equal(
-    await page.$eval('.core-memory-edit textarea', (el) => el.value),
+    await page.$eval(TEXT, (el) => el.value),
     'Alpha memory',
     'a pending background refresh must not hide cached text'
   );
-  await page.$eval('.core-memory-edit textarea', (el) => {
+  await page.$eval(TEXT, (el) => {
     el.focus();
     el.setSelectionRange(el.value.length, el.value.length);
   });
-  await page.type('.core-memory-edit textarea', ' edited');
+  await page.type(TEXT, ' edited');
   assert.deepEqual(pageErrors, [], 'typing into a cached memory must not unmount the editor');
-  await page.select('[aria-label="Memory scope"]', '');
-  await page.click('.core-memory-actions button');
+  await pickScope('Common');
+  await page.click(SAVE);
   await page.waitForFunction(() => window.fixture.writes.length === 1);
   assert.deepEqual(
     await page.evaluate(() => ({
@@ -319,16 +340,16 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
   await page.waitForFunction(() => window.fixture.reads.length === 3);
   const moved = { id: 1, summary: 'Alpha memory edited', project_id: null, index_revision: 'common-v2' };
   await settle(2, [moved, beta]);
-  await page.waitForFunction(() => !document.querySelector('.core-memory-edit'));
+  await page.waitForSelector(TEXT, { hidden: true });
   await close();
   // A pre-save refresh finishing later cannot undo the move in the cache.
   await settle(1, [alpha, beta]);
   await open('Common Memory');
-  assert.equal(await page.$eval('.core-memory-edit textarea', (el) => el.value), 'Alpha memory edited');
+  assert.equal(await page.$eval(TEXT, (el) => el.value), 'Alpha memory edited');
   assert.equal(await page.evaluate(() => window.fixture.reads.length), 3);
-  await page.click('.core-memory-actions button.danger');
+  await page.click(DELETE);
   assert.equal(await page.evaluate(() => window.fixture.writes.length), 1);
-  await page.click('.core-memory-actions button.danger');
+  await page.click(DELETE);
   await page.waitForFunction(() => window.fixture.writes.length === 2);
   assert.deepEqual(
     await page.evaluate(() => ({
@@ -340,11 +361,11 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
   );
   await page.waitForFunction(() => window.fixture.reads.length === 4);
   await settle(3, [beta]);
-  await page.waitForFunction(() => !document.querySelector('.core-memory-edit'));
+  await page.waitForSelector(TEXT, { hidden: true });
   await page.click('[aria-label="Add memory"]');
-  await page.type('.projects-memory-add-row textarea', 'New Beta rule');
-  await page.select('.projects-memory-add-row select', 'b');
-  await page.click('.projects-memory-add-row .core-memory-actions button');
+  await page.type(TEXT, 'New Beta rule');
+  await pickScope('Beta');
+  await page.click('.projects-memory-actions button:last-child');
   await page.waitForFunction(() => window.fixture.reads.length === 5);
   assert.deepEqual(await page.evaluate(() => window.fixture.writes[2]), {
     action: 'core',
@@ -358,20 +379,17 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
     { ...beta, index_revision: 'beta-v2' },
     { id: 2, summary: 'New Beta rule', project_id: 'beta-scope', index_revision: 'beta-v2' },
   ]);
-  await page.waitForSelector('.projects-memory-add-row', { hidden: true });
+  await page.waitForSelector(TEXT, { hidden: true });
   await close();
   await open('Beta');
-  assert.deepEqual(await page.$$eval('.core-memory-edit textarea', (els) => els.map((el) => el.value)), [
-    'Beta memory',
-    'New Beta rule',
-  ]);
-  await page.select('.core-memory-edit select', 'a');
-  await page.click('.core-memory-edit .core-memory-actions button');
-  await page.waitForSelector('.projects-edit-dialog .error-notice [aria-expanded]');
-  await page.click('.projects-edit-dialog .error-notice [aria-expanded]');
+  assert.deepEqual(await page.$$eval(TEXT, (els) => els.map((el) => el.value)), ['Beta memory', 'New Beta rule']);
+  await pickScope('Alpha');
+  await page.click(SAVE);
+  await page.waitForSelector('.mx-dialog-card .error-notice [aria-expanded]');
+  await page.click('.mx-dialog-card .error-notice [aria-expanded]');
   await page.waitForFunction(() =>
     document
-      .querySelector('.projects-edit-dialog .error-notice-details')
+      .querySelector('.mx-dialog-card .error-notice-details')
       ?.textContent.includes('Destination memory scope changed')
   );
   assert.deepEqual(
@@ -381,10 +399,7 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
     }),
     { target_project_id: 'alpha-scope', destination_cwd: 'a', index_revision: 'beta-v2' }
   );
-  assert.deepEqual(await page.$$eval('.core-memory-edit textarea', (els) => els.map((el) => el.value)), [
-    'Beta memory',
-    'New Beta rule',
-  ]);
+  assert.deepEqual(await page.$$eval(TEXT, (els) => els.map((el) => el.value)), ['Beta memory', 'New Beta rule']);
   assert.equal(await page.evaluate(() => window.fixture.reads.length), 5);
   assert.deepEqual(pageErrors, []);
 });

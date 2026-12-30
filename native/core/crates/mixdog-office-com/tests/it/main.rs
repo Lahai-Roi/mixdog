@@ -28,8 +28,6 @@ mod excel_read_live;
 mod excel_restore;
 #[path = "../host_protocol.rs"]
 mod host_protocol;
-#[path = "../no_powershell.rs"]
-mod no_powershell;
 #[path = "../platform.rs"]
 mod platform;
 #[path = "../platform_live.rs"]

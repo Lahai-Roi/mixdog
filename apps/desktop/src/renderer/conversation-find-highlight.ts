@@ -94,6 +94,11 @@ function rowHits(row: Element, needle: string): Hit[] {
   return hits;
 }
 
+/** The first match of `query` in the text of `box`. */
+export function firstMatchIn(box: Element, query: string): Range | undefined {
+  return hitsIn(box, foldCase(query)).find(inDom);
+}
+
 /** Where on screen the match of `query` the find bar marks current in `row` (its first) stands, or null when the row
  *  shows none. `parked`: it is in a parked block, where only the box's height tells its place. */
 export function currentMatchRect(row: Element, query: string): { top: number; height: number; parked: boolean } | null {

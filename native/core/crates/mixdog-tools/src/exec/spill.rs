@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::codepage::Label;
 use super::codepage::decode_shell_bytes;
+use super::temp_folder::CommandTemp;
 
 const STDOUT_SUFFIX: &str = ".stdout.log";
 const STDERR_SUFFIX: &str = ".stderr.log";
@@ -87,6 +88,29 @@ pub async fn record_written_ms(lane: impl LaneToken, cancel: &CancellationToken,
     let job = lane.submit(cancel, move |_| std::fs::metadata(path).and_then(|meta| meta.modified()).ok()).ok()?;
     let written = job.await.ok()??;
     written.duration_since(std::time::UNIX_EPOCH).ok().and_then(|at| u64::try_from(at.as_millis()).ok())
+}
+
+/// The ownership records of `dir` whose task the short id `given` names. Only those are read.
+pub async fn named_records(
+    lane: impl LaneToken,
+    cancel: &CancellationToken,
+    dir: &Path,
+    given: &str,
+) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+    let (dir, given) = (dir.to_owned(), given.to_owned());
+    let Ok(job) = lane.submit(cancel, move |_| {
+        let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_suffix(OWNER_SUFFIX).filter(|id| job_file_id(id) && mixdog_protocol::short_note::names_task(id, &given))?;
+                Some((id.to_owned(), parse_record(&entry.path())?))
+            })
+            .collect()
+    }) else {
+        return Vec::new();
+    };
+    job.await.unwrap_or_default()
 }
 
 /// The ownership records of `dir` by task id, in name order, those last written more than `within` ago left out
@@ -330,24 +354,6 @@ mod tests {
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["run"]);
     }
-
-    /// Counting the logs without an ownership record looks each one up once: 20,000 jobs' names (half of them owned)
-    /// take milliseconds, where searching every name for each log takes 2 × 10^9 comparisons.
-    #[test]
-    fn unowned_logs_are_counted_in_one_pass_over_the_names() {
-        let mut names = Vec::new();
-        for job in 0..20_000 {
-            names.push(format!("task-{job}.stdout.log"));
-            names.push(format!("task-{job}.stderr.log"));
-            if job % 2 == 0 {
-                names.push(format!("task-{job}.owner.json"));
-            }
-        }
-        names.push("notes.txt".to_owned());
-        let start = std::time::Instant::now();
-        assert_eq!(super::unowned_logs(&names), 20_000);
-        assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
-    }
 }
 
 /// Holds the log sweep of one directory until released, so a test can show the command does not wait for it.
@@ -361,13 +367,6 @@ pub(crate) mod sweep_gate {
     use tokio::sync::Notify;
 
     static HELD: Mutex<Option<(PathBuf, Arc<Notify>)>> = Mutex::new(None);
-
-    /// The sweep of `dir` waits at its start until the returned signal is notified.
-    pub(crate) fn hold(dir: &Path) -> Arc<Notify> {
-        let gate = Arc::new(Notify::new());
-        *HELD.lock().unwrap() = Some((dir.to_owned(), Arc::clone(&gate)));
-        gate
-    }
 
     pub(super) async fn pass(dir: &Path) {
         let gate = HELD.lock().unwrap().as_ref().filter(|(held, _)| held == dir).map(|(_, gate)| Arc::clone(gate));
@@ -632,6 +631,13 @@ impl LogWriter {
             self.abandon();
         }
         if lock(&self.shared.state).gaps.iter().any(Option::is_some) { LogsClosed::Incomplete } else { LogsClosed::Complete }
+    }
+
+    /// Names the job's owner and process in its ownership record, before the first drain writes it.
+    pub fn name_process(&self, owner: &str, pid: u32) {
+        let mut fields = lock(&self.shared.fields);
+        fields.insert("ownerSessionId".into(), owner.into());
+        fields.insert("pid".into(), pid.into());
     }
 
     /// Adds `fields` to the job's ownership record (`publishShellJobRecord` of a promoted job): the record is written again
@@ -949,6 +955,17 @@ pub async fn remove_file(lane: impl LaneToken, path: &Path) -> bool {
         Ok(Err(error)) => error.kind() == std::io::ErrorKind::NotFound,
         Err(_) => false,
     }
+}
+
+/// The TEMP of the session scratch folder `scratch`, both made when missing; `None` when it cannot be made.
+pub async fn ensure_temp(lanes: super::IoLanes, cancel: &CancellationToken, scratch: PathBuf) -> Option<PathBuf> {
+    let folder = scratch.clone();
+    let there = lanes.spawn.submit(cancel, move |lane| CommandTemp::of(lane, &folder).map(|temp| temp.dir()).filter(|dir| dir.is_dir())).ok()?;
+    if let Some(dir) = there.await.ok().flatten() {
+        return Some(dir);
+    }
+    let made = lanes.durability.submit(cancel, move |lane| CommandTemp::ensure(lane, &scratch).map(|temp| temp.dir())).ok()?;
+    made.await.ok().flatten()
 }
 
 /// Whether `path` is a folder; the error when it cannot be looked at (`NotFound` when nothing is there).

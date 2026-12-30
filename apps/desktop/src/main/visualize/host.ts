@@ -2,7 +2,7 @@ import { basename, dirname } from 'node:path';
 import type { BrowserWindow, NativeImage, WebContents } from 'electron';
 
 import { DESKTOP_IPC } from '../../shared/contract';
-import { isSessionOnScreen } from '../screen-sessions';
+import { paintedSessionIds } from '../screen-sessions';
 import {
   type DesktopVisualizeEvent,
   VISUALIZE_THUMBNAIL_MAX_BYTES,
@@ -30,6 +30,7 @@ import {
   DocumentConverting,
   type ExportRenderers,
   exportRenderers,
+  exportRenderersUntil,
   exportTabBytes,
   isThumbnailRefused,
   thumbnailRenderers,
@@ -41,14 +42,18 @@ import {
   captureWindowRect,
   capturedPng,
   desktopScreenState,
+  isLiveWindow,
   leasePrefix,
+  sessionBodyShown,
   shownBody,
   windowAccess,
+  windowShowing,
 } from './host-frames';
 import { inlinePageUrl, panePreviewUrl, revokeInlinePageUrl } from './host-pane-preview';
 import { watchPageContents, watchPageRequests } from './host-page-observer';
 import { annotatePanes, inspectPanes, requireShownWindow, shownHtmlFrames } from './host-page-ops';
 import { watchVisualizeZoomInput } from './host-zoom-input';
+import { watchPaneSound } from './host-sound';
 import { PAGE_SETTLE_LIMIT_MS, pauseAbortable, showsContent, stabilitySample } from './page-content';
 import { preparePaneFrame } from './host-pane-frame';
 import {
@@ -339,6 +344,10 @@ export async function cardThumbnail(
 
 export function createDesktopVisualize(options: {
   window(): BrowserWindow | null;
+  /** The windows parts of the main one stand in by themselves, on its connection and in its web session. */
+  separateWindows?(): readonly BrowserWindow[];
+  /** Whether a window of the app has the focus, one without visuals included. */
+  appInFront?(): boolean;
   invokeDesktopOperation(method: string, args: unknown[]): Promise<unknown>;
   browserAvailable(): boolean;
   watchBrowserTab?(sessionId: string, requestId: string): { page: Promise<string | null>; cancel(): void } | undefined;
@@ -346,6 +355,8 @@ export function createDesktopVisualize(options: {
   publishRemote?(event: VisualizeHostEvent): void;
   /** Whether a paired remote device is showing this session's visualize tabs. */
   remoteViewing?(sessionId: string): Promise<boolean>;
+  /** Whether a paired remote device has this session's conversation in view, its panel open or not. */
+  remoteConversation?(sessionId: string): Promise<boolean>;
   /** Version history folder (the app's data folder); absent = no history. */
   versionsDirectory?: string;
   /** A session's working directory (reopening a closed tab from its card). */
@@ -359,19 +370,31 @@ export function createDesktopVisualize(options: {
   actOffscreen?: VisualizeServiceDeps['actOffscreen'];
 }) {
   const { live: liveWindow, require: requireWindow } = windowAccess(options.window);
+  const separateWindows = () => (options.separateWindows?.() ?? []).filter(isLiveWindow);
+  const allWindows = () => [liveWindow(), ...separateWindows()].filter((window) => window !== null);
+  const windowOf = (contents: WebContents) => allWindows().find((window) => window.webContents === contents) ?? null;
+  const panelWindow = (sessionId: string, tabId: string) =>
+    windowShowing(liveWindow(), separateWindows(), sessionId, tabId);
+  const requirePanelWindow = async (sessionId: string, tabId: string) =>
+    (await panelWindow(sessionId, tabId)) ?? requireWindow();
   // Only when a remote device is the sole viewer does an error say so.
   const viewer = {
-    requireWindow,
+    requireWindow: requirePanelWindow,
     remoteViewing: async (sessionId: string) => Boolean(await options.remoteViewing?.(sessionId).catch(() => false)),
   };
+  const remoteConversation = async (sessionId: string) =>
+    Boolean(await options.remoteConversation?.(sessionId).catch(() => false));
 
-  // Console output and frame navigations of the displayed pages arrive on the
-  // main window's webContents; observed once per webContents.
+  // Console output, frame navigations and zoom gestures of the displayed pages
+  // arrive on their window's webContents; observed once per webContents, before
+  // any page can load there.
   const observed = new WeakSet<WebContents>();
   const observeContents = (contents: WebContents) => {
     if (observed.has(contents)) return;
     observed.add(contents);
     watchPageContents(contents, service);
+    watchVisualizeZoomInput(contents);
+    watchPaneSound(contents, (url) => service.isPaneFrame(url));
     // A pane page that loaded again within its revision gets the tab's marks back.
     contents.on('did-frame-finish-load', (_event, isMainFrame, processId, routingId) => {
       if (isMainFrame) return;
@@ -400,7 +423,7 @@ export function createDesktopVisualize(options: {
 
   /** PNG of the displayed tab body, once its switched-in revision is ready. */
   const captureBody = async (sessionId: string, tab: VisualizeTabView): Promise<Buffer> =>
-    captureTabBody(requireWindow(), sessionId, tab, tabReadiness(sessionId, tab));
+    captureTabBody(await requirePanelWindow(sessionId, tab.id), sessionId, tab, tabReadiness(sessionId, tab));
 
   /** Rasterized pages of a pane's PDF / Office file, by the editor's own rasterizer. */
   const documentPages: ExportRenderers['documentPages'] = async (file, pages) => {
@@ -415,19 +438,29 @@ export function createDesktopVisualize(options: {
     };
   };
 
-  /** To the main window only; with no window the event is dropped. */
+  /** To the main window and those apart from it; with no window the event is dropped. A web page the agent opened goes to the
+   *  main window alone. */
   function publishToWindow(event: DesktopVisualizeEvent): void {
-    const contents = liveWindow()?.webContents;
-    if (!contents) return;
-    observeContents(contents);
-    watchVisualizeZoomInput(contents);
-    contents.send(DESKTOP_IPC.visualizeChanged, event);
+    const { openUrl: _url, openRequestId: _request, ...panel } = event;
+    const main = liveWindow();
+    for (const window of allWindows()) {
+      const contents = window.webContents;
+      if (window === main) contents.send(DESKTOP_IPC.visualizeChanged, event);
+      else if (panel.state || panel.reveal) contents.send(DESKTOP_IPC.visualizeChanged, panel);
+    }
   }
 
   const service: VisualizeService = createVisualizeService({
     ...(options.versionsDirectory ? { versions: { directory: options.versionsDirectory } } : {}),
-    thumbnail: (sessionId, tab, targets, signal) =>
-      cardThumbnail(liveWindow(), sessionId, tab, targets, signal, tabReadiness(sessionId, tab)),
+    thumbnail: async (sessionId, tab, targets, signal) =>
+      cardThumbnail(
+        await panelWindow(sessionId, tab.id),
+        sessionId,
+        tab,
+        targets,
+        signal,
+        tabReadiness(sessionId, tab)
+      ),
     // Audio and video need the panel (the capture fallback): no picture.
     async thumbnailOffscreen(_sessionId, tab, files, signal, late) {
       let provisional = false;
@@ -497,10 +530,11 @@ export function createDesktopVisualize(options: {
       }
       return annotatePanes(window, tab, marks);
     },
-    async annotateOffscreen(pane, allowNetwork, { marks, viewport, roots }) {
+    async annotateOffscreen(pane, allowNetwork, { marks, viewport, roots, signal }) {
       const read = await inspectPageOffscreen(pane.url, allowNetwork, visualizeOverlayScript(marks), {
         ...(viewport ? { viewport } : {}),
         roots,
+        signal,
       });
       const raw = read.data as { invalid?: unknown; marks?: unknown } | null;
       const result = {
@@ -523,22 +557,23 @@ export function createDesktopVisualize(options: {
     // Screen reading always runs off screen in a hidden window so the user's panel stays untouched.
     inspectOffscreen:
       options.inspectOffscreen ??
-      (async (pane, allowNetwork, { viewport, selector, roots }) => {
+      (async (pane, allowNetwork, { viewport, selector, roots, signal }) => {
         const read = await inspectPageOffscreen(
           pane.url,
           allowNetwork,
           visualizeInspectScript(selector ? { selector } : {}),
-          { ...(viewport ? { viewport } : {}), roots }
+          { ...(viewport ? { viewport } : {}), roots, signal }
         );
         return { result: read.data, problems: read.problems };
       }),
     // `act` always runs off screen in a hidden window so the user's panel stays untouched.
     actOffscreen:
       options.actOffscreen ??
-      (async (pane, allowNetwork, { steps, viewport, roots, capture }) => {
+      (async (pane, allowNetwork, { steps, viewport, roots, capture, signal }) => {
         const read = await actPageOffscreen(pane.url, allowNetwork, (exec) => runActSteps(steps, exec), {
           viewport,
           roots,
+          signal,
           capture: (outcomes) => capture && !actScriptStillRunning(outcomes),
         });
         return {
@@ -548,53 +583,56 @@ export function createDesktopVisualize(options: {
         };
       }),
     async ensureShown(sessionId, tab) {
-      const window = requireWindow();
+      const window = await requirePanelWindow(sessionId, tab.id);
       await shownBody(window, sessionId, tab);
       await shownHtmlFrames(window, tab);
     },
-    // On the desktop window, else on a paired remote device showing the session.
+    // On a desktop window, else on a paired remote device showing the session.
     async onScreen(sessionId, tab) {
-      const window = liveWindow();
+      const window = await panelWindow(sessionId, tab.id);
       const desktop = window ? await desktopScreenState(window, sessionId, tab) : 'hidden';
       if (desktop === 'visible' || (await viewer.remoteViewing(sessionId))) return 'visible';
-      return desktop;
+      return (await remoteConversation(sessionId)) ? 'remote' : desktop;
     },
-    // The window's own state, then the sessions its renderer reports painting
-    // (one per pane, read only while the window is in front), else a paired
-    // device showing the session.
+    // The sessions the pages of the windows report painting (one per pane), read while one of the app's windows is in
+    // front, else a paired device showing the session, else the state of the windows.
     async sessionReach(sessionId) {
       if (await viewer.remoteViewing(sessionId)) return 'shown';
-      const window = liveWindow();
-      if (!window || window.isMinimized() || !window.isVisible()) return 'hidden';
-      if (!window.isFocused()) return 'background';
-      return isSessionOnScreen(window, sessionId) ? 'shown' : 'not-open';
+      const up = allWindows().filter((window) => window.isVisible() && !window.isMinimized());
+      const inFront = options.appInFront?.() ?? up.some((window) => window.isFocused());
+      if (inFront && up.some((window) => paintedSessionIds(window).includes(sessionId))) return 'shown';
+      for (const apart of separateWindows())
+        if (apart.isFocused() && (await sessionBodyShown(apart, sessionId))) return 'shown';
+      if (await remoteConversation(sessionId)) return 'remote';
+      if (!up.length) return 'hidden';
+      return inFront ? 'not-open' : 'background';
     },
     capture: captureBody,
-    chooseExportPath: (request) => chooseExportPath(requireWindow, request),
+    chooseExportPath: (request) =>
+      chooseExportPath(() => separateWindows().find((window) => window.isFocused()) ?? requireWindow(), request),
     renderExport: (pane, format, allowNetwork, options) =>
       renderPageExportDetailed(pane.url, format, allowNetwork, options),
-    exportBytes: (sessionId, tab, format, paneIndex, files, onPagesCut) =>
+    exportBytes: (sessionId, tab, format, paneIndex, files, onPagesCut, signal) =>
       exportTabBytes(
         () => captureBody(sessionId, tab),
         tab,
         format,
         paneIndex,
-        files && { files, renderers: { ...exportRenderers, documentPages }, onPagesCut }
+        files && { files, renderers: { ...exportRenderersUntil(signal), documentPages }, onPagesCut }
       ),
   });
-  // `Object.assign` below writes over the service's own `snapshot`, so the guarded one keeps a hold of it first.
-  const serviceSnapshot = service.snapshot.bind(service);
-  return Object.assign(service, createFeedbackHost(service, { live: liveWindow, require: requireWindow }), {
-    /** A window opened after the tabs were made reads them here before it mounts their frames: guarded from that moment. */
-    snapshot: (...args: Parameters<VisualizeService['snapshot']>) => {
-      const contents = liveWindow()?.webContents;
-      if (contents) observeContents(contents);
-      return serviceSnapshot(...args);
-    },
-    /** A web URL the core's agent opened (`ui/openRequested`): handed to the window exactly as the service's own
-     *  `openUrl` publish is. */
-    openRequested: publishToWindow,
-  });
+  for (const window of allWindows()) observeContents(window.webContents);
+  return Object.assign(
+    service,
+    createFeedbackHost(service, { all: allWindows, of: windowOf, require: requireWindow }),
+    {
+      /** For a window made after this host, before it loads anything: its page may mount frames before it asks for a thing. */
+      guardWindow: observeContents,
+      /** A web URL the core's agent opened (`ui/openRequested`): handed to the window exactly as the service's own
+       *  `openUrl` publish is. */
+      openRequested: publishToWindow,
+    }
+  );
 }
 
 export type DesktopVisualize = ReturnType<typeof createDesktopVisualize>;

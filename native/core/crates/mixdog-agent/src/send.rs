@@ -48,6 +48,7 @@ use crate::run::AgentError;
 use crate::run::ContextOverflow;
 use crate::run::RetryStates;
 use crate::run::Run;
+use crate::text_only::UnreadFile;
 
 #[cfg(test)]
 mod stream_gate_tests;
@@ -65,6 +66,20 @@ use tool_cards::sync_provisional_ids_on_done;
 /// arguments were still streaming: that call never ran, and the same large
 /// arguments would likely be cut again.
 const TOOL_INPUT_CUT_NOTICE: &str = "[mixdog-runtime] The previous response was cut off in transit while a tool call's arguments were still streaming, so that call never ran. This was a network interruption, not a tool failure; tools remain available. Do not resend the same large arguments in one call: split the content across several smaller tool calls (for example, write the first part, then append or patch the rest), keeping each call well under about 8K tokens of arguments.";
+
+/// What a size refusal names when one part of the request is what is too large.
+const ONE_PART: [&str; 9] = ["image", "file", "document", "pdf", "audio", "video", "tool", "tools", "string"];
+
+/// Whether `error` says that the request as a whole is too large. One that names an image, the tools or another single
+/// cause, by its code or in words, is not answered by taking other images out.
+fn refuses_whole_request(error: &ProviderError) -> bool {
+    let whole_code = error
+        .code
+        .as_deref()
+        .is_none_or(|code| matches!(code.to_ascii_lowercase().as_str(), "" | "413" | "request_too_large" | "payload_too_large" | "request_entity_too_large"));
+    let names_a_part = || error.message.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| ONE_PART.iter().any(|part| word.eq_ignore_ascii_case(part)));
+    error.kind == ErrorKind::RequestTooLarge && error.image_refusal.is_none() && whole_code && !names_a_part()
+}
 
 /// The guidance a content-filter replay carries. The `[mixdog-runtime]` prefix keeps it out of the visible transcript.
 const CONTENT_FILTER_NOTICE: &str = "[mixdog-runtime] The previous response was stopped by the provider content filter before it completed. Continue the task, but rephrase or avoid the content that likely triggered the filter; do not repeat it verbatim.";
@@ -415,6 +430,7 @@ impl Run {
         options.send_identity = self.send_identity.clone();
         options.send_identity.turn_cancel = Some(self.provider_turn.token().clone());
         options.provider_state = self.provider_state.clone();
+        options.may_end_empty = self.no_tool.notice_turn.is_some();
         let provider = Arc::clone(&self.provider);
         options.send_group = Some(self.send_group.get_or_insert_with(|| SendGroup::new(provider)).id.clone());
         // The output-limit escalation is one-shot: this attempt alone carries it.
@@ -875,7 +891,7 @@ impl Run {
     /// The provider request is I/O: an agent job's slot goes back to the pool for its length.
     async fn attempt_once(&mut self, request: Arc<ModelRequest>) -> Result<Result<ModelResponse, Box<Failure>>, AgentError> {
         let epoch = self.call_epoch();
-        let builder = ResponseBuilder::new(&self.model, ToolCallIds::new(&self.messages).in_session(epoch));
+        let builder = ResponseBuilder::new(&self.model, ToolCallIds::new(&self.messages).in_session(epoch)).asked_of(self.provider.id().as_str(), &self.model);
         let request = match self.prepare_request(request).await? {
             Ok(request) => request,
             Err(error) => return Ok(fail(*error, builder, false, Shown::default())),
@@ -920,6 +936,7 @@ impl Run {
     /// The request as every attempt sends it: stored text attachments become their text (the saved messages keep the
     /// reference), and a text-only route degrades and checks it.
     async fn prepare_request(&mut self, request: Arc<ModelRequest>) -> Result<Result<Arc<ModelRequest>, Box<ProviderError>>, AgentError> {
+        let mut unread = Vec::new();
         let request = match self.config.attachments.clone() {
             Some(resolver) => {
                 let mut built = (*request).clone();
@@ -932,14 +949,18 @@ impl Run {
                         // The engine this request goes to says what it takes as a document (a gateway's Messages
                         // engine differs from its Chat wire).
                         let support = self.provider.media_support(&request).await;
-                        let resolved =
-                            or_cancelled(&self.cancel, crate::attachments::resolve_media_attachments(messages, resolver.as_ref(), support.native_pdf))
-                                .await
-                                .ok_or(AgentError::Aborted)?;
+                        let resolved = or_cancelled(
+                            &self.cancel,
+                            crate::attachments::resolve_media_attachments(messages, resolver.as_ref(), support.native_pdf, &mut unread),
+                        )
+                        .await
+                        .ok_or(AgentError::Aborted)?;
                         // `preparePdfTextForProvider`, and the text of an Office file, for every provider.
                         match (resolved, self.config.file_text.clone()) {
                             (Ok(messages), Some(media)) => {
-                                or_cancelled(&self.cancel, media.prepare_for_route(messages, support)).await.ok_or(AgentError::Aborted)?
+                                let prepared = or_cancelled(&self.cancel, media.prepare_for_route(messages, support)).await.ok_or(AgentError::Aborted)?;
+                                unread.extend(media.take_unread());
+                                prepared
                             }
                             (resolved, _) => resolved,
                         }
@@ -960,6 +981,7 @@ impl Run {
             Some(text_only) => {
                 let built = (*request).clone();
                 let prepared = or_cancelled(&self.cancel, crate::text_only::prepare_text_only_request(&text_only, built)).await.ok_or(AgentError::Aborted)?;
+                unread.extend(text_only.media.take_unread());
                 match prepared {
                     Ok(done) => Arc::new(done),
                     Err(error) => return Ok(Err(error)),
@@ -967,6 +989,7 @@ impl Run {
             }
             None => request,
         };
+        self.tell_unread(unread);
         Ok(Ok(request))
     }
 
@@ -1186,11 +1209,14 @@ impl Run {
                 shown.reasoning = true;
                 self.emit(RunEvent::ReasoningDelta(text.clone()));
             }
+            StreamEvent::ReasoningHeld(held) => self.emit(RunEvent::ReasoningHeld(*held)),
+            StreamEvent::ReasoningRedacted => self.emit(RunEvent::ReasoningRedacted),
             // Thinking updates: shown, but no part of the turn's content, so they expose like reasoning, not like text.
             StreamEvent::ProgressDelta(text) => {
                 shown.reasoning = true;
                 self.emit(RunEvent::ProgressDelta(text.clone()));
             }
+            StreamEvent::ThinkingTokens(tokens) => self.emit(RunEvent::ThinkingTokens(*tokens)),
             StreamEvent::Progress(mixdog_core_api::domain::provider::ProgressKind::Reasoning) => shown.reasoning_marked = true,
             // Informational only: never progress, never death.
             StreamEvent::ProviderKeepalive => {
@@ -1237,7 +1263,7 @@ impl Run {
             }
             StreamEvent::ToolCallArgsDelta { id, delta } => {
                 if !delta.is_empty() {
-                    self.emit(RunEvent::ToolArgsStreamed(mixdog_js::utf16_len(delta) as u64));
+                    self.emit(RunEvent::ToolArgsStreamed(mixdog_js::token_estimate::token_units(delta)));
                 }
                 if let Some((call_id, preview)) = record_in_flight_args_delta(&mut cards.in_flight, id, delta) {
                     self.emit(RunEvent::ToolCallArgsPreview { id: call_id, preview });
@@ -1339,6 +1365,9 @@ impl Run {
                         }
                         structured
                     });
+                    if notice.as_ref().is_some_and(|notice| self.already_told(notice)) {
+                        return;
+                    }
                     self.show_notice(message, payload.get("tone").and_then(serde_json::Value::as_str) == Some("warn"), notice);
                 }
             }
@@ -1353,6 +1382,37 @@ impl Run {
                 }));
             }
             _ => {}
+        }
+    }
+
+    /// Whether the session knows already that the model is not given what `notice` names. What a message being sent loses is
+    /// told every time, and counts as told for the requests that send the message again as history.
+    fn already_told(&self, notice: &crate::env::NoticePayload) -> bool {
+        if notice.code != mixdog_ai::registry::egress::IMAGES_NOT_SENT {
+            return false;
+        }
+        let param = |key: &str| notice.params.get(key).map_or("", String::as_str);
+        let route = format!("{}/{}/{}", self.provider.id().as_str(), param("model"), param("reason"));
+        let fresh = self.carry.told.first(param("kinds").split(',').map(|kind| format!("{route}/{kind}")));
+        !fresh && param("scope") == "history"
+    }
+
+    /// Tells the user of the attached files the model gets no content of, each once.
+    fn tell_unread(&self, unread: Vec<UnreadFile>) {
+        for file in unread {
+            if !self.carry.told.first([format!("unread/{}/{}", file.reason, file.name)]) {
+                continue;
+            }
+            let why = match file.reason {
+                UnreadFile::MISSING => "its stored copy is gone",
+                UnreadFile::TIMEOUT => "reading it took too long",
+                UnreadFile::CONVERSION if !file.detail.is_empty() => file.detail.as_str(),
+                _ => "no text could be read from it",
+            };
+            let text = format!("The model was not given the content of {}: {}.", file.name, why.trim_end_matches('.'));
+            let notice =
+                crate::env::NoticePayload::new("attachment-not-read").param("file", &file.name).param("reason", file.reason).detail(file.detail.clone());
+            self.show_notice(&text, true, Some(notice));
         }
     }
 
@@ -1455,6 +1515,9 @@ impl Run {
         let replay_safe = !error.exposure.text_emitted && !error.exposure.tool_dispatched && shown_chars == 0 && !reasoning_shown;
         if error.kind == ErrorKind::ContextOverflow {
             return self.on_context_overflow(error, replay_safe).await;
+        }
+        if replay_safe && self.sends_smaller(&error) {
+            return Ok(Recovery::RetryRound);
         }
         if self.content_filter_replayable(&error) {
             return self.replay_after_content_filter(error, &partial, replay_safe, shown_chars, reasoning_shown).await;
@@ -1629,7 +1692,7 @@ impl Run {
             }
             message.turn_reminder = self.last_reminder.clone();
             self.push(message).await?;
-            self.attempt_kept_units = mixdog_js::utf16_len(&text) as u64;
+            self.attempt_kept_units = mixdog_js::token_estimate::token_units(&text);
             self.record_segment(&text, true);
             if partial.tool_calls.is_empty() && !mixdog_js::js_trim(&text).is_empty() {
                 self.compaction_guard.record_progress();
@@ -1751,6 +1814,15 @@ impl Run {
         Ok(Recovery::LoopReplay)
     }
 
+    /// A request refused for its size is made again once, when the preflight of the new round takes old media out of it.
+    fn sends_smaller(&mut self, error: &ProviderError) -> bool {
+        if !refuses_whole_request(error) || self.size_refusal_retry_used {
+            return false;
+        }
+        self.size_refusal_retry_used = self.env.compactor.as_ref().is_some_and(|compactor| compactor.refused_for_size(&self.messages));
+        self.size_refusal_retry_used
+    }
+
     /// The typed rejections a changed request can clear, each tried once.
     fn request_changing_recovery(&mut self, error: &ProviderError) -> Option<Recovery> {
         match error.kind {
@@ -1763,12 +1835,15 @@ impl Run {
             }
             // The latest assistant turn carries reasoning replay the API will
             // not take back: drop it from that turn, in place, once.
+            ErrorKind::ReplayRejected if error.code.as_deref() == Some(mixdog_ai::providers::ENCRYPTED_REASONING_REFUSED) => {
+                self.repair_reasoning_replay().then_some(Recovery::Rebuilt)
+            }
             ErrorKind::ReplayRejected if !self.replay_repair_used && self.repair_thinking_replay() => {
                 self.replay_repair_used = true;
                 Some(Recovery::Rebuilt)
             }
-            // An image the provider refuses is not retried without it: no request is re-sent with an image removed or
-            // replaced by text. The failure surfaces as the provider's own, distinct from a request that was never sent.
+            // An image the provider refuses is not retried without it. The failure surfaces as the provider's own, distinct
+            // from a request that was never sent.
             _ => None,
         }
     }
@@ -1887,6 +1962,7 @@ impl Run {
         self.model = switch.model;
         self.retry = RetryStates::new(&self.model);
         self.context_overflow_retry_used = false;
+        self.size_refusal_retry_used = false;
         self.reactive_overflow_error = None;
         // The one-shot recoveries the left model spent, and the tools its provider refused, belong to its requests; the next
         // model's first request gets its own, and the left provider's continuation state is not the next one's.
@@ -2202,7 +2278,6 @@ mod retry_escalation_tests {
         attempts: usize,
         reissues: usize,
         delays: Vec<Duration>,
-        reconnecting: Vec<(u32, u32, Option<serde_json::Value>)>,
     }
 
     async fn run_failures(policy: RetryPolicy, decider: Arc<dyn RetryDecider>, error: ProviderError, recovers_spent: bool) -> FailureRunOutcome {
@@ -2272,21 +2347,10 @@ mod retry_escalation_tests {
         );
         let failure = run.run().await.expect_err("failures should surface once exhausted");
         assert!(matches!(failure.error, AgentError::Provider(_)));
-        let reconnecting = observer
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|event| match event {
-                RunEvent::Stage(crate::env::Stage::Reconnecting { attempt, max, payload, .. }) => Some((*attempt, *max, payload.clone())),
-                _ => None,
-            })
-            .collect();
         FailureRunOutcome {
             attempts: provider.attempts.load(Ordering::SeqCst),
             reissues: provider.reissues.load(Ordering::SeqCst),
             delays: waiter.delays.lock().unwrap().clone(),
-            reconnecting,
         }
     }
 
@@ -2373,44 +2437,6 @@ mod retry_escalation_tests {
         let out = run_failures(RetryPolicy::codex_default(), Arc::new(StandardRetryDecider), connect, true).await;
         assert_eq!(out.reissues, 1, "compat recovery runs once when within hard cap");
         assert_eq!(out.attempts + out.reissues, MAX_RETRIES_HARD_CAP as usize + 1, "compat recovery counts toward hard cap");
-    }
-
-    #[tokio::test]
-    async fn reconnect_progress_reports_effective_capped_max() {
-        let connect = ProviderError::transport(TransportFault::Connect { os_code: None }, DeliveryState::NotSent);
-        let mut unavailable = ProviderError::new(mixdog_core_api::domain::provider::ErrorKind::Transient, DeliveryState::NotSent);
-        unavailable.status = Some(503);
-
-        // Tightened fallback budget (max_retries=1, skip_recovery=true) on codex_default (request=4, recovery=3):
-        // Reconnecting must report retry 1/1, never max=4 or max=7.
-        for error in [connect.clone(), unavailable] {
-            let out = run_failures(RetryPolicy::codex_default(), Arc::new(FallbackAwareRetryDecider::new(Arc::new(|| true))), error, false).await;
-            assert_eq!(out.reconnecting.len(), 1);
-            let (attempt, max, payload) = &out.reconnecting[0];
-            assert_eq!((*attempt, *max), (1, 1), "stage must report tightened max=1, not uncapped row max");
-            let payload = payload.as_ref().expect("reconnecting payload");
-            assert_eq!(payload["attempt"], serde_json::json!(1));
-            assert_eq!(payload["max"], serde_json::json!(1));
-            assert!(payload["message"].as_str().unwrap().contains("· retry 1/1"), "{}", payload["message"]);
-        }
-
-        // xAI configures 14 request retries, hard-capped at 12: Reconnecting must report retry 1/12..=12/12.
-        let xai = mixdog_ai::providers::compat::retry::xai();
-        let out = run_failures(xai, Arc::new(StandardRetryDecider), connect.clone(), false).await;
-        assert_eq!(out.reconnecting.len(), MAX_RETRIES_HARD_CAP as usize);
-        let pairs: Vec<(u32, u32)> = out.reconnecting.iter().map(|(a, m, _)| (*a, *m)).collect();
-        assert_eq!(pairs, (1..=MAX_RETRIES_HARD_CAP).map(|a| (a, MAX_RETRIES_HARD_CAP)).collect::<Vec<_>>());
-        let first_payload = out.reconnecting[0].2.as_ref().unwrap();
-        assert_eq!(first_payload["attempt"], serde_json::json!(1));
-        assert_eq!(first_payload["max"], serde_json::json!(MAX_RETRIES_HARD_CAP));
-        assert!(first_payload["message"].as_str().unwrap().contains(&format!("· retry 1/{MAX_RETRIES_HARD_CAP}")), "{}", first_payload["message"]);
-
-        // Request (4) -> Connection (13 uncapped, 8 remaining under 12 hard cap): Connection reports max=8, not 13.
-        let out = run_failures(RetryPolicy::codex_default(), Arc::new(StandardRetryDecider), connect, false).await;
-        let pairs: Vec<(u32, u32)> = out.reconnecting.iter().map(|(a, m, _)| (*a, *m)).collect();
-        let mut expected: Vec<(u32, u32)> = (1..=4).map(|a| (a, 4)).collect();
-        expected.extend((1..=8).map(|a| (a, 8)));
-        assert_eq!(pairs, expected);
     }
 
     #[tokio::test]

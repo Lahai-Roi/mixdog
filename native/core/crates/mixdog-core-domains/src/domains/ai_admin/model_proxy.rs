@@ -15,11 +15,13 @@ use mixdog_ai::service::model_proxy::{redacted_text, without_attachment_referenc
 use mixdog_ai::service::model_proxy_inline::{AttachmentReader, MODEL_PROXY_INLINE_MAX_BYTES, ReadError, inline_attachments};
 use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_app_protocol::v2::model_proxy as w;
+use mixdog_core_api::ClientEpoch;
 use mixdog_core_api::domain::cache_tail::{
     Admission, Claim, Cold, ColdRequest, Counters, Digest, Marker, Permit, Purpose, Resolution, TailGate, TailGateHandle, TailRefusal, TailRoute, Verdict,
     WireManifest, Zone,
 };
 use mixdog_core_api::domain::keepalive::TransportKind;
+use mixdog_core_api::domain::media_input::{MediaInputs, MediaWire};
 use mixdog_core_api::domain::provider as p;
 use mixdog_core_api::ids::{ThreadId, TurnId};
 use serde_json::Value;
@@ -160,6 +162,7 @@ fn options_out(o: &p::RequestOptions) -> w::ProxyOptions {
         effort: o.effort.clone(),
         max_output_tokens_override: o.max_output_tokens_override,
         max_output_tokens_at_most: o.max_output_tokens_at_most,
+        may_end_empty: o.may_end_empty,
         fast: o.fast,
         tool_choice: o.tool_choice.clone(),
         verbosity: o.verbosity.clone(),
@@ -327,6 +330,7 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         tail_unreduced: None,
         max_output_tokens_override: o.max_output_tokens_override,
         max_output_tokens_at_most: o.max_output_tokens_at_most,
+        may_end_empty: o.may_end_empty,
         fast: o.fast,
         tool_choice: o.tool_choice,
         verbosity: o.verbosity,
@@ -377,10 +381,15 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         // A group names the loop's own retries on this PC; a remote request carries none.
         send_group: None,
         usage_session_id: None,
+        usage_owner_session_id: None,
+        usage_task_id: None,
         source_type: None,
         // The remote adapter's exclusions are the remote PC's to record.
         on_tool_excluded: None,
         send_identity: Default::default(),
+        // This PC's registry states it on every attempt, from its own listing of the provider that takes the request.
+        media_inputs: Default::default(),
+        single_attempt: false,
     })
 }
 
@@ -445,6 +454,7 @@ pub fn event_out(e: &p::StreamEvent) -> w::ProxyEvent {
         E::TextDelta(text) => w::ProxyEvent::TextDelta { text: text.clone() },
         E::ReasoningDelta(text) => w::ProxyEvent::ReasoningDelta { text: text.clone() },
         E::ProgressDelta(text) => w::ProxyEvent::ProgressDelta { text: text.clone() },
+        E::ThinkingTokens(tokens) => w::ProxyEvent::ThinkingTokens { tokens: *tokens },
         E::ReasoningReplay(r) => w::ProxyEvent::ReasoningReplay { replay: replay_out(r) },
         E::ToolCallStart { id, name } => w::ProxyEvent::ToolCallStart { id: id.clone(), name: name.clone() },
         E::ToolCallIdRenamed { from, to } => w::ProxyEvent::ToolCallIdRenamed { from: from.clone(), to: to.clone() },
@@ -456,6 +466,8 @@ pub fn event_out(e: &p::StreamEvent) -> w::ProxyEvent {
         E::ServerToolBlock(value) => w::ProxyEvent::ServerToolBlock { value: value.clone() },
         E::ProviderKeepalive => w::ProxyEvent::ProviderKeepalive,
         E::Progress(kind) => w::ProxyEvent::Progress { kind: progress_out(*kind) },
+        // No word of an older peer's protocol: it hears that the model reasons, as it did.
+        E::ReasoningHeld(_) | E::ReasoningRedacted => w::ProxyEvent::Progress { kind: progress_out(p::ProgressKind::Reasoning) },
         E::ChunkProgress(kind) => w::ProxyEvent::ChunkProgress { kind: kind.map(progress_out) },
         E::FinalContent(text) => w::ProxyEvent::FinalContent { text: text.clone() },
         E::ReturnedCalls(calls) => w::ProxyEvent::ReturnedCalls { calls: calls.iter().map(tool_call_out).collect() },
@@ -516,6 +528,7 @@ pub fn event_in(e: w::ProxyEvent) -> Result<Incoming, String> {
         w::ProxyEvent::TextDelta { text } => E::TextDelta(text),
         w::ProxyEvent::ReasoningDelta { text } => E::ReasoningDelta(text),
         w::ProxyEvent::ProgressDelta { text } => E::ProgressDelta(text),
+        w::ProxyEvent::ThinkingTokens { tokens } => E::ThinkingTokens(tokens),
         w::ProxyEvent::ReasoningReplay { replay } => E::ReasoningReplay(p::ProviderReplay { owner: replay.owner.as_str().into(), items: replay.items }),
         w::ProxyEvent::ToolCallStart { id, name } => E::ToolCallStart { id, name },
         w::ProxyEvent::ToolCallIdRenamed { from, to } => E::ToolCallIdRenamed { from, to },
@@ -826,6 +839,8 @@ pub fn model_out(m: &p::ModelRecord) -> w::ProxyModel {
         reasoning_levels: m.reasoning_levels.clone(),
         default_reasoning_level: m.default_reasoning_level.clone(),
         supports_images: m.supports_images,
+        supports_audio_input: m.supports_audio,
+        supports_video_input: m.supports_video,
         hidden: m.hidden,
         raw: m.raw.clone(),
         mode: m.mode.clone(),
@@ -834,6 +849,7 @@ pub fn model_out(m: &p::ModelRecord) -> w::ProxyModel {
         wire: m.wire.as_ref().map(wire_out),
         picker: picker_out(&m.picker),
         first_response_budget: None,
+        media_wire: None,
     }
 }
 
@@ -866,6 +882,8 @@ pub fn catalog_model_out(m: &mixdog_ai::catalog::ModelRecord) -> w::ProxyModel {
         reasoning_levels: m.reasoning_efforts.clone(),
         default_reasoning_level: m.default_effort.clone(),
         supports_images: tri(m.vision),
+        supports_audio_input: m.audio.stated(),
+        supports_video_input: m.video.stated(),
         hidden: m.hidden,
         raw: None,
         mode: m.mode.clone(),
@@ -874,6 +892,7 @@ pub fn catalog_model_out(m: &mixdog_ai::catalog::ModelRecord) -> w::ProxyModel {
         wire: m.wire.as_ref().map(wire_out),
         picker: picker_out(&m.picker),
         first_response_budget: None,
+        media_wire: None,
     }
 }
 
@@ -898,6 +917,8 @@ pub fn model_in(m: w::ProxyModel) -> p::ModelRecord {
     out.reasoning_levels = m.reasoning_levels;
     out.default_reasoning_level = m.default_reasoning_level;
     out.supports_images = m.supports_images;
+    out.supports_audio = m.supports_audio_input;
+    out.supports_video = m.supports_video_input;
     out.hidden = m.hidden;
     out.raw = m.raw;
     out.mode = m.mode;
@@ -1463,7 +1484,7 @@ impl ProxyRunner {
                 let route = self.wire.route(adapter.as_ref(), &model, context).await.map_err(|e| failure_out(&e, w::ProxyOutcome::Provider))?;
                 Ok(w::ProxyAnswer::Route { route })
             }
-            w::ProxyCall::ListModels { provider, refresh } => self.models_answer(&provider, refresh).await,
+            w::ProxyCall::ListModels { provider, refresh, learn_media } => self.models_answer(&provider, refresh, learn_media.as_deref()).await,
             // A 1.4.5 server (or a send no session owns) has no cache-tail judgement: serving it as 1.4.5 did is no regression.
             w::ProxyCall::Send { provider, request } => self.send(&provider, request, None, events, cancel).await,
             // A session's transcript: each POST is judged by its owner, asked over the call's own link.
@@ -1481,8 +1502,11 @@ impl ProxyRunner {
     }
 
     #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
-    async fn models_answer(&self, provider: &str, refresh: bool) -> Result<w::ProxyAnswer, w::ProxyFailure> {
+    async fn models_answer(&self, provider: &str, refresh: bool, learn_media: Option<&str>) -> Result<w::ProxyAnswer, w::ProxyFailure> {
         let adapter = self.adapter(provider).await?;
+        if let Some(model) = learn_media {
+            adapter.learn_media(&listing_request(model)).await.map_err(|e| failure_out(&e, w::ProxyOutcome::Provider))?;
+        }
         if refresh {
             self.catalog.refresh().await;
         }
@@ -1500,8 +1524,16 @@ impl ProxyRunner {
         };
         // The listing's outcome as this PC holds it: its rows, whether they are its whole answer, and the reason its latest
         // answered listing stated (one still running past its deadline has answered nothing yet).
+        let mut listed = Vec::with_capacity(models.len());
+        for m in models {
+            let mut row = w::ProxyModel { first_response_budget: budget(&m.id), ..catalog_model_out(m) };
+            if row.supports_audio_input == Some(true) || row.supports_video_input == Some(true) {
+                row.media_wire = media_wire_out(adapter.as_ref(), &m.id).await;
+            }
+            listed.push(row);
+        }
         Ok(w::ProxyAnswer::Models {
-            models: models.iter().map(|m| w::ProxyModel { first_response_budget: budget(&m.id), ..catalog_model_out(m) }).collect(),
+            models: listed,
             complete: Some(matches!(status, Some(mixdog_ai::catalog::ProviderStatus::Ok))),
             reason: status.and_then(mixdog_ai::catalog::ProviderStatus::reason).filter(|reason| reason.answered).map(reason_out),
         })
@@ -1702,6 +1734,117 @@ pub async fn remote_send(
     }
 }
 
+/// A request that only names `model`, to ask an adapter about it.
+fn listing_request(model: &str) -> p::ModelRequest {
+    p::ModelRequest { model: model.to_owned(), messages: Vec::new(), tools: Vec::new(), options: p::RequestOptions::default() }
+}
+
+/// The form `adapter` sends `model` audio and video in, as the wire names it.
+async fn media_wire_out(adapter: &dyn p::ProviderAdapter, model: &str) -> Option<String> {
+    match adapter.media_wire(&listing_request(model)).await {
+        MediaWire::None => None,
+        wire => serde_json::to_value(wire).ok()?.as_str().map(str::to_owned),
+    }
+}
+
+/// When a PC was asked for its models: the client generation, and the place among all the asks.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Asked {
+    generation: u64,
+    order: u64,
+}
+
+/// What a PC's listings state of a provider's models.
+#[derive(Default)]
+struct Listed {
+    asked: Asked,
+    /// The PC listed every model it has.
+    complete: bool,
+    models: HashMap<String, (MediaInputs, MediaWire)>,
+}
+
+/// Whether a row states the form of a model that reads audio or video: the PC knows it.
+fn is_learned((inputs, wire): &(MediaInputs, MediaWire)) -> bool {
+    *wire != MediaWire::Unlearned && (inputs.audio == Some(true) || inputs.video == Some(true))
+}
+
+/// The audio and video each model of the PC takes, as its listings state it: what the model reads and the form its endpoint
+/// takes. One table for all the stand-ins of a registry, so a provider built anew keeps what was listed.
+#[derive(Default)]
+pub struct ListedMedia {
+    listed: Mutex<HashMap<String, Listed>>,
+    asks: std::sync::atomic::AtomicU64,
+    /// The client generation; without one the PC is always the same.
+    epoch: Option<Arc<dyn ClientEpoch>>,
+}
+
+impl ListedMedia {
+    pub fn new(epoch: Arc<dyn ClientEpoch>) -> Self {
+        Self { epoch: Some(epoch), ..Self::default() }
+    }
+
+    fn listed(&self) -> std::sync::MutexGuard<'_, HashMap<String, Listed>> {
+        self.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn generation(&self) -> u64 {
+        self.epoch.as_ref().map_or(0, |epoch| *epoch.client_epoch().borrow())
+    }
+
+    fn ask(&self) -> Asked {
+        Asked { generation: self.generation(), order: self.asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// What the PC connected now takes for `model`; an earlier PC's word is none.
+    pub fn of(&self, provider: &str, model: &str) -> (MediaInputs, MediaWire) {
+        let generation = self.generation();
+        self.listed()
+            .get(provider)
+            .filter(|listed| listed.asked.generation == generation)
+            .and_then(|listed| listed.models.get(model))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether the PC connected now has said what it takes for `model`, or that it has yet to learn it, by naming it or by a
+    /// complete listing without it.
+    pub fn knows(&self, provider: &str, model: &str) -> bool {
+        let generation = self.generation();
+        self.listed().get(provider).is_some_and(|listed| listed.asked.generation == generation && (listed.complete || listed.models.contains_key(model)))
+    }
+
+    fn hear(&self, provider: &str, models: &[w::ProxyModel], complete: bool, asked: Asked) {
+        let mut listed = self.listed();
+        let kept = listed.entry(provider.to_owned()).or_default();
+        let rows = models.iter().map(|m| {
+            // A form this server does not know is one whose limits and formats it cannot check.
+            let wire = m.media_wire.as_deref().and_then(|name| serde_json::from_value(name.into()).ok()).unwrap_or_default();
+            (m.id.clone(), (MediaInputs { audio: m.supports_audio_input, video: m.supports_video_input }, wire))
+        });
+        let same_pc = kept.asked.generation == asked.generation;
+        // A PC lists while it learns: whichever answer comes last, `unlearned` never takes the place of what it has learned.
+        if asked < kept.asked {
+            for (id, row) in rows.filter(|(_, row)| same_pc && is_learned(row)) {
+                if let Some(open) = kept.models.get_mut(&id).filter(|open| open.1 == MediaWire::Unlearned) {
+                    open.1 = row.1;
+                }
+            }
+            return;
+        }
+        let before = if complete || !same_pc { std::mem::take(kept).models } else { kept.models.clone() };
+        kept.asked = asked;
+        kept.complete |= complete;
+        kept.models.extend(rows.map(|(id, mut row)| {
+            if row.1 == MediaWire::Unlearned
+                && let Some(learned) = before.get(&id).filter(|known| same_pc && is_learned(known))
+            {
+                row.1 = learned.1;
+            }
+            (id, row)
+        }));
+    }
+}
+
 /// The PC's model listing as the remote catalog sees it (`ModelProxyProvider.listModels` /
 /// `_refreshModelCache`, model-proxy-provider.mjs:159-165). Each listing replaces the first-response budgets the PC
 /// reported per model (Node's adopted `modelInfo`).
@@ -1709,11 +1852,12 @@ pub struct ProxyListing {
     transport: Arc<dyn ModelProxyTransport>,
     provider: String,
     budgets: Mutex<HashMap<String, p::FirstResponseBudget>>,
+    pub(super) media: Arc<ListedMedia>,
 }
 
 impl ProxyListing {
-    pub fn new(transport: Arc<dyn ModelProxyTransport>, provider: String) -> Self {
-        Self { transport, provider, budgets: Mutex::default() }
+    pub fn new(transport: Arc<dyn ModelProxyTransport>, provider: String, media: Arc<ListedMedia>) -> Self {
+        Self { transport, provider, budgets: Mutex::default(), media }
     }
 
     /// The budget the PC's catalog states for `model`, as the last listing reported it.
@@ -1722,15 +1866,17 @@ impl ProxyListing {
     }
 
     #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
-    async fn ask(&self, refresh: bool) -> Result<p::ListedRoster, p::ProviderError> {
-        let call = serde_json::to_value(w::ProxyCall::ListModels { provider: self.provider.clone(), refresh })
-            .map_err(|e| transient(&e.to_string(), p::DeliveryState::NotSent))?;
+    pub(super) async fn ask(&self, refresh: bool, learn_media: Option<&str>) -> Result<p::ListedRoster, p::ProviderError> {
+        let asked = self.media.ask();
+        let call = w::ProxyCall::ListModels { provider: self.provider.clone(), refresh, learn_media: learn_media.map(str::to_owned) };
+        let call = serde_json::to_value(call).map_err(|e| transient(&e.to_string(), p::DeliveryState::NotSent))?;
         let answer = ask_pc(self.transport.as_ref(), call).await.map_err(told_as_on_the_pc)?;
         match serde_json::from_value::<w::ProxyAnswer>(answer)
             .map_err(|e| transient(&format!("model proxy answered a listing wrongly: {e}"), p::DeliveryState::Ambiguous))?
         {
             w::ProxyAnswer::Models { models, complete, reason } => {
                 let complete = complete == Some(true);
+                self.media.hear(&self.provider, &models, complete, asked);
                 let mut budgets = self.budgets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if complete {
                     budgets.clear();
@@ -1788,7 +1934,7 @@ impl p::ModelListing for ProxyListing {
     }
 
     async fn list_roster(&self) -> Result<p::ListedRoster, p::ProviderError> {
-        self.ask(true).await
+        self.ask(true, None).await
     }
 }
 

@@ -50,10 +50,13 @@ const questions = [
   },
 ];
 
-// A question takes no answer for a moment after it came up (timed by Date.now()): each click waits it out.
-let clockSkew = 0;
-const realNow = Date.now;
-Date.now = () => realNow() + clockSkew;
+const now = Date.now;
+let skew = 0;
+Date.now = () => now() + skew;
+/** The keys have been a new card's long enough to answer it. */
+const settle = () => {
+  skew += 450;
+};
 
 async function mount(render) {
   const doc = dom.window.document;
@@ -64,7 +67,7 @@ async function mount(render) {
     show: (next) => act(async () => root.render(next)),
     button: (name) => [...doc.querySelectorAll('button')].find((b) => b.dataset.action === name),
     click: (node) => {
-      clockSkew += 450;
+      skew += 450;
       return act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })));
     },
     clickAtOnce: (node) => act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))),
@@ -225,7 +228,7 @@ async function mountTwoSteps() {
     });
   const shown = () => ui.doc.querySelector('.question-text').textContent;
   const settle = () => {
-    clockSkew += 450;
+    skew += 450;
   };
   return { ui, decisions, field, key, shown, settle };
 }
@@ -342,13 +345,14 @@ test('a QuestionCard inside a scrolled-away transcript neither steals focus nor 
     })
   );
   const press = (target, key) => {
-    clockSkew += 450;
+    skew += 450;
     return act(async () => {
       target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
     });
   };
   try {
     assert.equal(doc.activeElement, doc.body, 'scrolled-away QuestionCard does not steal idle focus');
+    settle();
     await press(doc.body, 'Enter');
     await press(doc.body, '1');
     await press(doc.body, 'Escape');
@@ -357,6 +361,7 @@ test('a QuestionCard inside a scrolled-away transcript neither steals focus nor 
     // Focusing the card (click/Tab) lets it answer even while scrolled away.
     const card = doc.querySelector('.question-card');
     await act(async () => card.focus());
+    settle();
     await press(card, '1');
     assert.deepEqual(decisions, [{ approved: true, answers: [{ selected: ['Yes'] }] }]);
   } finally {
@@ -383,6 +388,7 @@ test('a QuestionCard inside a scrolled-away transcript neither steals focus nor 
     const card = doc.querySelector('.question-card');
     assert.equal(doc.activeElement, card, 'followed QuestionCard takes focus on mount');
     card.blur();
+    settle();
     await press(doc.body, 'Enter');
     assert.deepEqual(followedDecisions, [{ approved: false, reason: 'dismissed by user' }]);
   } finally {
@@ -411,7 +417,7 @@ test('a QuestionCard still fully in sight after a small scroll up answers docume
     })
   );
   const press = (key) => {
-    clockSkew += 450;
+    skew += 450;
     return act(async () => {
       doc.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
     });

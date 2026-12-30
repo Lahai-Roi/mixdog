@@ -881,13 +881,33 @@
           "utf8"
         ]
       }
+    },
+    "hwp": {
+      "paths": [
+        "field:NAME",
+        "t3r2c1",
+        "t3",
+        "control:N",
+        "line:N"
+      ],
+      "operations": {
+        "common": [
+          "replace_text",
+          "set_field",
+          "set_table_cell"
+        ],
+        "office": [],
+        "portable": []
+      },
+      "properties": {}
     }
   },
   "backends": [
     "microsoft-office-com",
     "mixdog-ooxml",
     "mixdog-tabular",
-    "mixdog-pdf"
+    "mixdog-pdf",
+    "mixdog-hwp"
   ],
   "virtualOperations": [
     "compose_document",
@@ -3148,12 +3168,13 @@
         "optional": [
           "page",
           "pages",
-          "output"
+          "output",
+          "overwrite"
         ],
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "With output the selected pages are written to that file and the session document is unchanged; without it the document becomes that subset. An output that exists is refused: pass another."
+        "notes": "With output the selected pages are written to that file and the session document is unchanged; without it the document becomes that subset. An existing output is replaced only with overwrite:true."
       },
       "split_pages": {
         "required": [],
@@ -3161,12 +3182,13 @@
           "page",
           "pages",
           "every",
-          "output"
+          "output",
+          "overwrite"
         ],
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes <name>-001.pdf, -002.pdf … beside the document (or into output), one file per page or per `every` pages; the session document is unchanged. A file of such a name that exists is refused: pass another output folder."
+        "notes": "Writes <name>-001.pdf, -002.pdf … beside the document (or into output), one file per page or per `every` pages; the session document is unchanged. Existing files are replaced only with overwrite:true."
       },
       "fill_form": {
         "required": [
@@ -3225,12 +3247,13 @@
           "output"
         ],
         "optional": [
-          "boxes"
+          "boxes",
+          "overwrite"
         ],
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes a copy beside the document with every form field outlined and named, plus any boxes:[{ page, x, y, width, height, label }] you propose, for a render to check placement; the document is unchanged. An output that exists is refused, so give every repeated preview a new name (preview-1.pdf, preview-2.pdf …)."
+        "notes": "Writes a copy beside the document with every form field outlined and named, plus any boxes:[{ page, x, y, width, height, label }] you propose, for a render to check placement; the document is unchanged. An existing output is replaced only with overwrite:true."
       },
       "merge_pdf": {
         "required": [],
@@ -3284,7 +3307,8 @@
         "optional": [
           "name",
           "index",
-          "output"
+          "output",
+          "overwrite"
         ],
         "oneOf": [
           [
@@ -3296,7 +3320,7 @@
         ],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes an embedded file beside the document (or to output); the document is unchanged. An output that exists is refused: pass another."
+        "notes": "Writes an embedded file beside the document (or to output); the document is unchanged. A name that leads outside the document's folder needs output; an existing file is replaced only with overwrite:true."
       },
       "compress": {
         "required": [],
@@ -3317,6 +3341,54 @@
         ],
         "propertyBackends": {},
         "notes": ""
+      }
+    },
+    "hwp": {
+      "replace_text": {
+        "required": [
+          "find",
+          "replace"
+        ],
+        "optional": [],
+        "oneOf": [],
+        "propertySets": [],
+        "propertyBackends": {},
+        "notes": "Replaces every match within one paragraph, case-sensitive; only the matched characters change, so the text around them keeps its formatting. A match that runs across an object or a field's edge is left and counted."
+      },
+      "set_field": {
+        "required": [
+          "field",
+          "text"
+        ],
+        "optional": [],
+        "oneOf": [],
+        "propertySets": [],
+        "propertyBackends": {},
+        "notes": "field is the address a snapshot lists (field:NAME, field:NAME#2 for the second of that name) or the bare name; a click-here field (누름틀) and a table cell that carries a field name take it. text replaces the whole value and empty text clears it. A check box, radio button or combo box cannot be set: the user sets it in Hangul."
+      },
+      "set_table_cell": {
+        "required": [
+          "text"
+        ],
+        "optional": [
+          "cell",
+          "table",
+          "row",
+          "col"
+        ],
+        "oneOf": [
+          [
+            "cell"
+          ],
+          [
+            "table",
+            "row",
+            "col"
+          ]
+        ],
+        "propertySets": [],
+        "propertyBackends": {},
+        "notes": "cell is the address a snapshot lists (t3r2c1: table 3, row 2, column 1), or name table, row and col, counted from 1. A merged cell is addressed by its first row and column. text replaces the whole cell and a newline starts a new paragraph; the cell's formatting stays."
       }
     }
   },
@@ -3355,6 +3427,16 @@
       },
       "set_table_cell_style": {
         "column": "col"
+      }
+    },
+    "hwp": {
+      "set_field": {
+        "name": "field",
+        "value": "text"
+      },
+      "set_table_cell": {
+        "column": "col",
+        "value": "text"
       }
     }
   },

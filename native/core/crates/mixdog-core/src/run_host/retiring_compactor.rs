@@ -1,7 +1,8 @@
 //! The compactor of a session, told to the side-question store when it rewrites the transcript (Node
 //! `buildFreshContextResult`: `if (result.freshContext) retireCompactionFork(sessionId)`). A pass
 //! that was skipped for finding no token reduction adopts nothing and retires nothing; a failed or
-//! cancelled one leaves the transcript as it was.
+//! cancelled one leaves the transcript as it was. The session's attachments hear of the route through it too: a move to
+//! another one, and a request it refused for its size.
 
 use std::sync::Arc;
 
@@ -10,17 +11,19 @@ use mixdog_agent::env::{CompactError, CompactOutput, CompactRequest, Compactor};
 use mixdog_agent::message::AgentMessage;
 use mixdog_core_api::ids::ThreadId;
 
+use super::attachment_reference::ReferencedMedia;
 use super::compactors::CompactionWorld;
 
 pub struct RetiringCompactor {
     inner: Arc<dyn Compactor>,
     world: Arc<dyn CompactionWorld>,
     thread: ThreadId,
+    attachments: Option<Arc<ReferencedMedia>>,
 }
 
 impl RetiringCompactor {
-    pub fn new(inner: Arc<dyn Compactor>, world: Arc<dyn CompactionWorld>, thread: ThreadId) -> Self {
-        Self { inner, world, thread }
+    pub fn new(inner: Arc<dyn Compactor>, world: Arc<dyn CompactionWorld>, thread: ThreadId, attachments: Option<Arc<ReferencedMedia>>) -> Self {
+        Self { inner, world, thread, attachments }
     }
 }
 
@@ -34,6 +37,10 @@ impl Compactor for RetiringCompactor {
         self.inner.prepare(messages).await;
     }
 
+    fn held_tokens(&self, messages: &[AgentMessage]) -> u64 {
+        self.inner.held_tokens(messages)
+    }
+
     async fn reduces(&self, request: &CompactRequest<'_>) -> bool {
         self.inner.reduces(request).await
     }
@@ -44,6 +51,10 @@ impl Compactor for RetiringCompactor {
 
     async fn reduces_checked(&self, request: &CompactRequest<'_>) -> Result<bool, ()> {
         self.inner.reduces_checked(request).await
+    }
+
+    async fn summary_reduces(&self, request: &CompactRequest<'_>) -> bool {
+        self.inner.summary_reduces(request).await
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
@@ -88,12 +99,20 @@ impl Compactor for RetiringCompactor {
         self.inner.preflight_attachments(messages).await
     }
 
+    fn refused_for_size(&self, messages: &[AgentMessage]) -> bool {
+        self.attachments.as_ref().is_some_and(|attachments| attachments.refused_for_size(messages))
+    }
+
     fn request_media(&self, messages: &[AgentMessage]) -> bool {
         self.inner.request_media(messages)
     }
 
     fn resized(&self, seated: &mixdog_agent::env::SeatedRoute) -> Option<Arc<dyn Compactor>> {
         let inner = self.inner.resized(seated)?;
-        Some(Arc::new(Self::new(inner, self.world.clone(), self.thread.clone())))
+        if let Some(attachments) = &self.attachments {
+            let stated = |key: &str| seated.header.get(key).and_then(serde_json::Value::as_str).map_or("", mixdog_js::js_trim);
+            attachments.route_changed(stated("provider"), stated("model"));
+        }
+        Some(Arc::new(Self::new(inner, self.world.clone(), self.thread.clone(), self.attachments.clone())))
     }
 }

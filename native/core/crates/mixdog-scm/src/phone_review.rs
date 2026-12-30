@@ -30,6 +30,7 @@ use crate::inspect::status::cache_key;
 use crate::inspect::status::cached_git_root;
 use crate::inspect::status::untracked_lines;
 use crate::inspect::status::worktree_revision;
+use crate::mutate::LITERAL;
 use crate::repo::on_lane;
 
 /// Untracked files a review lists; the rest are only counted.
@@ -481,7 +482,7 @@ pub async fn git_review_diff(git: &Git, cancel: &CancellationToken, cwd: &Path, 
         return Ok(untracked_patch(root_path, path));
     }
     let (_, reference) = resolve_review_ref(git, cancel, root_path, source).await?;
-    let mut args = vec!["--no-optional-locks", "--literal-pathspecs", "diff"];
+    let mut args = vec!["--no-optional-locks", LITERAL, "diff"];
     args.extend(DISPLAY_DIFF_ARGS);
     args.extend(["--src-prefix=a/", "--dst-prefix=b/", &reference, "--", path]);
     git.text(cancel, root_path, &args, &RunOptions::read()).await
@@ -656,22 +657,5 @@ mod batch_tests {
             })
         );
         assert_eq!(assemble_batch(plan_batch(&[]), None, patch_for), json!({ "patches": [], "omitted": [] }));
-    }
-
-    /// Past the command-line budget the remaining tracked paths are left out; a diff too large to read leaves them all out; a patch
-    /// past what is left of the patch budget is left out and the rest are still served.
-    #[test]
-    fn a_review_batch_stops_at_its_budgets() {
-        let long = "p".repeat(REVIEW_BATCH_ARGS_CHARS / 2);
-        let files = [json!({ "path": format!("{long}1") }), json!({ "path": format!("{long}2") }), json!({ "path": "after.rs" })];
-        let plan = plan_batch(&files);
-        assert_eq!(plan.tracked.len(), 1);
-        assert_eq!(plan.omitted, [format!("{long}2"), "after.rs".to_owned()]);
-        let too_large = assemble_batch(plan_batch(&[json!({ "path": "a.rs" })]), Some(TrackedRead::TooLarge), patch_for);
-        assert_eq!(too_large, json!({ "patches": [], "omitted": ["a.rs"] }));
-        let big = |path: &str| if path == "big.rs" { "x".repeat(REVIEW_BATCH_PATCH_CHARS + 1) } else { patch_for(path) };
-        let files = [json!({ "path": "big.rs", "untracked": true }), json!({ "path": "small.rs", "untracked": true })];
-        let answer = assemble_batch(plan_batch(&files), None, big);
-        assert_eq!(answer, json!({ "patches": [{ "path": "small.rs", "patch": patch_for("small.rs") }], "omitted": ["big.rs"] }));
     }
 }

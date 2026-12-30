@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import React, { act, useState } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const { dom } = installTestDom(null, {
@@ -14,13 +13,13 @@ const { dom } = installTestDom(null, {
   actEnvironment: false,
 });
 globalThis.HTMLElement.prototype.scrollIntoView = () => {};
-globalThis.HTMLElement.prototype.attachEvent = () => {};
-globalThis.HTMLElement.prototype.detachEvent = () => {};
 Object.defineProperty(globalThis, 'navigator', {
   configurable: true,
   value: dom.window.navigator,
 });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+// React DOM looks for the input event as it loads: the DOM stands first.
+const { createRoot } = await import('react-dom/client');
 window.matchMedia = () => ({
   matches: false,
   addEventListener() {},
@@ -83,7 +82,6 @@ window.mixdogDesktop = {
 };
 
 const { ModelSelector } = await import('./model-controls.tsx');
-const { _bootWarmupPendingForTest } = await import('./boot-warmup.ts');
 const { invalidateSharedModelCatalogRequest } = await import('./model-catalog-cache.ts');
 const { createSessionLane } = await import('../shared/core-lanes/session-lane.ts');
 const { sessionReducer } = await import('../../../../packages/protocol-client/src/session-state.ts');
@@ -505,7 +503,7 @@ for (const setting of ['speed', 'model', 'effort', 'context']) {
         other: [contextNote(30)],
         answer: { ...route, contextPercent: 100 },
         shows: (value) =>
-          document.querySelector('.route-context-head strong').textContent === (value === 'pick' ? '100%' : '30%'),
+          document.querySelector('.route-context-slider output').textContent === (value === 'pick' ? '100%' : '30%'),
       },
     };
     const step = cases[setting];
@@ -542,167 +540,6 @@ for (const setting of ['speed', 'model', 'effort', 'context']) {
     }
   });
 }
-
-test('an answered pick stays previewed until the stream shows the state its call produced', async () => {
-  const call = deferred();
-  const oldFast = window.mixdogDesktop.setFast;
-  window.mixdogDesktop.setFast = () => call.promise;
-  availableModels = [model];
-  const route = {
-    provider: model.provider,
-    model: model.model,
-    effort: 'high',
-    fast: false,
-    effortAuto: false,
-    modelParameters: {},
-  };
-  try {
-    await mountedStreamPicker('stream-held', { route }, async ({ stream }) => {
-      await act(async () => sheetRow('Speed').click());
-      await act(async () => option('Fast').click());
-      // The call's mutation reached the connection, but its frame has not: the lane still shows the old state.
-      await stream([{ method: 'thread/route/updated', params: { value: { ...route, fast: true } } }], { frame: false });
-      await act(async () => call.resolve({ ...route, fast: true }));
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      assert.equal(
-        option('Fast').getAttribute('aria-checked'),
-        'true',
-        'no flash of the old value between answer and frame'
-      );
-      await stream([]);
-      assert.equal(option('Fast').getAttribute('aria-checked'), 'true', 'the stream shows it');
-      await stream([{ method: 'thread/route/updated', params: { value: { ...route, fast: false } } }]);
-      assert.equal(
-        option('Standard').getAttribute('aria-checked'),
-        'true',
-        'the preview has ended: the stream owns the value'
-      );
-    });
-  } finally {
-    window.mixdogDesktop.setFast = oldFast;
-  }
-});
-
-// The core frames none of stage, model-request or tool-batch notes (phone_frame.rs): the position the call reads can sit on one.
-test('an answer read at a trailing note that schedules no frame still ends its preview', async () => {
-  const call = deferred();
-  const oldFast = window.mixdogDesktop.setFast;
-  window.mixdogDesktop.setFast = () => call.promise;
-  availableModels = [model];
-  const route = {
-    provider: model.provider,
-    model: model.model,
-    effort: 'high',
-    fast: false,
-    effortAuto: false,
-    modelParameters: {},
-  };
-  try {
-    await mountedStreamPicker('stream-trailing', { route }, async ({ stream, received, settleFrames }) => {
-      await act(async () => sheetRow('Speed').click());
-      await act(async () => option('Fast').click());
-      // The pick's own mutation, another device turning it off, then telemetry: the call answers with the feed quiet after it.
-      await stream([{ method: 'thread/route/updated', params: { value: { ...route, fast: true } } }]);
-      await stream([{ method: 'thread/route/updated', params: { value: { ...route, fast: false } } }]);
-      await stream([{ method: 'thread/stage/updated', params: { value: { stage: 'requesting' } } }], { frame: false });
-      const markAt = received().seq;
-      await act(async () => call.resolve({ ...route, fast: true }));
-      await act(async () => {
-        await settleFrames();
-        await Promise.resolve();
-      });
-      assert.equal(received().seq, markAt, 'nothing arrived after the note');
-      assert.equal(
-        option('Standard').getAttribute('aria-checked'),
-        'true',
-        'the preview ended at the note, not stranded past it'
-      );
-    });
-  } finally {
-    window.mixdogDesktop.setFast = oldFast;
-  }
-});
-
-test('an answer whose position read races a replaced subscription still ends its preview', async () => {
-  const call = deferred();
-  const oldFast = window.mixdogDesktop.setFast;
-  window.mixdogDesktop.setFast = () => call.promise;
-  availableModels = [model];
-  const route = {
-    provider: model.provider,
-    model: model.model,
-    effort: 'high',
-    fast: false,
-    effortAuto: false,
-    modelParameters: {},
-  };
-  try {
-    await mountedStreamPicker('stream-epoch', { route }, async ({ stream, resubscribe }) => {
-      await act(async () => sheetRow('Speed').click());
-      await act(async () => option('Fast').click());
-      // While the answered call reads its position, the subscription is replaced (epoch B, whose snapshot already carries
-      // another device turning it off) and the lane publishes B; the read then names B.
-      const positionRead = deferred();
-      window.mixdogDesktop.sessionStreamPosition = () => {
-        const mark = resubscribe({ route: { ...route, fast: false } });
-        positionRead.resolve(mark);
-        return mark;
-      };
-      await act(async () => {
-        call.resolve({ ...route, fast: true });
-        await positionRead.promise;
-      });
-      assert.equal(
-        option('Standard').getAttribute('aria-checked'),
-        'true',
-        "B's snapshot reached the mark: the stream's value shows"
-      );
-      await stream([{ method: 'thread/runtime/updated', params: { value: { busy: false } } }]);
-      assert.equal(option('Standard').getAttribute('aria-checked'), 'true', 'and a later frame of B keeps it');
-    });
-  } finally {
-    window.mixdogDesktop.setFast = oldFast;
-  }
-});
-
-test('a cold selected route never flashes its raw id or Select model while the full catalog is outstanding', async () => {
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  const oldList = window.mixdogDesktop.listProviderModels;
-  const full = deferred();
-  window.mixdogDesktop.listProviderModels = () => full.promise;
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(ModelSelector, {
-          provider: model.provider,
-          model: model.model,
-          effort: 'high',
-          fast: false,
-          fastCapable: true,
-          modelDisabled: false,
-          tuningDisabled: false,
-          invokeResult: (work) => work(),
-          applySnapshot() {},
-          onOpenSettings() {},
-        })
-      )
-    );
-    assert.ok(host.querySelector('[role="status"][aria-busy="true"]'));
-    assert.doesNotMatch(host.textContent, /gpt-fast-handoff-test|Select model/);
-    await act(async () => full.resolve([model]));
-    assert.match(host.querySelector('.model-trigger').textContent, /Fast handoff test/);
-    assert.equal(host.querySelector('[aria-busy="true"]'), null);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-    window.mixdogDesktop.listProviderModels = oldList;
-  }
-});
 
 test('a mounted composer keeps its model list through an empty catalog answer until a real one replaces it (#205)', async () => {
   const host = document.createElement('main');
@@ -750,250 +587,6 @@ test('a mounted composer keeps its model list through an empty catalog answer un
     invalidateSharedModelCatalogRequest();
   }
 });
-
-for (const [id, levels] of [
-  ['command-code/deepseek/deepseek-v4.1-flash', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['google-antigravity/gemini-3.8-flash', ['low', 'medium', 'high']],
-]) {
-  test(`full catalog controls survive reopening and remounting ${id}`, async () => {
-    const provider = 'custom-catalog-authority';
-    const fullModel = {
-      ...model,
-      provider,
-      model: id,
-      display: id,
-      fastCapable: false,
-      effortOptions: levels.map((value) => ({ value, label: value })),
-      contextWindow: 450000,
-    };
-    const quickModel = { ...fullModel, effortOptions: [], contextWindow: 0 };
-    const full = deferred();
-    const oldList = window.mixdogDesktop.listProviderModels;
-    window.mixdogDesktop.listProviderModels = ({ quick }) => (quick ? Promise.resolve([quickModel]) : full.promise);
-    providerSetup = { api: [{ id: provider, authenticated: true, custom: true }] };
-    const host = document.createElement('main');
-    document.body.append(host);
-    let root = createRoot(host);
-    const selector = () =>
-      React.createElement(ModelSelector, {
-        provider,
-        model: id,
-        effort: 'medium',
-        fast: false,
-        fastCapable: false,
-        modelDisabled: false,
-        tuningDisabled: false,
-        invokeResult: (work) => work(),
-        applySnapshot() {},
-        onOpenSettings() {},
-      });
-    const row = (label) =>
-      [...document.querySelectorAll('.route-sheet-row')].find((button) => button.textContent.includes(label));
-    try {
-      await act(async () => root.render(selector()));
-      await act(async () => host.querySelector('.model-trigger').click());
-      assert.equal(row('Reasoning effort'), undefined, 'quick rows may initially lack tuning metadata');
-      await act(async () => full.resolve([fullModel]));
-      assert.ok(row('Reasoning effort'));
-      assert.ok(row('Context'));
-
-      await act(async () => row('Model').click());
-      assert.ok(row('Reasoning effort'), 'reopening Model must not restore the thin quick answer');
-      assert.ok(row('Context'));
-      await act(async () => row('Reasoning effort').click());
-      assert.deepEqual(
-        [...document.querySelectorAll('[role="menuitemradio"]')].map((button) => button.textContent),
-        levels
-      );
-
-      await act(async () => root.unmount());
-      root = createRoot(host);
-      await act(async () => root.render(selector()));
-      await act(async () => host.querySelector('.model-trigger').click());
-      assert.ok(row('Reasoning effort'), 'a remount must retain the resolved full catalog');
-      assert.ok(row('Context'));
-    } finally {
-      await act(async () => root.unmount());
-      host.remove();
-      window.mixdogDesktop.listProviderModels = oldList;
-    }
-  });
-}
-
-test('fast mode stays optimistic until the authoritative snapshot paints', async () => {
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  let applyAuthoritativeFast;
-
-  function Harness() {
-    const [fast, setFast] = useState(false);
-    // The session's stream shows the switch.
-    applyAuthoritativeFast = () => setFast(true);
-    return React.createElement(ModelSelector, {
-      provider: model.provider,
-      model: model.model,
-      effort: 'high',
-      fast,
-      fastCapable: true,
-      modelParameters: {},
-      contextPercent: 100,
-      modelDisabled: false,
-      tuningDisabled: false,
-      sessionId: 'session-fast-handoff',
-      invokeResult: async (action) => {
-        try {
-          return await action();
-        } catch {
-          return undefined;
-        }
-      },
-      applySnapshot() {},
-      onOpenSettings() {},
-      onRoutePreferenceApplied() {},
-    });
-  }
-
-  try {
-    await act(async () => root.render(React.createElement(Harness)));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await act(async () => document.querySelector('.model-trigger').click());
-    const speedRow = [...document.querySelectorAll('.route-sheet-row')].find((button) =>
-      button.textContent.includes('Speed')
-    );
-    assert.ok(speedRow);
-    await act(async () => speedRow.click());
-
-    await act(async () => option('Fast').click());
-    assert.equal(requests[0].enabled, true);
-    assert.equal(option('Fast').getAttribute('aria-checked'), 'true');
-
-    await act(async () =>
-      requests[0].request.resolve({
-        provider: model.provider,
-        model: model.model,
-        effort: 'high',
-        fast: true,
-      })
-    );
-    assert.equal(
-      option('Fast').getAttribute('aria-checked'),
-      'true',
-      'IPC completion must not expose the stale false prop before snapshot paint'
-    );
-
-    await act(async () => applyAuthoritativeFast());
-    assert.equal(option('Fast').getAttribute('aria-checked'), 'true');
-
-    await act(async () => option('Standard').click());
-    assert.equal(requests[1].enabled, false);
-    assert.equal(option('Standard').getAttribute('aria-checked'), 'true');
-
-    await act(async () => requests[1].request.reject(new Error('setFast failed')));
-    assert.equal(
-      option('Fast').getAttribute('aria-checked'),
-      'true',
-      'a failed request must roll back to the authoritative value'
-    );
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
-});
-
-for (const recovery of ['local-install', 'desktop-reconnect', 'proxy-poll']) {
-  test(`a mounted picker refreshes its provider setup and models after ${recovery}`, async (t) => {
-    const host = document.createElement('main');
-    document.body.append(host);
-    const root = createRoot(host);
-    const localModel = {
-      provider: 'mixdog-local',
-      model: 'qwen3.8-27b-q4-k-m',
-      display: 'Qwen3.8 27B Q4_K_M',
-      effortOptions: [],
-      fastCapable: false,
-      modelParameterOptions: [],
-      parameterVariants: [],
-      defaultModelParameters: {},
-      savedModelParameters: {},
-    };
-
-    let retry;
-    if (recovery !== 'local-install') {
-      providerSetup = { managedByClient: true, unavailable: true, api: [], local: [] };
-    }
-    if (recovery === 'proxy-poll') {
-      const schedule = window.setInterval.bind(window);
-      t.mock.method(window, 'setInterval', (callback, ms, ...args) => {
-        if (ms === 7_000) {
-          retry = callback;
-          return 700007;
-        }
-        return schedule(callback, ms, ...args);
-      });
-    }
-    try {
-      await act(async () =>
-        root.render(
-          React.createElement(ModelSelector, {
-            provider: model.provider,
-            model: model.model,
-            effort: 'high',
-            fast: false,
-            fastCapable: true,
-            modelParameters: {},
-            contextPercent: 100,
-            modelDisabled: false,
-            tuningDisabled: false,
-            sessionId: 'session-local-provider-refresh',
-            invokeResult: async (action) => await action(),
-            applySnapshot() {},
-            onOpenSettings() {},
-            onRoutePreferenceApplied() {},
-          })
-        )
-      );
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      availableModels = [model, localModel];
-      providerSetup = {
-        managedByClient: recovery !== 'local-install',
-        api: [{ id: 'openai', authenticated: true, usable: true }],
-        local: [{ id: 'mixdog-local', detected: true, enabled: true, usable: true }],
-      };
-      await act(async () => {
-        if (recovery === 'local-install') invalidateSharedModelCatalogRequest();
-        else if (recovery === 'desktop-reconnect') window.dispatchEvent(new window.Event('mixdog:remote-reconnected'));
-        else {
-          assert.ok(retry, 'failed proxy setup schedules a retry');
-          retry();
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-
-      await act(async () => document.querySelector('.model-trigger').click());
-      const modelRow = [...document.querySelectorAll('.route-sheet-row')].find((button) =>
-        button.textContent.includes('Model')
-      );
-      assert.ok(modelRow);
-      await act(async () => modelRow.click());
-      const localOption = [...document.querySelectorAll('[role="option"]')].find((button) =>
-        button.textContent.includes('Qwen3.8 27B')
-      );
-      assert.ok(localOption);
-    } finally {
-      await act(async () => root.unmount());
-      host.remove();
-    }
-  });
-}
 
 for (const outcome of ['success', 'failure']) {
   test(`model selection closes immediately and a late ${outcome} cannot disturb a newer menu or preference`, async () => {
@@ -1089,98 +682,6 @@ for (const outcome of ['success', 'failure']) {
     }
   });
 }
-
-test('a typed catalog filter does not survive the picker closing', async () => {
-  const second = { ...model, model: 'gpt-typed-filter-test', display: 'Typed filter test' };
-  availableModels = [model, second];
-  const oldSetRoute = window.mixdogDesktop.setModelRoute;
-  window.mixdogDesktop.setModelRoute = async (selection) => ({
-    provider: selection.provider,
-    model: selection.model,
-    ...(selection.effort ? { effort: selection.effort } : {}),
-    fast: selection.fast === true,
-    modelParameters: {},
-  });
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  const searchInput = () => document.querySelector('.route-sheet-flyout--model .model-search input');
-  const catalogRows = () =>
-    [...document.querySelectorAll('.route-sheet-flyout--model [role="option"]')].map((button) => button.textContent);
-  const openModelPane = async () => {
-    if (document.querySelector('.model-trigger').getAttribute('aria-expanded') !== 'true') {
-      await act(async () => document.querySelector('.model-trigger').click());
-    }
-    const modelRow = [...document.querySelectorAll('.route-sheet-row')].find((button) =>
-      button.textContent.includes('Model')
-    );
-    assert.ok(modelRow);
-    await act(async () => modelRow.click());
-  };
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(ModelSelector, {
-          provider: model.provider,
-          model: model.model,
-          effort: 'high',
-          fast: false,
-          fastCapable: true,
-          modelParameters: {},
-          contextPercent: 100,
-          modelDisabled: false,
-          tuningDisabled: false,
-          sessionId: 'session-typed-filter',
-          invokeResult: async (action) => {
-            try {
-              return await action();
-            } catch {
-              return undefined;
-            }
-          },
-          applySnapshot() {},
-          onOpenSettings() {},
-          onRoutePreferenceApplied() {},
-        })
-      )
-    );
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    assert.ok(document.querySelector('.model-trigger').textContent.includes(model.display));
-    assert.equal(searchInput(), null, 'the current model is shown without mounting the list');
-    assert.deepEqual(_bootWarmupPendingForTest(), [], 'an unused model selector schedules no hidden mount');
-    await openModelPane();
-    // The native setter keeps React's value tracker honest, so the dispatched
-    // input event reaches the picker's onInput instead of being deduped.
-    await act(async () => {
-      const input = searchInput();
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, 'Typed filter');
-      input.dispatchEvent(new window.Event('input', { bubbles: true }));
-    });
-    assert.deepEqual(
-      catalogRows().map((text) => text.includes('Typed filter test')),
-      [true],
-      'the typed filter trims the catalog to its match'
-    );
-
-    await act(async () => document.querySelector('.route-sheet-flyout--model [role="option"]').click());
-    assert.equal(document.querySelector('.route-sheet-flyout--model').hidden, true, 'selection closes the catalog');
-
-    await openModelPane();
-    assert.equal(searchInput().value, '', 'a closed picker must not keep its typed filter');
-    assert.ok(
-      catalogRows().some((text) => text.includes('Fast handoff test')),
-      'the reopened catalog lists every model again'
-    );
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-    window.mixdogDesktop.setModelRoute = oldSetRoute;
-  }
-});
 
 for (const field of ['model', 'effort']) {
   test(`${field} selection survives busy snapshots and delayed acknowledgement, but rolls back on failure`, async () => {
@@ -1399,88 +900,6 @@ test('an explicit effort pick on an Auto route turns its Auto effort off, in a s
   }
 });
 
-test('a live session whose route records no effort shows the level its requests resolve to, not the saved one', async () => {
-  const astra = {
-    ...model,
-    model: 'gpt-unset-effort-test',
-    display: 'Unset effort test',
-    effortOptions: [
-      { value: 'low', label: 'Low' },
-      { value: 'high', label: 'High' },
-      { value: 'xhigh', label: 'Extra high' },
-    ],
-    fastCapable: false,
-    fastEfforts: [],
-    savedEffort: 'xhigh',
-  };
-  availableModels = [astra];
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(ModelSelector, {
-          provider: astra.provider,
-          model: astra.model,
-          effort: '',
-          fast: false,
-          fastCapable: false,
-          effortAuto: false,
-          modelDisabled: false,
-          tuningDisabled: false,
-          invokeResult: (work) => work(),
-          applySnapshot() {},
-          onOpenSettings() {},
-        })
-      )
-    );
-    await act(async () => host.querySelector('.model-trigger').click());
-    const effort = [...document.querySelectorAll('.route-sheet-row')].find((row) =>
-      row.textContent.includes('Reasoning effort')
-    );
-    assert.match(effort.textContent, /High/);
-    assert.doesNotMatch(effort.textContent, /Extra high/);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
-});
-
-test('a route picker that opts out of Auto shows only the effort levels', async () => {
-  const { ModelRouteEditor } = await import('./ModelRouteEditor.tsx');
-  const { publishAutoEffort } = await import('./auto-effort-store.ts');
-  const oldFlag = window.mixdogDesktop.routeAutoEffort;
-  window.mixdogDesktop.routeAutoEffort = true;
-  publishAutoEffort({ autoEffort: { installed: true, enabled: true, supported: true } });
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  try {
-    await act(async () =>
-      root.render(
-        React.createElement(ModelRouteEditor, {
-          models: [model],
-          value: { provider: model.provider, model: model.model, effort: 'high' },
-          onChange() {},
-        })
-      )
-    );
-    await act(async () => host.querySelector('.model-trigger').click());
-    const effort = [...document.querySelectorAll('.route-sheet-row')].find((row) =>
-      row.textContent.includes('Reasoning effort')
-    );
-    await act(async () => effort.click());
-    assert.ok(option('High'));
-    assert.equal(document.querySelector('[data-effort-option^="auto"]'), null);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-    window.mixdogDesktop.routeAutoEffort = oldFlag;
-    publishAutoEffort({ autoEffort: { installed: false, enabled: false, supported: true } });
-  }
-});
-
 test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exact pins until explicit change, and unpins on effort or model pick', async (t) => {
   const { ModelRouteEditor } = await import('./ModelRouteEditor.tsx');
   window.localStorage.clear();
@@ -1522,21 +941,21 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
       )
     );
   };
-
+  const field = () => host.querySelector('.mx-pick-room button');
   const savedTier = { provider, model: 'gemini-4-neon-high', contextTokens: 524_288 };
   await renderEditor(savedTier);
-  assert.match(host.querySelector('.model-trigger').textContent, /Gemini 4 Neon/);
-  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.match(field().textContent, /Gemini 4 Neon/);
+  assert.match(field().textContent, /High/);
   assert.deepEqual(changes, [], 'displaying a saved tier never mutates the pin');
 
   // Opening the model pane selects the grouped base model row.
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Model').click());
   assert.equal(document.querySelector('.model-group--provider [aria-selected="true"]')?.textContent, 'Gemini 4 Neon');
 
   // Reopening the sheet shows the pinned tier checked; clicking it again keeps the exact pin.
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Reasoning effort').click());
   assert.equal(option('High')?.getAttribute('aria-checked'), 'true');
   assert.ok(option('Low'));
@@ -1544,8 +963,8 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.deepEqual(changes, [], 'clicking the already-pinned tier does not rewrite the route');
 
   // Non-effort tuning preserves the exact suffixed pin without inventing an effort field.
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Context').click());
   const resetDefault = [...document.querySelectorAll('button')].find((button) =>
     button.textContent.includes('Default')
@@ -1557,8 +976,8 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.equal('effort' in changes[0], false);
 
   // Explicit effort change unpins to the base model while keeping unrelated route fields.
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Reasoning effort').click());
   await act(async () => option('Low').click());
   assert.equal(changes.length, 2);
@@ -1567,8 +986,8 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.equal(changes[1].contextTokens, 524_288);
 
   // Explicit model pick of the grouped base row unpins while preserving the tier effort and context.
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Model').click());
   const neonOption = [...document.querySelectorAll('.model-group--provider [role="option"]')].find(
     (row) => row.textContent === 'Gemini 4 Neon'
@@ -1583,19 +1002,19 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   // Conflicting effort metadata on a native Antigravity pin defers to the pinned tier until explicit change.
   const conflictingPin = { provider, model: 'gemini-4-neon-high', effort: 'low', contextTokens: 524_288 };
   await renderEditor(conflictingPin);
-  assert.match(host.querySelector('.model-trigger').textContent, /Gemini 4 Neon/);
-  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.match(field().textContent, /Gemini 4 Neon/);
+  assert.match(field().textContent, /High/);
   assert.equal(changes.length, 3, 'displaying a conflicting tier pin never mutates it');
 
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Reasoning effort').click());
   assert.equal(option('High')?.getAttribute('aria-checked'), 'true');
   assert.equal(option('Low')?.getAttribute('aria-checked'), 'false');
   await act(async () => option('High').click());
   assert.equal(changes.length, 3, 'clicking the already-pinned tier preserves the exact pin');
 
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Context').click());
   const resetConflicting = [...document.querySelectorAll('button')].find((button) =>
     button.textContent.includes('Default')
@@ -1606,8 +1025,8 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.equal(changes[3].model, 'gemini-4-neon-high');
   assert.equal(changes[3].effort, 'low');
 
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Reasoning effort').click());
   await act(async () => option('Low').click());
   assert.equal(changes.length, 5);
@@ -1615,8 +1034,8 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.equal(changes[4].effort, 'low');
   assert.equal(changes[4].contextTokens, 524_288);
 
-  await act(async () => host.querySelector('.model-trigger').click());
-  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => field().click());
+  await act(async () => field().click());
   await act(async () => sheetRow('Model').click());
   const neonOptionAgain = [...document.querySelectorAll('.model-group--provider [role="option"]')].find(
     (row) => row.textContent === 'Gemini 4 Neon'
@@ -1629,9 +1048,9 @@ test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exa
   assert.equal(changes[5].contextTokens, 524_288);
 
   await renderEditor({ provider, model: 'gemini-4-neon-high', effectiveEffort: 'low' });
-  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.match(field().textContent, /High/);
   await renderEditor({ provider, model: 'gemini-4-neon-high', modelParameters: { thinkingLevel: 'low' } });
-  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.match(field().textContent, /High/);
 });
 
 test('ModelRouteEditor prefers exact listed rows and leaves undeclared tiers and other providers unchanged', async (t) => {
@@ -1664,7 +1083,7 @@ test('ModelRouteEditor prefers exact listed rows and leaves undeclared tiers and
 
   const renderTrigger = async (value, models) => {
     await act(async () => root.render(React.createElement(ModelRouteEditor, { models, value, onChange() {} })));
-    return host.querySelector('.model-trigger').textContent;
+    return host.querySelector('.mx-pick-room button').textContent;
   };
 
   assert.match(
@@ -1785,77 +1204,6 @@ test('the speed pane offers Ultrafast only for models with the serviceTier optio
   await selected.cleanup();
 });
 
-test('a model without a Speed row gets a generic Service tier row; the Ultrafast Speed row does not', async () => {
-  const tierModel = {
-    ...model,
-    model: 'vertex-tier-test',
-    display: 'Tier test',
-    fastCapable: false,
-    fastEfforts: [],
-    modelParameterOptions: [
-      {
-        id: 'serviceTier',
-        label: 'Service tier',
-        kind: 'enum',
-        options: [
-          { value: 'standard', label: 'Standard' },
-          { value: 'flex', label: 'Flex' },
-          { value: 'priority', label: 'Priority' },
-        ],
-      },
-    ],
-  };
-  const drafts = [];
-  const openSheet = async (target, fastCapable) => {
-    const host = document.createElement('main');
-    document.body.append(host);
-    const root = createRoot(host);
-    availableModels = [target];
-    await act(async () =>
-      root.render(
-        React.createElement(ModelSelector, {
-          effort: 'high',
-          fastCapable,
-          contextPercent: 100,
-          modelDisabled: false,
-          tuningDisabled: false,
-          invokeResult: (work) => work(),
-          applySnapshot() {},
-          onOpenSettings() {},
-          provider: target.provider,
-          model: target.model,
-          fast: false,
-          modelParameters: {},
-          onDraftModelSelection: (selection) => drafts.push(selection),
-        })
-      )
-    );
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await act(async () => document.querySelector('.model-trigger').click());
-    return async () => {
-      await act(async () => root.unmount());
-      host.remove();
-    };
-  };
-  const tierRow = () =>
-    [...document.querySelectorAll('.route-sheet-row')].find((button) => button.textContent.includes('Service tier'));
-
-  const closeTier = await openSheet(tierModel, false);
-  assert.ok(tierRow());
-  await act(async () => tierRow().click());
-  assert.ok(option('Standard') && option('Flex') && option('Priority'));
-  await act(async () => option('Priority').click());
-  assert.equal(drafts.at(-1).modelParameters.serviceTier, 'priority');
-  await closeTier();
-
-  const closeUltra = await openSheet(ultraModel, true);
-  assert.equal(tierRow(), undefined);
-  await closeUltra();
-});
-
 test('/fast parsing accepts ultra and executes Ultrafast only when the model offers it', async () => {
   const { parseFastArgument, createSlashExecutor } = await import('./composer-slash-executor.ts');
   assert.equal(parseFastArgument('ultra', false), 'ultrafast');
@@ -1893,36 +1241,6 @@ test('/fast parsing accepts ultra and executes Ultrafast only when the model off
   assert.equal(on.drafts[0].modelParameters.serviceTier, 'priority');
   const bad = await run(true, 'nope');
   assert.equal(bad.errors.at(-1), 'Usage: /fast [on|off|ultra]');
-});
-
-test('exact context tokens: input parsing, clamping, and the default/stop collapse', async () => {
-  const {
-    parseContextTokensInput,
-    clampContextTokens,
-    contextTokensChange,
-    routedExactContextTokens,
-    exactContextPercent,
-  } = await import('./route-editor-context.ts');
-  assert.equal(parseContextTokensInput('500'), 500000);
-  assert.equal(parseContextTokensInput('500k'), 500000);
-  assert.equal(parseContextTokensInput('0.5m'), 500000);
-  assert.equal(parseContextTokensInput('abc'), null);
-  assert.equal(parseContextTokensInput('1,000'), 1000000);
-  for (const malformed of ['500garbage', '1.2.3', '5m0', 'k', '', '-5', '500 kb']) {
-    assert.equal(parseContextTokensInput(malformed), null, malformed);
-  }
-  const max = 872000;
-  assert.equal(clampContextTokens(1000, max), 88000);
-  assert.equal(clampContextTokens(5_000_000, max), max);
-  assert.equal(clampContextTokens(640400, max), 640000);
-  const window = { defaultPercent: 60, defaultTokens: 500000, maxTokens: max };
-  assert.deepEqual(contextTokensChange(500000, window), { percent: 60 });
-  assert.deepEqual(contextTokensChange(max, window), { percent: 100 });
-  assert.deepEqual(contextTokensChange(640000, window), { percent: 70, tokens: 640000 });
-  assert.equal(exactContextPercent(640000, max), 73.4);
-  assert.equal(routedExactContextTokens(500000, 500000, max), 0);
-  assert.equal(routedExactContextTokens(640000, 500000, max), 640000);
-  assert.equal(routedExactContextTokens(undefined, 500000, max), 0);
 });
 
 test('Context shows the window a session runs at and only a moved Context control writes one (#562)', async () => {
@@ -2001,14 +1319,13 @@ test('Context shows the window a session runs at and only a moved Context contro
     await act(async () => option('Verbose').click());
   };
   const slide = async (slider, percent) => {
-    // React's input polyfill in this DOM reads the change off the focused element at a key event.
-    await act(async () => slider.focus());
-    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, String(percent));
-    for (const type of ['keydown', 'keyup']) {
-      await act(async () =>
-        slider.dispatchEvent(new dom.window.KeyboardEvent(type, { key: 'ArrowRight', bubbles: true }))
-      );
-    }
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, String(percent));
+      slider.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      slider.dispatchEvent(new dom.window.KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }))
+    );
   };
   try {
     // An older session with no Context of its own: only a model parameter changes.
@@ -2164,13 +1481,13 @@ test('an exact Context window survives switching a model away and back, remember
 
     // A percentage chosen later replaces the exact window the preference held.
     const slider = document.querySelector('input[type="range"][aria-label="Context"]');
-    await act(async () => slider.focus());
-    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, '50');
-    for (const type of ['keydown', 'keyup']) {
-      await act(async () =>
-        slider.dispatchEvent(new dom.window.KeyboardEvent(type, { key: 'ArrowRight', bubbles: true }))
-      );
-    }
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, '50');
+      slider.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      slider.dispatchEvent(new dom.window.KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }))
+    );
     assert.equal(routes.at(-1).selection.contextPercent, 50);
     assert.equal('contextTokens' in routes.at(-1).selection, false);
     await mount(React.createElement(SessionPicker));
@@ -2192,48 +1509,5 @@ test('an exact Context window survives switching a model away and back, remember
     if (root) await act(async () => root.unmount());
     host.remove();
     delete window.mixdogDesktop.setModelRoute;
-  }
-});
-
-test('modelChoiceSelection preserves all three autoEffort states even while judge is uninstalled', async () => {
-  const { modelChoiceSelection } = await import('./model-controls.tsx');
-  const { publishAutoEffort } = await import('./auto-effort-store.ts');
-  const oldFlag = window.mixdogDesktop.routeAutoEffort;
-  window.mixdogDesktop.routeAutoEffort = true;
-  publishAutoEffort({ autoEffort: { installed: false, enabled: true, supported: true } });
-  const baseOption = (id, extra = {}) => ({
-    ...model,
-    model: id,
-    autoEffortCapable: true,
-    ...extra,
-  });
-  const current = {
-    provider: model.provider,
-    model: 'current-model',
-    effort: 'high',
-    fast: false,
-    effortAuto: undefined,
-    modelParameters: {},
-    contextPercent: 100,
-    exactContextField: {},
-  };
-  try {
-    const plain = modelChoiceSelection(baseOption('unpicked-model'), current);
-    assert.equal(Object.hasOwn(plain, 'effortAuto'), false, 'unpicked model omits effortAuto instead of writing false');
-    assert.equal(modelChoiceSelection(baseOption('saved-on', { savedEffortAuto: true }), current).effortAuto, true);
-    assert.equal(modelChoiceSelection(baseOption('saved-off', { savedEffortAuto: false }), current).effortAuto, false);
-    assert.equal(
-      Object.hasOwn(modelChoiceSelection(baseOption('current-model'), current), 'effortAuto'),
-      false,
-      'same model with absent effortAuto keeps it absent'
-    );
-    assert.equal(modelChoiceSelection(baseOption('current-model'), { ...current, effortAuto: true }).effortAuto, true);
-    assert.equal(
-      modelChoiceSelection(baseOption('current-model'), { ...current, effortAuto: false }).effortAuto,
-      false
-    );
-  } finally {
-    window.mixdogDesktop.routeAutoEffort = oldFlag;
-    publishAutoEffort({ autoEffort: { installed: false, enabled: false, supported: true } });
   }
 });

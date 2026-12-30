@@ -1,13 +1,9 @@
 /* Desktop layer 14 — Live activity band, turn status, milestones.
    Loaded in fixed order from ../desktop.css; the cascade depends on that
    order, so rules must never move between layers or be re-sorted. */
-/* Busy-band slot: no box at all while idle (display: contents keeps the
-   thread's flex/gap grammar identical to the band being a direct child), but
-   a reserved 24px box for the WHOLE busy turn — the band flickering null
-   during a snapshot source swap must not shift the thread (진입/전환 튐). */
-.live-activity-slot {
-  display: contents;
-}
+/* Busy-band slot: a reserved 24px box for the WHOLE busy turn — the band
+   flickering null during a snapshot source swap must not shift the thread
+   (진입/전환 튐). */
 .live-activity-slot[data-busy="true"] {
   position: relative;
   display: flex;
@@ -34,21 +30,9 @@
   align-items: center;
   gap: 7px;
   /* Muted like the tool rows: in full ink the verb read as transcript body
-     text. */
+     text. Half a pixel below the reply, as every line between its parts is. */
   color: var(--mx-text-muted);
-}
-.live-activity-reasoning {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  right: 0;
-  z-index: 2;
-  padding-top: 4px;
-}
-.live-activity-reasoning .thinking-disclosure pre {
-  padding: 6px 8px;
-  border-radius: var(--mx-radius-sm);
-  background: var(--mx-workspace-sheet);
+  font-size: var(--mx-font-line);
 }
 /* Only ongoing work has an entrance: completed statuses remain static.
    The fade belongs to work that STARTS on screen, never to a band
@@ -64,10 +48,6 @@
   display: grid;
   place-items: center;
   line-height: 0;
-  /* No optical nudge. The -1px lift belonged to stroke icons whose ink hangs
-     high in their viewBox; the rhombus is drawn centred in its own 12px box,
-     and the settled ◈ is now centred by box math too — with the lift the mark
-     hopped a pixel at the exact moment the turn settled. */
 }
 /* Mixdog logo-flow mark: three arcs chase around the ring; the star at the
    centre holds its static logo pose. The arc frames are precomputed from the design's buildFlow
@@ -96,50 +76,48 @@
   stop-color: var(--logo-b);
 }
 /* Both loops of the running mark run on the compositor: no main-thread frame
-   while a turn runs. Both also STEP at 24 fps on one shared 1/24 s grid: each
-   duration is a whole number of 1/24 s frames and both start together. Chromium ticks the compositor at the shortest step interval of
-   the running animations, and a single interpolated loop pulled it up to the
-   display's refresh rate (165 compositor frames and GPU submissions a second
-   at 165 Hz) for the whole turn.
-   The arcs are a strip of 97 pre-drawn frames (frame 0 the static pose,
-   1..96 the 2000ms loop drawn at 48 fps, transcript-status.tsx) used as a
-   mask over the theme gradient, one 14px frame per gradient tile. The 135deg
-   tile puts --logo-a / --logo-b on the ring's bounding box corners
+   while a turn runs. Both also STEP 60 times a second on one shared 1/60 s
+   grid: each duration is a whole number of its frames and both start together.
+   Fewer steps read as ticking; Chromium ticks the compositor at the shortest
+   step interval of the running animations, and a single interpolated loop
+   pulls it up to the display's refresh rate (165 compositor frames and GPU
+   submissions a second at 165 Hz) for the whole turn.
+   The arcs are a strip of pre-drawn frames (frame 0 the static pose, then
+   --live-activity-arc-steps poses of the 2000ms loop, transcript-status.tsx)
+   used as a mask over the theme gradient, one 14px frame per gradient tile.
+   The 135deg tile puts --logo-a / --logo-b on the ring's bounding box corners
    (2.04px..11.96px of 14), as the former objectBoundingBox stroke did. A
-   stepped transform slides the strip behind the 14px window two frames per
-   step: 48 steps of 1/24 s show the odd frames 1..95 (the design's own
-   keyframes), then the loop restarts on frame 1. */
+   stepped transform slides the strip behind the 14px window one pose a step,
+   then the loop restarts on frame 1. */
 .live-activity-arcs {
   overflow: hidden;
 }
 .live-activity-arc-strip {
   display: block;
-  width: calc(14px * 97);
+  width: calc(14px * (var(--live-activity-arc-steps) + 1));
   height: 14px;
   background: linear-gradient(135deg, var(--logo-a) 14.58%, var(--logo-b) 85.42%) 0 0 / 14px 14px repeat-x;
   -webkit-mask-size: 100% 100%;
   mask-size: 100% 100%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: live-activity-arc-flow 2000ms steps(48, end) infinite;
+  animation: live-activity-arc-flow 2000ms steps(var(--live-activity-arc-steps), end) infinite;
 }
 @keyframes live-activity-arc-flow {
   from {
     transform: translateX(-14px);
   }
   to {
-    transform: translateX(-1358px);
+    transform: translateX(-100%);
   }
 }
 /* Each 2s loop may only advance the arcs 120deg, so where they gather into
    dots they nearly stop and then launch — a visible hitch every loop. A steady
    whole-window spin keeps the dots rolling through the seam. The arcs reach
    5.5px from the centre, inside the rotating 14px window's inscribed circle,
-   so the window's clip never cuts them. One turn is 101 frames of 1/24 s
-   (4208.33ms, the whole frame count nearest the former 4200ms), 360/101 deg a
-   step. */
+   so the window's clip never cuts them. */
 .live-activity-arcs {
-  animation: live-activity-logo-spin calc(101s / 24) steps(101, end) infinite;
+  animation: live-activity-logo-spin calc(252s / 60) steps(252, end) infinite;
 }
 @keyframes live-activity-logo-spin {
   from {
@@ -158,21 +136,16 @@
 .live-activity [data-slot="text-shimmer-char"] {
   font-variant-numeric: tabular-nums;
 }
-/* The byline is STATIC and one tier down: it reports numbers, the verb
-   reports the work. Keeping it out of the shimmer is what lets the sweep run
-   to completion (see TranscriptView), and the smaller muted type stops the
-   band from reading as one long emphasised sentence. */
+/* The byline is STATIC: it reports numbers, the words report the work.
+   Keeping it out of the shimmer is what lets the sweep run to completion. */
 .live-activity-meta {
   min-width: 0;
   color: var(--mx-text-muted);
-  /* Explicit 400: the band around it runs at 600, and inheriting that would
-     make the running clock bolder than the settled one. The gauge is read,
-     not emphasised, and has to match the settled row's timestamp exactly. */
   font-weight: var(--mx-weight-regular);
   /* Same size as the verb beside it (and as the settled row's clock): a
      smaller face centred in the same row cannot share the verb's baseline,
      and the leftover fraction snapped visibly at 125%/150%. */
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -180,7 +153,7 @@
    the settled status (.turn-status) has: a taller one centres its glyphs a
    fraction apart at 125%/175% and on a phone, and the text hopped by it as the
    turn settled. */
-.live-activity-status > [data-component="text-shimmer"],
+.live-activity-words,
 .live-activity-meta {
   line-height: var(--mx-line-ui);
 }
@@ -190,15 +163,31 @@
   margin-right: 7px;
   color: var(--mx-text-faint);
 }
-/* On the one-row band the verb and the quiet cue give way first, ending in
+.live-activity-words {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  color: var(--mx-text-muted);
+}
+/* The one line of a turn's work: its words and the arrow. */
+.live-activity-slot > .turn-work[data-surface="desktop"] {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0;
+}
+.turn-work .tool-chevron {
+  color: var(--mx-text-faint);
+}
+/* On the one-row band the words and the quiet cue give way first, ending in
    an ellipsis; the clock (the meta's first part) is the last thing to go: the
    meta only shrinks once they are gone, and loses its tail before its start. */
-.live-activity-status > [data-component="text-shimmer"] {
+.live-activity-words {
   flex: 0 1 auto;
 }
-/* Block spans, so the verb ellipsizes (the glint's copy does in its own box). */
-.live-activity-status > [data-component="text-shimmer"],
-.live-activity-status > [data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
+/* Block spans, so the words ellipsize (the glint's copy does in its own box). */
+.live-activity-words > [data-component="text-shimmer"],
+.live-activity-words > [data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
   min-width: 0;
   max-width: 100%;
   display: block;
@@ -232,46 +221,11 @@
 /* The pinned bot overlay stands over the transcript's column (a narrow
    window): the token readout, which reaches the row's right end, gives way
    so the row ends before the bot. The verb and the clock stay. */
-html[data-pet-over-transcript] .live-activity-tokens {
+html[data-pet-over-transcript] .live-activity-tokens,
+.live-activity-status[data-tight] .live-activity-tokens {
   display: none;
 }
-.thinking-disclosure {
-  max-width: 100%;
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-ui);
-  font-weight: var(--mx-weight-medium);
-}
-.thinking-disclosure summary {
-  width: max-content;
-  border-radius: var(--mx-radius-sm);
-  color: var(--mx-text-muted);
-  cursor: pointer;
-  line-height: var(--mx-line-ui);
-}
-.thinking-disclosure summary:hover,
-.thinking-disclosure summary:focus-visible {
-  color: var(--mx-text);
-  background: var(--mx-hover);
-}
-.thinking-disclosure pre {
-  max-width: 100%;
-  max-height: 280px;
-  margin: 8px 0 0;
-  padding: 4px 0 0;
-  overflow: auto;
-  border-radius: 0;
-  color: var(--mx-text-muted);
-  /* Reasoning part: quiet muted prose, no boxed plate. */
-  background: transparent;
-  box-shadow: none;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: var(--mx-font-ui);
-  font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-ui);
-}
 .turn-status.complete,
-.turn-status.success,
 .turn-status.failed,
 .turn-status.interrupted {
   width: max-content;
@@ -280,34 +234,27 @@ html[data-pet-over-transcript] .live-activity-tokens {
      the 24px copy control all share it, so nothing shifts between states and
      the icons line up. */
   min-height: 24px;
-  /* The phrase — not the marker — has to carry the row's baseline out to the
-     footer: a flex container reports its first baseline-aligned item, and the
-     mark is an empty box that would synthesise one from its border edge. So
-     the mark leaves the flex flow entirely (absolute, see ::before) and the
-     span is the only item left, centred in the full 24px box. */
   position: relative;
   align-items: center;
   justify-content: flex-start;
   gap: 7px;
   padding: 0;
   line-height: var(--mx-line-ui);
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   font-weight: var(--mx-weight-medium);
 }
-.turn-status.complete,
-.turn-status.success {
+.turn-status.complete {
   color: var(--mx-text-muted);
   /* A settled turn is history, not news: regular weight, so "Response
-     complete" stops reading as loud as the answer above it. The running band keeps its medium weight. */
+     complete" stops reading as loud as the answer above it. */
   font-weight: var(--mx-weight-regular);
   /* The phrase keeps the live band's size, so the band settling into it changes no size; only the end time beside it
      (.response-time) is the smaller metadata face. */
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   line-height: var(--mx-line-ui);
   font-variant-numeric: tabular-nums;
 }
-.turn-status.complete .turn-status-icon,
-.turn-status.success .turn-status-icon {
+.turn-status.complete .turn-status-icon {
   color: currentColor;
   transform: none;
 }
@@ -315,8 +262,11 @@ html[data-pet-over-transcript] .live-activity-tokens {
    accent dots hop in turn ahead of the label, so finishing swaps content in
    place without a height change. */
 .turn-status-dots {
+  flex: none;
+  width: 16px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
 }
 .turn-status-dots > span {
@@ -324,58 +274,80 @@ html[data-pet-over-transcript] .live-activity-tokens {
   height: 3px;
   border-radius: 50%;
   background: var(--mx-accent);
-  animation: turn-status-dot-hop calc(63s / 24) steps(3, end) infinite;
+  animation: turn-status-dot-hop calc(156s / 60) steps(6, end) infinite;
 }
 .turn-status-dots > span:nth-child(2) {
-  animation-delay: calc(5s / 24);
+  animation-delay: calc(13s / 60);
 }
 .turn-status-dots > span:nth-child(3) {
-  animation-delay: calc(10s / 24);
+  animation-delay: calc(26s / 60);
 }
-/* 63 frames, a stop every third of them while a dot moves: up over frames
-   6-15, down by 24, out over 45-57, each a cubic-bezier(0.4, 0, 0.2, 1)
-   sampled at the stops (steps() replaces the easing). */
+/* Up from 8% to 22%, down by 36%, out from 70% to 90%, each a
+   cubic-bezier(0.4, 0, 0.2, 1) sampled every 6 of the 156 frames (steps()
+   replaces the easing). */
 @keyframes turn-status-dot-hop {
   0%,
-  9.5238% {
+  7.6923% {
     opacity: 0;
     transform: translateY(2px);
   }
-  14.2857% {
-    opacity: 0.457;
-    transform: translateY(-0.058px);
+  11.5385% {
+    opacity: 0.243;
+    transform: translateY(0.906px);
   }
-  19.0476% {
-    opacity: 0.921;
-    transform: translateY(-2.143px);
+  15.3846% {
+    opacity: 0.808;
+    transform: translateY(-1.636px);
   }
-  23.8095% {
+  19.2308% {
+    opacity: 0.976;
+    transform: translateY(-2.391px);
+  }
+  23.0769% {
     opacity: 1;
-    transform: translateY(-2.5px);
+    transform: translateY(-2.464px);
   }
-  28.5714% {
-    transform: translateY(-1.357px);
-  }
-  33.3333% {
-    transform: translateY(-0.198px);
-  }
-  38.0952%,
-  71.4286% {
+  26.9231% {
     opacity: 1;
-    transform: none;
+    transform: translateY(-1.24px);
   }
-  76.1905% {
-    opacity: 0.763;
+  30.7692% {
+    opacity: 1;
+    transform: translateY(-0.261px);
   }
-  80.9524% {
-    opacity: 0.224;
+  34.6154% {
+    opacity: 1;
+    transform: translateY(-0.014px);
   }
-  85.7143% {
-    opacity: 0.041;
+  38.4615%,
+  69.2308% {
+    opacity: 1;
+    transform: translateY(0);
   }
-  90.4762%,
+  73.0769% {
+    opacity: 0.93;
+    transform: translateY(0);
+  }
+  76.9231% {
+    opacity: 0.51;
+    transform: translateY(0);
+  }
+  80.7692% {
+    opacity: 0.18;
+    transform: translateY(0);
+  }
+  84.6154% {
+    opacity: 0.048;
+    transform: translateY(0);
+  }
+  88.4615% {
+    opacity: 0.003;
+    transform: translateY(0);
+  }
+  92.3077%,
   100% {
     opacity: 0;
+    transform: translateY(0);
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -383,6 +355,10 @@ html[data-pet-over-transcript] .live-activity-tokens {
     animation: none;
     opacity: 1;
   }
+}
+/* The live band standing still: its words keep the band's weight as the turn hands over to the wait. */
+.turn-status.complete.waiting > span:not(.turn-status-dots) {
+  font-weight: var(--mx-weight-medium);
 }
 .turn-status.failed {
   width: 100%;
@@ -413,78 +389,40 @@ html[data-pet-over-transcript] .live-activity-tokens {
      is the 2.25 stroke of the 24-unit grid. */
   stroke-width: 1.5px;
 }
-.turn-status.complete small,
-.turn-status.success small {
-  /* The clock is the settled twin of the live band's `4m 36s · 12.7k tokens`
-     readout, so it takes that exact spec — muted behind a quiet middot —
-     instead of floating with no separator. */
+.turn-status.complete small {
+  /* A detail beside the phrase: muted behind a quiet middot, in the smaller
+     metadata face the end time takes (.response-time). */
   color: var(--mx-text-muted);
-  /* One size and one line box for every text on the settled row (phrase,
-     detail, clock): a smaller face centred in the same row carries its own
-     baseline, and that remainder is what read as unaligned. Colour, not size,
-     keeps this rung quiet. */
   font-size: var(--mx-font-micro);
   line-height: var(--mx-line-meta);
   font-weight: var(--mx-weight-regular);
   font-variant-numeric: tabular-nums;
 }
-/* Waiting on background work is the live band standing still: its verb takes the band's size, weight and ink, so the row
-   does not shrink when the turn hands over to the wait. */
-.turn-status.complete.waiting {
-  font-size: var(--mx-font-ui);
-  line-height: var(--mx-line-ui);
-}
-.turn-status.complete.waiting > span:not(.turn-status-dots) {
-  font-weight: var(--mx-weight-medium);
-}
-.turn-status.complete small::before,
-.turn-status.success small::before {
+.turn-status.complete small::before {
   content: "\00B7";
   margin-right: 7px;
   color: var(--mx-text-faint);
 }
+/* What splits the thread (a compaction, a switched model, a new day: .transcript-day-divider) is one quiet line of words
+   in the middle of a hairline. */
 .compaction-divider {
   min-height: 28px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  /* Breathing room on BOTH sides: this row cuts the
-     thread in two, and at 5px it read as just another line in the stream
-     instead of a boundary between two halves of the conversation. */
+  gap: 12px;
   padding: 12px 0;
-  color: var(--mx-accent);
-  background: transparent;
-  /* Compaction splits the reading flow, so its label stays on the same tier
-     as the prose around it instead of shrinking to operational chrome. */
-  font-size: var(--mx-font-reply);
-  font-weight: var(--mx-weight-medium);
-  line-height: var(--mx-line-body);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
 }
-.compaction-divider::before {
-  content: none;
-}
-.compaction-divider::after {
+:is(.compaction-divider, .transcript-day-divider)::before,
+:is(.compaction-divider, .transcript-day-divider)::after {
   content: "";
   min-width: 24px;
-  /* 2px on a solid hairline ink: a thinner or paler rule would be fainter
-     than the seams around it, yet it is supposed to SPLIT the thread. Neutral, because compaction is a timeline event that
-     needs no action — the colour budget stays with running work, failures
-     and approvals. */
-  height: 2px;
+  height: 1px;
   flex: 1;
-  margin-left: 4px;
-  background: var(--mx-border-strong);
-}
-.compaction-icon {
-  /* 16px, on the shared icon ladder like every other row glyph. */
-  flex: 0 0 var(--mx-icon-md);
-  align-self: center;
-  display: block;
-  color: var(--mx-accent);
-  /* Same milestone weight as .turn-status-icon, in real pixels. */
-  stroke-width: 1.5px;
-  transform: translateY(-1px);
-  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--mx-accent) 45%, transparent));
+  background: var(--mx-border-muted);
 }
 .compaction-divider > span,
 .compaction-divider > small {
@@ -500,11 +438,7 @@ html[data-pet-over-transcript] .live-activity-tokens {
   /* Yield secondary detail before truncating the primary label. */
   flex: 0 100000 auto;
   max-width: min(52%, 440px);
-  /* The readout matches every other gauge in the thread: 12px muted. It was
-     still tinted with the accent this row no longer uses. */
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
-  font-weight: var(--mx-weight-regular);
+  font-size: inherit;
 }
 @keyframes transcript-milestone-enter {
   from {
@@ -527,42 +461,37 @@ html[data-pet-over-transcript] .live-activity-tokens {
 :root[data-mixdog-motion="paused"] .live-activity-arcs {
   animation: none;
 }
-/* Loops nobody can see hold still (a loop off screen or under an opaque pane
+/* Loops nobody can see do not run (a loop off screen or under an opaque pane
    still costs a composited frame per step), each signal an exact fact the
    app already has: a transcript row outside the virtualizer's visible range
    (per row: one still on screen keeps all its loops), a conversation parked under
    a utility tab, a retained pane surface, a dock pane that is not the open
-   dock's active view, a Studio behind another tab, the phone's conversation and title under an opaque
-   full-screen layer (conversation-cover.ts). The spinners, dots and pulses also hold with a hidden
-   document (the mark drops to its static pose above). The session rail's
-   agent dots are pseudo-elements, which :is() cannot hold. */
+   dock's active view, a Studio behind another tab, a parked browser surface, the phone's conversation and
+   title under an opaque full-screen layer (conversation-cover.ts). They are taken away, not paused: with a
+   paused loop out of sight, Chromium runs a main-thread frame for each step of any other unseen loop that
+   steps as often as the screen refreshes. Shown again they start on the shared beat
+   (decorative-motion-sync.ts). The session rail's agent dots are pseudo-elements, which :is() cannot hold.
+   Loops are named by class: by tag, each row that comes into sight or leaves it would restyle every element of
+   that tag in it. */
 :is(
-    .transcript-virtual-row[data-offscreen="true"],
-    [data-conversation-parked="true"],
-    [data-retained],
-    .utility-dock-pane[data-surface-active="false"],
-    [data-mixdog-conversation-covered] :is(.pane-conversation-slot, .workspace-tabs-shell)
-  )
-  :is(.live-activity-arcs, .live-activity-arc-strip),
-:is(
-    :root[data-mixdog-motion="paused"],
     .transcript-virtual-row[data-offscreen="true"],
     [data-conversation-parked="true"],
     [data-retained],
     .utility-dock-pane[data-surface-active="false"],
     .studio-root[data-surface-active="false"],
+    .session-browser-surface-container[data-parked="true"],
     [data-mixdog-conversation-covered] :is(.pane-conversation-slot, .workspace-tabs-shell)
   )
   :is(
+    .live-activity-arcs,
+    .live-activity-arc-strip,
+    .persistent-glyph-trace,
     .spin,
-    .turn-status-dots > span,
-    .mx-chat-dots > i,
-    .agent-room-dots > i,
+    .hop-dot,
     .composer-island-pulse,
     .mx-bot-sent-dot
   ),
 :is(
-    :root[data-mixdog-motion="paused"],
     .transcript-virtual-row[data-offscreen="true"],
     [data-conversation-parked="true"],
     [data-retained],
@@ -572,11 +501,16 @@ html[data-pet-over-transcript] .live-activity-tokens {
   .session-rail
   ul.composer-island-jobs
   .sidebar-resource-icon::before {
+  animation: none;
+}
+/* With a hidden document the spinners, dots and pulses hold their pose (the mark drops to its static pose above). */
+:root[data-mixdog-motion="paused"] :is(.spin, .hop-dot, .composer-island-pulse, .mx-bot-sent-dot),
+:root[data-mixdog-motion="paused"] .session-rail ul.composer-island-jobs .sidebar-resource-icon::before {
   animation-play-state: paused;
 }
-/* A Persistent turn's mark (persistent-effort.tsx): a light runs round the ∞ on the arcs' 24 fps grid and
-   holds on the same signals as they do; without motion the whole ∞ stays lit. The mark is a strip of 49
-   pre-drawn 16px frames, a mask over its ink: frame 0 the whole ∞, then the loop's 48 poses. */
+/* A Persistent turn's mark (persistent-effort.tsx): a light runs round the ∞ on the arcs' 1/60 s grid and
+   holds on the same signals as they do; without motion the whole ∞ stays lit. The mark is a strip of 121
+   pre-drawn 16px frames, a mask over its ink: frame 0 the whole ∞, then the loop's 120 poses. */
 .live-activity-persistent {
   color: var(--mx-persistent);
 }
@@ -588,21 +522,21 @@ html[data-pet-over-transcript] .live-activity-tokens {
 }
 .persistent-glyph-trace {
   display: block;
-  width: calc(16px * 49);
+  width: calc(16px * 121);
   height: 16px;
   background: linear-gradient(currentColor, currentColor);
   -webkit-mask-size: 100% 100%;
   mask-size: 100% 100%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: live-activity-persistent-trace 2000ms steps(48, end) infinite;
+  animation: live-activity-persistent-trace 2000ms steps(120, end) infinite;
 }
 @keyframes live-activity-persistent-trace {
   from {
     transform: translateX(-16px);
   }
   to {
-    transform: translateX(-784px);
+    transform: translateX(-100%);
   }
 }
 :root[data-mixdog-motion="paused"] .persistent-glyph-trace {
@@ -612,44 +546,6 @@ html[data-pet-over-transcript] .live-activity-tokens {
   .persistent-glyph-trace {
     animation: none;
   }
-}
-:is(
-    .transcript-virtual-row[data-offscreen="true"],
-    [data-conversation-parked="true"],
-    [data-retained],
-    .utility-dock-pane[data-surface-active="false"],
-    [data-mixdog-conversation-covered] :is(.pane-conversation-slot, .workspace-tabs-shell)
-  )
-  .persistent-glyph-trace {
-  animation-play-state: paused;
-}
-/* The approval card's Office preview strip (ApprovalCard.tsx); the card
-   itself is a question card (15-composer.css). */
-.office-approval-preview {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 8px;
-  margin-top: 10px;
-}
-.office-approval-preview figure {
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  border-radius: var(--mx-radius-sm);
-  background: var(--mx-bg-base);
-  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
-}
-.office-approval-preview img {
-  display: block;
-  width: 100%;
-  max-height: 180px;
-  object-fit: contain;
-  background: white;
-}
-.office-approval-preview figcaption {
-  padding: 4px 7px;
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
 }
 /* A transcript diff is the same class of object as a fenced code card, so it
    wears that card's chrome: the muted hairline and the shared card surface.

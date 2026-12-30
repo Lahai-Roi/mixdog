@@ -41,8 +41,6 @@ mod purge_tests;
 #[cfg(test)]
 pub(crate) mod reconcile_seam;
 #[cfg(test)]
-mod refold_tests;
-#[cfg(test)]
 mod released_tests;
 #[cfg(test)]
 mod retire_tests;
@@ -95,7 +93,6 @@ use crate::schema::sql::INDEX_DDL;
 use crate::schema::sql::INDEX_USER_VERSION;
 use crate::schema::sql::session_id_key;
 use crate::summary::CatalogHead;
-use crate::title::PlaceholderLabels;
 use crate::title::TitleKind;
 use crate::title::session_display_title;
 use crate::worker::TagSession;
@@ -164,6 +161,9 @@ pub enum DbError {
     /// waiter of that transaction).
     #[error("index write failed: {0}")]
     Write(String),
+    /// As [`Self::Write`], for a disk that takes no writes: full, read-only or failing. Nothing of the request is at fault.
+    #[error("index write failed: {0}")]
+    Unwritable(String),
     #[error("index writer stopped")]
     Stopped,
     /// The repair of a session the request rests on failed in this start ([`ProjectionError::Failed`]): the index has no
@@ -261,6 +261,8 @@ struct Shared {
     /// Validated in-memory catalog projection shared with the writer thread.
     catalog: catalog_view::SharedCatalog,
     rows: RowSinkCell,
+    /// [`SqliteStore::make_room_with`]'s.
+    room: writer::RoomCell,
     /// The archive authority's snapshot, which the writer resolves each row through and the lead listing reads.
     archive: ArchiveCell,
     /// The sessions whose archive projection failed ([`SqliteStore::project_archive`]), each with the writer's read sequence when
@@ -339,11 +341,11 @@ impl Drop for Shared {
 }
 
 /// Cloneable handle on `index/store.sqlite`. Dropping the last handle finishes the work already accepted by the writer
-/// (queued serving writes, pending fork views, purges, title refolds and already-queued repair pieces) and joins the
+/// (queued serving writes, pending fork views, purges and already-queued repair pieces) and joins the
 /// writer and repair threads before returning. Unstarted repairs and remaining chunks of an in-flight repair not yet
 /// queued ahead of the drop are cut off (their debts stay in the index for the next start); under a foreign SQLite write
-/// lock held past [`LOCK_WAIT`], blocked serving writes fail and a blocked title refold defers to the next start rather
-/// than retrying forever; during a panic unwind the drop signals stop without joining.
+/// lock held past [`LOCK_WAIT`], blocked serving writes fail rather than retrying forever; during a panic unwind the drop
+/// signals stop without joining.
 #[derive(Clone)]
 pub struct SqliteStore {
     shared: Arc<Shared>,
@@ -421,6 +423,7 @@ impl SqliteStore {
         }
         let rows = writer.sink.clone();
         let catalog = writer.catalog.clone();
+        let room = writer.room.clone();
         let archive = writer.archive.clone();
         let archive_reads = writer.archive_reads.clone();
         let ranks = writer.ranks.clone();
@@ -447,6 +450,7 @@ impl SqliteStore {
                 gate,
                 catalog,
                 rows,
+                room,
                 archive,
                 archive_owed: Mutex::default(),
                 rewrites: withheld::Rewrites::default(),
@@ -525,12 +529,6 @@ impl SqliteStore {
         }
     }
 
-    /// The sessions repaired so far, in the order their repairs ended.
-    #[cfg(test)]
-    pub(crate) fn repair_order(&self) -> Vec<String> {
-        self.shared.gate.order()
-    }
-
     /// The sessions the repair threads took so far, in the order they were handed out: a rebuild repairs on several
     /// threads, so the order repairs end in is not the order they were given.
     #[cfg(test)]
@@ -554,6 +552,12 @@ impl SqliteStore {
     /// Connects the sink of the catalog row writes. Set once; the second call is refused.
     pub fn observe_rows(&self, sink: Arc<dyn RowSink>) -> Result<(), &'static str> {
         self.shared.rows.set(sink).map_err(|_| "the row sink is already set")
+    }
+
+    /// `make_room` is asked when a transaction of the serving core meets a full disk: `true` when there is room now, and the
+    /// transaction is tried again before anything of it is answered. It runs on the writer thread. Set once.
+    pub fn make_room_with(&self, make_room: Box<dyn Fn() -> bool + Send + Sync>) -> Result<(), &'static str> {
+        self.shared.room.set(make_room).map_err(|_| "what makes room is already set")
     }
 
     /// A writer request that concerns no session in particular: sent at once.
@@ -657,6 +661,14 @@ impl SqliteStore {
         self.ask_of(&session, |ack| Command::Upsert { head: Arc::new(head), dirty, ack: Some(ack) }).await
     }
 
+    /// The first row of a fork, dirty, with its edge to its base in the same transaction: from its commit on the base's files
+    /// stay while the fork does. An error, and nothing written, when the base is gone or free to purge
+    /// ([`purge_deleted`](Self::purge_deleted)).
+    pub async fn create_fork(&self, head: CatalogHead) -> Result<(), DbError> {
+        let session = head.session.clone();
+        self.ask_of(&session, |ack| Command::CreateFork { head: Box::new(head), ack }).await
+    }
+
     /// RL §9.2 rule 1: committed before the activation's first append. An error when the index holds no row of `session`
     /// for the log `log_id`: nothing is marked, and nothing may be appended.
     /// The mark names `activation` ([`new_activation`]), in the same transaction: only the retirement of that activation
@@ -727,15 +739,20 @@ impl SqliteStore {
         .await
     }
 
+    /// Brings the rows of `session` up to its log again after the index refused projections of it on a disk that took no writes
+    /// ([`DbError::Unwritable`]), with none of them kept meanwhile: what the log held when this was asked is in once it resolves
+    /// `true`. `false`: its sensitive rewrite is owed, which reads it first. Asked only while no projection of the session is
+    /// queued at the writer: the frames read here would pass it.
+    pub async fn catch_up(&self, session: &str) -> Result<bool, DbError> {
+        let (pool, sender) = self.shared.gate.private();
+        let (data, session) = (self.shared.data.clone(), session.to_owned());
+        pool.run_in_lane(move |_, c| project::catch_up(c, &sender, &data, &session)).await
+    }
+
     /// Refuse the next request to replace a rewritten session's rows.
     #[cfg(feature = "test-support")]
     pub fn refuse_next_reproject(&self) {
         self.shared.refuse_reproject.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// The UI language changed: placeholder titles refold in maintenance steps.
-    pub async fn set_placeholder_labels(&self, labels: PlaceholderLabels) -> Result<(), DbError> {
-        self.ask(|ack| Command::Labels { labels, ack }).await
     }
 
     /// The gated read of this store ([`gate::Gate::read_exact`]): each method names what its answer rests on, and no
@@ -993,6 +1010,13 @@ impl SqliteStore {
         self.ask_of(session, |ack| Command::OffloadScan { session: id, ordinal, sources, ack }).await
     }
 
+    /// Writes the aliases of the bodies [`naming_frames_on_lane`](Self::naming_frames_on_lane) named, by the ordinal of the row each
+    /// names, and that the session's are whole below the ordinal `below`; resolves once committed.
+    pub async fn write_names(&self, session: &str, below: u64, names: Vec<(u64, Vec<String>)>) -> Result<(), DbError> {
+        let id = session.to_owned();
+        self.ask_of(session, |ack| Command::Names { session: id, below, names, ack }).await
+    }
+
     /// The raw header `title` of a session (1.4.5 `readStoredSessionMetadata`'s
     /// `session.title || null`); `None` when it has none, is not listed or was deleted.
     pub async fn title(&self, session: &str) -> Result<Option<String>, DbError> {
@@ -1160,6 +1184,8 @@ impl SqliteStore {
                         crate::checkpoint_purges::record(lane, &marker_data, &marker_session)
                             .map_err(|e| PurgeIoError::Marker(DbError::Write(e.to_string())))?;
                     }
+                    crate::deleted_conversations::hand_off(lane, &marker_data, &marker_session)
+                        .map_err(|e| PurgeIoError::Marker(DbError::Write(e.to_string())))?;
                     remove_session_dir(lane, &dir).map_err(PurgeIoError::Remove)
                 })
                 .await
@@ -1465,6 +1491,13 @@ impl SqliteStore {
         self.ask_of(session, |ack| Command::ForgetThreadOp { session: id, op_id, ack }).await
     }
 
+    /// Test support: `session`'s aliases removed, as an earlier build that knew none of them leaves its rows.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn forget_names(&self, session: &str) -> Result<(), DbError> {
+        let id = session.to_owned();
+        self.ask_of(session, |ack| Command::ForgetNames { session: id, ack }).await
+    }
+
     /// Test support: `session`'s `worker` map replaced (`None`: removed) by a connection of its own, committed as another
     /// process writing the index would.
     #[cfg(any(test, feature = "test-support"))]
@@ -1497,7 +1530,7 @@ impl SqliteStore {
         let stats =
             crate::summary::MessageStats { count: head.header.get("messageCount").and_then(serde_json::Value::as_u64).unwrap_or(0), ..Default::default() };
         let row = crate::summary::catalog_row(&head, &stats, now_ms());
-        catalog::write_row(&tx, &row, DirtyMark::Clear, &PlaceholderLabels::default()).expect("external row write");
+        catalog::write_row(&tx, &row, DirtyMark::Clear).expect("external row write");
         tx.commit().expect("external commit");
     }
 

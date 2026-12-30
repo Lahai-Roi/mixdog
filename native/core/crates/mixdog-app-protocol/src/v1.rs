@@ -88,6 +88,10 @@ pub struct InitializeCapabilities {
     /// value whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_patches: Option<bool>,
+    /// Opens a page for the person looking at it: answers a `setup/hostRequest` with `open`. A client without it is never sent
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_pages: Option<bool>,
     /// What this connection shows of a tool's output (a phone). The core sends the rows of `thread/snapshot`, `thread/window/changed`,
     /// `thread/transcript/changed` and the feed's item events with each tool output already cut to it, and says on the row how long
     /// the output was (`meta.ext.remoteOutputTruncated`); `thread/items/read` answers the item whole. Absent: every row whole.
@@ -197,6 +201,18 @@ pub struct RemoteCapabilities {
     pub browser_webrtc: u32,
     /// A take-over's fit is honored and frames are marked.
     pub browser_fit: bool,
+    /// Input to a page is applied one at a time in the order it arrives, and its `order` (`browser/command`) is kept, so a phone
+    /// sends it without waiting for each answer.
+    #[serde(default)]
+    pub browser_input_order: bool,
+    /// A session terminal's tab may have any 32-bit number (`session-terminal:<id>:<n>`). A core
+    /// without it takes one of three digits and gives a terminal asked for under another id one of its own.
+    #[serde(default)]
+    pub terminal_numbers: bool,
+    /// `desktop.activityRailLayout` is written: every item of the activity rail moves. A core without it stores the pins alone, even
+    /// where its config still holds a layout.
+    #[serde(default)]
+    pub activity_rail_layout: bool,
     /// The encrypted HTTP media lane.
     pub media_e2ee: bool,
 }

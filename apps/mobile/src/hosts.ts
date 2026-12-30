@@ -75,15 +75,22 @@ export function forgetHost(book: HostBook, url: string): HostBook {
   return { hosts, last: book.last === url ? '' : book.last };
 }
 
-/** How long a launch waits for the relays to say which PCs are online. */
-export const PRESENCE_TIMEOUT_MS = 3_000;
+/** Prefix of the cookie, one per PC on its relay's origin, that tells the relay page the PC was forgotten here and when.
+ *  That page's own storage holds the PC's pairing and its place in the in-app PC list, out of this app's reach; it clears
+ *  both before it uses them (apps/desktop/src/renderer/remote-forgotten-pcs.ts). */
+export const FORGOTTEN_PC_COOKIE = 'mixdog_forgotten_';
 
-export interface FetchPresenceOptions {
-  /** Origin of the host to await before returning; other origins run in the
-   *  background and report through `onUpdate` as they settle. */
-  priorityUrl?: string;
-  onUpdate?: (online: Map<string, boolean>) => void;
+export function forgottenPcCookie(host: PairedHost, now: number) {
+  return {
+    url: new URL(host.url).origin,
+    key: `${FORGOTTEN_PC_COOKIE}${host.deviceId}`,
+    value: String(now),
+    expires: new Date(now + 365 * 86_400_000).toUTCString(),
+  };
 }
+
+/** How long the saved-PC list waits for a relay to say which PCs are online. */
+export const PRESENCE_TIMEOUT_MS = 3_000;
 
 /** Which saved hosts have their PC connected to the relay right now, by host
  *  URL: one request per relay origin. A relay that cannot answer (offline,
@@ -92,7 +99,8 @@ export interface FetchPresenceOptions {
 export async function fetchHostPresence(
   hosts: PairedHost[],
   doFetch: typeof fetch = fetch,
-  options?: FetchPresenceOptions
+  /** Told what is known so far as each relay answers: a slow one holds back no other's PCs. */
+  onUpdate?: (online: Map<string, boolean>) => void
 ): Promise<Map<string, boolean>> {
   const byOrigin = new Map<string, PairedHost[]>();
   for (const host of hosts) {
@@ -113,45 +121,13 @@ export async function fetchHostPresence(
       if (!body.online || typeof body.online !== 'object') return;
       const states = body.online as Record<string, unknown>;
       for (const host of group) online.set(host.url, states[host.deviceId] === true);
-      options?.onUpdate?.(new Map(online));
+      onUpdate?.(new Map(online));
     } catch {
       /* unreachable relay: state unknown */
     }
   };
-  let priorityOrigin = '';
-  if (options?.priorityUrl) {
-    try {
-      const candidate = new URL(options.priorityUrl).origin;
-      if (byOrigin.has(candidate)) priorityOrigin = candidate;
-    } catch {
-      /* invalid priority URL: await all origins */
-    }
-  }
-  const priorityGroup = priorityOrigin ? byOrigin.get(priorityOrigin) : undefined;
-  if (priorityOrigin && priorityGroup) {
-    const priorityTask = probeOrigin(priorityOrigin, priorityGroup);
-    for (const [origin, group] of byOrigin) {
-      if (origin !== priorityOrigin) void probeOrigin(origin, group);
-    }
-    await priorityTask;
-    return new Map(online);
-  }
   await Promise.all([...byOrigin].map(([origin, group]) => probeOrigin(origin, group)));
-  return new Map(online);
-}
-
-/** The PC to open at launch, or '' for the saved-PC list. A single saved PC
- *  opens at once, as always (no network wait). With more than one, the last
- *  PC opens unless its relay says it is offline — then the list is the first
- *  screen, so an offline PC never holds the app on an endless load while
- *  another one is up. A relay that cannot answer keeps the last PC. */
-export async function launchTarget(
-  book: HostBook,
-  presence: (targetUrl?: string) => Promise<Map<string, boolean>>
-): Promise<string> {
-  if (!book.last) return '';
-  if (book.hosts.length < 2) return book.last;
-  return (await presence(book.last)).get(book.last) === false ? '' : book.last;
+  return online;
 }
 
 /** Tolerant load: anything unexpected in storage yields an empty book. */

@@ -13,6 +13,10 @@ use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
 use mixdog_core_api::domain::provider::DocumentSource;
 use mixdog_core_api::domain::provider::Message;
+use mixdog_protocol::hangul::HangulFormat;
+use mixdog_protocol::media::MediaKind;
+use mixdog_protocol::media::media_format;
+use mixdog_protocol::media::media_format_of_name;
 
 /// `MAX_PDF_BYTES` (`attachments/limits.mjs`): the largest PDF sent as a native document block or accepted at intake.
 pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
@@ -23,6 +27,10 @@ pub enum FileKind {
     Pdf,
     Text,
     Office,
+    /// An audio or video file ([`mixdog_protocol::media::MEDIA_FORMATS`]): on a wire that takes none it is lowered as
+    /// [`Self::Binary`] is.
+    Audio,
+    Video,
     Binary,
 }
 
@@ -55,7 +63,7 @@ fn has_pdf_magic(base64_data: &str) -> bool {
 
 fn office_extension(filename: &str) -> bool {
     let name = mixdog_js::js_trim(filename).to_lowercase();
-    [".docx", ".pptx", ".xlsx", ".xlsm"].iter().any(|e| name.ends_with(e))
+    [".docx", ".pptx", ".xlsx", ".xlsm"].iter().any(|e| name.ends_with(e)) || HangulFormat::of_name(&name).is_some()
 }
 
 /// `inlineFileKind(mimeType, base64Data, filename)`.
@@ -64,10 +72,11 @@ pub fn inline_file_kind(mime_type: &str, base64_data: &str, filename: &str) -> F
     if mime == "application/pdf" || has_pdf_magic(base64_data) {
         return FileKind::Pdf;
     }
-    if OFFICE_MIME_TYPES.contains(&mime.as_str()) {
+    if OFFICE_MIME_TYPES.contains(&mime.as_str()) || HangulFormat::of_mime(&mime).is_some() {
         return FileKind::Office;
     }
-    if GENERIC_CONTAINER_MIME_TYPES.contains(&mime.as_str()) && office_extension(filename) {
+    let generic = GENERIC_CONTAINER_MIME_TYPES.contains(&mime.as_str());
+    if generic && office_extension(filename) {
         return FileKind::Office;
     }
     if mime.starts_with("text/")
@@ -79,7 +88,12 @@ pub fn inline_file_kind(mime_type: &str, base64_data: &str, filename: &str) -> F
     {
         return FileKind::Text;
     }
-    FileKind::Binary
+    let named = if generic { media_format_of_name(filename) } else { None };
+    match media_format(&mime).or(named).map(|format| format.kind) {
+        Some(MediaKind::Audio) => FileKind::Audio,
+        Some(MediaKind::Video) => FileKind::Video,
+        None => FileKind::Binary,
+    }
 }
 
 /// The transport label of a file as `fileInfo` records it: trimmed, lower-cased, `application/pdf` when blank, and

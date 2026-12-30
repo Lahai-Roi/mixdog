@@ -9,6 +9,7 @@ const DESCRIPTIONS: Record<string, () => string> = {
   pdf: () => t('Read, create, and edit PDF documents.'),
   xlsx: () => t('Create and analyze spreadsheets and CSV data.'),
   pptx: () => t('Create, edit, and review slide presentations.'),
+  hwp: () => t('Read, fill, and edit Hangul documents (HWP, HWPX).'),
   image: () => t('Generate and edit still images.'),
   video: () => t('Generate, extend, and animate videos.'),
   'history-recall': () => t('Find information from previous conversations.'),
@@ -17,8 +18,8 @@ const DESCRIPTIONS: Record<string, () => string> = {
   setup: () => t('Configure models, tools, and application settings.'),
   'setup-guide': () => t('Guide first setup and explain Mixdog concepts.'),
   'skill-creator': () => t('Create, review, and improve reusable skills.'),
-  'code-tidy': () => t('Format, lint, and tidy code across languages.'),
-  'test-suite': () => t('Write, run, and maintain tests without overloading your machine.'),
+  'code-tidy': () => t('Format, lint, and tidy code, and clear out useless tests.'),
+  'test-suite': () => t('Write, run, and troubleshoot the tests a change needs.'),
   visualize: () => t('Show mockups, documents, and other results beside the chat.'),
 };
 

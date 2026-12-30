@@ -1,4 +1,4 @@
-//! `BuilderEnv`: the 21 inputs of `DefaultProviderBuilder`, from the process services
+//! `BuilderEnv`: the inputs of `DefaultProviderBuilder`, from the process services
 //! ([`builder_env`]). Each input is built the way Node's providers read it:
 //!
 //! - transports: the routed link and dialer over the one network-proxy policy;
@@ -97,6 +97,9 @@ fn undated(id: &str) -> &str {
 }
 
 const PRE_CATALOG_GPT_56_PLUS: [&str; 7] = ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"];
+/// The public API's models whose documentation names `reasoning.context: "all_turns"` without stating it as their default, as it
+/// does for the GPT-5.6 family.
+const ALL_TURNS_REASONING: [&str; 1] = ["gpt-6.1-sol"];
 const EXTENDED_RETENTION: [&str; 12] = [
     "gpt-5.5",
     "gpt-5.5-pro",
@@ -172,7 +175,7 @@ impl ModelFactsSource for CatalogOpenAiFacts {
         ModelFacts {
             reasoning: Some(reasoning),
             // `_codexModelSupportsReasoningSummaries`: an id the roster does not hold takes summaries.
-            reasoning_summaries: codex_row.and_then(|r| r.supports_reasoning_summaries),
+            codex_reasoning_summaries: codex_row.and_then(|r| r.supports_reasoning_summaries),
             codex_fast_tier: codex_tier("priority"),
             codex_ultrafast_tier: codex_tier("ultrafast"),
             verbosity: Some(at_least(version, 5, 0)),
@@ -185,6 +188,7 @@ impl ModelFactsSource for CatalogOpenAiFacts {
             persistent_reasoning: mixdog_ai::effort::effort_options_for("openai", &mixdog_ai::effort::ladder_row(id, self.meta(id)), None)
                 .iter()
                 .any(|level| level == mixdog_ai::effort::PERSISTENT_EFFORT),
+            all_turns_reasoning: ALL_TURNS_REASONING.contains(&undated(id)),
         }
     }
 

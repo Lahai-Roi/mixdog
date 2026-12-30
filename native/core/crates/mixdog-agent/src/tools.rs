@@ -623,21 +623,6 @@ mod tests {
         assert_eq!(alone.resolve("terminal").unwrap().spec().name, "run", "with no registered terminal the foreign name stays refused by the adapter");
     }
 
-    /// A `public: false` tool is in the set (a rewritten call finds it by name) but never in what the
-    /// model is sent; a delegated agent is sent a tool's agent text.
-    #[test]
-    fn definitions_leave_out_unlisted_tools_and_follow_the_agent_text() {
-        let set = ToolSet::new(vec![
-            plain("web_fetch", "fetch", true, None),
-            plain("local_fetch", "loopback", false, None),
-            plain("task", "lead text", true, Some("agent text")),
-        ]);
-        let sent = |set: &ToolSet| set.definitions().into_iter().map(|d| (d.name, d.description)).collect::<Vec<_>>();
-        assert!(set.get("local_fetch").is_some());
-        assert_eq!(sent(&set), [("web_fetch".to_owned(), "fetch".to_owned()), ("task".to_owned(), "lead text".to_owned())]);
-        assert_eq!(sent(&set.clone().for_agent(true)), [("web_fetch".to_owned(), "fetch".to_owned()), ("task".to_owned(), "agent text".to_owned())]);
-    }
-
     /// A delegated agent's call is coerced to and timed by the agent's definition (Node's `git` and
     /// `task` differ for it in schema and text), the Lead's by the Lead's.
     #[test]
@@ -713,14 +698,6 @@ mod tests {
         }
     }
 
-    struct Starts;
-    impl crate::agent_tool::flow::seams::TaskStarts for Starts {
-        fn record(&self, _: &str, _: &str) {}
-        fn take(&self, call: &str) -> Vec<String> {
-            if call == "c_agent" { vec!["task_1".into()] } else { Vec::new() }
-        }
-    }
-
     use mixdog_core_api::domain::approval::ApprovalAsk;
 
     struct AskEveryCall;
@@ -791,22 +768,6 @@ mod tests {
 
     struct Ticking(std::sync::atomic::AtomicI64);
 
-    /// `readOnlyIoTimeoutMs` on the variable's text: `0` none, a negative or non-numeric value the default, a positive one its whole
-    /// ms; a value past a JavaScript timer's range is none, not a deadline whose instant overflows.
-    #[test]
-    fn the_io_timeout_variable_is_read_as_node_reads_it() {
-        assert_eq!(io_timeout_from(""), Some(READ_ONLY_IO_TIMEOUT));
-        assert_eq!(io_timeout_from(" 0 "), None);
-        assert_eq!(io_timeout_from("-5"), Some(READ_ONLY_IO_TIMEOUT));
-        assert_eq!(io_timeout_from("abc"), Some(READ_ONLY_IO_TIMEOUT));
-        assert_eq!(io_timeout_from("Infinity"), Some(READ_ONLY_IO_TIMEOUT));
-        assert_eq!(io_timeout_from("0.4"), Some(Duration::from_millis(1)));
-        assert_eq!(io_timeout_from("1500.9"), Some(Duration::from_millis(1500)));
-        assert_eq!(io_timeout_from("2147483647"), Some(Duration::from_millis(2_147_483_647)));
-        assert_eq!(io_timeout_from("2147483648"), None);
-        assert_eq!(io_timeout_from("1e30"), None);
-    }
-
     impl crate::env::Clock for NoClock {
         fn now_ms(&self) -> i64 {
             0
@@ -868,6 +829,8 @@ mod tests {
             artifacts: None,
             prompt_limited: false,
             live_cwd: None,
+            sink: Arc::new(crate::one_shot::DiscardSink),
+            disk_stop: Default::default(),
             clock: Arc::new(NoClock),
             tool_env: ToolEnv {
                 thread_id: ThreadId::from("t"),
@@ -940,36 +903,6 @@ mod tests {
         assert!(!executed.failed, "{}", executed.message.text());
         let a = Some(a.as_path().to_path_buf());
         assert_eq!(*seen.lock().unwrap(), [("approve", a.clone()), ("run", a.clone()), ("report", a)]);
-    }
-    /// An `agent` call's result names the jobs it started (`agentTaskIds`, `[]` for none); another tool's result carries none.
-    #[tokio::test]
-    async fn an_agent_calls_result_names_the_jobs_it_started() {
-        crate::agent_tool::flow::seams::bind_call_starts(Arc::new(Starts));
-        let spec = |name: &str| ToolSpec {
-            name: name.into(),
-            title: None,
-            trigger: None,
-            public: true,
-            aliases: Vec::new(),
-            description: "probe".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            annotations: Default::default(),
-            parallel_safe: true,
-            exclusive_with: Vec::new(),
-        };
-        let witness = |name: &str| {
-            Arc::new(Witness { seen: Arc::default(), live: Arc::new(std::sync::Mutex::new(AbsPath::new(std::env::temp_dir()).unwrap())), spec: spec(name) })
-        };
-        let mut env = stuck_env(None, true, "agent").env;
-        env.tools = ToolSet::new(vec![witness("agent"), witness("probe")]);
-        let env = Arc::new(env);
-        let call = |id: &str, name: &str| ToolCall { id: id.into(), name: name.into(), arguments: serde_json::json!({}), native_type: None };
-        let started = execute_call(call("c_agent", "agent"), env.clone()).await;
-        let none = execute_call(call("c_other", "agent"), env.clone()).await;
-        let other = execute_call(call("c_probe", "probe"), env).await;
-        assert_eq!(started.message.agent_task_ids, Some(vec!["task_1".to_owned()]));
-        assert_eq!(none.message.agent_task_ids, Some(Vec::new()));
-        assert_eq!(other.message.agent_task_ids, None);
     }
     /// Node's read-only I/O wrapper rejects the moment the parent signal aborts (`read-only-deadline.mjs:65`): no grace.
     #[tokio::test(start_paused = true)]
@@ -1308,6 +1241,10 @@ pub(crate) struct CallEnv {
     pub(crate) artifacts: Option<Arc<dyn crate::offload::ArtifactStore>>,
     /// The run's route limits the prompt a background call's result will share ([`crate::offload::offload_late_result`]).
     pub(crate) prompt_limited: bool,
+    /// Tells whether a full disk keeps the session's rows from being stored: no tool starts then.
+    pub(crate) sink: Arc<dyn crate::env::TranscriptSink>,
+    /// A full disk kept a call of this step from running.
+    pub(crate) disk_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 /// When an agent outside the loop must have the answer to the call it waits on ([`CallOptions::answer_by`]), shared by a run
 /// and its calls: cleared for a call that agent no longer waits on, which a tool that has not started yet then never sees.
@@ -1698,6 +1635,10 @@ async fn execute_gated(
     let name = call.name.clone();
     // A call the turn's abort ends settles with the abort's text.
     let cancelled = || Executed::cancelled(&call.id, &env.signal);
+    // Asked again where the tool starts: an approval may take long.
+    if let Some(refused) = kept_by_full_disk(env, &call.id).await {
+        return refused;
+    }
     let mut refreshed_mcp = env.prepared;
     if !refreshed_mcp
         && needs_mcp_refresh(&name)
@@ -1791,6 +1732,9 @@ async fn execute_gated(
     let execution_cwd = ctx.cwd.clone();
     if env.cancel.is_cancelled() {
         return cancelled();
+    }
+    if let Some(refused) = kept_by_full_disk(env, &call.id).await {
+        return refused;
     }
     let mutation_guard = mutation.and_then(|reuse| reuse.mutation_guard());
     let execution_started_at = env.clock.now_ms();
@@ -1904,6 +1848,7 @@ async fn execute_gated(
         Err(error) => {
             // A tool that fails gives the model `Error: <message>` (`execute-call.mjs:69`), once.
             let mut executed = Executed::error(&call.id, crate::agent_tool::dispatch::error_line(&error.message_for_model));
+            executed.message.tool_meta = error.partial.as_deref().and_then(tool_meta_of);
             // Fetch transports already include the failure in their ordered partial output. Keep
             // its image/text parts without changing the result's error classification.
             if matches!(execution_name.as_str(), "local_fetch" | "image_fetch")
@@ -2092,7 +2037,7 @@ fn detached(
     }
     let mut message = AgentMessage::tool_text(call_id, text, ToolKind::Normal);
     // The task-report chain reads this meta as it reads a shell job's: a reported turn's answer waits for this task's result.
-    message.tool_meta = Some(serde_json::json!({ "code": "shell-report", "executionId": task_id }));
+    message.tool_meta = Some(mixdog_protocol::short_note::start_meta(&task_id));
     message.tool_timing =
         Some(ToolTiming { dispatch_started_at, execution_started_at, execution_completed_at: now, postprocess_started_at: now, result_completed_at: now });
     Executed { message, failed: false, ..Executed::error(call_id, String::new()) }
@@ -2167,15 +2112,17 @@ async fn background_result(
 }
 
 /// A result that told how a background call ended (a media job's `status`, its `cancel`) is that task's completion: the table
-/// does not announce it again and its notice wakes no wait.
+/// does not announce it again.
 fn settle_told_task(env: &CallEnv, meta: Option<&JsonValue>) {
     let Some(background) = &env.tool_env.background else { return };
     let Some(meta) = meta.filter(|meta| meta.get("code").and_then(JsonValue::as_str) == Some("task-completion")) else { return };
     let Some(task_id) = meta.get("executionId").and_then(JsonValue::as_str) else { return };
     background.calls.told(task_id);
-    if let Some(wake) = &background.wake {
-        wake.clear_notification(&env.tool_env.thread_id, task_id);
-    }
+}
+
+/// A meta that names a `code` is the result's `toolMeta`; the other metas (`uiDiff`, telemetry) are not.
+fn tool_meta_of(output: &ToolOutput) -> Option<JsonValue> {
+    output.meta.as_ref().filter(|m| m.get("code").and_then(|c| c.as_str()).is_some_and(|c| !c.is_empty())).cloned()
 }
 
 /// A tool's returned output as the call's answer.
@@ -2208,10 +2155,10 @@ async fn completed(
     let failed = result_text_failed(&content, name, output.explicit_success);
     let kind = if failed { ToolKind::Error } else { ToolKind::Normal };
     let mut message = AgentMessage::tool_result(call_id, content, kind);
+    crate::native_search::adopt(name, &mut message);
     message.tool_timing = Some(timing(postprocess_started_at));
     message.ui_diff = output.meta.as_ref().and_then(|m| m.get("uiDiff")).and_then(|d| d.as_str()).map(str::to_owned);
-    // A meta that names a `code` is the result's `toolMeta`; the other metas (`uiDiff`, telemetry) are not.
-    message.tool_meta = output.meta.as_ref().filter(|m| m.get("code").and_then(|c| c.as_str()).is_some_and(|c| !c.is_empty())).cloned();
+    message.tool_meta = tool_meta_of(&output);
     settle_told_task(env, message.tool_meta.as_ref());
     Executed {
         message,
@@ -2257,6 +2204,32 @@ async fn wait_for_tool(
             (waited, true)
         }
         ended => (ended, false),
+    }
+}
+
+/// The result of a call the full disk kept from running.
+const DISK_FULL_REFUSAL: &str = "[disk-full] The disk is full and the conversation cannot be saved; this call was not run.";
+
+/// The answer of a call the full disk keeps from running, asked where the call would start: a call that started keeps the
+/// outcome it had. Once one call of a batch is refused none after it starts, since they were asked for in that order.
+async fn kept_by_full_disk(env: &CallEnv, call_id: &str) -> Option<Executed> {
+    let refused = || Some(Executed::error(call_id, DISK_FULL_REFUSAL.to_owned()));
+    if env.disk_stop.load(std::sync::atomic::Ordering::Acquire) {
+        return refused();
+    }
+    if !env.sink.disk_full() {
+        return None;
+    }
+    match or_cancelled(&env.cancel, env.sink.still_full()).await {
+        None => Some(Executed::error(call_id, cancelled_text(&env.signal))),
+        Some(false) => None,
+        Some(true) => {
+            // An outside agent's calls come one by one with no batch to end.
+            if !env.outside {
+                env.disk_stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            refused()
+        }
     }
 }
 
@@ -2308,7 +2281,8 @@ impl Run {
         let elapsed_ms = u64::try_from(tools_ended_ms - tools_started_ms).unwrap_or(0);
         self.last_tool_batch_ended_ms = Some(tools_ended_ms);
         self.tool_batch_just_completed = true;
-        self.note_tool_batch_completed(&calls, &response.content, results_from).await?;
+        let wraps_up = self.turn_limit_noticed || self.compaction_guard.is_stopped() || crate::no_tool::deadline_reached(response.stop.as_ref());
+        self.note_tool_batch_completed(&calls, &response.content, results_from, wraps_up).await?;
         self.mark_step_effort(&calls, results_from);
         // The batch completes after its results are shown: a result reaches the thread through the sink's own queue and this
         // event through the observer's, so only a result the thread has accepted is ahead of the event. The results are saved

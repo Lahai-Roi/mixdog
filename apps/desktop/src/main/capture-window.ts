@@ -1,10 +1,11 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-import { app, BrowserWindow, ipcMain, type IpcMainInvokeEvent, type NativeImage } from 'electron';
-import { settingsCategoriesForSurface } from '../renderer/settings/settings-items';
+import { app, ipcMain, type IpcMainInvokeEvent, type NativeImage } from 'electron';
+import { settingsCategoriesForSurface, shownSettingsCategoryLabel } from '../renderer/settings/settings-items';
 import { DESKTOP_IPC } from '../shared/contract';
 import { DESKTOP_SIDEBAR_DEFAULT_WIDTH } from '../shared/window-layout';
+import { BrowserWindow } from './browser-window';
 import { captureFixtures, createCaptureRelay, startCaptureCore, type CaptureCore } from './capture-core';
 import { CORE_PORT_OPEN_CHANNEL, type CorePortRelay } from './core-port/relay';
 import { tagRendererSurface } from './process-memory-diagnostics';
@@ -837,7 +838,7 @@ async function captureWindow(): Promise<void> {
     const { compactSettings, narrowSettings } = await readCaptureSettingsAtNarrowWidths(window);
     // The desktop rail lists the LOCAL categories (Skills, MCP and Plugins
     // moved to Extensions).
-    const expectedNarrowSettingsCategoryLabels = settingsCategoriesForSurface(false).map((category) => category.label);
+    const expectedNarrowSettingsCategoryLabels = settingsCategoriesForSurface(false).map(shownSettingsCategoryLabel);
     const liveSettings = {
       large: largeSettings,
       compact: compactSettings,

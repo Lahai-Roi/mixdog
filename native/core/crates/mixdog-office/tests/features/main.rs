@@ -7,6 +7,10 @@ mod contracts;
 mod documents;
 mod errors;
 mod flows;
+mod hwp;
+#[allow(dead_code, reason = "the fixture serves the engine's own tests as well")]
+#[path = "../../../mixdog-hwp/tests/features/fixture.rs"]
+mod hwp_fixture;
 mod kept_content;
 mod render;
 mod support;

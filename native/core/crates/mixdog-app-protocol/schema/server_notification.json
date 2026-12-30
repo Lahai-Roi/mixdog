@@ -885,15 +885,22 @@
       "type": "object"
     },
     "HostNotificationCloseParams": {
-      "description": "`host/notification/close`: closes the toasts still showing for a server's connection (its notifier ended), so a toast cannot be clicked after the link it is about is gone.",
+      "description": "`host/notification/close`: closes the notification of one approval or question (`waitId`) that was answered or withdrawn, or without one every toast still showing for a server's connection (its notifier ended), so a toast cannot be clicked after what it is about is gone.",
       "properties": {
         "connectionId": {
-          "type": "string"
+          "description": "The server connection the notification is for; none for this PC's own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waitId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "required": [
-        "connectionId"
-      ],
       "type": "object"
     },
     "HostNotificationShowParams": {
@@ -934,6 +941,13 @@
           "format": "double",
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "waitId": {
+          "description": "The approval or question the notification tells of: `host/notification/close` names it once nothing waits any more.",
+          "type": [
+            "string",
             "null"
           ]
         }
@@ -1601,6 +1615,13 @@
             "null"
           ]
         },
+        "sourcePath": {
+          "description": "Where the file was picked, on the PC the core runs on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "text": {
           "type": [
             "string",
@@ -1901,6 +1922,9 @@
                 "null"
               ]
             },
+            "attachmentReference": {
+              "description": "The files a core-made note names: the model reads its text, the transcript does not show it."
+            },
             "filename": {
               "type": [
                 "string",
@@ -1913,9 +1937,23 @@
                 "null"
               ]
             },
+            "reference": {
+              "description": "The core's own text the model gets in the content's place; a client's is replaced.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sizeBytes": {
               "type": [
                 "number",
+                "null"
+              ]
+            },
+            "sourcePath": {
+              "description": "Where the file was picked, on the PC the core runs on.",
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -1982,6 +2020,13 @@
                 "null"
               ]
             },
+            "sourcePath": {
+              "description": "Where the image was picked, on the PC the core runs on.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "enum": [
                 "image"
@@ -2018,9 +2063,23 @@
             "mimeType": {
               "type": "string"
             },
+            "reference": {
+              "description": "The core's own text the model gets in the content's place; a client's is replaced.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sizeBytes": {
               "type": [
                 "number",
+                "null"
+              ]
+            },
+            "sourcePath": {
+              "description": "Where the file was picked, on the PC the core runs on.",
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -2252,6 +2311,27 @@
           },
           "required": [
             "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider's live count of the attempt's thinking no text shows, a running total (`StreamEvent::ThinkingTokens`).",
+          "properties": {
+            "tokens": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "thinkingTokens"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "tokens",
             "type"
           ],
           "type": "object"
@@ -3910,6 +3990,13 @@
           "type": "string"
         },
         {
+          "description": "The questions running commands ask the user: a `ShellPrompts`.",
+          "enum": [
+            "shellPrompts"
+          ],
+          "type": "string"
+        },
+        {
           "description": "Terminal activity per tab.",
           "enum": [
             "terminalActivity"
@@ -4216,14 +4303,40 @@
       "type": "string"
     },
     "SetupHostRequestParams": {
-      "description": "`setup/hostRequest`, to each Desktop window's own socket and never to a paired phone: a setup `status` read of the Desktop host's own state, which any of those windows may claim (`config/claimSetupRequest`) until its claim window ends.",
+      "description": "`setup/hostRequest`, to each Desktop window's own socket and never to a paired phone: a setup `status` read of the Desktop host's own state, which any of those windows may claim (`config/claimSetupRequest`) until its claim window ends. With `open`, to the apps that show its conversation, a paired phone included: the page the first that claims it opens, and completes with `{ result: { opened } }`; one that does not show the conversation answers `setup/declined`.",
       "properties": {
         "id": {
           "type": "string"
+        },
+        "open": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SetupOpenPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "id"
+      ],
+      "type": "object"
+    },
+    "SetupOpenPage": {
+      "description": "The page `target` (a setup `open` target) for the person who has the conversation `thread_id` on screen.",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "threadId"
       ],
       "type": "object"
     },
@@ -4552,6 +4665,351 @@
       ],
       "type": "object"
     },
+    "StorageCleanFailure": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StorageKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent when the id names nothing listed."
+        },
+        "message": {
+          "description": "The owner's own words, for `refused` and `locked`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/StorageRefusal"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "StorageCleanRun": {
+      "description": "One deletion of chosen items, as far as it is.",
+      "properties": {
+        "current": {
+          "description": "The name of the item at work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "done": {
+          "description": "Items that had their turn, the failed ones included.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "failed": {
+          "description": "Items that stayed.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "failures": {
+          "description": "The first 200 of them.",
+          "items": {
+            "$ref": "#/definitions/StorageCleanFailure"
+          },
+          "type": "array"
+        },
+        "finishedAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "freedBytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StorageKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`input.kind` of the call that started it: the row it belongs to, on every device."
+        },
+        "runId": {
+          "type": "string"
+        },
+        "seq": {
+          "description": "Grows with every change of the run.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "startedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/definitions/StorageCleanState"
+        },
+        "total": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "done",
+        "failed",
+        "failures",
+        "freedBytes",
+        "runId",
+        "seq",
+        "startedAt",
+        "state",
+        "total"
+      ],
+      "type": "object"
+    },
+    "StorageCleanState": {
+      "oneOf": [
+        {
+          "enum": [
+            "running"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Cancelled; the item at work is finished first.",
+          "enum": [
+            "stopping"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Every item had its turn.",
+          "enum": [
+            "completed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Ended by a cancel; the items after it are untouched.",
+          "enum": [
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The app ended before the run did; the items after it are untouched.",
+          "enum": [
+            "interrupted"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Ended because its record could not be written; the items after it are untouched.",
+          "enum": [
+            "failed"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "StorageCleanUpdatedParams": {
+      "description": "Params of `storage/clean/updated`: progress, and the end.",
+      "properties": {
+        "run": {
+          "$ref": "#/definitions/StorageCleanRun"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "StorageKind": {
+      "description": "What a part of the data folder is.",
+      "oneOf": [
+        {
+          "description": "Managed worktrees.",
+          "enum": [
+            "worktrees"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The scratch folders of conversations and agents.",
+          "enum": [
+            "temporary"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Session logs, the blobs they name and their tool results.",
+          "enum": [
+            "conversations"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "What connected agent programs keep for their sessions.",
+          "enum": [
+            "agentWork"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Pictures and videos the app made.",
+          "enum": [
+            "media"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Files attached to prompts.",
+          "enum": [
+            "attachments"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The rest: shown, never cleanable as a whole.",
+          "enum": [
+            "other"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "StorageKindUsage": {
+      "properties": {
+        "bytes": {
+          "description": "What is known so far.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cleanable": {
+          "description": "Something of the kind can be chosen for deletion.",
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/definitions/StorageKind"
+        },
+        "measuring": {
+          "description": "`bytes` is not whole yet.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bytes",
+        "cleanable",
+        "kind",
+        "measuring"
+      ],
+      "type": "object"
+    },
+    "StorageRefusal": {
+      "description": "Why an item is not deleted, now (`StorageItem.inUse`) or when its turn came (`StorageCleanFailure.reason`).",
+      "oneOf": [
+        {
+          "description": "A turn, command, terminal or program works with it, or a window has the conversation open.",
+          "enum": [
+            "running"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Made or used moments ago.",
+          "enum": [
+            "recent"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A conversation that is still there names it.",
+          "enum": [
+            "needed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An agent's report no parent has read yet.",
+          "enum": [
+            "unread"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The worktree holds uncommitted changes nobody agreed to lose (`confirmed` deletes it).",
+          "enum": [
+            "uncommitted"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The worktree holds commits nothing else has, and nobody agreed to it (`confirmed` deletes it).",
+          "enum": [
+            "unmerged"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "It is not what was listed any more.",
+          "enum": [
+            "changed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The system did not let go of a file of it; what went before that is in `freedBytes`.",
+          "enum": [
+            "locked"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Whose it is cannot be known now (an update still converts the conversations, or a record cannot be read).",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The owner of the store refused; `message` says why.",
+          "enum": [
+            "refused"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The app keeps it, or what holds it is not the app's to judge: it is shown for its size alone.",
+          "enum": [
+            "kept"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "StorageState": {
       "oneOf": [
         {
@@ -4575,6 +5033,77 @@
           "type": "string"
         }
       ]
+    },
+    "StorageSummary": {
+      "description": "Result of `storage/getStorageSummary`: the last measurement, at once; a stale one is measured again behind it and told by `storage/summary/updated`.",
+      "properties": {
+        "clean": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StorageCleanRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The deletion that runs, or the last one."
+        },
+        "kinds": {
+          "description": "Every kind, always in the same order.",
+          "items": {
+            "$ref": "#/definitions/StorageKindUsage"
+          },
+          "type": "array"
+        },
+        "measuredAt": {
+          "description": "When the last whole measurement ended; absent before the first.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "measuring": {
+          "description": "Some size is not known yet: the totals are lower bounds.",
+          "type": "boolean"
+        },
+        "safeBytes": {
+          "description": "What the items of `listStorageItems({ safe: true })` free.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "safeCount": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "totalBytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kinds",
+        "measuring",
+        "safeBytes",
+        "safeCount",
+        "totalBytes"
+      ],
+      "type": "object"
+    },
+    "StorageSummaryUpdatedParams": {
+      "description": "Params of `storage/summary/updated`: a measurement got further or ended, or something was deleted.",
+      "properties": {
+        "summary": {
+          "$ref": "#/definitions/StorageSummary"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "type": "object"
     },
     "ThreadActiveFlag": {
       "description": "Active-state flags of a loaded thread (Codex flags plus Mixdog's).",
@@ -6322,6 +6851,14 @@
             "null"
           ]
         },
+        "newsEndedAt": {
+          "description": "When the last other turn ended.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "parentThreadId": {
           "type": [
             "string",
@@ -6340,6 +6877,14 @@
         "provider": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "quietEndedAt": {
+          "description": "When the last turn ended that left nothing to read, nobody having asked it anything.",
+          "format": "int64",
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -9560,7 +10105,7 @@
       "type": "object"
     },
     {
-      "description": "To each Desktop window, never a paired phone: a setup status read any of them may claim.",
+      "description": "To each Desktop window, never a paired phone: a setup status read any of them may claim. With `open`, to the apps that show the conversation: a page to open.",
       "properties": {
         "method": {
           "enum": [
@@ -9856,6 +10401,44 @@
       "type": "object"
     },
     {
+      "description": "How far a deletion of chosen stored items is, and its end.",
+      "properties": {
+        "method": {
+          "enum": [
+            "storage/clean/updated"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageCleanUpdatedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "What the app's data takes on disk, measured further or anew.",
+      "properties": {
+        "method": {
+          "enum": [
+            "storage/summary/updated"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StorageSummaryUpdatedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
       "description": "The pet's stored settings after a `desktopPet/state/write`.",
       "properties": {
         "method": {
@@ -10133,6 +10716,25 @@
         "method": {
           "enum": [
             "shellJobs/host/updated"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/SectionUpdate"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Section `shellPrompts`: a command began or ceased to wait for the user.",
+      "properties": {
+        "method": {
+          "enum": [
+            "shell/prompts/updated"
           ],
           "type": "string"
         },

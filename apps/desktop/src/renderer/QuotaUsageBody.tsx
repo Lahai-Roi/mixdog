@@ -1,20 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  ChartPie,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  CircleDollarSign,
-  CircleDot,
-  Gauge,
-  Hash,
-  TimerOff,
-} from 'lucide-react';
+import { ChartPie, ChevronDown, CircleDollarSign, CircleDot, Gauge, Hash, TimerOff } from 'lucide-react';
 import { Coin } from './composer-usage-readout';
 import type { DayRange } from './DateRangePicker';
 import { ErrorNotice } from './ErrorNotice';
-import { t, uiFormatLocale } from './i18n';
-import { timeFormatOptions } from './time-format-preference';
+import { t } from './i18n';
 import { useMediaBand } from './use-responsive-shell-bands';
 import { OpenSelect } from './OpenSelect';
 import { customProviderDisplayNames, resolveProviderDisplayName } from './model-catalog';
@@ -52,12 +41,15 @@ import {
   PHONE_TABLE_QUERY,
   RouteCells,
   StatCard,
+  TablePager,
   usageModelTitle,
 } from './UsageStatsSurface';
 import { usageModelKey } from './usage-model-tier';
-import { subscriptionLabel, subscriptionRank } from './subscription-providers';
+import { useBotOrder } from './bot-order-store';
+import { subscriptionLabel, subscriptionOrder } from './subscription-providers';
 import {
   StatsValue,
+  compactRangeLabel,
   localDayKey,
   periodLabel,
   statsCount,
@@ -103,24 +95,9 @@ function subscriptionName(provider: string, providerNames: Record<string, string
 /** The width below which the window history spells its dates in numbers (the stylesheet's 900px block). */
 const COMPACT_HISTORY_QUERY = '(max-width: 900px)';
 
-/** A window's span; compact spells the dates in numbers, without years or the hour's leading zero, so a narrow row keeps it short. */
+/** A window's span; compact spells the dates in numbers, so a narrow row keeps it short. */
 function rangeLabel(fromMs: unknown, toMs: unknown, compact = false): string {
-  if (compact) {
-    const format = new Intl.DateTimeFormat(uiFormatLocale(), {
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      ...timeFormatOptions(),
-    });
-    const from = new Date(statsNumber(fromMs));
-    const to = new Date(statsNumber(toMs));
-    if (from.getFullYear() === to.getFullYear()) return format.formatRange(from, to);
-    // A span across New Year makes formatRange spell both years; a window lasts
-    // days, so its dates alone are unambiguous.
-    const separator = format.formatRangeToParts(from, to).find((part) => part.source === 'shared')?.value;
-    return `${format.format(from)}${separator}${format.format(to)}`;
-  }
+  if (compact) return compactRangeLabel(statsNumber(fromMs), statsNumber(toMs));
   return trendPeriodLabel({
     fromMs: statsNumber(fromMs),
     toMs: statsNumber(toMs),
@@ -175,7 +152,7 @@ function QuotaMix({
     <section className="stats-mix quota-mix">
       <header>
         <h4>{t('Consumption mix')}</h4>
-        <span title={t('Model shares are estimates split by list-price value.')}>{t('Estimated')}</span>
+        <span title={t('Model shares are estimates split by API value.')}>{t('Estimated')}</span>
       </header>
       <div className={`stats-mix-bar${loading ? ' usage-skeleton' : ''}`} role="img" aria-label={t('Consumption mix')}>
         {total > 0 ? (
@@ -293,11 +270,7 @@ function QuotaTable({
         <thead aria-hidden={figures || undefined}>
           <tr>
             <th scope="col">{t('Provider')}</th>
-            <th
-              scope="col"
-              className="stats-share-col"
-              title={t('Model shares are estimates split by list-price value.')}
-            >
+            <th scope="col" className="stats-share-col" title={t('Model shares are estimates split by API value.')}>
               {figures && <FigureMark mark={ChartPie} label={t('Share')} />}
               {t('Share')}
             </th>
@@ -325,8 +298,8 @@ function QuotaTable({
               {figures && <FigureMark mark={Coin} label={t('Tokens')} />}
               {t('Tokens')}
             </th>
-            <th scope="col" className="stats-cost-cell" title={t('List-price value')}>
-              {t('Est. value')}
+            <th scope="col" className="stats-cost-cell">
+              {t('API value')}
             </th>
           </tr>
         </thead>
@@ -368,7 +341,7 @@ function QuotaTable({
                 <td
                   className="stats-cost-cell"
                   title={quotaValueCaution()}
-                  aria-label={figureName(figures, t('Est. value'), outsideValue)}
+                  aria-label={figureName(figures, t('API value'), outsideValue)}
                 >
                   {outsideValue}
                 </td>
@@ -381,7 +354,7 @@ function QuotaTable({
                 </td>
                 <ShareCell value={unattributed} figures={figures} />
                 <BlankRouteCells />
-                <td className="stats-cost-cell" aria-label={figureName(figures, t('Est. value'), '—')}>
+                <td className="stats-cost-cell" aria-label={figureName(figures, t('API value'), '—')}>
                   —
                 </td>
               </tr>
@@ -462,9 +435,9 @@ function QuotaHistory({
               {figures && <FigureMark mark={TimerOff} label={t('Maxed out')} />}
               {t('Maxed out')}
             </th>
-            <th scope="col" title={t('List-price value')}>
-              {figures && <FigureMark mark={CircleDollarSign} label={t('Est. value')} />}
-              {t('Est. value')}
+            <th scope="col">
+              {figures && <FigureMark mark={CircleDollarSign} label={t('API value')} />}
+              {t('API value')}
             </th>
             <th scope="col">
               {figures && <FigureMark mark={perMark} label={t('Per 1%')} />}
@@ -529,9 +502,9 @@ function QuotaHistory({
                 </td>
                 <td
                   title={`${quotaValueBreakdown(row)}\n${quotaValueCaution()}`}
-                  aria-label={figureName(figures, t('Est. value'), value)}
+                  aria-label={figureName(figures, t('API value'), value)}
                 >
-                  {figures && <FigureMark mark={CircleDollarSign} label={t('Est. value')} />}
+                  {figures && <FigureMark mark={CircleDollarSign} label={t('API value')} />}
                   {value}
                 </td>
                 <td aria-label={figureName(figures, t('Per 1%'), per)}>
@@ -547,31 +520,7 @@ function QuotaHistory({
           })}
         </tbody>
       </table>
-      {pageCount > 1 && (
-        <nav className="quota-history-pager" aria-label={t('Window history')}>
-          <button
-            type="button"
-            className="mx-icon-button is-sm stats-period-arrow"
-            aria-label={t('Previous')}
-            title={t('Previous')}
-            disabled={page <= 0}
-            onClick={() => onPage(page - 1)}
-          >
-            <ChevronLeft aria-hidden="true" />
-          </button>
-          <span>{`${page + 1} / ${pageCount}`}</span>
-          <button
-            type="button"
-            className="mx-icon-button is-sm stats-period-arrow"
-            aria-label={t('Next')}
-            title={t('Next')}
-            disabled={page >= pageCount - 1}
-            onClick={() => onPage(page + 1)}
-          >
-            <ChevronRight aria-hidden="true" />
-          </button>
-        </nav>
-      )}
+      <TablePager label={t('Window history')} page={page} pageCount={pageCount} onPage={onPage} />
     </section>
   );
 }
@@ -649,83 +598,101 @@ function useQuotaHistoryAnswer(api: QuotaApi, historyQuestion: ReturnType<typeof
   return { historyAnswer, historyError, reloadHistory: () => setAttempt((count) => count + 1) };
 }
 
-/** The four summary cards, with the usage and run-out time the rest of the body reads. */
-function quotaCards(loaded: Row, windowView: boolean, now: number, summary: Row) {
+/** The four summary cards, the sentence under their row and the run-out time the rest of the body reads. */
+function quotaCards(loaded: Row, windowView: boolean, current: boolean, now: number, summary: Row) {
   const focus = record(loaded.focus);
   const forecast = record(loaded.forecast);
   const used = statsNumber(focus.usedPct);
   const resetAt = statsNumber(focus.resetAt);
-  const current = windowView && focus.current === true;
-  const pace =
-    current && focus.paced === true ? quotaPace(statsNumber(focus.startMs), statsNumber(focus.endMs), now) : null;
-  const paceDelta = pace === null ? null : used - pace;
   const runsOutAt = statsNumber(forecast.exhaustAt);
-  const tone = current ? quotaTone(used, paceDelta, runsOutAt > 0) : '';
   // A limit window: the whole limit at Mixdog's own rate, outside use excluded.
   const perPercent = summary.costPerPercent == null ? null : statsNumber(summary.costPerPercent);
+  const unmeasured = perPercent === null ? t('Not enough measured usage to estimate.') : '';
   const valueCard: CardSpec = {
-    label: t('Est. value'),
+    // The table's API value is what was used; a window's card is the whole limit.
+    label: windowView ? t('API value (100%)') : t('API value'),
     value: quotaValue(summary, windowView),
-    // A window is valued over its whole limit, which needs Mixdog's rate.
-    note: windowView && perPercent === null ? t('Not enough measured usage to estimate.') : '',
     detail: `${quotaValueBreakdown(summary)}\n${quotaValueCaution()}\n${t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}`,
   };
   const perPercentCard: CardSpec = {
     label: t('Per 1%'),
     value: perPercent === null ? '—' : usageMoney(perPercent),
-    note: perPercent === null ? t('Not enough measured usage to estimate.') : '',
+    // A window is valued over its whole limit, which needs Mixdog's rate: there the row says it for both figures.
+    note: windowView ? '' : unmeasured,
     detail: quotaValueCaution(),
   };
-  let paceNote = '';
-  if (paceDelta !== null && Math.round(paceDelta) > 0) {
-    paceNote = t('{{points}} pts over pace', { points: Math.round(paceDelta) });
-  } else if (paceDelta !== null && Math.round(paceDelta) < 0) {
-    paceNote = t('{{points}} pts under pace', { points: Math.round(-paceDelta) });
-  }
-  const spanMs = statsNumber(focus.endMs) - statsNumber(focus.startMs);
+  const rowNote = windowView ? unmeasured : '';
   const unitFor = (ms: number) => (ms > DAY_MS ? DAY_MS : HOUR_MS);
   const perUnit = (percent: number, unitMs: number) =>
     unitMs === DAY_MS
       ? t('{{percent}} a day', { percent: quotaPercent(percent) })
       : t('{{percent}} an hour', { percent: quotaPercent(percent) });
-  const leftMs = resetAt - now;
-  let allowanceCard: CardSpec;
-  if (!current) {
-    const unitMs = unitFor(spanMs);
-    allowanceCard = {
-      label: t('Average pace'),
-      value: spanMs > 0 ? perUnit((statsNumber(focus.peak) * unitMs) / spanMs, unitMs) : '—',
-    };
-  } else if (used >= 100) {
-    allowanceCard = { label: t('Allowance to reset'), value: '—', note: t('Maxed out'), tone: 'danger' };
-  } else {
-    const unitMs = unitFor(leftMs);
-    allowanceCard = {
-      label: t('Allowance to reset'),
-      value: leftMs > 0 ? perUnit(Math.min(100 - used, ((100 - used) * unitMs) / leftMs), unitMs) : '—',
-      note: leftMs > 0 ? t('{{time}} left', { time: formatUsageResetRemaining(leftMs) }) : '',
-    };
+  if (!windowView) {
+    const cards: CardSpec[] = [
+      { label: t('Times maxed out'), value: statsCount(summary.maxedOut) },
+      { label: t('Period usage'), value: quotaPercent(summary.consumed) },
+      valueCard,
+      perPercentCard,
+    ];
+    return { cards, rowNote, used, runsOutAt };
   }
-  const cards: CardSpec[] = windowView
-    ? [{ label: t('Used'), value: quotaPercent(used), note: paceNote, tone }, allowanceCard, valueCard, perPercentCard]
-    : [
-        { label: t('Times maxed out'), value: statsCount(summary.maxedOut) },
-        { label: t('Period usage'), value: quotaPercent(summary.consumed) },
-        valueCard,
-        perPercentCard,
-      ];
-  return { cards, used, runsOutAt };
+  if (!current) {
+    const spanMs = statsNumber(focus.endMs) - statsNumber(focus.startMs);
+    const unitMs = unitFor(spanMs);
+    const cards: CardSpec[] = [
+      { label: t('Used'), value: quotaPercent(used) },
+      {
+        label: t('Average pace'),
+        value: spanMs > 0 ? perUnit((statsNumber(focus.peak) * unitMs) / spanMs, unitMs) : '—',
+      },
+      valueCard,
+      perPercentCard,
+    ];
+    return { cards, rowNote, used, runsOutAt };
+  }
+  const pace = focus.paced === true ? quotaPace(statsNumber(focus.startMs), statsNumber(focus.endMs), now) : null;
+  const paceDelta = pace === null ? null : used - pace;
+  const points = paceDelta === null ? 0 : Math.round(paceDelta);
+  const maxedOut = used >= 100;
+  let leftNote = '';
+  if (maxedOut) leftNote = t('Maxed out');
+  else if (points > 0) leftNote = t('{{points}} pts over pace', { points });
+  else if (points < 0) leftNote = t('{{points}} pts under pace', { points: -points });
+  const left = Math.max(0, 100 - used);
+  const leftMs = resetAt - now;
+  const unitMs = unitFor(leftMs);
+  const cards: CardSpec[] = [
+    {
+      label: t('Remaining'),
+      value: quotaPercent(left),
+      note: leftNote,
+      tone: quotaTone(used, paceDelta, runsOutAt > 0),
+    },
+    {
+      label: t('Until reset'),
+      value: leftMs > 0 ? formatUsageResetRemaining(leftMs) : '—',
+      note: leftMs > 0 ? quotaClock(resetAt, now) : '',
+    },
+    {
+      label: t('Allowance to reset'),
+      value: !maxedOut && leftMs > 0 ? perUnit(Math.min(left, (left * unitMs) / leftMs), unitMs) : '—',
+    },
+    { ...valueCard, note: perPercent === null ? '' : `${t('Per 1%')} ${usageMoney(perPercent)}` },
+  ];
+  return { cards, rowNote, used, runsOutAt };
 }
 const QUOTA_REFERENCE_KEYS = ['providerSetup'] as const satisfies readonly SidebarReferenceKey[];
 
 export function QuotaUsageBody({ api }: { api: QuotaApi }) {
   const { values: references } = useSidebarReferences(window.mixdogDesktop, QUOTA_REFERENCE_KEYS, true);
   const providerNames = useMemo(() => customProviderDisplayNames(references.providerSetup), [references.providerSetup]);
+  const providerOrder = useBotOrder();
   // A provider meter that opened the dialog picks the subscription; otherwise
   // the one shown last does.
   const [query, setQuery] = useState<QuotaQuery>(() => openingQuotaQuestion());
   useEffect(() => clearQuotaFocus(), []);
   const { data, busy, error } = useQuotaAnswer(api, query);
+  const phone = useMediaBand(PHONE_TABLE_QUERY);
 
   const loaded: Row = data ?? {};
   const loading = !data;
@@ -789,8 +756,9 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
     setQuery({ ...query, provider, account, window: label, ...(keepsAnchor ? {} : { anchor: undefined }), ...next });
   };
 
-  const subscriptionOptions = [...new Set(subscriptions.map((row) => String(row.provider || '')))]
-    .sort((a, b) => Number(b === provider) - Number(a === provider) || subscriptionRank(a) - subscriptionRank(b))
+  const subscriptionIds = subscriptions.map((row) => String(row.provider || ''));
+  const subscriptionOptions = subscriptionOrder(subscriptionIds, providerOrder)
+    .sort((a, b) => Number(b === provider) - Number(a === provider))
     .map((id) => ({ value: id, label: subscriptionName(id, providerNames) }));
   const rosterRank = (row: Row) => (typeof row.accountRank === 'number' ? row.accountRank : Number.MAX_SAFE_INTEGER);
   const accountOptions = subscriptions
@@ -801,10 +769,9 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
     .filter((row) => row.provider === provider && row.account === account)
     .flatMap((row) => (Array.isArray(row.windows) ? row.windows.map(String) : []));
 
-  const { cards, used, runsOutAt } = quotaCards(loaded, windowView, now, summary);
-  // A note two figures share (not enough measured usage) reads once, under the row.
-  const notes = cards.flatMap((card) => (card.note ? [card.note] : []));
-  const sharedNote = notes.find((note, index) => notes.indexOf(note) !== index) ?? '';
+  // The first opening asks for the running window: its cards keep their names from the first frame.
+  const currentWindow = windowView && (loading ? !query.anchor : record(loaded.focus).current === true);
+  const { cards, rowNote, used, runsOutAt } = quotaCards(loaded, windowView, currentWindow, now, summary);
   const selectors = (
     <div className="quota-selectors">
       {subscriptionOptions.length > 0 && (
@@ -852,8 +819,10 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
     </div>
   );
 
+  const failedWhole = Boolean(error) && !subscriptions.length;
   const notice = (
     <ErrorNotice
+      alone={failedWhole}
       error={error || historyError}
       failed={t("Couldn't load usage.")}
       className="stats-error"
@@ -865,7 +834,7 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
       retryDisabled={busy}
     />
   );
-  if (error && !subscriptions.length) return <div className="stats-surface quota-surface">{notice}</div>;
+  if (failedWhole) return <div className="stats-surface quota-surface">{notice}</div>;
   return (
     <div
       className="stats-surface quota-surface"
@@ -890,7 +859,7 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
             views={[{ key: 'window', label: t('Since last reset') }, ...usagePeriodOptions()]}
             view={view}
             period={period}
-            periodText={periodLabel(view, period, firstDay)}
+            periodText={periodLabel(view, period, firstDay, phone)}
             firstDay={firstDay}
             today={localDayKey(now)}
             fallback={{ fromMs: now - DAY_MS, toMs: now }}
@@ -902,15 +871,10 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
           />
           <div className="stats-cards">
             {cards.map((card) => (
-              <StatCard
-                key={card.label}
-                {...card}
-                note={card.note === sharedNote ? undefined : card.note}
-                loading={loading}
-              />
+              <StatCard key={card.label} {...card} loading={loading} />
             ))}
           </div>
-          {sharedNote && !loading && <p className="stats-note">{sharedNote}</p>}
+          {rowNote && !loading && <p className="stats-note">{rowNote}</p>}
           <QuotaMix
             models={models}
             outside={outside}

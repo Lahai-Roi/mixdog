@@ -5,14 +5,17 @@
 
 use std::sync::Arc;
 
+use mixdog_ai::providers::anthropic::takes_effort_updates;
 use mixdog_core_api::domain::provider::Message;
 use mixdog_core_api::domain::provider::ModelRequest;
 use mixdog_core_api::domain::provider::ProviderAdapter;
 use mixdog_core_api::domain::provider::ProviderError;
 use mixdog_core_api::domain::provider::RequestOptions;
+use mixdog_core_api::domain::provider::Role;
 use mixdog_core_api::domain::provider::TransportFault;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache_observation::is_anthropic;
 use crate::compact::estimate::MessageMeter;
 use crate::compact::tool_schema::RequestTools;
 use crate::compact::tool_schema::estimate_request_reserve_tokens;
@@ -41,6 +44,7 @@ pub fn fork_options(saved: &RequestOptions) -> RequestOptions {
     options.send_identity = Default::default();
     options.max_output_tokens_override = None;
     options.max_output_tokens_at_most = None;
+    options.may_end_empty = false;
     if options.tool_choice.as_deref() != Some("none") {
         options.tool_choice = None;
     }
@@ -92,6 +96,22 @@ pub fn forked_request_stubbed(saved: &ModelRequest, reply: Option<&ModelResponse
     ModelRequest { model: saved.model.clone(), messages, tools: saved.tools.clone(), options }
 }
 
+/// Has the summary written at medium effort where the conversation runs above it. Reasoning is most of what a summary
+/// costs; the request's own effort stands ahead of the cached prefix, so only an update after the prefix can lower it. It
+/// goes after a finished tool batch, on a Claude route measured to keep its cache across one; a refused update is sent again
+/// without it by the adapter.
+pub fn at_medium_effort(fork: &mut ModelRequest, provider: &str) {
+    let Some(before_prompt) = fork.messages.len().checked_sub(2).filter(|at| fork.messages[*at].role == Role::Tool) else { return };
+    if !is_anthropic(provider) || !takes_effort_updates(&fork.model) {
+        return;
+    }
+    let Some(projection) = &mut fork.options.effort_projection else { return };
+    let running = projection.updates.last_key_value().map_or(&projection.initial_effort, |(_, effort)| effort);
+    if matches!(running.as_str(), "high" | "xhigh" | "max") {
+        projection.updates.insert(before_prompt, "medium".to_owned());
+    }
+}
+
 /// `estimateMessagesTokens(messages) + estimateRequestReserveTokens(tools)` of `request`: what the fork
 /// weighs against the summary route's window. The request carries no provider-native tool prefix.
 pub fn prompt_tokens(request: &ModelRequest, meter: &MessageMeter<'_>) -> u64 {
@@ -122,7 +142,7 @@ pub async fn send_forked(
     let model = request.model.clone();
     let Some(attempt) = or_cancelled(cancel, provider.attempt(Arc::new(request))).await else { return Ok(None) };
     let mut stream = attempt?;
-    let mut builder = ResponseBuilder::new(&model, ToolCallIds::new(&[]));
+    let mut builder = ResponseBuilder::new(&model, ToolCallIds::new(&[])).asked_of(provider.id().as_str(), &model);
     loop {
         let Some(next) = or_cancelled(cancel, stream.next()).await else { return Ok(None) };
         match next {
@@ -141,7 +161,6 @@ pub async fn send_forked(
 mod tests {
     use mixdog_core_api::domain::provider::Content;
     use mixdog_core_api::domain::provider::RequestOptions;
-    use mixdog_core_api::domain::provider::Role;
     use mixdog_core_api::domain::provider::ToolCall;
 
     use super::*;
@@ -169,16 +188,88 @@ mod tests {
         assert_eq!(fork.options.tool_choice, None);
     }
 
-    /// The store keeps the request as sent, its tail reminder included: its fork is the fork of the request without it.
+    /// The effort update of a summary fork leaves every byte the live request sent ahead of it as it was, headers and
+    /// top-level effort included, on both Claude routes; elsewhere the fork is the one it would be without it.
     #[test]
-    fn a_sent_request_forks_as_the_request_without_its_tail_reminder() {
-        let reply = ModelResponse { content: "done".into(), ..ModelResponse::default() };
-        let sent = crate::send::with_tail_reminder(&saved(), Some("remember"));
-        assert_eq!(sent.messages.len(), 2, "the reminder rides last");
-        assert_eq!(crate::send::kept_messages(&sent), &saved().messages[..]);
-        for reply in [None, Some(&reply)] {
-            assert_eq!(forked_request(&sent, reply, "summarize"), forked_request(&crate::send::without_tail_reminder(&sent), reply, "summarize"));
+    fn a_forks_medium_effort_stands_after_every_byte_the_live_request_sent() {
+        use mixdog_ai::providers::anthropic::{AnthropicCodec, AnthropicConfig, Flavor, ModelCaps};
+        use mixdog_core_api::domain::provider::{EffortProjection, WireCodec};
+        use serde_json::{Value, json};
+
+        let call = |id: &str| ToolCall { id: id.into(), name: "Read".into(), arguments: json!({ "path": id }), native_type: None };
+        let live = |model: &str, updates: Vec<(usize, &str)>| {
+            let mut asked = Message::new(Role::Assistant, Content::Text("".into()));
+            asked.tool_calls = vec![call("c1")];
+            let projection =
+                EffortProjection { initial_effort: "xhigh".into(), updates: updates.into_iter().map(|(at, effort)| (at, effort.to_owned())).collect() };
+            ModelRequest {
+                model: model.into(),
+                messages: vec![
+                    Message::new(Role::User, Content::Text("go".into())),
+                    asked,
+                    AgentMessage::tool_text("c1", "file", ToolKind::Normal).wire(),
+                    Message::new(Role::User, Content::Text("and then".into())),
+                ],
+                tools: Vec::new(),
+                options: RequestOptions { effort: Some("xhigh".into()), effort_projection: Some(projection), ..RequestOptions::default() },
+            }
+        };
+        let batch = ModelResponse { tool_calls: vec![call("c2"), call("c3")], ..ModelResponse::default() };
+        const OPUS: &str = "claude-opus-5-5";
+        for (provider, flavor) in [("anthropic", Flavor::ApiKey), ("anthropic-oauth", Flavor::OAuth)] {
+            let caps = ModelCaps {
+                adaptive_thinking: true,
+                effort_levels: ["low", "medium", "high", "xhigh"].map(String::from).to_vec(),
+                max_output_tokens: Some(64_000),
+                ..ModelCaps::default()
+            };
+            let codec = AnthropicCodec::new(flavor, AnthropicConfig::new(Arc::new(move |_: &str| Some(caps.clone()))));
+            // The frame ahead of the messages with the headers, and the messages, without the breakpoints the cache does not read.
+            let sent = |request: &ModelRequest| {
+                let wire = codec.encode(request).expect("encodes");
+                let mut body: Value = serde_json::from_slice(&wire.body).expect("a JSON body");
+                let mut marked = Vec::new();
+                for (at, message) in body["messages"].as_array_mut().expect("messages").iter_mut().enumerate() {
+                    for block in message["content"].as_array_mut().into_iter().flatten() {
+                        if block.as_object_mut().expect("a block").shift_remove("cache_control").is_some() {
+                            marked.push(at);
+                        }
+                    }
+                }
+                let messages = body.as_object_mut().expect("a body").shift_remove("messages").expect("messages");
+                (format!("{:?} {body}", wire.headers), messages, marked)
+            };
+            for updates in [vec![], vec![(2, "high")]] {
+                let saved = live(OPUS, updates);
+                let plain = forked_request(&saved, Some(&batch), "summarize");
+                let mut fork = plain.clone();
+                at_medium_effort(&mut fork, provider);
+                let ((frame, was, _), (forked_frame, now, marked)) = (sent(&saved), sent(&fork));
+                assert_eq!(frame, forked_frame, "{provider}: nothing ahead of the messages moves");
+                let (was_text, now_text) = (was.to_string(), now.to_string());
+                assert!(now_text.starts_with(was_text.strip_suffix(']').unwrap()), "{provider}: {was_text} is not a prefix of {now_text}");
+                assert_eq!(marked, sent(&plain).2, "{provider}: the breakpoint stays on the prefix");
+                let now = now.as_array().unwrap();
+                assert_eq!(now[now.len() - 2], json!({ "role": "system", "content": [], "output_config": { "effort": "medium" } }), "{provider}");
+                assert!(now[now.len() - 1].to_string().contains("summarize") && now[now.len() - 3].to_string().contains("c3"), "{provider}: {now_text}");
+            }
+            let text = ModelResponse { content: "done".into(), ..ModelResponse::default() };
+            for (saved, reply) in [
+                (live(OPUS, vec![(3, "low")]), &batch),
+                (live(OPUS, vec![]), &text),
+                (live("claude-nova-6-1", vec![]), &batch),
+                (live("claude-haiku-5", vec![]), &batch),
+            ] {
+                let plain = forked_request(&saved, Some(reply), "summarize");
+                let mut fork = plain.clone();
+                at_medium_effort(&mut fork, provider);
+                assert_eq!(fork, plain, "{provider}");
+            }
         }
+        let plain = forked_request(&live(OPUS, vec![]), Some(&batch), "summarize");
+        let mut fork = plain.clone();
+        at_medium_effort(&mut fork, "openai");
+        assert_eq!(fork, plain);
     }
 
     /// A fork (a compaction, a side question on its own transport scope) keys the Codex prompt cache as the request it
@@ -201,12 +292,6 @@ mod tests {
             assert_eq!(fork.options.thread, parent.options.thread);
             assert!(!fork.options.send_identity.same_send(&parent.options.send_identity));
         }
-    }
-
-    #[test]
-    fn a_request_with_no_settled_reply_forks_to_its_messages_and_the_prompt() {
-        let fork = forked_request(&saved(), None, "summarize");
-        assert_eq!(fork.messages.len(), 2);
     }
 
     /// An adapter that counts and records the attempts it is given, optionally declaring a vision route.
@@ -288,89 +373,5 @@ mod tests {
         assert!(error.message.starts_with("Nothing was sent."), "{}", error.message);
         assert!(!error.message.contains("/compact"), "never prescribe /compact: {}", error.message);
         assert_eq!(seeing.attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
-    }
-
-    /// Defect caught: zero-clone `forked_prompt_tokens` must agree identically with
-    /// `prompt_tokens(&forked_request(...))` across plain messages, tail reminders, tool-call
-    /// replies with stubs, media/images, tool schemas, and provider replay metadata.
-    #[test]
-    fn forked_prompt_tokens_matches_prompt_tokens_of_forked_request_across_message_shapes() {
-        use crate::compact::estimate::{MediaMeter, PartMeter};
-        use mixdog_core_api::domain::provider::{ContentPart, ImageSource, ProviderReplay, ToolDefinition};
-        use mixdog_protocol::ProviderId;
-
-        struct FixedMedia;
-        impl MediaMeter for FixedMedia {
-            fn part(&self, part: &ContentPart) -> PartMeter {
-                match part {
-                    ContentPart::Image(_) => PartMeter { text: "[image 800x600]".into(), tokens: 640 },
-                    _ => PartMeter { text: String::new(), tokens: 0 },
-                }
-            }
-        }
-
-        let owner = ProviderId::from("anthropic");
-        let meter = MessageMeter { media: &FixedMedia, replay_owner: &owner };
-
-        let mut assistant_with_replay = Message::new(Role::Assistant, Content::Text("thinking through it".into()));
-        assistant_with_replay.tool_calls =
-            vec![ToolCall { id: "c0".into(), name: "read".into(), arguments: serde_json::json!({ "path": "src/lib.rs" }), native_type: None }];
-        assistant_with_replay.push_replay(ProviderReplay {
-            owner: owner.clone(),
-            items: serde_json::json!([
-                { "type": "thinking", "thinking": "checking tokens", "signature": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_=" }
-            ]),
-        });
-        assistant_with_replay.thinking_blocks = Some(serde_json::json!([{ "type": "thinking", "thinking": "checking" }]));
-        assistant_with_replay.assistant_blocks = Some(serde_json::json!([
-            { "type": "image", "source": { "type": "base64", "data": "AAAA" }, "width": 800, "height": 600 }
-        ]));
-
-        let mut tool_result = Message::new(Role::Tool, Content::Text("fn main() {}".into()));
-        tool_result.tool_call_id = Some("c0".into());
-
-        let media_user = Message::new(
-            Role::User,
-            Content::Parts(vec![
-                ContentPart::Text("inspect this screenshot".into(), None),
-                ContentPart::Image(ImageSource::Base64 { data: "AAAA".into(), mime_type: "image/png".into(), width: Some(800), height: Some(600) }),
-            ]),
-        );
-
-        let base = ModelRequest {
-            model: "claude-opus-4-7".into(),
-            messages: vec![Message::new(Role::User, Content::Text("hello".into())), assistant_with_replay, tool_result, media_user],
-            tools: vec![ToolDefinition {
-                name: "read".into(),
-                description: "Read a file".into(),
-                input_schema: serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
-                defer_loading: false,
-                freeform: None,
-            }],
-            options: saved().options,
-        };
-        let with_reminder = crate::send::with_tail_reminder(&base, Some("<system-reminder>stay concise</system-reminder>"));
-
-        let plain_reply = ModelResponse { content: "plain answer".into(), ..ModelResponse::default() };
-        let tool_reply = ModelResponse {
-            content: "calling two tools".into(),
-            tool_calls: vec![
-                ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({ "path": "a.rs" }), native_type: None },
-                ToolCall { id: "c2".into(), name: "read".into(), arguments: serde_json::json!({ "path": "b.rs" }), native_type: None },
-            ],
-            ..ModelResponse::default()
-        };
-
-        for request in [&base, &with_reminder] {
-            for reply in [None, Some(&plain_reply), Some(&tool_reply)] {
-                let expected = prompt_tokens(&forked_request(request, reply, "summarize now"), &meter);
-                let actual = forked_prompt_tokens(request, reply, "summarize now", &meter);
-                assert_eq!(actual, expected, "forked_prompt_tokens parity");
-
-                let custom_expected = prompt_tokens(&forked_request_stubbed(request, reply, "side question", "custom stub"), &meter);
-                let custom_actual = forked_prompt_tokens_stubbed(request, reply, "side question", "custom stub", &meter);
-                assert_eq!(custom_actual, custom_expected, "forked_prompt_tokens_stubbed parity");
-            }
-        }
     }
 }

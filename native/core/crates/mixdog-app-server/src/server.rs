@@ -239,6 +239,26 @@ pub enum Inbound {
 #[cfg(feature = "replay-controls")]
 pub const REPLAY_STORES_SETTLED: &str = "replay/storesSettled";
 
+/// Where a file was picked means something only when a window of this PC says it: a prompt from any other connection names
+/// its files by what was stored of them alone.
+fn drop_picked_paths(method: &str, params: &mut Value) {
+    let input = match method {
+        "turn/start" | "room/send" => "input",
+        "thread/start" => "initialInput",
+        _ => return,
+    };
+    for files in ["prompt", "options/pastedImages", "options/pastedTexts"] {
+        let each: Vec<&mut Value> = match params.pointer_mut(&format!("/{input}/{files}")) {
+            Some(Value::Array(files)) => files.iter_mut().collect(),
+            Some(Value::Object(files)) => files.values_mut().collect(),
+            _ => continue,
+        };
+        for file in each.into_iter().filter_map(Value::as_object_mut) {
+            file.shift_remove("sourcePath");
+        }
+    }
+}
+
 /// The method-table origin of a registered connection, `None` for one that is gone or was
 /// never registered (the transport's `ConnectionHub::origin_of`). Asked on every request.
 pub type OriginOf = Arc<dyn Fn(ConnectionId) -> Option<Origin> + Send + Sync>;
@@ -372,12 +392,6 @@ impl ConnectionHandle {
                 Inbound::Continue
             }
         }
-    }
-
-    /// Whether this connection opted out of server notifications named `method`
-    /// (`initialize` capabilities); false before `initialize`.
-    pub fn opted_out(&self, method: &str) -> bool {
-        self.conn.session().is_some_and(|session| session.opt_out_notification_methods.contains(method))
     }
 }
 
@@ -694,6 +708,11 @@ impl Shared {
             self.reject(conn, &id, &data);
             return Inbound::Continue;
         }
+        if origin != Origin::Local
+            && let Some(params) = &mut request.params
+        {
+            drop_picked_paths(spec.method, params);
+        }
         // The owner decodes its own params from the raw value; the table decode below only
         // validates them and yields the scope and op.
         let params = request.params.clone();
@@ -851,10 +870,10 @@ impl Shared {
         let device = device_of(&client);
         let kind = client.kind;
         let session = Session {
-            opt_out_notification_methods: capabilities.opt_out_notification_methods.unwrap_or_default().into_iter().collect(),
             approvals_inbox: capabilities.approvals_inbox.unwrap_or(false),
             host: capabilities.host,
             model_proxy: capabilities.model_proxy.unwrap_or(false),
+            open_pages: capabilities.open_pages.unwrap_or(false),
             client,
             origin,
             view: window.is_some(),

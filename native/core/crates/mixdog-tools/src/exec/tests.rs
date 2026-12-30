@@ -120,6 +120,14 @@ impl ProcessManager for FakeProcesses {
         self.spawned.notify_one();
         Ok(SpawnedProcess { handle: request.handle, pid: 1 })
     }
+    /// Nothing the process prints reaches the terminal's filter.
+    async fn spawn_subscribed_filtered(
+        &self,
+        request: SpawnRequest,
+        _: Box<dyn mixdog_core_api::domain::process::OutputFilter>,
+    ) -> Result<(SpawnedProcess, Box<dyn EventSource<ProcessEvent>>), ProcessError> {
+        self.spawn_subscribed(request).await
+    }
 
     fn subscribe_holding(&self, handle: &ProcessHandle, from_seq: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
         self.subscribe(handle, from_seq)
@@ -292,24 +300,55 @@ struct FakeSurvivors {
     gone: tokio::sync::Notify,
     kill_works: std::sync::atomic::AtomicBool,
     kills: std::sync::atomic::AtomicUsize,
+    /// How often the processes were looked at.
+    looks: std::sync::atomic::AtomicUsize,
+    /// The thread of the last look.
+    looked_on: std::sync::Mutex<String>,
+    /// It is known without a look that nothing was left.
+    nothing_left: std::sync::atomic::AtomicBool,
     /// A kill that has signalled holds here (when set) until the test lets it report its outcome.
     after_kill: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl FakeSurvivors {
     fn new(kill_works: bool) -> Arc<Self> {
-        Arc::new(Self { gone: tokio::sync::Notify::new(), kill_works: kill_works.into(), kills: 0.into(), after_kill: None })
+        Arc::new(Self {
+            gone: tokio::sync::Notify::new(),
+            kill_works: kill_works.into(),
+            kills: 0.into(),
+            looks: 0.into(),
+            looked_on: Default::default(),
+            nothing_left: false.into(),
+            after_kill: None,
+        })
     }
 
     fn holding(kill_works: bool, after_kill: Arc<tokio::sync::Notify>) -> Arc<Self> {
-        Arc::new(Self { gone: tokio::sync::Notify::new(), kill_works: kill_works.into(), kills: 0.into(), after_kill: Some(after_kill) })
+        Arc::new(Self {
+            gone: tokio::sync::Notify::new(),
+            kill_works: kill_works.into(),
+            kills: 0.into(),
+            looks: 0.into(),
+            looked_on: Default::default(),
+            nothing_left: false.into(),
+            after_kill: Some(after_kill),
+        })
     }
 }
 
 #[async_trait]
 impl SurvivorWatch for FakeSurvivors {
     fn survivors(&self, _: &ProcessHandle) -> Option<Survivors> {
+        self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(Survivors { reachable: true })
+    }
+    fn may_have_left(&self, _: &ProcessHandle) -> bool {
+        !self.nothing_left.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn left(&self, handles: &[ProcessHandle]) -> Vec<Option<super::jobs::LeftBehind>> {
+        *self.looked_on.lock().unwrap() = std::thread::current().name().unwrap_or_default().to_owned();
+        self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec![Some(super::jobs::LeftBehind { survivors: Survivors { reachable: true }, processes: vec![(4711, "java.exe".to_owned())] }); handles.len()]
     }
     async fn wait_gone(&self, _: &ProcessHandle, _: &CancellationToken) -> bool {
         self.gone.notified().await;
@@ -657,6 +696,7 @@ impl crate::exec::AgentTasks for FakeAgentTasks {
             operation: "spawn".into(),
             status: self.status(),
             text: format!("background task\ntask_id: task_agent_1\nstatus: {}", self.status()),
+            head: "head".into(),
             images: Vec::new(),
         })
     }
@@ -679,6 +719,9 @@ impl crate::exec::AgentTasks for FakeAgentTasks {
 mod admission;
 mod check_ins;
 mod holds_and_notifications;
+mod interactive;
+#[cfg(unix)]
+mod interactive_unix;
 mod job_lifecycle;
 mod job_logs;
 mod output_and_policy;
@@ -692,4 +735,5 @@ mod shell_control_output;
 mod spawn_failures;
 mod stops_and_reaps;
 mod task_tool;
+mod temp_folder;
 mod undo_provenance_tests;

@@ -554,6 +554,22 @@
     },
     {
       "list": "operations",
+      "name": "readReplyStyle",
+      "target": {
+        "kind": "section",
+        "target": "config"
+      }
+    },
+    {
+      "list": "operations",
+      "name": "writeReplyStyle",
+      "target": {
+        "kind": "method",
+        "target": "config/value/write"
+      }
+    },
+    {
+      "list": "operations",
       "name": "readWorkspaceFile",
       "target": {
         "kind": "method",
@@ -3980,6 +3996,70 @@
     },
     {
       "list": "actions",
+      "name": "getStorageSummary",
+      "target": {
+        "kind": "method",
+        "target": "storage/getStorageSummary"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "listStorageItems",
+      "target": {
+        "kind": "method",
+        "target": "storage/listStorageItems"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "previewStorageClean",
+      "target": {
+        "kind": "method",
+        "target": "storage/previewStorageClean"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "cleanStorage",
+      "target": {
+        "kind": "method",
+        "target": "storage/cleanStorage"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "cancelStorageClean",
+      "target": {
+        "kind": "method",
+        "target": "storage/cancelStorageClean"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "getSharedStats",
+      "target": {
+        "kind": "method",
+        "target": "stats/getSharedStats"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "previewStatsReport",
+      "target": {
+        "kind": "method",
+        "target": "stats/previewStatsReport"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "setStatsSharing",
+      "target": {
+        "kind": "method",
+        "target": "stats/setStatsSharing"
+      }
+    },
+    {
+      "list": "actions",
       "name": "getToolModuleSettings",
       "target": {
         "kind": "method",
@@ -5848,6 +5928,14 @@
     },
     {
       "list": "actions",
+      "name": "setAutoEffortJudge",
+      "target": {
+        "kind": "method",
+        "target": "config/setAutoEffortJudge"
+      }
+    },
+    {
+      "list": "actions",
       "name": "setWebhookConfig",
       "target": {
         "kind": "method",
@@ -6124,6 +6212,22 @@
       "target": {
         "kind": "method",
         "target": "project/setArchivedSessionWorktrees"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "restoreWorktree",
+      "target": {
+        "kind": "method",
+        "target": "project/restoreWorktree"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "keepWorktree",
+      "target": {
+        "kind": "method",
+        "target": "project/keepWorktree"
       }
     }
   ]

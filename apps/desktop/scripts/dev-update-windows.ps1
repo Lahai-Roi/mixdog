@@ -75,7 +75,8 @@ param(
     # The checkout the core is built in; the detached worker (started through WMI, which passes no environment)
     # gets it here.
     [string]$CoreBuildRoot = '',
-    # A mixdogd built ahead (see `dev-fast-direct.mjs --action=stamp-core-binary`): used instead of running cargo.
+    # A mixdogd built ahead with MIXDOG_STATS_RELEASE=1 (see `dev-fast-direct.mjs --action=stamp-core-binary`): used
+    # instead of running cargo.
     [string]$CoreBinary = '',
     # An in-flight core cargo build started earlier (by dev-fast-snapshot.ps1) to overlap with snapshot prep.
     [int]$CoreBuildPid = 0,
@@ -1018,18 +1019,26 @@ function Start-LocalCoreBuild {
     Write-Step "building mixdogd and mixdog-askpass (cargo build $($profileArguments -join ' ') -p mixdog-cli --bin mixdogd -p mixdog-askpass --bin mixdog-askpass)"
     $cargoArguments = @('build') + $profileArguments + @('--locked', '-p', 'mixdog-cli', '--bin', 'mixdogd', '-p', 'mixdog-askpass', '--bin', 'mixdog-askpass')
     $workingDirectory = Join-Path $coreBuildRoot 'native\core'
+    $buildEnv = (Invoke-ArtifactHelper @('--action=build-env')).PSObject.Properties
     $buildTimer = [Diagnostics.Stopwatch]::StartNew()
-    if (Test-Path -LiteralPath $cargoGate -PathType Leaf) {
-        # The gate reads the checkout from the working directory; a target folder named by the caller's
-        # environment would move the build away from the one Get-CoreTargetDir names.
-        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-        $gateShell = (Get-Command pwsh.exe -ErrorAction Stop).Source
-        $process = Start-Process -FilePath $gateShell -WorkingDirectory $workingDirectory -NoNewWindow -PassThru `
-            -ArgumentList (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cargoGate) + $cargoArguments)
+    # The build takes its copy of the environment as it starts.
+    foreach ($variable in $buildEnv) { Set-Item "Env:$($variable.Name)" $variable.Value }
+    try {
+        if (Test-Path -LiteralPath $cargoGate -PathType Leaf) {
+            # The gate reads the checkout from the working directory; a target folder named by the caller's
+            # environment would move the build away from the one Get-CoreTargetDir names.
+            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+            $gateShell = (Get-Command pwsh.exe -ErrorAction Stop).Source
+            $process = Start-Process -FilePath $gateShell -WorkingDirectory $workingDirectory -NoNewWindow -PassThru `
+                -ArgumentList (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cargoGate) + $cargoArguments)
+        }
+        else {
+            $process = Start-Process -FilePath (Get-Command cargo -ErrorAction Stop).Source -WorkingDirectory $workingDirectory `
+                -NoNewWindow -PassThru -ArgumentList $cargoArguments
+        }
     }
-    else {
-        $process = Start-Process -FilePath (Get-Command cargo -ErrorAction Stop).Source -WorkingDirectory $workingDirectory `
-            -NoNewWindow -PassThru -ArgumentList $cargoArguments
+    finally {
+        foreach ($variable in $buildEnv) { Remove-Item "Env:$($variable.Name)" -ErrorAction SilentlyContinue }
     }
     $null = $process.Handle
     return [pscustomobject]@{ Process = $process; Binary = $null; ExternalPid = 0; ResultPath = ''; LogPath = ''; Stopwatch = $buildTimer }
@@ -1382,15 +1391,8 @@ function Complete-FastRendererWatchBuild {
     }
 }
 
-function Test-LocalUnminifiedBuild {
-    # Unminified output is strictly for local-only deploy:local installs; VPS/remote (deploy-fast)
-    # and release/updater builds always stay minified.
-    return [bool]($FastDirect -and $DeployMode -eq 'deploy-local')
-}
-
 function Get-ElectronOutputCacheRoot {
-    $mode = if (Test-LocalUnminifiedBuild) { 'unminified' } else { 'minified' }
-    return Join-Path $desktopDir ".cache\dev-fast-direct-out\$mode"
+    return Join-Path $desktopDir '.cache\dev-fast-direct-out\minified'
 }
 
 function Restore-CachedElectronOutput {
@@ -1402,7 +1404,6 @@ function Restore-CachedElectronOutput {
     $targetHash = [string]$Plan.groups.$Target.hash
     $packageHash = [string]$Plan.groups.package.hash
     if ([string]::IsNullOrWhiteSpace($targetHash) -or [string]::IsNullOrWhiteSpace($packageHash)) { return $false }
-    $mode = if (Test-LocalUnminifiedBuild) { 'unminified' } else { 'minified' }
     $cacheRoot = Get-ElectronOutputCacheRoot
     $cacheDir = Join-Path $cacheRoot $Target
     $metaPath = Join-Path $cacheRoot "$Target.meta.json"
@@ -1491,7 +1492,7 @@ try {
 }
 '@
     try {
-        & node -e $verifyScript $metaPath $repoRoot $mode $targetHash $packageHash 2>$null | Out-Null
+        & node -e $verifyScript $metaPath $repoRoot 'minified' $targetHash $packageHash 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { return $false }
         $destination = Join-Path $desktopDir "out\$Target"
         if (Test-Path -LiteralPath $destination) {
@@ -1501,7 +1502,7 @@ try {
         Copy-Item -LiteralPath $cacheDir -Destination $destination -Recurse -Force
         if ($Target -eq 'renderer') {
             # The marker is written by the build (electron.vite.config.ts); deploy-remote.ps1 ships out/renderer by it.
-            $marker = "{`"minified`":$(if ($mode -eq 'minified') { 'true' } else { 'false' })}`n"
+            $marker = "{`"minified`":true}`n"
             [IO.File]::WriteAllText((Join-Path $desktopDir 'out\.renderer-build-mode.json'), $marker, [Text.UTF8Encoding]::new($false))
         }
         return (Test-Path -LiteralPath (Join-Path $desktopDir $EntryRelativePath) -PathType Leaf)
@@ -1526,7 +1527,6 @@ function Save-CachedElectronOutput {
     $targetHash = [string]$Plan.groups.$Target.hash
     $packageHash = [string]$Plan.groups.package.hash
     if ([string]::IsNullOrWhiteSpace($targetHash) -or [string]::IsNullOrWhiteSpace($packageHash)) { return }
-    $mode = if (Test-LocalUnminifiedBuild) { 'unminified' } else { 'minified' }
     $cacheRoot = Get-ElectronOutputCacheRoot
     $cacheDir = Join-Path $cacheRoot $Target
     $metaPath = Join-Path $cacheRoot "$Target.meta.json"
@@ -1619,7 +1619,7 @@ fs.writeFileSync(
     try {
         New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
         if (Test-Path -LiteralPath $tempMetaPath) { Remove-Item -LiteralPath $tempMetaPath -Force -ErrorAction SilentlyContinue }
-        & node -e $metaScript $BuildInputsManifestPath $Target $repoRoot $mode $targetHash $packageHash $tempMetaPath 2>$null | Out-Null
+        & node -e $metaScript $BuildInputsManifestPath $Target $repoRoot 'minified' $targetHash $packageHash $tempMetaPath 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempMetaPath -PathType Leaf)) { return }
         if (Test-Path -LiteralPath $metaPath) { Remove-Item -LiteralPath $metaPath -Force -ErrorAction Stop }
         if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1649,10 +1649,7 @@ function Invoke-SelectedElectronBuild {
         if (-not [string]::IsNullOrWhiteSpace($BuildInputsManifestPath)) {
             $env:MIXDOG_BUILD_INPUTS_MANIFEST = $BuildInputsManifestPath
         }
-        if (Test-LocalUnminifiedBuild) {
-            $env:MIXDOG_DEV_UNMINIFIED = '1'
-        }
-        elseif ($FastDirect) {
+        if ($FastDirect) {
             Remove-Item Env:MIXDOG_DEV_UNMINIFIED -ErrorAction SilentlyContinue
         }
         & npx.cmd electron-vite build

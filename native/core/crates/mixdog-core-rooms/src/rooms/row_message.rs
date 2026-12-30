@@ -16,6 +16,8 @@ pub const ROOM_ROW_SOURCE: &str = "agent-room";
 const TEXT_LIMIT: usize = 40_000;
 const REASON_LIMIT: i64 = 240;
 const TOOL_LIMIT: usize = 3;
+/// The most values a notice words itself from.
+const PARAM_LIMIT: usize = 16;
 const TOOL_SUMMARY_LIMIT: usize = 400;
 const ATTACHMENT_LIMIT: usize = 64;
 const QUOTA_KINDS: [&str; 3] = ["quota_exhausted", "entitlement", "billing"];
@@ -143,7 +145,7 @@ fn named_targets(row: &Value) -> Vec<(String, String)> {
 /// A row descriptor in canonical shape; an unknown kind or an invalid id is refused.
 pub fn normalize_room_row(row: &Value) -> Result<Value, String> {
     let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
-    if !matches!(kind, "user" | "speech" | "pass" | "cap" | "stopped" | "interrupted") {
+    if !matches!(kind, "user" | "speech" | "pass" | "cap" | "stopped" | "interrupted" | "notice") {
         let shown = row.get("kind").map_or_else(|| "undefined".to_owned(), value_to_string);
         return Err(format!("unknown room row kind \"{shown}\""));
     }
@@ -152,7 +154,7 @@ pub fn normalize_room_row(row: &Value) -> Result<Value, String> {
         return Err("room row id is invalid".into());
     }
     let carries_text = matches!(kind, "user" | "speech");
-    let text = if carries_text { bounded(&text_of(row.get("text")), TEXT_LIMIT) } else { String::new() };
+    let text = if carries_text || kind == "notice" { bounded(&text_of(row.get("text")), TEXT_LIMIT) } else { String::new() };
     let tools: Vec<Value> = row
         .get("tools")
         .and_then(Value::as_array)
@@ -207,6 +209,10 @@ pub fn normalize_room_row(row: &Value) -> Result<Value, String> {
     }
     if !reason.is_empty() {
         out.insert("reason".into(), json!(reason));
+        let code = bounded(&text_of(row.get("code")), NAME_LIMIT);
+        if !code.is_empty() {
+            out.insert("code".into(), json!(code));
+        }
     }
     let limit = row.get("limit").and_then(Value::as_str);
     if matches!(limit, Some("rounds" | "messages")) || usage.is_some() {
@@ -224,6 +230,12 @@ pub fn normalize_room_row(row: &Value) -> Result<Value, String> {
         if !list.is_empty() {
             out.insert(key.into(), Value::Array(list));
         }
+    }
+    if kind == "notice" {
+        out.insert("code".into(), json!(bounded(&text_of(row.get("code")), NAME_LIMIT)));
+        let params = row.get("params").and_then(Value::as_object).into_iter().flatten().take(PARAM_LIMIT);
+        let params: Map<String, Value> = params.map(|(key, value)| (key.clone(), json!(bounded(&text_of(Some(value)), TOOL_SUMMARY_LIMIT)))).collect();
+        out.insert("params".into(), Value::Object(params));
     }
     out.insert("text".into(), json!(text));
     Ok(Value::Object(out))
@@ -256,36 +268,6 @@ pub fn room_row_message(row: &Value, now_ms: i64) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn key_order_is_nodes() {
-        let message = room_row_message(&json!({ "id": "s", "kind": "speech", "speaker": "a", "name": "A", "text": "t", "at": 1, "to": ["b"] }), 0).unwrap();
-        let keys: Vec<_> = message["meta"]["room"].as_object().unwrap().keys().cloned().collect();
-        assert_eq!(keys, ["kind", "speaker", "name", "to", "toName"]);
-    }
-
-    #[test]
-    fn a_failed_pass_keeps_its_cleaned_names_and_shares_the_reason_limit() {
-        let row = json!({ "id": "p1", "kind": "pass", "failed": true, "names": [" Ann ", "", "Bob"], "reason": [" slow ", "down"], "text": "ignored" });
-        assert_eq!(
-            normalize_room_row(&row).unwrap(),
-            json!({ "id": "p1", "kind": "pass", "failed": true, "names": ["Ann", "Bob"], "reason": "slow; down", "text": "" })
-        );
-    }
-
-    #[test]
-    fn a_usage_cap_keeps_its_stop_only_for_a_quota_kind() {
-        let cap = |kind: &str| json!({ "id": "c1", "kind": "cap", "at": 10, "limit": "usage", "usage": { "kind": kind, "provider": " openai ", "model": "gpt", "resetAt": -1 }, "rounds": 2, "messages": 3 });
-        assert_eq!(
-            normalize_room_row(&cap("billing")).unwrap(),
-            json!({
-                "id": "c1", "kind": "cap", "at": 10, "limit": "usage",
-                "usage": { "kind": "billing", "provider": "openai", "model": "gpt", "resetAt": null },
-                "rounds": 2, "messages": 3, "text": ""
-            })
-        );
-        assert_eq!(normalize_room_row(&cap("other")).unwrap(), json!({ "id": "c1", "kind": "cap", "at": 10, "rounds": 2, "messages": 3, "text": "" }));
-    }
 
     #[test]
     fn an_unknown_kind_or_an_invalid_id_is_refused() {

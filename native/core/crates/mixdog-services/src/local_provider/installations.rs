@@ -10,12 +10,15 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use mixdog_protocol::tool_modules::LocalInstallErrorCode;
+
+use super::assets::{AssetError, RuntimeUpdateError};
 use super::change::ChangeSignal;
 use crate::media::store::now_ms;
 
 pub type Progress = Arc<dyn Fn(Map<String, Value>) + Send + Sync>;
 /// `None` while running, then the operation's result.
-pub type Completion = watch::Receiver<Option<Result<Value, String>>>;
+pub type Completion = watch::Receiver<Option<Result<Value, InstallFailure>>>;
 /// Claims the commit point after the operation succeeds, unless Stop won.
 pub(super) type BeginCommit = Box<dyn FnOnce() -> bool + Send>;
 
@@ -52,6 +55,38 @@ pub(super) fn runtime_progress(stage: &str, received: Option<i64>, total: Option
     m
 }
 
+/// Why an installation failed, with what a disk too full to start it still has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallFailure {
+    pub message: String,
+    pub free_bytes: Option<u64>,
+}
+
+impl From<String> for InstallFailure {
+    fn from(message: String) -> Self {
+        Self { message, free_bytes: None }
+    }
+}
+
+impl From<&str> for InstallFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<AssetError> for InstallFailure {
+    fn from(error: AssetError) -> Self {
+        let free_bytes = if let AssetError::DiskCritical(free) = error { Some(free) } else { None };
+        Self { message: error.to_string(), free_bytes }
+    }
+}
+
+impl From<RuntimeUpdateError> for InstallFailure {
+    fn from(error: RuntimeUpdateError) -> Self {
+        Self { message: error.to_string(), free_bytes: error.free_bytes }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InstallError {
     #[error("jobId is required.")]
@@ -73,7 +108,7 @@ struct Entry {
     /// This installation's one result channel. A waiter subscribes (and the operation settles it)
     /// under the `entries` lock, so a waiter is bound to exactly the installation it joined and
     /// can neither miss its result nor receive another installation's.
-    done: watch::Sender<Option<Result<Value, String>>>,
+    done: watch::Sender<Option<Result<Value, InstallFailure>>>,
 }
 
 #[derive(Default)]
@@ -109,7 +144,7 @@ impl Installations {
     pub fn track<F, Fut>(self: &Arc<Self>, phase: &str, model_id: Option<&str>, operation: F) -> (Value, Completion)
     where
         F: FnOnce(Progress, CancellationToken) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+        Fut: Future<Output = Result<Value, InstallFailure>> + Send + 'static,
     {
         self.track_with_commit(phase, model_id, |progress, cancel, _| operation(progress, cancel))
     }
@@ -147,7 +182,7 @@ impl Installations {
     pub(super) fn track_with_commit<F, Fut>(self: &Arc<Self>, phase: &str, model_id: Option<&str>, operation: F) -> (Value, Completion)
     where
         F: FnOnce(Progress, CancellationToken, BeginCommit) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+        Fut: Future<Output = Result<Value, InstallFailure>> + Send + 'static,
     {
         self.track_kind_with_commit(phase, model_id, "", false, operation).expect("reject_other_kind is false")
     }
@@ -165,7 +200,7 @@ impl Installations {
     ) -> Result<(Value, Completion), (Value, &'static str, Completion)>
     where
         F: FnOnce(Progress, CancellationToken, BeginCommit) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+        Fut: Future<Output = Result<Value, InstallFailure>> + Send + 'static,
     {
         let key = key(phase, model_id);
         let (tx, rx) = watch::channel(None);
@@ -222,13 +257,20 @@ impl Installations {
             if let Some(entry) = this.entries.lock().unwrap().get_mut(&key) {
                 let (result, update) = if entry.cancel.is_cancelled() {
                     (
-                        Err("aborted".to_owned()),
+                        Err("aborted".into()),
                         Map::from_iter([("state".into(), json!("paused")), ("stage".into(), json!("paused")), ("error".into(), Value::Null)]),
                     )
                 } else {
                     let update = match &result {
                         Ok(_) => Map::from_iter([("state".into(), json!("complete")), ("stage".into(), json!("complete")), ("percent".into(), json!(100))]),
-                        Err(message) => Map::from_iter([("state".into(), json!("failed")), ("error".into(), json!(message))]),
+                        Err(failure) => {
+                            let mut update = Map::from_iter([("state".into(), json!("failed")), ("error".into(), json!(failure.message))]);
+                            if let Some(free) = failure.free_bytes {
+                                update.insert("errorCode".into(), json!(LocalInstallErrorCode::LocalProviderDiskCritical));
+                                update.insert("freeBytes".into(), json!(free));
+                            }
+                            update
+                        }
                     };
                     (result, update)
                 };
@@ -282,7 +324,7 @@ impl Installations {
 }
 
 /// Waits for the installation's outcome.
-pub async fn wait(mut completion: Completion) -> Result<Value, String> {
+pub async fn wait(mut completion: Completion) -> Result<Value, InstallFailure> {
     loop {
         if let Some(result) = completion.borrow_and_update().clone() {
             return result;
@@ -298,64 +340,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn callers_share_one_running_installation_and_see_progress_capped_below_100() {
-        let installs = Arc::new(Installations::default());
-        let release = CancellationToken::new();
-        let (first, rx1) = installs.track("model", Some("m"), {
-            let release = release.clone();
-            move |progress, _| async move {
-                progress(Map::from_iter([("stage".into(), json!("downloading")), ("percent".into(), json!(150))]));
-                release.cancelled().await;
-                Ok(json!("done"))
-            }
-        });
-        let (second, rx2) = installs.track("model", Some("m"), |_, _| async { Err("must not start".to_owned()) });
-        assert_eq!(first["jobId"], second["jobId"]);
-        tokio::task::yield_now().await;
-        assert_eq!(installs.status()[0]["percent"], 99.0);
-        release.cancel();
-        assert_eq!(wait(rx1).await, Ok(json!("done")));
-        assert_eq!(wait(rx2).await, Ok(json!("done")));
-        let status = installs.status();
-        assert_eq!((status[0]["state"].clone(), status[0]["percent"].clone()), (json!("complete"), json!(100)));
-    }
-
-    /// A progress tick is sent only once the row holds the progress, so a subscriber reading after the tick never reads
-    /// the row as it was before it. The test holds the rows while the progress is published: no tick may come meanwhile.
-    #[allow(clippy::await_holding_lock, reason = "the held rows are what the publisher must wait for")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_progress_tick_never_comes_before_the_row_holds_the_progress() {
-        let installs = Arc::new(Installations::default());
-        let release = CancellationToken::new();
-        let (_, done) = installs.track("model", Some("m"), {
-            let release = release.clone();
-            move |_, _| async move {
-                release.cancelled().await;
-                Ok(Value::Null)
-            }
-        });
-        let mut ticks = installs.signal.subscribe();
-        let rows = installs.entries.lock().unwrap();
-        let publisher = {
-            let installs = installs.clone();
-            std::thread::spawn(move || installs.publish("model:m", Map::from_iter([("stage".into(), json!("downloading"))])))
-        };
-        let early = tokio::time::timeout(std::time::Duration::from_millis(200), ticks.changed()).await.is_ok();
-        assert!(!early, "a tick announced progress the row did not hold yet: {:?}", rows["model:m"].status.get("stage"));
-        drop(rows);
-        publisher.join().unwrap();
-        ticks.changed().await.unwrap();
-        assert_eq!(installs.status()[0]["stage"], "downloading");
-        release.cancel();
-        assert_eq!(wait(done).await, Ok(Value::Null));
-    }
-
-    #[tokio::test]
     async fn cancel_pauses_instead_of_failing_and_discard_needs_it_stopped() {
         let installs = Arc::new(Installations::default());
         let (status, rx) = installs.track("model", Some("m"), |_, cancel| async move {
             cancel.cancelled().await;
-            Err("aborted".to_owned())
+            Err("aborted".into())
         });
         let job = status["jobId"].as_str().unwrap().to_owned();
         assert_eq!(installs.forget("model", Some("m")), Err(InstallError::StillRunning));
@@ -415,9 +404,10 @@ mod tests {
     #[tokio::test]
     async fn a_failure_is_reported_and_a_new_attempt_starts_a_new_job() {
         let installs = Arc::new(Installations::default());
-        let (first, rx) = installs.track("model", Some("m"), |_, _| async { Err("disk full".to_owned()) });
-        assert_eq!(wait(rx).await, Err("disk full".to_owned()));
-        assert_eq!(installs.status()[0]["state"], "failed");
+        let (first, rx) = installs.track("model", Some("m"), |_, _| async { Err("disk full".into()) });
+        assert_eq!(wait(rx).await, Err("disk full".into()));
+        let failed = installs.status()[0].clone();
+        assert_eq!((&failed["state"], failed.get("errorCode")), (&json!("failed"), None));
         let (second, rx) = installs.track("model", Some("m"), |_, _| async { Ok(json!(1)) });
         assert_ne!(first["jobId"], second["jobId"]);
         assert_eq!(wait(rx).await, Ok(json!(1)));

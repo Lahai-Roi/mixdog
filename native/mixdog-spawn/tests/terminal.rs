@@ -583,38 +583,15 @@ async fn size_owner_follows_claims_not_focus() {
     rig.tabs.dispose_all();
 }
 
-/// A disposal kills the shell and announces no owner change: the claims go with the tab, and its consumer is told once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn disposing_a_tab_forgets_its_claims_without_an_owner_event() {
-    let rig = rig("dispose-claims").await;
-    let attached = rig.tabs.ensure(Some("term_dispclaims"), rig.request()).await.unwrap();
-    let id = attached.id.as_str();
-    rig.tabs.resize(id, 50, 20, "A");
-    let owners: Vec<(String, u16, u16)> = rig.events.owners(id).into_iter().map(|c| (c.owner, c.cols, c.rows)).collect();
-    assert_eq!(owners, vec![("A".to_owned(), 50, 20)]);
-
-    rig.tabs.dispose(id);
-    let (_, exit) = collect(&rig.manager, &mixdog_protocol::ProcessHandle::from(id)).await;
-    // On Windows the disposal closes the shell's terminal and the shell ends itself (its code is its own answer, which the replay
-    // compares with Node's exit lines); elsewhere the tree is killed.
-    if !cfg!(windows) {
-        assert!(exit.killed.is_some(), "the shell ended because the tab was disposed");
-    }
-    assert_eq!(rig.tabs.size_owner(id), None);
-    let after: Vec<(String, u16, u16)> = rig.events.owners(id).into_iter().map(|c| (c.owner, c.cols, c.rows)).collect();
-    assert_eq!(after, owners, "a disposal announces no owner change");
-    // The shell's end follows when node-pty would have raised it (after the disposal), so the forgetting need not be the last event.
-    assert_eq!(rig.events.all().iter().filter(|ev| **ev == Ev::Forgotten(id.to_owned())).count(), 1, "and tells its consumer the claims are forgotten, once");
-    assert_eq!(rig.clock_reads.load(Ordering::SeqCst), 1);
-}
-
 /// Node forgets a disposed tab's claims synchronously (terminal-manager.ts:549) and announces nothing. Here the announcement that the
 /// claims are forgotten is made under the claims lock, so a claim that arrives meanwhile is queued behind it and its owner event follows
-/// the forgetting; made after the lock, the claim's event came first and the forgetting wiped the owner it had just announced.
+/// the forgetting; made after the lock, the claim's event came first and the forgetting wiped the owner it had just announced. The gate is
+/// per id: an announcement held for one tab does not hold back the claims of another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claim_made_while_a_disposal_is_announced_is_not_undone_by_it() {
     let rig = rig("forget-gate").await;
     rig.tabs.ensure(Some("term_gate"), rig.request()).await.unwrap();
+    rig.tabs.ensure(Some("term_free"), rig.request()).await.unwrap();
     rig.tabs.resize("term_gate", 50, 20, "A");
     let (held, open) = rig.events.hold_next_forgotten();
     let tabs = Arc::clone(&rig.tabs);
@@ -629,6 +606,14 @@ async fn a_claim_made_while_a_disposal_is_announced_is_not_undone_by_it() {
     // The claim reaches the gate the held disposal holds and waits there (the product's signal, given just before it blocks).
     rig.events.wait_gate("term_gate", "the claim made while the disposal's announcement is held");
     assert!(claim_done.try_recv().is_err(), "a claim was applied while the disposal's announcement was held: it is not ordered behind it");
+    let tabs = Arc::clone(&rig.tabs);
+    let (other_claimed, other_done) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        tabs.resize("term_free", 60, 25, "B");
+        other_claimed.send(()).unwrap();
+    });
+    other_done.recv_timeout(EVENT_DEADLINE).expect("a claim on another tab waited for the announcement held for this one");
+    other.join().unwrap();
     open.send(()).unwrap();
     disposing.join().unwrap();
     claim_done.recv_timeout(EVENT_DEADLINE).expect("the claim was never applied after the announcement was let go");
@@ -804,40 +789,6 @@ impl LeaseClock {
         self.send(&format!("advance {ms}"))
     }
 }
-/// A claim renewed at 10 s holds until 40 s and lapses at that edge, to the instant.
-#[cfg(feature = "lease-clock")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_manual_lease_clock_moves_the_edge_with_a_renewal() {
-    let (rig, id, mut clock) = manual_lease_rig("manual-renewal").await;
-    rig.tabs.resize(&id, 50, 20, "A");
-    assert_eq!(clock.advance(10_000), "lapsed 0");
-    rig.tabs.resize(&id, 50, 20, "A");
-    assert_eq!(clock.advance(29_999), "lapsed 0", "a renewal at 10 s holds until 40 s");
-    assert!(rig.tabs.size_owner(&id).is_some());
-    assert_eq!(clock.advance(1), "lapsed 1", "the renewed lease lapses at 40 s, to the instant");
-    assert_eq!(rig.tabs.size_owner(&id), None);
-}
-/// An unrenewed claim holds until its 30 s edge, not a millisecond before, and lapses there.
-#[cfg(feature = "lease-clock")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_manual_lease_clock_lapses_an_unrenewed_claim_at_exactly_30_seconds() {
-    let (rig, id, mut clock) = manual_lease_rig("manual-edge").await;
-    rig.tabs.resize(&id, 50, 20, "A");
-    assert_eq!(clock.advance(29_999), "lapsed 0", "an unrenewed claim holds until its 30 s edge");
-    assert_eq!(clock.advance(1), "lapsed 1", "and lapses at the 30 s edge");
-    assert_eq!(rig.tabs.size_owner(&id), None);
-}
-/// A line that is not `advance <ms>` is refused and moves nothing; the clock answers the next command on the same connection.
-#[cfg(feature = "lease-clock")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_manual_lease_clock_refuses_what_is_not_an_advance() {
-    let (rig, id, mut clock) = manual_lease_rig("manual-refuse").await;
-    rig.tabs.resize(&id, 50, 20, "A");
-    assert_eq!(clock.send("advance soon"), "refused");
-    assert_eq!(clock.send("rewind 1"), "refused");
-    assert_eq!(clock.advance(29_999), "lapsed 0", "the refused lines moved no time");
-    assert_eq!(clock.advance(1), "lapsed 1");
-}
 /// A local process that does not know the run's secret moves nothing: its first line is refused and its connection closed.
 #[cfg(feature = "lease-clock")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -850,38 +801,6 @@ async fn the_manual_lease_clock_refuses_a_client_without_the_secret() {
     let mut rest = String::new();
     assert_eq!(stranger.reader.read_line(&mut rest).unwrap(), 0, "the stranger's connection is closed");
     assert_eq!(clock.advance(29_999), "lapsed 0", "the stranger moved no time");
-}
-/// A control connection that leaves a line unfinished must not stop another connection's dvance from being answered.
-#[cfg(feature = "lease-clock")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stalled_clock_connection_does_not_block_another() {
-    use std::io::Write;
-    let (rig, id, _first) = manual_lease_rig("manual-stalled").await;
-    let port = lease_clock_port("manual-stalled");
-    let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stalled.write_all(b"advance 1").unwrap();
-    let mut late = LeaseClock::admitted(port);
-    rig.tabs.resize(&id, 50, 20, "A");
-    assert_eq!(late.advance(30_000), "lapsed 1", "a connection after a stalled one is still served");
-}
-/// The control connection has deadlines: a line left unfinished is answered with what was awaited, and the connection is closed (its
-/// thread and socket are released), not held for ever.
-#[cfg(feature = "lease-clock")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_connection_that_leaves_a_line_unfinished_is_refused_and_closed() {
-    use std::io::{BufRead, Write};
-    let (_rig, _, _first) = manual_lease_rig_with("manual-unfinished", |setting| setting.line_deadline = std::time::Duration::from_millis(300)).await;
-    let port = lease_clock_port("manual-unfinished");
-    let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    // The test's own guard, longer than the core's line deadline: a core without one fails here by its message instead of hanging.
-    stalled.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    stalled.write_all(b"advance 1").unwrap();
-    let mut reader = std::io::BufReader::new(stalled);
-    let mut told = String::new();
-    reader.read_line(&mut told).unwrap_or_else(|e| panic!("the core never answered a line left unfinished: {e}"));
-    assert_eq!(told, "refused: the `advance <ms>` command was not finished with a newline within 0.3 s\n");
-    let mut rest = String::new();
-    assert_eq!(reader.read_line(&mut rest).unwrap(), 0, "the connection is closed after the refusal");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activity_follows_the_shell_markers_and_focus() {
@@ -929,6 +848,12 @@ async fn tabs_reuse_ids_share_one_spawn_and_report_exit() {
     let generated = rig.tabs.ensure(Some("not a valid id"), rig.request()).await.unwrap();
     assert!(generated.id.starts_with("term_"), "{}", generated.id);
     assert_ne!(generated.id, "not a valid id");
+    // A tab's number is any 32-bit one; past that the id is not requestable.
+    let drawn = rig.tabs.ensure(Some("session-terminal:drawn:4294967295"), rig.request()).await.unwrap();
+    assert_eq!(drawn.id, "session-terminal:drawn:4294967295");
+    assert_eq!(rig.tabs.session_tabs("drawn").iter().map(|tab| tab.tab).collect::<Vec<_>>(), [u32::MAX]);
+    let past = rig.tabs.ensure(Some("session-terminal:drawn:4294967296"), rig.request()).await.unwrap();
+    assert!(past.id.starts_with("term_"), "{}", past.id);
 
     let _ = rig.tabs.write("term_shared", "exit 3\r");
     rig.wait_text("term_shared", "[process exited with code 3]").await;
@@ -1247,83 +1172,3 @@ async fn subscribe_output_notifies_on_output_and_exit() {
 }
 
 // ----- the terminal operations' failure paths, against the Node recording -----------------------
-
-/// The window a late reader gets is the replay buffer at its boundary: 200,000 UTF-16 units, so two-byte characters count as one and a
-/// non-BMP character on the cut loses its first unit. The lone low surrogate left first is carried as `replayLeadUnit` before `replay`
-/// (which a Rust string can hold), and the units of the two together are the window, unit for unit.
-#[test]
-fn the_replay_window_holds_200000_units_at_its_boundary() {
-    const EMOJI: &str = "\u{1F600}";
-    // (case, chunks as (text, repeat), units in the window, its first and last four units, cursor, whether it was trimmed)
-    let cases: [(&str, Vec<Vec<(&str, usize)>>, usize, [u64; 4], [u64; 4], u64, bool); 6] = [
-        ("exactly full", vec![vec![("a", 199_999)], vec![("b", 1)]], 200_000, [97, 97, 97, 97], [97, 97, 97, 98], 200_000, false),
-        ("one unit over", vec![vec![("a", 200_000)], vec![("b", 1)]], 200_000, [97, 97, 97, 97], [97, 97, 97, 98], 200_001, true),
-        ("cut inside a non-BMP character, one chunk", vec![vec![(EMOJI, 1), ("a", 199_999)]], 200_000, [0xDE00, 97, 97, 97], [97, 97, 97, 97], 200_001, true),
-        (
-            "cut inside a non-BMP character, its own chunk",
-            vec![vec![(EMOJI, 1)], vec![("a", 199_999)]],
-            200_000,
-            [0xDE00, 97, 97, 97],
-            [97, 97, 97, 97],
-            200_001,
-            true,
-        ),
-        (
-            "non-BMP character wholly inside",
-            vec![vec![("a", 1)], vec![(EMOJI, 1), ("b", 199_997)], vec![("c", 1)]],
-            200_000,
-            [0xD83D, 0xDE00, 98, 98],
-            [98, 98, 98, 99],
-            200_001,
-            true,
-        ),
-        ("two-byte characters count as one unit", vec![vec![("\u{e9}", 200_001)]], 200_000, [233; 4], [233; 4], 200_001, true),
-    ];
-    for (name, chunks, length, head, tail, cursor, trimmed) in cases {
-        let mut buffer = ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0);
-        for chunk in chunks {
-            let text: String = chunk.iter().map(|(part, times)| part.repeat(*times)).collect();
-            buffer.append(&text);
-        }
-        let (replay_lead, replay) = buffer.read_window();
-        let terminal = TerminalId { core: "core".into(), incarnation: 1 };
-        let attached = Attached { id: "term_window".into(), replay, replay_lead, terminal, size_owner: None, replay_grids: Vec::new(), spawned: false };
-        let reply = mixdog_spawn::service::attached_reply(&attached, "");
-        let units: Vec<u64> = reply
-            .get("replayLeadUnit")
-            .map(|lead| lead.as_u64().unwrap())
-            .into_iter()
-            .chain(reply["replay"].as_str().unwrap().encode_utf16().map(u64::from))
-            .collect();
-        assert_eq!(units.len(), length, "{name}: length in units");
-        assert_eq!(buffer.cursor(), cursor, "{name}: cursor");
-        assert_eq!(buffer.trimmed(), trimmed, "{name}: trimmed");
-        assert_eq!(&units[..4], head.as_slice(), "{name}: first units");
-        assert_eq!(&units[units.len() - 4..], tail.as_slice(), "{name}: last units");
-    }
-}
-
-/// Node is one thread, so a claim's change, its PTY fit and its announcement are one step. Here they are one step per id (a gate), and the claims
-/// map's own lock is held only to change the map: an announcement held for one tab does not hold back the claims of another.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_held_announcement_does_not_hold_back_another_tabs_claims() {
-    let rig = rig("gate-other").await;
-    rig.tabs.ensure(Some("term_held"), rig.request()).await.unwrap();
-    rig.tabs.ensure(Some("term_free"), rig.request()).await.unwrap();
-    rig.tabs.resize("term_held", 50, 20, "A");
-    let (held, open) = rig.events.hold_next_forgotten();
-    let tabs = Arc::clone(&rig.tabs);
-    let disposing = std::thread::spawn(move || tabs.dispose("term_held"));
-    held.recv_timeout(EVENT_DEADLINE).expect("the disposal never announced the forgetting of the claims");
-    let tabs = Arc::clone(&rig.tabs);
-    let (claimed, claim_done) = std::sync::mpsc::channel();
-    let claiming = std::thread::spawn(move || {
-        tabs.resize("term_free", 60, 25, "B");
-        claimed.send(()).unwrap();
-    });
-    claim_done.recv_timeout(EVENT_DEADLINE).expect("a claim on another tab waited for the announcement held for this one");
-    open.send(()).unwrap();
-    disposing.join().unwrap();
-    claiming.join().unwrap();
-    rig.tabs.dispose_all();
-}

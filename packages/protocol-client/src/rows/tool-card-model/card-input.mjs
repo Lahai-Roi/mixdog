@@ -1,3 +1,4 @@
+import { shownTaskStart } from '../../shared/task-notification-envelope.mjs';
 import { formatElapsed } from '../time-format.mjs';
 import { clipPlain, MIN_RESULT_LINE_CHARS, RESULT_LINE_HARD_MAX } from './inline-text.mjs';
 import { clampFailureCount } from './terminal-status.mjs';
@@ -23,6 +24,7 @@ export function readCardInput(input = {}, options = {}) {
     categories = {},
     doneCategories = null,
     headerFinalized = true,
+    startedTask = null,
   } = input;
   const nowMs = Number(input.nowMs || Date.now());
   const truncate = typeof options.truncate === 'function' ? options.truncate : clipPlain;
@@ -34,10 +36,11 @@ export function readCardInput(input = {}, options = {}) {
 
   const groupCount = Math.max(1, Number(count || 1));
   const doneCount = Math.max(0, Math.min(groupCount, Number(completedCount ?? (result == null ? 0 : groupCount))));
-  const rt = trimTrailing(result);
   const rawRt = trimTrailing(rawResult);
   const pending = doneCount < groupCount;
   const startedAtMs = Number(startedAt || 0);
+  const trimmed = trimTrailing(result);
+  const rt = trimmed && shownTaskStart(trimmed);
   const completedAtMs = Number(completedAt || 0);
   const endMs = pending ? nowMs : completedAtMs || nowMs;
   const elapsedMs = startedAtMs ? Math.max(0, endMs - startedAtMs) : 0;
@@ -64,6 +67,7 @@ export function readCardInput(input = {}, options = {}) {
     callFailedCount: clampFailureCount(callErrorCount, groupCount, false),
     exitFailedCount: clampFailureCount(exitErrorCount, groupCount, false),
     unknownCount: clampFailureCount(unknownCount, groupCount, false),
+    startedTask,
   };
 }
 

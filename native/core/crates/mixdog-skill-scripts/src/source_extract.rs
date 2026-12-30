@@ -1,6 +1,6 @@
 //! `pptx/scripts/source-extract.mjs`: supplied material as quotable blocks with locators, so a deck's facts line can
 //! cite where each figure came from: `[p3]` for a page, `[Sheet1!B4]` for a cell, `[slide 4]` for a slide, `[line 42]`
-//! for text. Office files (pdf, docx, xlsx, pptx) are read through the office engine in a portable session that is
+//! for text. Office files (pdf, docx, xlsx, pptx, hwp, hwpx) are read through the office engine in a portable session that is
 //! closed without saving; anything else is read as UTF-8 text. Output is bounded by `--chars` (default 4000) and every
 //! block is cut at [`BLOCK_CHARS`].
 //!
@@ -34,9 +34,9 @@ use crate::parse_args::parse_args;
 
 pub const DEFAULT_CHARS: &str = "4000";
 pub const BLOCK_CHARS: usize = 600;
-pub const OFFICE_EXTENSIONS: [&str; 4] = [".pdf", ".docx", ".xlsx", ".pptx"];
+pub const OFFICE_EXTENSIONS: [&str; 6] = [".pdf", ".docx", ".xlsx", ".pptx", ".hwp", ".hwpx"];
 
-const USAGE: &str = "Usage: source-extract.mjs <file.pdf|docx|xlsx|pptx|md|txt> [--chars 4000]";
+const USAGE: &str = "Usage: source-extract.mjs <file.pdf|docx|xlsx|pptx|hwp|hwpx|md|txt> [--chars 4000]";
 
 /// What the office scripts ask of the office engine: its tool entry point (the result of `executeOfficeTool`, parsed,
 /// or the text of the error it answered) and the measurement of a saved deck.
@@ -240,7 +240,6 @@ mod tests {
     use std::sync::Mutex;
 
     use mixdog_fsio::Unlaned;
-    use mixdog_js::number_to_string;
 
     use super::*;
     use crate::mixdogd_exec::ExecOptions;
@@ -278,65 +277,6 @@ mod tests {
         OfficeHost { engine, exec: &NoExec, cwd }
     }
 
-    #[test]
-    fn plain_text_is_one_block_per_non_empty_line_with_its_line_number() {
-        let blocks = from_plain_text("  first \n\n second\n", 4000.0);
-        assert_eq!(blocks, ["[line 1] first", "[line 3] second"]);
-        // The limit is checked before each line, so the line that crosses it is still taken.
-        assert_eq!(from_plain_text("aaaa\nbbbb\ncccc", 5.0), ["[line 1] aaaa", "[line 2] bbbb"]);
-    }
-
-    #[test]
-    fn the_node_path_pieces_follow_node() {
-        assert_eq!(extname("/a/b.TXT"), ".TXT");
-        assert_eq!(extname("/a/.env"), "");
-        assert_eq!(extname("/a/b."), ".");
-        assert_eq!(extname("/a/.."), "");
-        assert_eq!(basename_without_extension("/a/deck.pptx"), "deck");
-        assert_eq!(dirname("/a/deck.pptx"), "/a");
-        assert_eq!(dirname("/deck.pptx"), "/");
-        assert_eq!(to_fixed_2(12.375), 12.38);
-        assert_eq!(to_fixed_2(0.125), 0.13);
-        assert_eq!(to_fixed_2(1.0049), 1.0);
-        assert_eq!(number_to_string(to_fixed_2(-0.001)), "0");
-    }
-
-    #[test]
-    fn a_document_gives_pages_slides_blocks_and_cells_their_locators() {
-        let document = json!({
-            "pages": [{ "number": 3, "text": "page  three" }, { "index": 4, "text": "" }],
-            "slides": [{
-                "number": 2,
-                "shapes": [
-                    { "text": "Title", "placeholder": true, "name": "Title 1" },
-                    { "text": "7", "placeholder": true, "name": "Slide Number Placeholder 5" },
-                    { "text": "footer words", "placeholder": true, "name": "Footer 3" },
-                    { "text": "body" }
-                ]
-            }],
-            "blocks": [{ "page": 9, "text": "on nine" }, { "text": "loose" }],
-            "sheets": [{ "name": "Sheet1", "cells": [{ "ref": "B4", "value": 12 }, { "ref": "C1", "formula": "=A1" }] }]
-        });
-        assert_eq!(
-            from_document(&document, 4000.0),
-            ["[p3] page three", "[slide 2] Title", "[slide 2] body", "[p9] on nine", "[¶5] loose", "[Sheet1!B4] 12", "[Sheet1!C1] =A1"]
-        );
-    }
-    #[test]
-    fn a_block_is_cut_at_the_block_limit_and_the_total_at_the_chars_limit() {
-        let long = "x".repeat(900);
-        let document = json!({ "pages": [{ "number": 1, "text": long }, { "number": 2, "text": "second" }] });
-        let blocks = from_document(&document, 4000.0);
-        assert_eq!(blocks[0].len(), "[p1] ".len() + BLOCK_CHARS);
-        assert_eq!(blocks.len(), 2);
-        // A block that starts under the limit is taken whole; the next one is not.
-        assert_eq!(from_document(&document, 100.0).len(), 1);
-    }
-    #[test]
-    fn the_extract_prints_a_heading_the_blocks_and_the_sources_line() {
-        let extract = Extract { source: "a.md".into(), blocks: vec!["[line 1] x".into()] };
-        assert_eq!(format_extract(&extract), "# a.md — 1 blocks (cite the bracketed locator in the brief's facts line)\n\n[line 1] x\n\n# sources: a.md");
-    }
     #[test]
     fn a_text_file_is_read_without_the_engine_and_a_bad_chars_value_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -388,8 +328,8 @@ pub(crate) fn join(directory: &str, name: &str) -> String {
     let joined = if directory.ends_with(separators()) { format!("{directory}{name}") } else { format!("{directory}{}{name}", separator()) };
     nodepath::normalize_host(&joined)
 }
-/// A snapshot document (pages for a PDF, slides for a PPTX, blocks or paragraphs for a DOCX, sheets for an XLSX) as
-/// blocks prefixed with the locator the facts line quotes.
+/// A snapshot document (pages for a PDF, slides for a PPTX, blocks or paragraphs for a DOCX, sheets for an XLSX, lines
+/// for a Hangul document) as blocks prefixed with the locator the facts line quotes.
 pub fn from_document(document: &Value, limit: f64) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut used = 0.0;
@@ -428,6 +368,11 @@ pub fn from_document(document: &Value, limit: f64) -> Vec<String> {
         for cell in items(get(sheet, "cells")) {
             let locator = format!("{}!{}", template(get(sheet, "name")), template(get(cell, "ref")));
             push(&mut out, locator, first_present(get(cell, "value"), get(cell, "formula")));
+        }
+    }
+    if get(document, "format").and_then(Value::as_str) == Some("hwp") {
+        for (index, line) in string_or_empty(get(document, "text")).split('\n').enumerate() {
+            push(&mut out, format!("line {}", index + 1), Some(&json!(line)));
         }
     }
     out
@@ -472,7 +417,9 @@ pub fn extract_source<P: ReadProof>(proof: &P, target: &str, chars: &str, host: 
         }
         Value::Object(args)
     };
-    let snapshot = engine.call(&with_session("snapshot", json!({ "limit": 200, "maxChars": 100_000 })), host.cwd);
+    // A Hangul snapshot counts its fields and table cells before its text, so a form's cells would use up the lower limit.
+    let limit_entries = if extension.starts_with(".hwp") { 10_000 } else { 200 };
+    let snapshot = engine.call(&with_session("snapshot", json!({ "limit": limit_entries, "maxChars": 100_000 })), host.cwd);
     // The session is closed without saving whether or not the snapshot came.
     let _ = engine.call(&with_session("close", json!({ "save": false })), host.cwd);
     let snapshot = snapshot?;

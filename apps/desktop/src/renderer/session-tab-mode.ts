@@ -7,14 +7,20 @@ import { isMobileRemoteSurface, subscribeMobileSurface } from './mobile-surface'
  *  tab they hold, so switching loses nothing. */
 export type SessionTabMode = 'multiple' | 'single';
 
+/** A main tab that shows no conversation and that nothing leads back to with a single tab (Studio has its rail
+ *  entry): it stays open only while it is in front, and the close shortcut closes it. */
+export function isSingleTabView(kind: string): boolean {
+  return ['file', 'diff', 'pull-request', 'browser', 'terminal'].includes(kind);
+}
+
 const SESSION_TAB_MODE_KEY = 'mixdog.desktop.session-tab-mode.v1';
 const CHANGE_EVENT = 'mixdog:session-tab-mode-changed';
-const DEFAULT_MODE: SessionTabMode = 'multiple';
+const DEFAULT_MODE: SessionTabMode = 'single';
 let fallbackMode: SessionTabMode = DEFAULT_MODE;
 
-/** Unknown or missing stored values keep multiple tabs. */
+/** Unknown or missing stored values take the default. */
 function normalizeSessionTabMode(value: unknown): SessionTabMode {
-  return value === 'single' ? 'single' : DEFAULT_MODE;
+  return value === 'multiple' ? 'multiple' : DEFAULT_MODE;
 }
 
 /** The phone keeps its own header (one pill and a +) whatever the setting says. */
@@ -24,7 +30,7 @@ export function getSessionTabMode(): SessionTabMode {
   } catch {
     // Desktop-local layout preferences degrade to the in-memory value.
   }
-  return isMobileRemoteSurface() ? DEFAULT_MODE : fallbackMode;
+  return isMobileRemoteSurface() ? 'multiple' : fallbackMode;
 }
 
 export function setSessionTabMode(mode: SessionTabMode): boolean {

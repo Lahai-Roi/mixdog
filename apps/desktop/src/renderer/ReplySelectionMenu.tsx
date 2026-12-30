@@ -8,12 +8,13 @@ import { useMobileBack } from './mobile-back';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import {
   addReplyQuote,
-  MAX_REPLY_QUOTES,
+  focusQuotedComposer,
   quotedPassage,
   requestSideChat,
   selectionMenuPosition,
-  useReplyQuotes,
+  useReplyQuotesFull,
 } from './reply-quotes';
+import { glideOffset } from './transcript-list-end-glide';
 
 const REPLY_BODY = '.message.assistant .message-body';
 const HIGHLIGHT = 'reply-quote';
@@ -30,12 +31,6 @@ function pickedPassage(viewport: HTMLElement): Picked | null {
   if (!reply || reply !== replyOf(range.endContainer) || !viewport.contains(reply)) return null;
   const text = quotedPassage(selection.toString());
   return text ? { text, range: range.cloneRange() } : null;
-}
-
-function focusComposer(sessionId: string): void {
-  document
-    .querySelector<HTMLTextAreaElement>(`form.composer[data-composer-session-id="${CSS.escape(sessionId)}"] textarea`)
-    ?.focus();
 }
 
 export function ReplySelectionMenu({
@@ -56,7 +51,7 @@ export function ReplySelectionMenu({
   const menu = useRef<HTMLDivElement>(null);
   const askingRef = useRef(asking);
   askingRef.current = asking;
-  const quotesFull = useReplyQuotes(sessionId).length >= MAX_REPLY_QUOTES;
+  const quotesFull = useReplyQuotesFull(sessionId);
 
   const close = useCallback(() => {
     setPicked(null);
@@ -137,9 +132,12 @@ export function ReplySelectionMenu({
       };
       const size = { width: node.offsetWidth, height: node.offsetHeight };
       const frame = scroller.getBoundingClientRect();
-      const rects = [...picked.range.getClientRects()].filter(
-        (rect) => rect.width > 0 && rect.bottom > frame.top && rect.top < Math.min(frame.bottom, view.height)
-      );
+      // Rows still gliding to their places come to rest without a scroll that would tell of it.
+      const lower = glideOffset(picked.range.startContainer);
+      const drawn = [...picked.range.getClientRects()];
+      const rects = (
+        lower === 0 ? drawn : drawn.map(({ x, y, width, height }) => new DOMRect(x, y - lower, width, height))
+      ).filter((rect) => rect.width > 0 && rect.bottom > frame.top && rect.top < Math.min(frame.bottom, view.height));
       // The phone's keyboard may cover the passage while its question is typed: the field then rests on the keyboard.
       if (!rects.length && asking) {
         return setPlace({ left: Math.max(8, (view.width - size.width) / 2), top: view.height - size.height - 8 });
@@ -187,8 +185,7 @@ export function ReplySelectionMenu({
     if (!addReplyQuote(sessionId, picked.text)) return;
     window.getSelection()?.removeAllRanges();
     close();
-    // The phone's keyboard stays down: more passages may follow before the reply is typed.
-    if (!phone) focusComposer(sessionId);
+    focusQuotedComposer(sessionId);
   };
   const ask = () => {
     const text = question.trim();

@@ -69,7 +69,10 @@ pub struct NewTaskDraft {
     pub workflow_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestration_mode: Option<OrchestrationMode>,
-    /// Today's `DesktopNewTaskWorktree`.
+    /// Today's `DesktopNewTaskWorktree`. `newWorktree`, beside a `branch` and only for a core whose
+    /// `project/getProjectBranchMenu` says `acceptsNewWorktree`: `false` works in the checkout that holds the branch, else in the
+    /// project folder switched to it (`create` makes it there), and never makes a worktree; `true` makes a worktree with a new
+    /// branch that starts at `branch` and merges into it (with `create`: as without the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<JsonValue>,
     /// The name the user gave the draft: the task is created with it as the user's own title (`thread/name/set`'s), which no
@@ -627,6 +630,12 @@ pub struct ThreadForkParams {
     pub route: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact: Option<bool>,
+    /// A prompt's history position: the copy ends before that prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_position: Option<String>,
+    /// A reply's history position: the copy ends where that reply's turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_position: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2104,16 +2113,30 @@ pub struct SetupUiRequest {
 
 /// `setup/hostRequest`, to each Desktop window's own socket and never to a paired phone: a setup `status` read of the
 /// Desktop host's own state, which any of those windows may claim (`config/claimSetupRequest`) until its claim window ends.
+/// With `open`, to the apps that show its conversation, a paired phone included: the page the first that claims it opens, and
+/// completes with `{ result: { opened } }`; one that does not show the conversation answers `setup/declined`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
 pub struct SetupHostRequestParams {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<SetupOpenPage>,
+}
+
+/// The page `target` (a setup `open` target) for the person who has the conversation `thread_id` on screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SetupOpenPage {
+    pub thread_id: ThreadId,
+    pub target: String,
 }
 
 /// `setup/declined`, from a Desktop window: it was told the setup change `id` (its conversation's `setupUiRequest`) but does
 /// not show that conversation, so it will not claim it. The core answers the change once every window it told has declined
-/// or closed.
+/// or closed. A page to open is declined the same way, from a paired phone too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]

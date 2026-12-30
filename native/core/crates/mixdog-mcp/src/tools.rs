@@ -141,6 +141,9 @@ impl Tool for McpTool {
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let owner = ctx.thread_id.to_string();
+        if let Some(connector) = self.server.config().connector.as_deref().and_then(crate::connectors::connector) {
+            mixdog_rt::uses::note(connector.id);
+        }
         let kind = self.outbound_kind(&args);
         // Until the error below is scrubbed: an answer may echo the token the call was sent with after it rotated.
         let _secrets = self.server.hold_secrets();

@@ -16,6 +16,7 @@ mod clock_control;
 mod integration;
 mod markers;
 mod profiles;
+mod prompt_line;
 mod replay;
 mod tab;
 
@@ -64,6 +65,7 @@ pub use markers::MarkerScanner;
 pub use markers::Utf8Decoder;
 pub use profiles::ShellProfile;
 pub use profiles::ShellProfileInfo;
+pub use prompt_line::PromptLine;
 pub use replay::REPLAY_BUFFER_LIMIT;
 pub use replay::Replay;
 pub use replay::ReplayBuffer;
@@ -309,6 +311,12 @@ fn valid_id_chars(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The `<n>` of `session-terminal:<id>:<n>`: any 32-bit number, as a device draws one at random for a tab it adds.
+fn tab_number(suffix: &str) -> Option<u32> {
+    let written = suffix.bytes().all(|b| b.is_ascii_digit()) && !suffix.starts_with('0');
+    written.then(|| suffix.parse().ok()).flatten()
+}
+
 /// `term_[A-Za-z0-9_-]{1,120}` or `session-terminal:<id>[:<n>]`.
 fn requestable_id(id: &str) -> bool {
     if let Some(rest) = id.strip_prefix("term_") {
@@ -319,9 +327,7 @@ fn requestable_id(id: &str) -> bool {
     };
     match rest.split_once(':') {
         None => valid_id_chars(rest, 120),
-        Some((session, tab)) => {
-            valid_id_chars(session, 120) && (1..=3).contains(&tab.len()) && tab.bytes().all(|b| b.is_ascii_digit()) && !tab.starts_with('0')
-        }
+        Some((session, tab)) => valid_id_chars(session, 120) && tab_number(tab).is_some(),
     }
 }
 
@@ -552,7 +558,7 @@ impl TerminalTabs {
             .collect()
     }
 
-    fn is_disposed(&self) -> bool {
+    pub(crate) fn is_disposed(&self) -> bool {
         self.disposed.load(Ordering::Acquire)
     }
 
@@ -763,6 +769,7 @@ impl TerminalTabs {
                 scanner: plan.integration.map(|_| MarkerScanner::default()),
                 decoder: Utf8Decoder::default(),
                 activity: ActivityTracker::new(plan.integration == Some(Integration::Cmd)),
+                line: None,
                 exited: false,
                 paused_by: BTreeSet::new(),
                 size: (cols, rows),
@@ -835,16 +842,7 @@ impl TerminalTabs {
             .all_tabs()
             .into_iter()
             .filter_map(|tab| {
-                let number = if tab.id == base {
-                    1
-                } else {
-                    let suffix = tab.id.strip_prefix(&format!("{base}:"))?;
-                    let digits_ok = !suffix.is_empty() && !suffix.starts_with('0') && suffix.bytes().all(|b| b.is_ascii_digit());
-                    if !digits_ok {
-                        return None;
-                    }
-                    suffix.parse::<u32>().ok()?
-                };
+                let number = if tab.id == base { 1 } else { tab_number(tab.id.strip_prefix(&format!("{base}:"))?)? };
                 Some(SessionTab { tab: number, id: tab.id.clone(), shell: tab.shell.clone(), running: tab.running(), cwd: tab.cwd.clone() })
             })
             .collect();
@@ -965,6 +963,9 @@ impl TerminalTabs {
 
     fn note_input(tab: &Tab, data: &str) {
         let mut state = tab.lock();
+        if let Some(line) = state.line.as_mut() {
+            line.typed(data);
+        }
         let change = state.activity.input(data);
         tab.publish_after_output(&mut state, change);
     }
@@ -1167,9 +1168,6 @@ impl TerminalTabs {
 mod bounded_waits;
 #[cfg(all(test, feature = "core-test"))]
 mod lock_order;
-
-#[cfg(test)]
-mod relative_cwd;
 
 #[cfg(all(test, feature = "core-test"))]
 mod held_flush;

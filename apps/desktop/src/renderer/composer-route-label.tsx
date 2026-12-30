@@ -1,8 +1,7 @@
 import { lazyComponent } from './deferred-module';
-import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { t } from './i18n';
-import { getComposerStyle, subscribeComposerStyle } from './composer-style-preference';
 import { routeMenuTrigger } from './route-menu-trigger';
 
 const LazyComposerRouteChoices = lazyComponent(() =>
@@ -11,29 +10,58 @@ const LazyComposerRouteChoices = lazyComponent(() =>
 
 export type RouteLabelParts = { workflow: string; mode: string };
 
-/** This device's Display → Composer style. */
-export function useComposerStyle() {
-  return useSyncExternalStore(subscribeComposerStyle, getComposerStyle, () => 'detail' as const);
-}
-
-/** The label's parts when the composer style is "detail" and the conversation
- *  has a delegation mode; the workflow is empty while only one workflow exists
+/** The label's parts once the conversation has a delegation mode; the workflow is empty while only one workflow exists
  *  (useSessionRouteChoices leaves its row out then). */
-export function useRouteLabelParts(sessionChoices: RouteSessionChoice[] | undefined): RouteLabelParts | null {
-  const enabled = useComposerStyle() === 'detail';
-  const mode = enabled ? sessionChoices?.find((choice) => choice.id === 'orchestration-mode')?.valueLabel : '';
-  const workflow = enabled ? sessionChoices?.find((choice) => choice.id === 'workflow')?.valueLabel : '';
-  return useMemo(() => (mode ? { workflow: workflow || '', mode } : null), [mode, workflow]);
+export function routeLabelParts(sessionChoices: RouteSessionChoice[] | undefined): RouteLabelParts | null {
+  const labelOf = (id: string) => sessionChoices?.find((choice) => choice.id === id)?.valueLabel;
+  const mode = labelOf('orchestration-mode');
+  return mode ? { workflow: labelOf('workflow') || '', mode } : null;
 }
 
-/** In the composer's line the label stands in for the model trigger beside it
- *  and opens its menu. Under the card (`choices`) the model trigger is a row
- *  away, so the label opens its own menu of those choices. */
-export function ComposerRouteLabel({ parts, choices }: { parts: RouteLabelParts; choices?: RouteSessionChoice[] }) {
+/** The same parts as long as the choices are; none unless `enabled`. */
+export function useRouteLabelParts(
+  sessionChoices: RouteSessionChoice[] | undefined,
+  enabled: boolean
+): RouteLabelParts | null {
+  return useMemo(() => (enabled ? routeLabelParts(sessionChoices) : null), [enabled, sessionChoices]);
+}
+
+/** The label's mark and words, in the composer and on its settings page alike. */
+export function RouteLabelFace({ parts }: { parts: RouteLabelParts }) {
+  return (
+    <>
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+        <g fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <circle cx="8" cy="3.5" r="1.8" />
+          <circle cx="3.5" cy="12.5" r="1.8" />
+          <circle cx="12.5" cy="12.5" r="1.8" />
+          <path d="M8 5.3v2.7M8 8L4.6 10.9M8 8l3.4 2.9" />
+        </g>
+      </svg>
+      <span>
+        {parts.workflow && <span className="composer-route-label-workflow">{`${parts.workflow} · `}</span>}
+        {parts.mode}
+      </span>
+    </>
+  );
+}
+
+/** Beside the model trigger (`modelBeside`) the label stands in for it and
+ *  opens its menu. With that trigger elsewhere, or folded away, the label
+ *  opens its own menu of the `choices`. */
+export function ComposerRouteLabel({
+  parts,
+  choices,
+  modelBeside = false,
+}: {
+  parts: RouteLabelParts;
+  choices?: RouteSessionChoice[];
+  modelBeside?: boolean;
+}) {
   const title = parts.workflow ? `${parts.workflow} · ${parts.mode}` : parts.mode;
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const own = Boolean(choices?.length);
+  const own = !modelBeside && Boolean(choices?.length);
   return (
     <>
       <button
@@ -46,22 +74,12 @@ export function ComposerRouteLabel({ parts, choices }: { parts: RouteLabelParts;
         aria-haspopup={own ? 'menu' : undefined}
         aria-expanded={own ? open : undefined}
         onClick={(event) => {
-          if (own) setOpen((value) => !value);
-          else routeMenuTrigger(event.currentTarget)?.click();
+          const model = own ? null : routeMenuTrigger(event.currentTarget);
+          if (model) model.click();
+          else setOpen((value) => !value);
         }}
       >
-        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-          <g fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-            <circle cx="8" cy="3.5" r="1.8" />
-            <circle cx="3.5" cy="12.5" r="1.8" />
-            <circle cx="12.5" cy="12.5" r="1.8" />
-            <path d="M8 5.3v2.7M8 8L4.6 10.9M8 8l3.4 2.9" />
-          </g>
-        </svg>
-        <span>
-          {parts.workflow && <span className="composer-route-label-workflow">{`${parts.workflow} · `}</span>}
-          {parts.mode}
-        </span>
+        <RouteLabelFace parts={parts} />
       </button>
       {open && choices && (
         <LazyComposerRouteChoices

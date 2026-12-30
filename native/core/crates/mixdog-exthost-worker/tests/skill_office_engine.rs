@@ -16,6 +16,8 @@ use mixdog_skill_scripts::source_extract::run_source_extract;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::hwp_fixture;
+
 struct NoExec;
 
 impl ExecRunner for NoExec {
@@ -68,24 +70,18 @@ fn source_extract_quotes_a_real_deck_with_slide_locators() {
 }
 
 #[test]
-fn source_extract_quotes_a_real_workbook_by_cell_and_a_real_document_by_block() {
+fn source_extract_quotes_a_real_hangul_document_by_line() {
     let dir = tempfile::tempdir().expect("temp dir");
     let engine = engine();
-    let book = create(&engine, dir.path(), "book.xlsx", json!([{ "op": "set_range", "range": "A1:B2", "values": [["Region", "Revenue"], ["Korea", 120]] }]));
-    let out = run_extract(&engine, dir.path(), &[&book]);
-    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("B2] 120"), "{}", out.stdout);
-    assert!(out.stdout.contains("A2] Korea"), "{}", out.stdout);
-
-    let doc = create(
-        &engine,
-        dir.path(),
-        "doc.docx",
-        json!([{ "op": "append_text", "text": "Heading one", "style": "Heading1" }, { "op": "append_text", "text": "Body paragraph about margin." }]),
-    );
-    let out = run_extract(&engine, dir.path(), &[&doc]);
-    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("Body paragraph about margin."), "{}", out.stdout);
+    let body = ["한국 보고서", "매출은 12% 늘었다"].map(|text| hwp_fixture::p(&hwp_fixture::t(text))).concat();
+    let cells: Vec<_> = (0..300).map(|at| hwp_fixture::cell(at / 10, at % 10, "x")).collect();
+    let body = body + &hwp_fixture::p(&hwp_fixture::table(30, 10, &cells));
+    for (name, bytes) in [("report.hwp", hwp_fixture::hwp(&body)), ("report.hwpx", hwp_fixture::hwpx(&body))] {
+        mixdog_testkit::write(dir.path().join(name), bytes);
+        let out = run_extract(&engine, dir.path(), &[name]);
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        assert!(out.stdout.contains("[line 1] 한국 보고서\n[line 2] 매출은 12% 늘었다\n"), "{}", out.stdout);
+    }
 }
 
 #[test]
@@ -96,16 +92,6 @@ fn source_extract_answers_the_engines_refusal_of_a_file_it_cannot_open() {
     let out = run_extract(&engine, dir.path(), &[&dir.path().join("broken.pptx").to_string_lossy()]);
     assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
     assert!(!out.stderr.is_empty());
-}
-
-#[test]
-fn the_measurement_of_a_real_deck_is_its_issues_and_its_snapshot() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let engine = engine();
-    let path = deck(&engine, dir.path());
-    let measured = engine.measure(Path::new(&path)).expect("the deck measures");
-    assert_eq!(measured.document["slides"].as_array().map(Vec::len), Some(2), "{}", measured.document);
-    assert!(measured.issues.iter().all(|issue| issue["severity"] != "error"), "a clean authored deck has no error: {:?}", measured.issues);
 }
 
 #[test]

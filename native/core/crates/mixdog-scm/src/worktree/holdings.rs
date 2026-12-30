@@ -23,10 +23,9 @@ use crate::worktree::manager::is_snapshot;
 use crate::worktree::measure::covered_by;
 use crate::worktree::merge::parse_status_entries;
 use crate::worktree::registry::WorktreeRecord;
+use crate::worktree::removal::FULL_STATUS;
 use crate::worktree::removal::no_index_refresh;
 
-/// Submodules count whatever `ignore` their settings say.
-const FULL_STATUS: [&str; 6] = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"];
 /// The staged state against HEAD, content included.
 const STAGED: [&str; 8] = ["diff-index", "--cached", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z", "HEAD"];
 /// Commits no remote branch reaches. A tag fetched from the remote may ask once too often: nothing here tells it from the user's own.
@@ -277,7 +276,7 @@ impl Worktrees {
         }
         let listing = self.scm().git.text(cancel, &path, &["ls-files", "-s", "-v", "-z"], &RunOptions::listing()).await?;
         let IndexListing { submodules, hidden } = index_listing(&listing).ok_or_else(|| errors::busy_text("The index could not be read.".into()))?;
-        unsaid.edits.extend(self.hidden_edits(&path, hidden, cancel).await?.iter().map(|name| under(folder, name)));
+        unsaid.edits.extend(self.flagged_edits(&path, hidden, cancel).await?.iter().map(|name| under(folder, name)));
         let mut found = Vec::new();
         for (submodule, git_folder) in self.checked_out(&path, submodules, cancel).await? {
             seen.extend(git_folder);
@@ -307,7 +306,7 @@ impl Worktrees {
         let (ignored, changed): (Vec<_>, Vec<_>) = parse_status_entries(&status).into_iter().partition(|(code, _)| code == "!!");
         if !ignored.is_empty() {
             unsaid.ignored.extend(ignored.iter().map(|(_, name)| under(folder, name)));
-            unsaid.artefacts.extend(dependency_artefacts(self.scm(), cancel, path).await?.iter().map(|artefact| under(folder, artefact)));
+            unsaid.artefacts.extend(dependency_artefacts(self.scm(), cancel, path).await?.iter().map(|found| under(folder, &found.artefact)));
         }
         if !changed.is_empty() {
             unsaid.state.push(self.staged(path, cancel).await?);
@@ -362,7 +361,7 @@ impl Worktrees {
 
     /// Of the files `hidden` behind index flags, the ones on disk whose content is not the index's. A sparse checkout flags
     /// thousands of files that are not there at all.
-    async fn hidden_edits(&self, path: &Path, mut hidden: Vec<(String, String)>, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
+    async fn flagged_edits(&self, path: &Path, mut hidden: Vec<(String, String)>, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
         if hidden.is_empty() {
             return Ok(Vec::new());
         }
@@ -413,14 +412,18 @@ impl Worktrees {
             state.push(self.staged(&path, cancel).await?);
         }
         dirty.extend(self.modified_include_copies(record, cancel).await?);
-        let mut artefacts = if ignored.is_empty() { Vec::new() } else { dependency_artefacts(self.scm(), cancel, &path).await? };
+        let mut artefacts: Vec<String> = if ignored.is_empty() {
+            Vec::new()
+        } else {
+            dependency_artefacts(self.scm(), cancel, &path).await?.into_iter().map(|found| found.artefact).collect()
+        };
         let unsaid = self.unsaid(record, cancel).await?;
         dirty.extend(unsaid.edits);
         ignored.extend(unsaid.ignored);
         artefacts.extend(unsaid.artefacts);
         unreadable.extend(unsaid.unreadable);
         state.extend(unsaid.state);
-        let ignored = self.unreproducible_ignored(record, ignored, artefacts, cancel).await?;
+        let (ignored, _) = self.unreproducible_ignored(record, ignored, artefacts, cancel).await?;
         Ok(Holdings { dirty, ignored, submodules: unsaid.submodules, unreadable, state })
     }
 

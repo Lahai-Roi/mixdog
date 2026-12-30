@@ -21,16 +21,19 @@ import {
   type ComponentProps,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 
 import { agentPoolStore } from './agent-activity-model';
+import { useListedSessions } from './app-session-catalog';
 import type { TranscriptItem } from './desktop-types';
 import { showErrorToast } from './desktop-toast-emit';
 import { t } from './i18n';
@@ -48,6 +51,7 @@ import {
   visualizeCardCalls,
   visualizeCardGone,
   visualizeCardKind,
+  visualizeCardHeldPicture,
   visualizeCardLiveThumbnail,
   visualizeCardNewest,
   visualizeCardOwnVersion,
@@ -70,6 +74,7 @@ import {
   TurnRowsContext,
 } from './TurnChangesCard';
 export { PreviewedTurnChangesCard };
+import { forkSourcesAt } from './session-fork-groups';
 import { HeightSeat } from './transcript-height-motion';
 import type { ChatInlinePreviews as ChatInlinePreviewsComponent } from './transcript-visualize-inline';
 import { chatInlineMode, chatInlineScripted, toggleChatInline, useChatInlineExpanded } from './visualize-chat-inline';
@@ -113,6 +118,7 @@ import {
   reopenVisualizeTargets,
   requestVisualizeVersion,
   revealVisualizeTab,
+  subscribe as subscribeVisualizeStates,
   useVisualizeState,
   useVisualizeStatePending,
   useVisualizeHeldCalls,
@@ -184,6 +190,45 @@ async function openCall(sessionId: string, call: VisualizeCardCall): Promise<voi
     : reopenVisualizeTargets(sessionId, tabId, call.targets, call.label, { exact: call.exactTargets }));
 }
 
+/** Whether the tile has been on screen since it had `question` to ask ('' for none): a picture is asked for only then. */
+function useTileSeen(tile: RefObject<HTMLElement | null>, question: string): boolean {
+  const [seen, setSeen] = useState('');
+  const waits = question !== '' && seen !== question;
+  useEffect(() => {
+    if (!waits || !tile.current || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setSeen(question);
+    });
+    observer.observe(tile.current);
+    return () => observer.disconnect();
+  }, [waits, question, tile]);
+  // IntersectionObserver is missing only in test DOMs.
+  return !waits || typeof IntersectionObserver === 'undefined';
+}
+
+/** The tab of the conversation a fork inherited `call` from: the fork's own panel holds none until the card is opened there. */
+function inheritedTab(sourceId: string, call: VisualizeCardCall): VisualizeTabView | null {
+  const state = visualizeStateFor(sourceId);
+  if (call.preview) return visualizeTabForTargets(state, call.targets, call.exactTargets);
+  const tab = visualizeCardTab(state, call);
+  return tab?.id === call.tabId ? tab : null;
+}
+
+/** Whose panel an inherited card's picture is in, and its tab there; `wanted` while the card has no tab of its own. */
+function useInheritedTab(
+  sessionId: string,
+  call: VisualizeCardCall,
+  wanted: boolean
+): { sourceId: string; tab: VisualizeTabView | null } {
+  const sources = useListedSessions((rows) => (wanted ? forkSourcesAt(rows, sessionId, call.at).join('\n') : ''));
+  // The nearest one that has it; one whose state is still to be read may be that, and is read for being followed.
+  const nearest = () =>
+    sources.split('\n').find((id) => id && (isVisualizeStatePending(id) || inheritedTab(id, call))) ?? '';
+  const sourceId = useSyncExternalStore(subscribeVisualizeStates, nearest, () => '');
+  useVisualizeState(sourceId);
+  return { sourceId, tab: sourceId ? inheritedTab(sourceId, call) : null };
+}
+
 function tileState(closed: boolean, newest: boolean): string {
   if (closed) return 'closed';
   return newest ? 'open' : 'folded';
@@ -214,6 +259,8 @@ function VisualizeTile({
     () => true
   );
   const tab = visualizeCardTab(state, call);
+  const inherited = useInheritedTab(sessionId, call, tab === null);
+  const picturedTab = tab ?? inherited.tab;
   // A tile is drawn closed only when the host recorded it gone at turn end, or
   // when the panel state is settled and not holding this call and has no live
   // tab for it. Never draw it closed merely because panel state or a turn hold
@@ -221,34 +268,46 @@ function VisualizeTile({
   const callHeld = Boolean(call.callId && heldCalls?.has(call.callId)) || (heldSince !== null && call.at >= heldSince);
   const closed =
     !call.preview && (visualizeCardGone(state.goneOpens, call) || (tab === null && !statePending && !callHeld));
-  const version = cardVersion(sessionId, call, tab, newest);
+  const version = inherited.tab
+    ? cardVersion(inherited.sourceId, call, inherited.tab, false)
+    : cardVersion(sessionId, call, tab, newest);
   const unkeptLive = Boolean(newest && tab && tab.version == null && tab.liveUnkept);
   // The picture of this version, taken when its turn ended: from the tab while
   // it has it, else the copy saved under that version (a closed tile, an
   // earlier one, a restart), else asked of the host once. An unkept live reload
   // stays on placeholder until its own live picture (version 0) exists.
-  const tabId = tab?.id ?? '';
-  const liveUrl = visualizeCardLiveThumbnail(tab, version);
+  const tabId = picturedTab?.id ?? '';
+  const liveUrl = visualizeCardLiveThumbnail(picturedTab, version);
+  const { held, id: heldId } = visualizeCardHeldPicture(picturedTab, version);
+  const namedTab = call.tabId || tabId;
+  const line =
+    namedTab && (!unkeptLive || held) ? visualizeCardThumbnailLine({ ...call, tabId: namedTab }, version) : '';
+  const asks = Boolean(tabId && (version || held)) && (!liveUrl || picturedTab?.thumbnailOffline === true);
+  const tileRef = useRef<HTMLButtonElement>(null);
+  const seen = useTileSeen(tileRef, asks ? `${line}|${heldId}` : '');
   const picture = useThumbnailPicture(
     sessionId,
-    call.tabId && !unkeptLive ? visualizeCardThumbnailLine(call, version) : '',
-    liveUrl ? { url: liveUrl, temporary: tab?.thumbnailOffline } : undefined,
-    tabId && version ? () => readVisualizeVersionThumbnail(sessionId, tabId, version) : undefined
+    line,
+    liveUrl ? { url: liveUrl, temporary: picturedTab?.thumbnailOffline } : undefined,
+    asks && seen
+      ? () => readVisualizeVersionThumbnail(tab ? sessionId : inherited.sourceId, tabId, version)
+      : undefined,
+    heldId
   );
   // Once the tab is gone (a restart too) nothing says which version, or for a preview which tab, the card stood for:
   // such a card's last picture is also kept under the card itself.
   const namesVersion = !call.preview && version === (call.version ?? 0);
-  const ownLine = tab ? Boolean(picture && !picture.temporary) && !namesVersion : !picture;
+  const ownLine = picturedTab ? Boolean(picture && !picture.temporary) && !namesVersion : !picture;
   const last = usePersistedThumbnail(
     sessionId,
     ownLine ? `visualize|card|${call.callId ?? call.id}` : '',
-    tab ? picture?.url : undefined
+    picturedTab ? picture?.url : undefined
   );
-  const thumbnail = picture?.url ?? (tab ? undefined : last);
-  const kind = visualizeCardKind(call, tab);
+  const thumbnail = picture?.url ?? (picturedTab ? undefined : last);
+  const kind = visualizeCardKind(call, picturedTab);
   const Icon = KIND_ICONS[kind.kind];
   const problems = tab?.problems?.length ?? 0;
-  const title = callTitle(call, tab);
+  const title = callTitle(call, picturedTab);
   const panelOnScreen = useVisualizePanelOnScreen(sessionId);
   const shown = Boolean(tab && newest && panelOnScreen && state.active === tab.id);
   // The picture carries only "New", "Undone" (when reverted), and "Version N":
@@ -263,11 +322,12 @@ function VisualizeTile({
   const inlineExpanded = useChatInlineExpanded(sessionId).includes(call.id);
   const tile = (
     <button
+      ref={tileRef}
       type="button"
       aria-label={tileAriaLabel}
       aria-current={shown ? 'true' : undefined}
       className={`transcript-visualize-tile${closed ? ' is-closed' : ''}${shown ? ' is-shown' : ''}`}
-      title={closed ? t('Open again in the side panel') : t('Show in the side panel')}
+      title={closed ? t('Open again in the utility panel') : t('Show in the utility panel')}
       data-visualize-card={tileState(closed, newest)}
       data-badge={reverted ? undefined : call.badge}
       data-reverted={reverted ? 'true' : call.changeState === 'unknown' ? 'unknown' : undefined}

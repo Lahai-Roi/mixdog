@@ -178,6 +178,9 @@ impl SearchHost for MixedHost {
     fn session_id(&self, thread: &ThreadId) -> Option<String> {
         Some(thread.as_str().to_owned())
     }
+    fn spend_owner(&self, session: &str) -> String {
+        if session == "thread-acp" { "lead-1".into() } else { session.to_owned() }
+    }
 }
 
 struct ScriptedAcpBackend {
@@ -226,24 +229,6 @@ fn search_request() -> NativeSearchRequest {
         max_results: 3,
         prompt: "Search rust release".into(),
     }
-}
-
-#[tokio::test]
-async fn unwired_acp_backend_reports_unavailable() {
-    let host = Arc::new(MixedHost {
-        main: json!({ "provider": "acp-antigravity", "model": "gemini-3-flash" }),
-        stored: json!({ "provider": "default", "model": "default" }),
-        hosted_replies: Arc::default(),
-        hosted_seen: Arc::default(),
-        acp_ready_error: None,
-    });
-    let ledger = Arc::new(Ledger::default());
-    let sinks = NativeSearchUsageSinks::new();
-    let search = HostedWebSearch::new(ConfiguredSearchRoutes::new(host.clone()), ProviderSearchSender::new(host, sender_deps(ledger.clone(), sinks)));
-
-    let err = search.search(search_request(), CancellationToken::new()).await.unwrap_err();
-    assert!(matches!(err, NativeSearchError::Unavailable(ref msg) if msg.contains("acp-antigravity")), "{err:?}");
-    assert!(ledger.0.lock().unwrap().is_empty(), "an unwired backend writes no ledger row");
 }
 
 #[tokio::test]
@@ -339,12 +324,14 @@ async fn unavailable_acp_candidate_falls_through_to_next_candidate_and_fails_una
         hosted_seen: Arc::default(),
         acp_ready_error: None,
     });
+    let ledger = Arc::new(Ledger::default());
     let search = HostedWebSearch::new(
         ConfiguredSearchRoutes::new(host.clone()),
-        ProviderSearchSender::new(host, sender_deps(Arc::new(Ledger::default()), NativeSearchUsageSinks::new())),
+        ProviderSearchSender::new(host, sender_deps(ledger.clone(), NativeSearchUsageSinks::new())),
     );
     let err = search.search(search_request(), CancellationToken::new()).await.unwrap_err();
     assert!(matches!(err, NativeSearchError::Unavailable(ref msg) if msg.matches("acp-antigravity").count() == 2), "{err:?}");
+    assert!(ledger.0.lock().unwrap().is_empty(), "an unwired backend writes no ledger row");
 }
 
 #[tokio::test]
@@ -444,7 +431,7 @@ async fn acp_search_normalizes_results_accounts_ledger_and_reports_usage_delta()
     let rows = ledger.0.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].provider, "acp-antigravity");
-    assert_eq!(rows[0].source_type, "native-web-search");
+    assert_eq!((rows[0].source_type.as_str(), rows[0].owner_session_id.as_deref()), ("native-web-search", Some("lead-1")));
     assert_eq!(rows[0].output, 45.0);
     assert_eq!(rows[0].cache_read, 30.0);
     drop(rows);

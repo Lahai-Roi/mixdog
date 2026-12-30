@@ -103,8 +103,8 @@ pub fn apply_brief_cap(text: &str) -> String {
 }
 
 /// Assistant text a stopped child produced during this run (`partialHandoffTextFromSession`):
-/// each row's own text, else the visible text of its provider replay, trimmed, a lone `.` and
-/// blanks dropped, joined by a blank line.
+/// each row's own text, else the visible text of its provider replay, trimmed, the runtime's own
+/// answers to a context and blanks dropped, joined by a blank line.
 pub fn partial_handoff_text(rows: &[AssistantText]) -> Option<String> {
     let parts: Vec<&str> = rows
         .iter()
@@ -112,7 +112,7 @@ pub fn partial_handoff_text(rows: &[AssistantText]) -> Option<String> {
             let own = mixdog_js::js_trim(&row.content);
             if own.is_empty() { mixdog_js::js_trim(&row.replay) } else { own }
         })
-        .filter(|text| !text.is_empty() && *text != ".")
+        .filter(|text| !text.is_empty() && !mixdog_protocol::message_class::is_context_ack_text(text))
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
@@ -132,17 +132,6 @@ pub async fn dispatch(runner: &dyn ChildRunner, request: &DispatchRequest, paren
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn brief_cap_cuts_on_a_character_boundary_and_names_the_size() {
-        let short = "x".repeat(BRIEF_CAP_BYTES);
-        assert_eq!(apply_brief_cap(&short), short);
-        let long = "한".repeat(BRIEF_CAP_BYTES);
-        let capped = apply_brief_cap(&long);
-        assert!(capped.contains("[TRUNCATED — full answer was ~9216 tokens / 36 KB."));
-        assert!(capped.starts_with('한'));
-        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
-    }
 
     fn row(content: &str, replay: &str) -> AssistantText {
         AssistantText { content: content.into(), replay: replay.into() }

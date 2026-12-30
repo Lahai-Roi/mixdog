@@ -1,6 +1,7 @@
 import type { RecordValue } from './desktop-types';
 import type { ComposerAttachment } from './composer-support';
 import { discardReplacedPayloads } from './composer-draft';
+import { mediaFormat } from '../shared/media-formats';
 import { canonicalPromptFileMimeType, PDF_MIME_TYPE } from '../shared/prompt-limits';
 import { withoutIslandGitRequests } from './island-git-request-text';
 import { asRecord } from './text-format';
@@ -14,6 +15,9 @@ function createRestoredIdAllocator(reservedIds: Set<number>, sequence: { current
     return id;
   };
 }
+
+const sourceOf = ({ sourcePath }: RecordValue): { sourcePath?: string } =>
+  typeof sourcePath === 'string' && sourcePath ? { sourcePath } : {};
 
 function tidyText(text: string): string {
   return text
@@ -59,6 +63,7 @@ function restoreImageAttachments(
       mimeType: String(image.mediaType || 'image/png'),
       data: image.content,
       token: '',
+      ...sourceOf(image),
       ...(typeof image.metadataText === 'string' && image.metadataText ? { metadataText: image.metadataText } : {}),
       ...(typeof image.originalRef === 'string' && /^[a-f0-9]{64}$/.test(image.originalRef)
         ? {
@@ -73,25 +78,29 @@ function restoreImageAttachments(
   return { attachments, text: textValue };
 }
 
+/** What each token of the restored text becomes. All are renamed in one pass once every attachment has its id: one
+ *  rename never lands on another's token. */
+type TokenNames = Map<string, string>;
+
 function restorePastedTextAttachments(
   value: RecordValue,
   text: string,
-  uniqueId: RestoredIdAllocator
-): { attachments: ComposerAttachment[]; text: string } {
+  uniqueId: RestoredIdAllocator,
+  names: TokenNames
+): ComposerAttachment[] {
   const attachments: ComposerAttachment[] = [];
-  let textValue = text;
   for (const [key, raw] of Object.entries(asRecord(value.pastedTexts) || {})) {
     const pasted = asRecord(raw);
     if (!pasted || typeof pasted.text !== 'string') continue;
     const rawId = Number(pasted.id || key) || 0;
-    const pastedMatch = textValue.match(new RegExp(`\\[Pasted text #${rawId}(?: \\+\\d+ lines)?\\]`));
-    const fileMatch = textValue.match(new RegExp(`\\[File #${rawId}(?:: [^\\]\\r\\n]+)?\\]`));
+    const pastedMatch = text.match(new RegExp(`\\[Pasted text #${rawId}(?: \\+\\d+ lines)?\\]`));
+    const fileMatch = text.match(new RegExp(`\\[File #${rawId}(?:: [^\\]\\r\\n]+)?\\]`));
     const source = pasted.source === 'file' || (!pastedMatch && Boolean(fileMatch)) ? 'file' : 'paste';
     const match = source === 'file' ? fileMatch : pastedMatch;
     if (!match) continue;
     const id = uniqueId(rawId);
     const token = id === rawId ? match[0] : match[0].replace(`#${rawId}`, () => `#${id}`);
-    if (token !== match[0]) textValue = textValue.replace(match[0], () => token);
+    names.set(match[0], token);
     attachments.push({
       id,
       name: String(pasted.filename || (source === 'file' ? `File ${id}` : `Pasted text ${id}`)),
@@ -100,9 +109,10 @@ function restorePastedTextAttachments(
       data: pasted.text,
       token,
       source,
+      ...sourceOf(pasted),
     });
   }
-  return { attachments, text: textValue };
+  return attachments;
 }
 
 /**
@@ -118,9 +128,10 @@ export function restoreAttachmentsFromRecord(
 ): { attachments: ComposerAttachment[]; text: string } {
   const uniqueId = createRestoredIdAllocator(ids.reservedIds, ids.sequence);
   const images = restoreImageAttachments(value, withoutIslandGitRequests(restoredText), uniqueId, ids.sequence);
-  const texts = restorePastedTextAttachments(value, images.text, uniqueId);
-  const restored = [...images.attachments, ...texts.attachments];
-  let textValue = texts.text;
+  const names: TokenNames = new Map();
+  const texts = restorePastedTextAttachments(value, images.text, uniqueId, names);
+  const restored = [...images.attachments, ...texts];
+  let textValue = images.text;
   if (restored.some((attachment) => attachment.kind === 'image') && textValue.includes('[Image]')) {
     textValue = textValue
       .split('\n')
@@ -128,11 +139,11 @@ export function restoreAttachmentsFromRecord(
       .join('\n')
       .trim();
   }
-  textValue = restoreFileAttachments(value, textValue, restored, uniqueId);
+  textValue = restoreFileAttachments(value, textValue, restored, uniqueId, names);
   return { attachments: restored, text: textValue };
 }
 
-type StoredFile = { id: number; name: string; mimeType: string; data: string };
+type StoredFile = { id: number; name: string; mimeType: string; data: string; sourcePath?: string };
 
 /** File parts a record carries: the `pastedFiles` table (keyed by id) and any
  *  `file` parts of a structured `content` array (matched to a token by name). */
@@ -146,13 +157,20 @@ function storedFiles(value: RecordValue): StoredFile[] {
       name: String(file.filename || file.name || ''),
       mimeType: String(file.mimeType || ''),
       data: file.data,
+      ...sourceOf(file),
     });
   }
   if (Array.isArray(value.content)) {
     for (const raw of value.content) {
       const part = asRecord(raw);
       if (part?.type !== 'file' || typeof part.data !== 'string' || !part.data) continue;
-      files.push({ id: 0, name: String(part.filename || ''), mimeType: String(part.mimeType || ''), data: part.data });
+      files.push({
+        id: 0,
+        name: String(part.filename || ''),
+        mimeType: String(part.mimeType || ''),
+        data: part.data,
+        ...sourceOf(part),
+      });
     }
   }
   return files;
@@ -168,38 +186,42 @@ function restoreFileAttachments(
   value: RecordValue,
   text: string,
   restored: ComposerAttachment[],
-  uniqueId: RestoredIdAllocator
+  uniqueId: RestoredIdAllocator,
+  names: TokenNames
 ): string {
-  let textValue = text;
-  const keptTokens = new Set(restored.map((attachment) => attachment.token));
   for (const file of storedFiles(value)) {
-    const mimeType = canonicalPromptFileMimeType(file.mimeType);
-    if (!mimeType || !file.name) continue;
+    // A file of any type travels as a file part, a large text and an archive among them.
+    const mimeType = canonicalPromptFileMimeType(file.mimeType) || file.mimeType || 'application/octet-stream';
+    if (!file.name) continue;
     const idPattern = file.id > 0 ? String(file.id) : String.raw`\d+`;
-    const match = new RegExp(`\\[(PDF|File) #(${idPattern}): ${escapeRegExp(file.name)}\\]`).exec(textValue);
-    if (!match || keptTokens.has(match[0])) continue;
+    const tokens = new RegExp(`\\[(PDF|File) #(${idPattern}): ${escapeRegExp(file.name)}\\]`, 'g');
+    // Files of one name have a token each.
+    const match = [...text.matchAll(tokens)].find(([token]) => !names.has(token));
+    if (!match) continue;
     const rawId = Number(match[2]);
     const id = uniqueId(rawId);
     const isPdf = mimeType === PDF_MIME_TYPE;
     const token = `[${isPdf ? 'PDF' : 'File'} #${id}: ${file.name}]`;
-    if (token !== match[0]) textValue = textValue.replace(match[0], () => token);
-    keptTokens.add(token);
+    names.set(match[0], token);
     restored.push({
       id,
       name: file.name,
-      kind: isPdf ? 'pdf' : 'office',
+      kind: isPdf ? 'pdf' : mediaFormat(mimeType) ? 'media' : 'office',
       mimeType,
       data: file.data,
       token,
+      ...sourceOf(file),
     });
   }
   let dropped = false;
-  const kept = textValue.replace(new RegExp(FILE_TOKEN_SOURCE, 'g'), (token) => {
-    if (keptTokens.has(token)) return token;
+  const sources = [...[...names.keys()].map(escapeRegExp), FILE_TOKEN_SOURCE];
+  const kept = text.replace(new RegExp(sources.join('|'), 'g'), (token) => {
+    const name = names.get(token);
+    if (name !== undefined) return name;
     dropped = true;
     return ' ';
   });
-  return dropped ? tidyText(kept) : textValue;
+  return dropped ? tidyText(kept) : kept;
 }
 
 /**

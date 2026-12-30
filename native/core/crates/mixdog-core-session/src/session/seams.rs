@@ -203,8 +203,9 @@ pub trait SensitiveMarks: Send + Sync + 'static {
     /// Calls `listener` whenever `thread` gains a sensitive value, until the returned guard
     /// drops.
     fn on_marked(&self, thread: &ThreadId, listener: Box<dyn Fn() + Send + Sync>) -> Box<dyn Send>;
-    /// `redactSettledText`: what of streaming `text` can be journaled now, the thread's values redacted.
-    fn redact_settled(&self, thread: &ThreadId, text: &str) -> String;
+    /// `redactSettledText`: what of streaming `text` can be journaled now, the thread's values redacted; the byte offsets
+    /// `places` in the text become those in what is journaled.
+    fn redact_settled(&self, thread: &ThreadId, text: &str, places: &mut [usize]) -> String;
 
     /// `rememberSensitiveValues(sessionId, executionCalls)` (`loop/tool-phase.mjs:49`): the values the sensitive fills of
     /// `calls` (`{name, arguments}` objects, the execution view) carry are marked for `thread`, before any of the calls is
@@ -396,7 +397,27 @@ pub enum PageAt {
     Before(String),
     /// That record, then the records newer than it.
     After(String),
+    /// The record at this place, then the records newer than it.
+    At(RecordPlace),
 }
+
+/// Where a record of a thread's lineage is stored: the log that holds it, and its ordinal there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordPlace {
+    pub session: String,
+    pub ordinal: u64,
+}
+
+/// The names of a log's rows, by ordinal, from the bodies below the ordinal `below`.
+#[derive(Clone, Debug)]
+pub struct RowsNamed {
+    pub session: String,
+    pub below: u64,
+    pub names: Vec<(u64, Vec<String>)>,
+}
+
+/// The history revision places were read at, and those of each name asked for.
+pub type ItemPlaces = (u64, Vec<Vec<RecordPlace>>);
 
 /// One stored page asked of [`ThreadStore::history_page`]: `records` records at `at` (beside the named record itself).
 #[derive(Clone, Debug)]
@@ -637,7 +658,7 @@ pub trait ThreadStore: Send + Sync + 'static {
     /// unknown or deleted one.
     fn queued_ids(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError>;
 
-    /// The `log_id` of a session `read_header` found.
+    /// The `log_id` of a session `read_header` found, or of a base, deleted or not.
     fn read_log_id(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<String, CoreError>;
 
     /// What the session of `head` left unfinished; `None` for nothing, and for a store that keeps no files.
@@ -806,6 +827,24 @@ pub trait ThreadStore: Send + Sync + 'static {
     /// stored result has no record. A store without an index of its rows finds none.
     fn call_results(&self, _lane: &InLane<InteractiveIo>, _id: &ThreadId, _calls: &[(u64, String)]) -> Result<(u64, Vec<ItemRecord>), CoreError> {
         Ok((0, Vec::new()))
+    }
+
+    /// For each of `asked` (an id a client holds for a row, and the ids a call it names may be stored under),
+    /// the records that can show the row, oldest first. `None`: the store indexes no rows.
+    fn item_places(&self, _lane: &InLane<InteractiveIo>, _id: &ThreadId, _asked: &[(String, Vec<String>)]) -> Result<Option<ItemPlaces>, CoreError> {
+        Ok(None)
+    }
+
+    /// The next names of the thread's rows the index does not hold yet, read from the stored bodies in one bounded job, for
+    /// [`put_names`](Self::put_names); `None` once it holds them all. An index written by an earlier build lacks those of a reply's
+    /// later parts.
+    fn missing_names(&self, _lane: &InLane<InteractiveIo>, _id: &ThreadId) -> Result<Option<RowsNamed>, CoreError> {
+        Ok(None)
+    }
+
+    /// Writes `names` to the index; the next [`missing_names`](Self::missing_names) goes on after them.
+    fn put_names(&self, _names: RowsNamed) -> futures::future::BoxFuture<'static, Result<(), CoreError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// The thread's live prompts a rewind can name, older than the ordinal `before`, newest first, with the history
@@ -1291,9 +1330,16 @@ pub trait NewThreadPlace: Send + Sync + 'static {
     /// `touchProject(path)` of `submitNewTask`: the Project becomes the most recently selected once the first prompt is accepted.
     async fn touch_project(&self, path: &str) -> Result<(), String>;
     /// `createNewTask`'s worktree step, before the first prompt (`session-host-lifecycle.ts:847-897`): the created
-    /// `thread` enters the draft's `worktree` (`{branch?, create?, confirmLarge?, fromDefault?}`) through the workspace
-    /// service. `input` is the start's `initialInput` (its prompt titles the worktree, its submission id keys it).
-    async fn enter_worktree(&self, thread: &ThreadId, worktree: &Value, input: Option<&Value>, cancel: &CancellationToken) -> Result<(), CoreError>;
+    /// `thread` enters the draft's `worktree` (`{branch?, create?, newWorktree?, confirmLarge?, fromDefault?}`) through the
+    /// workspace service. `input` is the start's `initialInput` (its prompt titles the worktree, its submission id keys it). The
+    /// answer holds a folder the task shares with others on its branch: the caller keeps it until the first turn runs.
+    async fn enter_worktree(
+        &self,
+        thread: &ThreadId,
+        worktree: &Value,
+        input: Option<&Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn Send>>, CoreError>;
 }
 
 /// `refreshEmptySessionToolPolicy()` (`tool-policy-refresh.mjs`): an empty, idle Lead thread's tool surface and prompt are
@@ -1303,6 +1349,12 @@ pub trait NewThreadPlace: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait EmptyToolSurface: Send + Sync + 'static {
     async fn refresh_empty(&self, thread: &ThreadId) -> Result<bool, String>;
+
+    /// The same for a thread not stored yet, whose first record keeps the answer: `header` with its prompt and tools composed. It
+    /// starts with a conversation, whose thinking is owed a rebind when they are not what `header` came with.
+    async fn compose_unstored(&self, _thread: &ThreadId, header: mixdog_store::schema::record::Header) -> Result<mixdog_store::schema::record::Header, String> {
+        Ok(header)
+    }
 }
 
 /// What a room member's thread tells the room it sits in. Each call carries the room id and comes

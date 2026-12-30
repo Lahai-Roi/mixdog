@@ -41,6 +41,10 @@ use mixdog_js::math::max;
 use mixdog_js::math::min;
 use mixdog_js::math::round;
 
+mod by_day;
+
+pub use by_day::quota_values_by_day;
+
 const MINUTE: f64 = 60_000.0;
 const HOUR: f64 = 60.0 * MINUTE;
 // Codex reports its reset as a countdown, so one window's reset drifts by the request latency
@@ -212,6 +216,15 @@ pub const LAST_READINGS_SQL: &str = "SELECT ts,seen_until FROM quota_samples WHE
 /// Every reading of one window, oldest first.
 pub const WINDOW_ROWS_SQL: &str = "SELECT ts,seen_until,used_pct,reset_at,rolling FROM quota_samples WHERE provider=?1 AND account=?2 AND label=?3 ORDER BY ts";
 
+/// The last reading of a limit by `at`: when it was last confirmed by then, and the percent used, none where its window had been
+/// reset by then.
+pub fn quota_reading_at(conn: &Connection, provider: &str, account: &str, label: &str, at: i64) -> Result<Option<(i64, Option<f64>)>> {
+    let last = "SELECT seen_until,CASE WHEN reset_at<=?4 AND seen_until<reset_at THEN NULL ELSE used_pct END FROM quota_samples
+         WHERE provider=?1 AND account=?2 AND label=?3 AND ts<=?4 ORDER BY ts DESC LIMIT 1";
+    let reading = conn.prepare_cached(last)?.query_row(params![provider, account, label, at], |r| Ok((r.get::<_, i64>(0)?.min(at), r.get(1)?)));
+    Ok(reading.optional()?)
+}
+
 #[derive(Clone, Debug)]
 struct Series {
     provider: String,
@@ -282,6 +295,10 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn is_weekly(&self) -> bool {
+        is_weekly(&self.label)
+    }
+
     fn to_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("provider".into(), self.provider.clone().into());
@@ -364,6 +381,8 @@ struct Instance {
     intervals: Vec<Interval>,
     estimate: Option<Estimate>,
     value: Option<Estimate>,
+    /// As `value`, from the rises alone that ran at standard speed: what compares one plan with another.
+    standard: Option<Estimate>,
 }
 
 /// Readings grouped into limit windows. A run that never left zero is idle — no window was
@@ -1069,9 +1088,10 @@ fn calibrated_windows(all: &[Instance], listed: &[usize], shown: &[usize]) -> Ve
 fn covered_interval(from_ms: f64, to_ms: f64, points: f64, events: &[Event], longest_run: f64) -> Interval {
     let start = first_after(events, from_ms);
     let end = first_after(events, to_ms + longest_run);
-    let (mut cost, mut tokens, mut turns, mut priced) = (0.0, 0.0, 0.0, 0.0);
+    let (mut cost, mut tokens, mut turns, mut priced, mut standard) = (0.0, 0.0, 0.0, 0.0, true);
     for event in &events[start..end] {
         let f = event.fraction_in(from_ms, to_ms);
+        standard &= f <= 0.0 || SpeedTier::split_key(&event.model).1 == SpeedTier::Standard;
         cost += f * event.cost_usd;
         tokens += f * event.tokens;
         turns += f * event.turns;
@@ -1085,13 +1105,15 @@ fn covered_interval(from_ms: f64, to_ms: f64, points: f64, events: &[Event], lon
         weight = Weight::Tokens;
         total = tokens;
     }
-    Interval { from_ms, to_ms, points, cost_usd: cost, start, end, weight, total, external: 0.0, unattributed: 0.0, priced: turns > 0.0 && priced == turns }
+    let priced = turns > 0.0 && priced == turns;
+    Interval { from_ms, to_ms, points, cost_usd: cost, start, end, weight, total, external: 0.0, unattributed: 0.0, priced, standard }
 }
 
 /// A rise no record ran in: `external` points of outside use, the rest unattributed.
 fn uncovered_interval(from_ms: f64, to_ms: f64, points: f64, external: f64) -> Interval {
     let unattributed = points - external;
-    Interval { from_ms, to_ms, points, cost_usd: 0.0, start: 0, end: 0, weight: Weight::Turns, total: 0.0, external, unattributed, priced: false }
+    let (priced, standard) = (false, false);
+    Interval { from_ms, to_ms, points, cost_usd: 0.0, start: 0, end: 0, weight: Weight::Turns, total: 0.0, external, unattributed, priced, standard }
 }
 
 /// One window's readings told apart into Mixdog's rises, each with the records behind it, outside use and what the
@@ -1261,6 +1283,8 @@ fn allocate_quota(all: &mut [Instance], instances: &[usize], events: &[Event], f
         let newest_first: Vec<&Interval> = prior.iter().rev().filter(|i| is_value_evidence(i)).collect();
         let estimate = quota_value(&own, &newest_first, |rise| covering_records(rise, events));
         let value = estimate.clone().filter(|e| e.samples >= MIN_VALUE_SAMPLES);
+        let [own, newest_first] = [own, newest_first].map(|rises| rises.into_iter().filter(|rise| rise.standard).collect::<Vec<_>>());
+        let standard = quota_value(&own, &newest_first, |rise| covering_records(rise, events)).filter(|e| e.samples >= MIN_VALUE_SAMPLES);
         let instance = &mut all[index];
         instance.outside = 0.0;
         instance.outside_cost_usd = 0.0;
@@ -1295,6 +1319,7 @@ fn allocate_quota(all: &mut [Instance], instances: &[usize], events: &[Event], f
         instance.intervals = intervals;
         instance.estimate = estimate;
         instance.value = value;
+        instance.standard = standard;
     }
     // The stretches of a record that ran where no shown rise did are still its usage, with no share.
     for (index, ranges) in covered.iter_mut().enumerate() {
@@ -1452,7 +1477,7 @@ fn export_usage(usage: &Usage) -> Map<String, Value> {
     out.insert("unmeasuredTurns".into(), js_number(usage.unmeasured_turns));
     out.insert("costUsd".into(), rounded_cost(usage.cost_usd));
     out.insert("costUnpricedTurns".into(), js_number(max(0.0, usage.turns - usage.cost_known_turns)));
-    out.insert("cacheHitRate".into(), if unknown || prompt <= 0.0 { Value::Null } else { js_number(round_to(usage.cache_read / prompt, 4)) });
+    out.insert("cacheHitRate".into(), if unknown || prompt <= 0.0 { Value::Null } else { js_number(crate::stats::hit_share(usage.cache_read, prompt)) });
     out.insert(
         "outputTokensPerSecond".into(),
         if usage.speed_ms > 0.0 { js_number(round_to((usage.speed_output * 1000.0) / usage.speed_ms, 1)) } else { Value::Null },
@@ -1878,6 +1903,8 @@ pub(crate) fn read_quota_history(conn: &Connection, query: &QuotaHistoryQuery, n
     summary.insert("unattributed".into(), js_number(round_to(unattributed_total, 2)));
     put_cost_fields(&mut summary, totals.cost_usd, outside_cost_usd, totals.cost_known_turns < totals.turns);
     summary.insert("costPerPercent".into(), cost_per_percent.map_or(Value::Null, js_number));
+    let standard = focus.and_then(|f| f.standard.as_ref()).map(|e| js_number(round_to(e.cost_per_percent, 6)));
+    summary.insert("standardCostPerPercent".into(), standard.unwrap_or(Value::Null));
     summary.insert("estimateSamples".into(), shown_refs.iter().fold(0usize, |sum, i| sum + i.estimate.as_ref().map_or(0, |e| e.samples)).into());
     summary.insert("maxedOut".into(), peaks.iter().filter(|i| i.exhausted_at.is_some_and(|e| e >= domain_from && e <= domain_to)).count().into());
     out.insert("summary".into(), Value::Object(summary));
@@ -2075,9 +2102,15 @@ pub fn quota_text(value: Option<&str>) -> String {
     mixdog_js::slice_utf16(value.unwrap_or(""), 200)
 }
 
+/// The account and window [`get_quota_history`] answers `options` on, without reading the window; it need not be the one asked for.
+pub fn quota_selection(conn: &Connection, options: &QuotaHistoryOptions, in_use: &BTreeMap<String, String>) -> Result<Option<Selection>> {
+    let [provider, account, label] = [&options.provider, &options.account, &options.window].map(|text| quota_text(text.as_deref()));
+    Ok(pick_selection(&list_quota_series(conn)?, &provider, &account, &label, in_use))
+}
+
 /// `getQuotaHistory` over the ledger, before the account service adds its labels: a window
 /// list page when `page` is given, else the history of the named window or period.
-pub(crate) fn get_quota_history(conn: &Connection, options: &QuotaHistoryOptions, in_use: &BTreeMap<String, String>, now: i64) -> Result<Value> {
+pub fn get_quota_history(conn: &Connection, options: &QuotaHistoryOptions, in_use: &BTreeMap<String, String>, now: i64) -> Result<Value> {
     let provider = quota_text(options.provider.as_deref());
     let account = quota_text(options.account.as_deref());
     let label = quota_text(options.window.as_deref());
@@ -2131,6 +2164,7 @@ pub(crate) fn get_quota_history(conn: &Connection, options: &QuotaHistoryOptions
 mod tests {
     use super::*;
 
+    mod by_day;
     mod recorded;
 
     const MIN_MS: f64 = 60_000.0;
@@ -2424,6 +2458,20 @@ mod tests {
     }
 
     #[test]
+    fn an_account_without_a_weekly_window_is_told_before_any_window_is_read() {
+        let mut conn = ledger(&[]);
+        let sample = |account: &str, label: &str| sample_for("prov", account, label, START, 10.0, START + HOUR_MS);
+        record_quota_samples(&mut conn, &[sample("a", "5H"), sample("a", "7D"), sample("b", "5H"), sample("c", "W")]).unwrap();
+        for (account, picked, label, weekly) in [("a", "a", "7D", true), ("b", "b", "5H", false), ("c", "c", "W", true), ("none", "a", "7D", true)] {
+            let options = QuotaHistoryOptions { provider: Some("prov".into()), account: Some(account.into()), window: Some("7D".into()), ..Default::default() };
+            let selection = quota_selection(&conn, &options, &BTreeMap::new()).unwrap().unwrap();
+            assert_eq!((selection.account.as_str(), selection.label.as_str(), selection.is_weekly()), (picked, label, weekly));
+            let history = get_quota_history(&conn, &options, &BTreeMap::new(), (START + MIN_MS) as i64).unwrap();
+            assert_eq!(history["selection"], selection.to_value());
+        }
+    }
+
+    #[test]
     fn a_limit_its_account_is_read_twice_without_is_not_offered_until_it_is_reported_again() {
         let both = (serde_json::json!(["5H", "7D"]), serde_json::json!("5H"));
         let weekly_only = (serde_json::json!(["7D"]), serde_json::json!("7D"));
@@ -2537,6 +2585,21 @@ mod tests {
             assert_eq!(all[1].value.is_some(), shown, "{count} records");
             assert_eq!(all[1].estimate.as_ref().map(|e| e.samples), Some(count));
         }
+    }
+
+    #[test]
+    fn the_standard_value_leaves_out_the_rises_a_request_at_a_paid_speed_ran_in() {
+        let rows = (1..=20).map(|i| row(f64::from(i) * 5.0, f64::from(i))).collect();
+        let records = (1..=20).map(|i| {
+            let (tier, cost) = if i <= 10 { (SpeedTier::Standard, 1.0) } else { (SpeedTier::Ultrafast, 0.2) };
+            Event { model: tier.key("m"), ..record(START + f64::from(i) * 5.0 * MIN_MS, MIN_MS, cost) }
+        });
+        let mut all = vec![window(rows)];
+
+        allocate_quota(&mut all, &[0], &records.collect::<Vec<_>>(), &[], &[0]);
+
+        let [value, standard] = [&all[0].value, &all[0].standard].map(|e| e.as_ref().unwrap().cost_per_percent);
+        assert!((value - 0.6).abs() < 1e-9 && (standard - 1.0).abs() < 1e-9, "{value} {standard}");
     }
 
     /// Windows in a row, each rising by `points` in `rises` equal steps with a record at `rate` dollars a point behind

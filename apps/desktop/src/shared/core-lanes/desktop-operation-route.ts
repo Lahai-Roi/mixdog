@@ -3,9 +3,10 @@ import { isSessionRetentionSettingKey } from '../contract-settings';
 import { announcedEvent } from '../core-announcements';
 import type { DesktopSettingKey } from '../contract';
 import { desktopSettingPath, desktopSettingsFromConfig } from '../desktop-settings';
+import { replyStyleSetting } from '../reply-style';
 import { readSettingsChange } from '../settings-changed';
 import { notificationWriteMode } from '../notification-state';
-import { storedPinsState } from '../activity-rail-pins';
+import { savedActivityRailState } from '../activity-rail-layout';
 import { createProjectWatchRegistry } from '../project-watch-registry';
 import {
   defined,
@@ -20,12 +21,14 @@ import type { ProtocolConnection, ProtocolWindow } from '../../main/protocol/con
 import { coreErrorForWindow } from './core-error';
 import { remoteAccessInfo, remotePagedMember } from './remote-reads';
 import {
+  visualizeRemoteConversation,
   visualizeRemoteViewing,
   listConversationNotifications,
   notificationPreferencesState,
   type OperationHost,
   readActivityRailPins,
   readMarkdownDefaultView,
+  readReplyStyle,
   readSettings,
   readZoom,
   record,
@@ -139,6 +142,7 @@ const OPERATION_ROUTES: Readonly<Record<string, Mapper>> = {
 
   // desktop settings are keys of the Config actor (desktop-services.md §3)
   writeMarkdownDefaultView: ([, view]) => desktopWrite('desktop.editor.markdownDefaultView', view),
+  writeReplyStyle: ([style]) => desktopWrite('desktop.replyStyle', style),
   updateActivityRailPins: ([pins, initializeIfMissing]) => {
     // A flag that is not a boolean is refused before anything is written.
     if (initializeIfMissing !== undefined && typeof initializeIfMissing !== 'boolean') {
@@ -450,8 +454,9 @@ const CUSTOM_REPLY: Readonly<Record<string, Reply>> = {
   updateSessionRetention: savedSettings,
   updateZoom: (reply) => Number(written(reply)),
   writeMarkdownDefaultView: (reply) => written(reply),
+  writeReplyStyle: (reply) => replyStyleSetting(written(reply)),
   updateActivityRailPins: (reply) => {
-    const state = storedPinsState(written(reply));
+    const state = savedActivityRailState(reply);
     if (!state) throw new TypeError('The config write did not return valid activity rail pins.');
     return state;
   },
@@ -480,9 +485,11 @@ const SECTION_READS: Readonly<Record<string, SectionRead>> = {
   readActivityRailPins: (snapshot) => readActivityRailPins(snapshot),
   readZoom: () => readZoom(),
   readMarkdownDefaultView: (snapshot) => readMarkdownDefaultView(snapshot),
+  readReplyStyle: (snapshot) => readReplyStyle(snapshot),
   listConversationNotifications: (snapshot) => listConversationNotifications(snapshot, Date.now()),
   notificationPreferencesState: (snapshot, args, host) => notificationPreferencesState(snapshot, args, host),
   visualizeRemoteViewing: (snapshot, args) => visualizeRemoteViewing(snapshot, args),
+  visualizeRemoteConversation: (snapshot, args) => visualizeRemoteConversation(snapshot, args),
   remoteAccessInfo: (snapshot, args, _host, call) => remoteAccessInfo(snapshot, args, call),
   remoteAccessSettings: (snapshot, _args, _host, call) => remotePagedMember(snapshot, 'settings', call),
   remoteAccessListClaims: (snapshot, _args, _host, call) => remotePagedMember(snapshot, 'claims', call),
@@ -640,7 +647,8 @@ export function createOperationLane({
       // Node answers these at once and never fails them: a read that comes before the first app snapshot is folded
       // waits for it (the handshake's or close's own failure is the read's failure) and takes the snapshot from that client.
       const heldSections = async () => {
-        if (!protocol.whenAppSnapshot) throw new Error(`desktop operation ${name} needs the connection's held sections.`);
+        if (!protocol.whenAppSnapshot)
+          throw new Error(`desktop operation ${name} needs the connection's held sections.`);
         return protocol.whenAppSnapshot();
       };
       // Reads no section: it does not wait for the snapshot.

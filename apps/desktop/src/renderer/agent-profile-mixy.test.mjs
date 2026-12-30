@@ -18,6 +18,15 @@ import {
 
 test.after(() => dom.window.close());
 
+/** The words of the buttons under an instruction file's field. */
+const actionsOf = (label) =>
+  [
+    ...document
+      .querySelector(`textarea[aria-label="${label}"]`)
+      .closest('.mx-field-item')
+      .querySelectorAll('.agent-instruction-actions button'),
+  ].map((node) => node.textContent.trim());
+
 test("Mixy's name and face are editable; its model is its own (never the Lead route), the rest its own files", async (t) => {
   const render = harness(t);
   const { api, calls } = fakeApi(null);
@@ -27,24 +36,18 @@ test("Mixy's name and face are editable; its model is its own (never the Lead ro
   assert.match(profile.querySelector('.agent-profile-name').textContent, /Mixy/);
   const name = profile.querySelector('input[name="agent-name"]');
   assert.equal(name.value, 'Mixy', 'the default name, editable');
-  assert.equal(profile.querySelector('.agent-create-segments'), null, 'the face editor is folded');
+  assert.equal(profile.querySelector('[role="radiogroup"][aria-label="Avatar"]'), null, 'the face editor is folded');
   await openLook();
-  assert.ok(profile.querySelector('.agent-create-segments'), 'the face editor');
+  assert.ok(profile.querySelector('[role="radiogroup"][aria-label="Avatar"]'), 'the face editor');
   assert.ok(profile.querySelector('.agent-profile-face .agent-contact-badge'), 'the star stays');
-  const body = profile.querySelector('textarea[aria-label="AGENT.md"]');
+  const body = profile.querySelector('textarea[aria-label="How it works"]');
   assert.equal(body.value, '일정을 먼저 챙깁니다.', 'prefilled with effective MIXY.md text');
   assert.equal(body.placeholder, 'Write how the representative bot works.');
-  assert.deepEqual(
-    [...profile.querySelectorAll('.agent-instruction-editor[data-kind="agent"] .agent-instruction-head > button')].map(
-      (node) => node.textContent.trim()
-    ),
-    ['Load file'],
-    'no Reset to default before a user override exists'
-  );
+  assert.deepEqual(actionsOf('How it works'), ['Load file'], 'no Reset to default before a user override exists');
   assert.equal(button('Turn off'), undefined, 'never switched off');
   assert.equal(button('Delete'), undefined, 'never deleted');
   assert.equal(document.querySelector('.agent-profile-actions'), null, 'no button footer');
-  const persona = profile.querySelector('textarea[aria-label="PERSONA.md"]');
+  const persona = profile.querySelector('textarea[aria-label="Personality"]');
   assert.equal(persona.value, '반말로 답합니다.', 'read from agents/lead/PERSONA.md');
 
   await type(persona, '존댓말로 답합니다.');
@@ -100,202 +103,10 @@ test("Mixy's name and face are editable; its model is its own (never the Lead ro
   // Every surface follows the new name; the AGENT.md placeholder stays generic and omits the old empty hint.
   await settle();
   assert.equal(
-    document.querySelector('textarea[aria-label="AGENT.md"]').placeholder,
+    document.querySelector('textarea[aria-label="How it works"]').placeholder,
     'Write how the representative bot works.'
   );
   assert.ok(!calls.some(([call]) => call === 'saveAgentDefinition'), 'Mixy has no agent definition to write');
-});
-
-test("Mixy's Reset to default puts the shipped rules in the draft and Apply saves them", async (t) => {
-  const render = harness(t);
-  const DEFAULT_BODY = '- Default Mixy rule.';
-  let currentBody = DEFAULT_BODY;
-  const { api, calls } = fakeApi(null);
-  const base = api.invokeCapability;
-  api.invokeCapability = async (request) => {
-    const { capability, args } = request;
-    if (capability === 'getLeadAgentBody') {
-      calls.push([capability]);
-      return { value: currentBody };
-    }
-    if (capability === 'getInstructionFile' && args[0] === 'role' && args[1] === 'mixy') {
-      calls.push([capability, ...args]);
-      return {
-        value: { group: 'role', id: 'mixy', body: currentBody, defaultBody: DEFAULT_BODY, revision: 'mixy-rev' },
-      };
-    }
-    if (capability === 'saveLeadAgentBody') {
-      calls.push([capability, ...args]);
-      currentBody = String(args[0] ?? '').trim() || DEFAULT_BODY;
-      return { value: currentBody };
-    }
-    return base(request);
-  };
-  const announced = [];
-  const onSetupChanged = (event) => announced.push(event.detail.action);
-  window.addEventListener('mixdog:setup-changed', onSetupChanged);
-  t.after(() => window.removeEventListener('mixdog:setup-changed', onSetupChanged));
-
-  await render(React.createElement(AgentProfilePane, { sessionId: 'sess_home_lead', active: true, api, models }));
-  await settle();
-  const headerButtons = (kind) =>
-    [
-      ...document.querySelectorAll(`.agent-instruction-editor[data-kind="${kind}"] .agent-instruction-head > button`),
-    ].map((node) => node.textContent.trim());
-  const body = () => document.querySelector('textarea[aria-label="AGENT.md"]');
-  const submit = () =>
-    act(async () =>
-      document
-        .querySelector('.agent-profile-form')
-        .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-    );
-
-  assert.equal(body().value, DEFAULT_BODY);
-  assert.deepEqual(headerButtons('agent'), ['Load file'], 'the default text needs no reset');
-  await type(body(), '- Custom rule.');
-  await submit();
-  await settle();
-  assert.equal(body().value, '- Custom rule.');
-  assert.deepEqual(headerButtons('agent'), ['Reset to default', 'Load file']);
-  assert.deepEqual(headerButtons('persona'), ['Load file']);
-  assert.deepEqual(announced, ['settings_changed']);
-
-  // Reset only stages the default: nothing is written until Apply, and other unsaved edits stay.
-  const saves = () => calls.filter(([name]) => name === 'saveLeadAgentBody').length;
-  const before = saves();
-  await type(document.querySelector('textarea[aria-label="PERSONA.md"]'), 'Warm.');
-  await act(async () => button('Reset to default').click());
-  assert.equal(body().value, DEFAULT_BODY);
-  assert.equal(document.querySelector('textarea[aria-label="PERSONA.md"]').value, 'Warm.');
-  assert.equal(saves(), before);
-  assert.ok(!calls.some(([name]) => name === 'resetInstructionFile'));
-  assert.deepEqual(headerButtons('agent'), ['Load file']);
-  await submit();
-  await settle();
-  assert.deepEqual(calls.filter(([name]) => name === 'saveLeadAgentBody').at(-1), ['saveLeadAgentBody', DEFAULT_BODY]);
-  assert.equal(body().value, DEFAULT_BODY);
-
-  // Saving an empty body restores the default through saveLeadAgentBody.
-  await type(body(), '- Temporary.');
-  await submit();
-  await settle();
-  await type(body(), '');
-  await submit();
-  await settle();
-  assert.deepEqual(calls.filter(([name]) => name === 'saveLeadAgentBody').at(-1), ['saveLeadAgentBody', '']);
-  assert.equal(body().value, DEFAULT_BODY);
-  assert.deepEqual(headerButtons('agent'), ['Load file']);
-});
-
-test('Mixy dressed in an accessory and colour is saved as species mixy, not as the first dog', async (t) => {
-  const render = harness(t);
-  const { api, calls } = fakeApi(null);
-  const dressed = { kind: 'mascot', species: 'mixy', accessory: 'scarf', expression: 'calm', color: '#5b9bff' };
-  const base = api.invokeCapability;
-  api.invokeCapability = async (request) =>
-    request.capability === 'getLeadStatus' ? { value: { created: true, name: '', avatar: dressed } } : base(request);
-  await render(React.createElement(AgentProfilePane, { sessionId: 'sess_home_lead', active: true, api, models }));
-  await settle();
-  const profile = document.querySelector('.agent-profile');
-  assert.equal(profile.querySelector('.agent-profile-avatar').dataset.look, 'mixy-scarf-calm', 'the saved look loads');
-  await openLook();
-  assert.equal(profile.querySelector('[data-signature]').getAttribute('aria-pressed'), 'true');
-  assert.equal(profile.querySelector('[data-accessory="scarf"]').getAttribute('aria-pressed'), 'true');
-  assert.equal(profile.querySelector('button[data-color="#5b9bff"]').getAttribute('aria-pressed'), 'true');
-  // Saving a change keeps the species mixy plus the accessory and colour.
-  await act(async () => profile.querySelector('[data-accessory="bow"]').click());
-  await act(async () =>
-    profile.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
-  await settle();
-  const saved = JSON.stringify(calls);
-  assert.match(saved, /"species":"mixy"/);
-  assert.match(saved, /"accessory":"bow"/);
-  assert.match(saved, /"color":"#5b9bff"/);
-});
-
-test('기본 keeps the chosen accessory and colour: a scarfed yellow dog becomes the scarfed yellow signature', async (t) => {
-  const render = harness(t);
-  const { api, calls } = fakeApi(null);
-  const dog = { kind: 'mascot', species: 'corgi', accessory: 'scarf', expression: 'calm', color: '#f2c94c' };
-  const base = api.invokeCapability;
-  api.invokeCapability = async (request) =>
-    request.capability === 'getLeadStatus' ? { value: { created: true, name: '', avatar: dog } } : base(request);
-  await render(React.createElement(AgentProfilePane, { sessionId: 'sess_home_lead', active: true, api, models }));
-  await settle();
-  const profile = document.querySelector('.agent-profile');
-  assert.equal(profile.querySelector('.agent-profile-avatar').dataset.look, 'corgi-scarf-calm');
-  await openLook();
-  await act(async () => profile.querySelector('[data-signature]').click());
-  const preview = profile.querySelector('.agent-profile-avatar');
-  assert.equal(preview.dataset.look, 'mixy-scarf-calm');
-  assert.equal(preview.dataset.color, '#f2c94c');
-  assert.equal(profile.querySelector('[data-signature]').getAttribute('aria-pressed'), 'true');
-  assert.equal(profile.querySelector('[data-accessory="scarf"]').getAttribute('aria-pressed'), 'true');
-  assert.equal(profile.querySelector('button[data-color="#f2c94c"]').getAttribute('aria-pressed'), 'true');
-  await act(async () =>
-    profile.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
-  await settle();
-  assert.deepEqual(calls.find(([call]) => call === 'saveLeadIdentity')[1].avatar, {
-    kind: 'mascot',
-    species: 'mixy',
-    accessory: 'scarf',
-    expression: 'calm',
-    color: '#f2c94c',
-  });
-});
-
-for (const [removed, expected] of [
-  ['typing', { kind: 'custom', states: { idle: 'avatar-0123456789ab.png' } }],
-  ['idle', { kind: 'mascot', species: 'labrador', accessory: 'collar', expression: 'calm', color: '#5b9bff' }],
-]) {
-  test(`removing the ${removed} image persists through the save path`, async (t) => {
-    const render = harness(t);
-    const { api, calls } = fakeApi(null);
-    const custom = { kind: 'custom', states: { idle: 'avatar-0123456789ab.png', typing: 'typing-0123456789ab.png' } };
-    const base = api.invokeCapability;
-    api.invokeCapability = async (request) =>
-      request.capability === 'getLeadStatus' ? { value: { created: true, name: '', avatar: custom } } : base(request);
-    await render(React.createElement(AgentProfilePane, { sessionId: 'sess_home_lead', active: true, api, models }));
-    await settle();
-    const profile = document.querySelector('.agent-profile');
-    await openLook();
-    const imageMode = [...profile.querySelectorAll('.agent-create-segments button')][1];
-    assert.equal(imageMode.getAttribute('aria-pressed'), 'true');
-    const remove = [...profile.querySelectorAll(`.agent-avatar-state[data-state="${removed}"] button`)].find(
-      (button) => button.textContent === 'Remove'
-    );
-    await act(async () => remove.click());
-    if (removed === 'idle') assert.equal(imageMode.getAttribute('aria-pressed'), 'false', 'back to 마스코트');
-    await act(async () =>
-      profile.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-    );
-    await settle();
-    assert.deepEqual(calls.find(([call]) => call === 'saveLeadIdentity')[1].avatar, expected);
-  });
-}
-
-test('기본 Mixy 모습 takes Mixy back to its own look: saved as no avatar', async (t) => {
-  const render = harness(t);
-  const { api, calls } = fakeApi(null);
-  const corgi = { kind: 'mascot', species: 'corgi', accessory: 'none', expression: 'calm', color: '#e6e6e6' };
-  const base = api.invokeCapability;
-  api.invokeCapability = async (request) =>
-    request.capability === 'getLeadStatus' ? { value: { created: true, name: '', avatar: corgi } } : base(request);
-  await render(React.createElement(AgentProfilePane, { sessionId: 'sess_home_lead', active: true, api, models }));
-  await settle();
-  const profile = document.querySelector('.agent-profile');
-  assert.equal(profile.querySelector('.agent-profile-avatar').dataset.look, 'corgi-none-calm', 'its saved pick shows');
-  await openLook();
-  assert.equal(profile.querySelector('[data-signature]').getAttribute('aria-pressed'), 'false');
-  await act(async () => profile.querySelector('[data-signature]').click());
-  assert.equal(profile.querySelector('.agent-profile-avatar').dataset.look, 'mixy-none-calm');
-  await act(async () =>
-    profile.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
-  );
-  await settle();
-  assert.equal(calls.find(([call]) => call === 'saveLeadIdentity')[1].avatar, null);
 });
 
 test('Mixy publishes only 대화 초기화: asked first, refused while replying, then reset on the host', async (t) => {

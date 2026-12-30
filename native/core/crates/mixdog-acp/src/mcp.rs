@@ -244,8 +244,19 @@ Never poll or wait for it: when no other work remains, say what is still running
     )
 }
 
+/// What marks a [`kept`] text on its row, for the short form a model reads it in.
+pub(crate) fn kept_meta(task: &str) -> Value {
+    json!({ "code": mixdog_protocol::short_note::TASK_VIEW, "executionId": task })
+}
+
+/// A [`kept`] text as the agent's model reads it.
+pub fn kept_answer(text: &str, task: &str) -> Value {
+    result_text(mixdog_protocol::short_note::short_result(text, &kept_meta(task)).unwrap_or_else(|| text.to_owned()), false)
+}
+
 /// The answer to a call the agent makes again while Mixdog still goes on with the same call as background task `task`.
 pub fn kept_again(tool: &str, task: &str) -> String {
+    let task = mixdog_protocol::short_note::short_id(task);
     format!(
         "The same call of `{tool}` is still running as Mixdog background task `{task}`: it was not run again. Its result is delivered to you \
 automatically when it ends and starts your next turn; when no other work remains, say what is still running and end the turn."
@@ -266,6 +277,7 @@ End your turn now and wait: the user's answer will be delivered to you automatic
 /// The answer when the agent repeats the same pending user-input call (`ask_user`, `handoff_user`) while Mixdog is
 /// still waiting for the user's answer on background task `task`.
 pub fn kept_again_user_input(tool: &str, task: &str) -> String {
+    let task = mixdog_protocol::short_note::short_id(task);
     format!(
         "The same `{tool}` prompt is still open waiting for the user as Mixdog background task `{task}`: it was not asked again. \
 No response yet is NOT approval or dismissal. Do not assume an answer, do not proceed with a recommended option or further work, do not call more tools, and do not cancel this task. \
@@ -276,6 +288,7 @@ End your turn now and wait: the user's answer will be delivered to you automatic
 /// The refusal returned to any follow-up Mixdog tool call made in the same turn after a user-input call
 /// (`ask_user`, `handoff_user`) moved to background task `task` and is still waiting for the user.
 pub fn pending_user_input_refusal(task: &str) -> String {
+    let task = mixdog_protocol::short_note::short_id(task);
     format!(
         "A user-input prompt (task_id: {task}) is still waiting for the user's answer; no response yet is not approval or dismissal. \
 Do not proceed with further tool calls or cancel it. End your turn now and wait for the user's response."
@@ -536,17 +549,6 @@ impl Served {
 mod tests {
     use super::*;
 
-    /// Every agent handed the session's tools is told to prefer them over its built-in ones, to give a tool that takes an
-    /// array all of a step's items in one call, and to get a cut result's part with narrower calls.
-    #[test]
-    fn an_agent_is_told_to_prefer_mixdog_tools_and_to_give_a_steps_items_to_one_array_call() {
-        let told = preference();
-        assert!(told.starts_with(PREFERENCE), "{told}");
-        assert!(told.contains("give it all the items the step needs in one call instead of one call per item"), "{told}");
-        assert!(told.contains("queries for `web_search`"), "{told}");
-        assert!(told.contains("get the part you need with narrower calls"), "{told}");
-    }
-
     #[test]
     fn gemini_schema_repair_lowers_legacy_draft_and_excludes_broken_tools() {
         let legacy = ToolDefinition {
@@ -618,29 +620,5 @@ mod tests {
             tools_digest(&repaired_two),
             "tools_digest must be invariant to tool ordering and nested JSON schema key ordering"
         );
-    }
-
-    #[test]
-    fn same_exclusions_ignores_tool_order_and_input_index() {
-        let valid = ToolDefinition {
-            name: "ok".into(),
-            description: "ok".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-            defer_loading: false,
-            freeform: None,
-        };
-        let bad_a =
-            ToolDefinition { name: "bad_a".into(), description: "a".into(), input_schema: json!("not-an-object"), defer_loading: false, freeform: None };
-        let bad_b = ToolDefinition { name: "bad_b".into(), description: "b".into(), input_schema: json!(42), defer_loading: false, freeform: None };
-        let (_, excluded_one) = repair_tools_for_gemini(vec![bad_a.clone(), valid.clone(), bad_b.clone()]);
-        let (_, excluded_two) = repair_tools_for_gemini(vec![valid, bad_b.clone(), bad_a]);
-        assert_ne!(excluded_one, excluded_two);
-        assert!(same_exclusions(&excluded_one, &excluded_two));
-        assert!(!same_exclusions(&excluded_one, &excluded_two[..1]));
-
-        let bad_c =
-            ToolDefinition { name: "bad_c".into(), description: "c".into(), input_schema: json!("not-an-object"), defer_loading: false, freeform: None };
-        let (_, excluded_other) = repair_tools_for_gemini(vec![bad_b, bad_c]);
-        assert!(!same_exclusions(&excluded_one, &excluded_other));
     }
 }

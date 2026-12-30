@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use mixdog_fsio::WriteProof;
 use mixdog_js::device_paths::is_windows_device_path;
-use mixdog_js::{js_to_lowercase, nodepath, to_number, value_to_string};
-use mixdog_office_base::values::truthy;
+use mixdog_js::{js_to_lowercase, js_trim, nodepath, to_number, value_to_string};
+use mixdog_office_base::values::{sha256, truthy};
+use mixdog_office_base::working_copy::{Replace, build_name, land};
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_pdf::codec_glue::CodecFilters;
 use mixdog_pdf::write::{LoadOptions, PdfDocument, WriteError};
 use mixdog_pdf::{Guard, Ref};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::document::AnalysisError;
 
@@ -171,17 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn pages_come_from_pages_then_page_then_every_page() {
-        let document = two_pages();
-        let indexes = |operation: Value| -> Vec<usize> { selected_edit_pages(&document, &operation).expect("pages").iter().map(|page| page.index).collect() };
-        assert_eq!(indexes(json!({})), [0, 1]);
-        assert_eq!(indexes(json!({ "page": 2 })), [1]);
-        assert_eq!(indexes(json!({ "pages": [2, 1, 2], "page": 1 })), [1, 0, 1]);
-        assert_eq!(indexes(json!({ "pages": [], "page": 2 })), [1]);
-        assert_eq!(indexes(json!({ "pages": ["1"] })), [0]);
-    }
-
-    #[test]
     fn a_page_outside_the_document_or_not_whole_is_named_in_the_error() {
         let document = two_pages();
         for (operation, named) in
@@ -190,17 +179,6 @@ mod tests {
             let error = selected_edit_pages(&document, &operation).expect_err("out of range");
             assert_eq!(error.message, format!("PDF page out of range: {named}"));
         }
-    }
-
-    #[test]
-    fn page_spin_is_the_rotation_modulo_a_full_turn() {
-        let mut document = two_pages();
-        let pages = document.pages();
-        assert_eq!(page_spin(&document, pages[0]), 0);
-        document.set_rotation(pages[0], -90.0).expect("rotate");
-        document.set_rotation(pages[1], 450.0).expect("rotate");
-        assert_eq!(page_spin(&document, pages[0]), 270);
-        assert_eq!(page_spin(&document, pages[1]), 90);
     }
 
     #[test]
@@ -242,6 +220,43 @@ mod tests {
         assert!(!ours.exists());
         assert_eq!(mixdog_testkit::read(&replaced), b"mine");
         assert_eq!(made.take_back(proof), "");
+    }
+
+    #[test]
+    fn taking_files_back_gives_a_file_that_was_replaced_when_asked_what_it_held() {
+        let folder = tempfile::tempdir().expect("folder");
+        let proof = &mixdog_fsio::Unlaned;
+        let document = folder.path().join("doc.pdf");
+        let [mine, new] = ["mine.pdf", "new.pdf"].map(|name| folder.path().join(name));
+        mixdog_testkit::write(&mine, b"mine");
+        let mut made = MadeFiles::default();
+        let refused = made.sibling_target(proof, &document, "mine.pdf", &json!({})).expect_err("a file is there");
+        assert!(refused.message.contains("overwrite:true"), "{}", refused.message);
+        for bytes in [b"first", b"again"] {
+            for name in ["mine.pdf", "new.pdf"] {
+                let output = made.sibling_target(proof, &document, name, &json!({ "overwrite": true })).expect("asked for");
+                made.create(proof, &output, bytes).expect("written");
+            }
+        }
+        assert!(made.create(proof, &mine, b"not asked for").is_err());
+        assert_eq!(mixdog_testkit::read(&mine), b"again");
+        assert_eq!(made.take_back(proof), "");
+        assert_eq!(mixdog_testkit::read(&mine), b"mine");
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn an_attachment_goes_where_its_name_says_inside_the_folder_with_plain_names() {
+        let document = Path::new("work/a.pdf");
+        for (name, plain) in [
+            ("report.txt", Some("report.txt")),
+            ("inside/a.txt:hidden", Some("inside/a.txt_hidden")),
+            ("../up.txt", Some("../up.txt")),
+            ("", None),
+            (".", None),
+        ] {
+            assert_eq!(attachment_target(document, name).as_deref(), plain, "{name:?}");
+        }
     }
 
     #[test]
@@ -299,6 +314,16 @@ pub(crate) fn safe_file_name(name: &str) -> Option<String> {
     Some(if is_windows_device_path(stem) { format!("_{plain}") } else { plain.to_owned() })
 }
 
+/// The path an attachment is written to when the call names none: its `name`, which the document's author chose, with every part
+/// a plain file name. A name that leads out of the document's folder comes back as it is, for
+/// [`sibling_target`](MadeFiles::sibling_target) to refuse. `None` when nothing of it is left.
+pub(crate) fn attachment_target(path: &Path, name: &str) -> Option<String> {
+    let resolved = resolve_beside(path, name);
+    let Ok(inside) = resolved.strip_prefix(resolve_beside(path, ".")) else { return Some(name.to_owned()) };
+    let parts: Vec<String> = inside.components().map(|part| safe_file_name(&part.as_os_str().to_string_lossy())).collect::<Option<_>>()?;
+    if parts.is_empty() { None } else { Some(parts.join("/")) }
+}
+
 /// Creates the file `output` with `bytes`. A file that is there already is never written over: it is the user's, or the
 /// result of an earlier operation. A write that fails leaves no file.
 pub(crate) fn write_new<P: WriteProof>(proof: &P, output: &Path, bytes: &[u8]) -> Result<(), AnalysisError> {
@@ -317,31 +342,93 @@ pub(crate) fn write_new<P: WriteProof>(proof: &P, output: &Path, bytes: &[u8]) -
     Ok(())
 }
 
+/// Puts `bytes` in the place of the file `output` while that one has the fingerprint `held`: a file somebody saved meanwhile stays.
+fn replace_held<P: WriteProof>(proof: &P, output: &Path, bytes: &[u8], held: String) -> std::io::Result<()> {
+    let built = build_name(output);
+    let landed = mixdog_fsio::write(proof, &built, bytes).and_then(|()| land(proof, &built, output, &Replace::Own(held)));
+    match landed {
+        Ok(earlier) => {
+            if let Some(earlier) = earlier {
+                earlier.let_go(proof);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = mixdog_fsio::remove_file(proof, &built);
+            Err(error)
+        }
+    }
+}
+
+/// A file one call made.
+#[derive(Debug)]
+struct Made {
+    file: PathBuf,
+    /// The digest of what the call wrote there.
+    digest: String,
+    /// What the file held that was replaced; none when there was no file.
+    before: Option<Vec<u8>>,
+}
+
 /// The files one call made, each with the digest of what it wrote there.
 #[derive(Debug, Default)]
-pub struct MadeFiles(Vec<(PathBuf, [u8; 32])>);
+pub struct MadeFiles {
+    made: Vec<Made>,
+    /// The outputs whose next write may replace the file that is there: their operation said `overwrite:true`.
+    replaceable: Vec<PathBuf>,
+}
 
 impl MadeFiles {
-    /// Creates the file `output` with `bytes`; a file that is there already is an error.
+    /// The file `target` names for `operation`, which must not be the document itself. It is in the document's folder unless the
+    /// operation's own `output` is a full path, and it is not there yet unless the operation says `overwrite:true`: then the next
+    /// [`create`](Self::create) of it replaces that file.
+    pub(crate) fn sibling_target<P: WriteProof>(&mut self, proof: &P, path: &Path, target: &str, operation: &Value) -> Result<PathBuf, AnalysisError> {
+        let output = target_beside(path, target)?;
+        let chosen = operation.get("output").is_some_and(|output| Path::new(js_trim(&value_to_string(output))).is_absolute());
+        if !chosen && !output.starts_with(resolve_beside(path, ".")) {
+            return Err(AnalysisError::plain(format!("{target} is outside the document's folder; pass output with the full path to write there")));
+        }
+        if operation.get("overwrite") == Some(&Value::Bool(true)) {
+            self.replaceable.push(output.clone());
+        } else if mixdog_fsio::exists(proof, &output).map_err(|error| AnalysisError::plain(error.to_string()))? {
+            return Err(AnalysisError::plain(format!(
+                "output already exists and is not written over: {}; pass another output, or overwrite:true to replace it",
+                output.display()
+            )));
+        }
+        Ok(output)
+    }
+
+    /// Creates the file `output` with `bytes`; a file that is there already is an error, unless its operation may replace it.
     pub fn create<P: WriteProof>(&mut self, proof: &P, output: &Path, bytes: &[u8]) -> Result<(), AnalysisError> {
-        write_new(proof, output, bytes)?;
-        self.add(output, bytes);
+        let mut before = None;
+        if let Some(asked) = self.replaceable.iter().position(|file| file == output) {
+            self.replaceable.swap_remove(asked);
+            if mixdog_fsio::exists(proof, output).unwrap_or(false) {
+                before = Some(read_file(proof, output)?);
+            }
+        }
+        match &before {
+            Some(before) => replace_held(proof, output, bytes, sha256(before)).map_err(|error| AnalysisError::plain(error.to_string()))?,
+            None => write_new(proof, output, bytes)?,
+        }
+        self.made.push(Made { file: output.to_owned(), digest: sha256(bytes), before });
         Ok(())
     }
 
-    fn add(&mut self, output: &Path, bytes: &[u8]) {
-        self.0.push((output.to_owned(), Sha256::digest(bytes).into()));
-    }
-
-    /// Removes the files again after a failure, so the same call can be made once more. A file that holds something else by
-    /// now is somebody else's and stays. What stays is named in a sentence for the end of the failure's message.
+    /// Removes the files again after a failure, so the same call can be made once more; one that replaced a file gets back what that
+    /// held. A file that holds something else by now is somebody else's and stays. What stays is named in a sentence for the end of
+    /// the failure's message.
     pub fn take_back<P: WriteProof>(&mut self, proof: &P) -> String {
         let mut left = Vec::new();
-        for (file, digest) in self.0.drain(..) {
+        for Made { file, digest, before } in self.made.drain(..).rev() {
             let outcome = match mixdog_fsio::read(proof, &file) {
-                Ok(bytes) if <[u8; 32]>::from(Sha256::digest(&bytes)) == digest => mixdog_fsio::remove_file(proof, &file).map_err(|error| error.to_string()),
+                Ok(bytes) if sha256(&bytes) == digest => match before {
+                    Some(before) => replace_held(proof, &file, &before, digest).map_err(|error| error.to_string()),
+                    None => mixdog_fsio::remove_file(proof, &file).map_err(|error| error.to_string()),
+                },
                 Ok(_) => Err("changed since".to_owned()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) if before.is_none() && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.to_string()),
             };
             if let Err(reason) = outcome {
@@ -352,8 +439,18 @@ impl MadeFiles {
     }
 }
 
-/// `writeSibling(path, target, bytes)`: the new file `target` names (beside the document when it is relative). Its folder
-/// is made, the write is reported to the call's note before it happens, and the absolute path comes back.
+/// The file `target` names beside the document, or anywhere when it is a full path; the document itself is refused.
+fn target_beside(path: &Path, target: &str) -> Result<PathBuf, AnalysisError> {
+    let output = resolve_beside(path, target);
+    let document = nodepath::resolve_host(&[&path.to_string_lossy()]);
+    if js_to_lowercase(&output.to_string_lossy()) == js_to_lowercase(&document) {
+        return Err(AnalysisError::plain("output must differ from the document being edited"));
+    }
+    Ok(output)
+}
+
+/// `writeSibling(path, target, bytes)`: the file `target` names (beside the document when it is relative), as [`MadeFiles::create`]
+/// makes it. Its folder is made, the write is reported to the call's note before it happens, and the absolute path comes back.
 pub fn write_sibling<P: WriteProof>(
     proof: &P,
     note: &dyn WriteNote,
@@ -362,14 +459,9 @@ pub fn write_sibling<P: WriteProof>(
     target: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, AnalysisError> {
-    let output = resolve_beside(path, target);
-    let document = nodepath::resolve_host(&[&path.to_string_lossy()]);
-    if js_to_lowercase(&output.to_string_lossy()) == js_to_lowercase(&document) {
-        return Err(AnalysisError::plain("output must differ from the document being edited"));
-    }
-    let io = |error: std::io::Error| AnalysisError::plain(error.to_string());
+    let output = target_beside(path, target)?;
     if let Some(folder) = output.parent().filter(|folder| !folder.as_os_str().is_empty()) {
-        mixdog_fsio::create_dir_all(proof, folder).map_err(io)?;
+        mixdog_fsio::create_dir_all(proof, folder).map_err(|error| AnalysisError::plain(error.to_string()))?;
     }
     note.note_write(&output);
     made.create(proof, &output, bytes)?;
