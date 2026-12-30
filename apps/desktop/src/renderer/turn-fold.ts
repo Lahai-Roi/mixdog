@@ -25,7 +25,7 @@ import {
   type WokenBy,
 } from './transcript-rows';
 import { desktopToolActivityCategory, flattenedToolActivityItems } from './transcript-tool-core';
-import { visualizeCardCalls } from './visualize-card-model';
+import { visualizeCardCalls } from './visualize-card-bridge';
 import { callsIn, leavesCards } from './working-line';
 
 type Row = TranscriptRowModel;

@@ -15,7 +15,7 @@ import { noteAgentTerminalRun } from '../terminal-run-notice';
 import type { useAppSideDocks } from '../use-app-side-docks';
 import type { useSessionPaneSurfaces } from '../use-session-pane-surfaces';
 import { useStableEvent } from '../use-stable-event';
-import { onVisualizeEmptied, onVisualizeRevealRequested } from '../visualize-store';
+import { onVisualizeEmptied, onVisualizeRevealRequested } from '../visualize-store-bridge';
 
 interface SessionSurfaceRevealOptions {
   paneWorkspace: Pick<ReturnType<typeof usePaneWorkspace>, 'focusedLeafId'>;

@@ -7,7 +7,10 @@ export interface ResolvedLocalLink {
   project: string;
   path: string;
   accessToken?: string;
+  /** `project` is itself the folder the link names. */
   directory?: boolean;
+  /** `path` is a folder inside `project`. */
+  folder?: boolean;
 }
 
 function projectKey(project: string): string {
@@ -33,8 +36,8 @@ async function findInProject(project: string, path: string, search: boolean): Pr
   const api = window.mixdogDesktop;
   if (api?.statProjectFile) {
     try {
-      await api.statProjectFile(project, path);
-      return [{ project, path }];
+      const entry = await api.statProjectFile(project, path);
+      return [entry?.directory ? { project, path, folder: true } : { project, path }];
     } catch (error) {
       if (!missingFile(error)) throw error;
     }

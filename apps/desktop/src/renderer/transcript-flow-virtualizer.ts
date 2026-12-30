@@ -413,6 +413,7 @@ export class TranscriptFlowModel {
   }
 
   getMeasurements(): TranscriptVirtualMeasurement[] {
+    this.ensureSizes();
     const n = this.rows.length;
     const items: TranscriptVirtualMeasurement[] = new Array(n);
     let start = 0;

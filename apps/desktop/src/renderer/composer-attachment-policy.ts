@@ -2,6 +2,7 @@ import { MAX_PROMPT_IMAGE_BASE64_LENGTH } from '../shared/prompt-limits';
 import {
   attachmentDataLength,
   attachmentUnread,
+  isFileKind,
   MAX_COMPOSER_ATTACHMENTS,
   MAX_INLINE_FILE_BASE64_TOTAL,
   MAX_INLINE_IMAGE_BASE64_TOTAL,
@@ -73,8 +74,11 @@ export function attachmentPolicy(
   if (dataTotal((item) => item.kind === 'image') > MAX_INLINE_IMAGE_BASE64_TOTAL) {
     return refused(t('Attached images are too large together. Remove one or use smaller files.'), true);
   }
-  if (dataTotal((item) => item.kind === 'pdf' || item.kind === 'office') > MAX_INLINE_FILE_BASE64_TOTAL) {
-    return refused(t('Attached PDFs and Office files are too large together. Remove one or use smaller files.'), true);
+  if (dataTotal((item) => isFileKind(item.kind)) > MAX_INLINE_FILE_BASE64_TOTAL) {
+    return refused(
+      t('Attached PDFs, Office files, audio and video are too large together. Keep the total under 20 MB.'),
+      true
+    );
   }
   return refused('', false);
 }

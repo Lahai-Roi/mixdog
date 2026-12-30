@@ -332,6 +332,9 @@ export function forgetPartsOf(sessionId: string): void {
     setOutPart(key, { ...entry, gone: true });
     separateWindows()?.close(key);
   }
+  for (const key of [...panelTabs.keys()]) {
+    if (key.endsWith(`:${sessionId}`)) panelTabs.delete(key);
+  }
   forgetClosedParts(sessionId);
 }
 

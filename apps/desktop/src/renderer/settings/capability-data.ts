@@ -29,7 +29,6 @@ export type CapabilityApi = Partial<
     | 'getSnapshot'
     | 'listSessions'
     | 'listAgentPool'
-    | 'sections'
     | 'subscribeState'
     | 'getUpdaterState'
     | 'subscribeUpdaterState'

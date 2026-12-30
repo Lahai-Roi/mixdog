@@ -552,6 +552,7 @@ export function useSeparateWindows({
   const closed = useStableEvent(async (key: string, part: SeparatePart, left: SeparateHandover | undefined) => {
     const entry = outPart(key);
     const handover = entry?.gone ? undefined : left;
+    snapshots.delete(key);
     takeLeaving(key);
     if (part.kind === 'studio') studioList.current = false;
     const tabs = 'tabIds' in part && part.tabIds !== undefined;

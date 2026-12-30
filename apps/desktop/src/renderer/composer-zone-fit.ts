@@ -108,12 +108,15 @@ function fastRootFitKey(): string {
   return key;
 }
 
+/** What moves no box: the marks a fit writes itself, words for assistive tech, and the shape an svg draws in its own box. */
 function isIgnoredAttr(name: string): boolean {
   return (
     name === 'data-folded' ||
     name === 'data-idle' ||
     name === 'data-empty' ||
     name === 'title' ||
+    name === 'd' ||
+    name === 'data-percent' ||
     name === 'stroke-dasharray' ||
     name.startsWith('aria-')
   );
@@ -231,16 +234,12 @@ class ZoneFitter {
     // places of an island of one capsule have no box: the pill resizes there.
     if (this.stage) resized.observe(this.content);
     for (const place of this.content.querySelectorAll('.composer-place')) resized.observe(place);
-    // Of the content's own attributes only the island pill's `hidden` counts: the line folds by its own.
+    // Of the content's own attributes only the island pill's `hidden` counts: the line folds by its own. Of what stands in
+    // it, every attribute contentKey reads does.
     const changed = new MutationObserver((records) => {
       if (this.processMutations(records)) this.fit();
     });
-    changed.observe(this.content, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributeFilter: ['hidden', 'data-active', 'data-fit', 'data-most', 'class'],
-    });
+    changed.observe(this.content, { subtree: true, childList: true, characterData: true, attributes: true });
     const slot = this.stage?.parentElement;
     if (slot) changed.observe(slot, { attributeFilter: ['data-presence'] });
     this.changedObserver = changed;
@@ -271,9 +270,9 @@ class ZoneFitter {
         if (type === 'childList') {
           mutated = true;
           if (this.stage !== null) asks = true;
-        } else if (this.stage !== null) {
+        } else if (this.stage !== null && attributeName === 'hidden') {
           mutated = true;
-          if (attributeName !== 'class') asks = true;
+          asks = true;
         }
         continue;
       }
@@ -282,6 +281,7 @@ class ZoneFitter {
         continue;
       }
       if (type === 'attributes') {
+        if (isIgnoredAttr(attributeName as string)) continue;
         mutated = true;
         if (attributeName !== 'class') asks = true;
       } else if (type === 'childList' || !steadyValue(target)) {

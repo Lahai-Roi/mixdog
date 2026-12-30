@@ -12,6 +12,7 @@ import type {
   UsageReset,
 } from './composer-layout';
 import './composer-usage-face.css';
+import { ContextUsageRing } from './context-usage-ring';
 import { t, uiFormatLocale } from './i18n';
 import { ProviderIcon } from './provider-display';
 import { clockText } from './time-format-preference';
@@ -166,7 +167,7 @@ export function UsageGraphPart({
       aria-label={usedWords(percent)}
       style={{ '--usage-graph-share': `${used}%` } as CSSProperties}
     >
-      {graphOf(graph, used)}
+      {of === 'context' && graph === 'ring' ? <ContextUsageRing percent={used} /> : graphOf(graph, used)}
     </span>
   );
 }

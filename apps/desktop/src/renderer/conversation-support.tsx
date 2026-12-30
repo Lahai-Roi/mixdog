@@ -42,6 +42,7 @@ import { controlTakesKey, dropTranscriptScrollDeviation, gestureScroller } from 
 import { ToolActivityGroup } from './transcript-tool-ui';
 import { TurnWorkLine } from './turn-work-line';
 import { HeightSeat } from './transcript-height-motion';
+import { MessageTime } from './transcript-message-time';
 import { BAND_REST, fitBandRest } from './transcript-list-geometry';
 import { declareDrawnFromProps } from './transcript-list-row-equality';
 import { AskUserRecord, isSettledQuestionCard, splitAskUser, toolCallsOf } from './ask-user-record';
@@ -542,7 +543,10 @@ function errorRowNode(
     onOpenSettings,
     turnCards,
     sessionId,
+    showTime,
   }: {
+    /** Shows when the turn failed (a chat times its bubbles itself). */
+    showTime: boolean;
     turnCards?: TurnCardsSeat;
     /** The session whose conversation the failure belongs to: the image fixes are made on it. */
     sessionId: string;
@@ -639,6 +643,15 @@ function errorRowNode(
         retryDisabled={retryDisabled}
         role="status"
       />
+    );
+  }
+  const failedAt = Number(lastItem?.at) || 0;
+  if (showTime && failedAt > 0) {
+    notice = (
+      <div className="turn-error-line">
+        {notice}
+        <MessageTime at={failedAt} className="response-time" />
+      </div>
     );
   }
   return seatsTurnEnd(row.turnChanges, turnCards) ? (
@@ -935,6 +948,7 @@ export function transcriptRowNode(
       onOpenSettings,
       turnCards,
       sessionId: String(snapshot.sessionId || ''),
+      showTime: !quietTools,
     });
   }
   if (row._tag === 'TurnWork') return <TurnWorkLine row={row} sessionId={disclosureScope} />;

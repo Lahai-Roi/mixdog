@@ -247,6 +247,9 @@ export default function ConversationDock({
       PANE_SIDE_DOCK_MIN_WIDTH +
       PANE_SIDE_DOCK_SHEET_FRAME_WIDTH;
     separateSelf()?.needs(beside ? { width, height: 1 } : null);
+    return () => {
+      separateSelf()?.needs(null);
+    };
   }, [beside, leaf.id]);
 
   const row = sessions.find((session) => session?.id === sessionId);

@@ -143,7 +143,7 @@
   stroke-width: 9;
 }
 
-/* The context gauge's own inks: the accent until its tone turns, the ring's track in the faint text ink. */
+/* The context gauge's own inks: the accent until its tone turns. */
 .usage-part[data-of="context"] {
   --usage-graph-fill: var(--mx-accent);
 }
@@ -153,8 +153,11 @@
 .usage-part[data-of="context"].tone-danger {
   --usage-graph-fill: var(--mx-danger);
 }
-.usage-part[data-of="context"][data-graph="ring"] {
-  --usage-graph-track: var(--mx-text-faint);
+/* Its ring is the one every other surface has, inked in 23-route-editor.css; it starts at 12 o'clock. */
+.usage-part[data-part="graph"][data-of="context"][data-graph="ring"] > svg {
+  width: 15px;
+  height: 15px;
+  transform: rotate(-90deg);
 }
 
 /* Too narrow: the zone writes the step it is at on `data-composer-fold`, and each step keeps what the ones before it

@@ -56,7 +56,7 @@ import { OpenSelect } from '../OpenSelect';
 import { ModelRouteLabel, ProviderIcon } from '../provider-display';
 import { GoalRing } from '../SessionGoalIsland';
 import { formatCompactElapsed, formatTurnDuration } from '../text-format';
-import { ContextGauge, isContextRing } from '../transcript-status';
+import { ContextGauge, contextTone, isContextRing } from '../transcript-status';
 import { FilesFigures } from '../turn-review-parts';
 import { usageMoney } from '../usage-format';
 import type { ProviderUsage } from '../use-provider-usage';
@@ -454,6 +454,7 @@ export function elementControl(id: string, layout: ComposerLayout, data: StudioD
         <div
           className="session-context-indicator"
           data-face={isContextRing(layout.context) ? undefined : ''}
+          data-tone={contextTone(data.context.percent) || undefined}
           data-active="true"
         >
           <button type="button">

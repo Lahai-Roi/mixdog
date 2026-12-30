@@ -91,12 +91,20 @@ export function showStartAnswer(
     return;
   }
   const { job } = answer;
-  if (job) setJobs((current) => [job, ...current]);
+  if (job) setJobs((current) => [job, ...current.filter((entry) => entry.id !== job.id)]);
   else setError(t("Couldn't start generation."));
 }
 
 /** Per-pane in-flight `generate()` starts, keyed by the pane's stable `setJobs` setter. */
 const startingGenerations = new WeakSet<Dispatch<SetStateAction<StudioMediaJob[]>>>();
+/** Starts that ended without a job. One whose answer was lost on the way may be running and paid for: the same request
+ *  pressed again goes out under the same id, which the core answers with the job it already started. */
+const unansweredStarts = new WeakMap<
+  Dispatch<SetStateAction<StudioMediaJob[]>>,
+  Array<{ input: object; requestId: string }>
+>();
+const newRequestId = () =>
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 /** Synchronous capture so `StudioComposer` observes `generate()` even when wrapped as `() => void generate()`. */
 let activeGenerateCapture: ((promise: Promise<boolean>) => void) | null = null;
@@ -463,16 +471,23 @@ export function createStudioGenerationActions({
       ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
       ...(request.edit ? { edit: request.edit } : {}),
     };
+    const asked = JSON.stringify(input);
+    const unanswered = unansweredStarts.get(setJobs) ?? [];
+    unansweredStarts.set(setJobs, unanswered);
+    const again = unanswered.findIndex((start) => JSON.stringify(start.input) === asked);
+    const start = again < 0 ? { input, requestId: newRequestId() } : unanswered.splice(again, 1)[0];
+    const payload = { ...input, requestId: start.requestId };
     let answer: StudioAnswer;
     try {
       const told = starts
-        ? await starts.start(ask.id, input)
-        : { run: await callCapability(api, 'startMediaJob', [input]) };
+        ? await starts.start(ask.id, payload)
+        : { run: await callCapability(api, 'startMediaJob', [payload]) };
       answer = studioAnswerOf(told, request);
     } catch (refused) {
       answer = { refused };
     }
     const job = 'job' in answer ? answer.job : null;
+    if (job === null) unanswered.push(start);
     if (work?.answered(ask, job) ?? true) starts?.heard(ask.id);
     showStartAnswer(answer, setJobs, setError);
     return job !== null;

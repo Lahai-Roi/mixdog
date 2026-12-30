@@ -11,8 +11,11 @@ import {
   MarkdownOpenFileContext,
   MarkdownOpenFolderContext,
   MarkdownProjectContext,
+  MarkdownReplyContext,
   MarkdownSessionContext,
 } from './MarkdownLink.tsx';
+import MarkdownBody from './MarkdownBody';
+import { TranscriptRow } from './transcript-row';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const PROJECT = 'C:/work';
@@ -86,6 +89,8 @@ async function mount(t, link, { remote = false, api = {}, onOuterClick } = {}) {
 const rows = (menu) => [...(menu?.querySelectorAll('[data-action-id]') ?? [])];
 const checked = (item) => item.getAttribute('aria-checked') === 'true';
 const file = (href, label = 'file') => React.createElement(MarkdownLink, { href }, label);
+/** The same link in the prose of a model's reply. */
+const replied = (href) => React.createElement(MarkdownReplyContext.Provider, { value: true }, file(href));
 const REPORT = ['default app', PROJECT, 'docs/report.docx', undefined, undefined, 'link'];
 const EDITOR = ['editor', PROJECT, 'docs/report.docx', undefined];
 
@@ -102,7 +107,7 @@ test('resting on a .md or .txt link of a reply does not fetch the editor; a code
     ['src/app.ts', 1],
   ]) {
     await t.test(path, async (sub) => {
-      const f = await mount(sub, file(path));
+      const f = await mount(sub, replied(path));
       f.window.__mixdogDesktopRevealed = true;
       await f.hover();
       await act(async () => new Promise((resolve) => setTimeout(resolve, 400)));
@@ -174,14 +179,11 @@ test('a .md or .txt link of a reply opens in the default app of this PC at once,
     ['docs/notes.txt', 'docs/notes.txt'],
     ['docs/README.MD', 'docs/README.MD'],
     ['docs/NOTES.TXT', 'docs/NOTES.TXT'],
-    ['docs/context.md:42', 'docs/context.md'],
-    ['docs/context.md:42:7', 'docs/context.md'],
-    ['docs/context.md#L42', 'docs/context.md'],
     ['docs/context.md#install', 'docs/context.md'],
     ['docs/my%20notes.txt', 'docs/my notes.txt'],
   ]) {
     await t.test(href, async (sub) => {
-      const f = await mount(sub, file(href));
+      const f = await mount(sub, replied(href));
       await f.press();
       setLinkOpenPlace('inside');
       await f.press();
@@ -192,14 +194,86 @@ test('a .md or .txt link of a reply opens in the default app of this PC at once,
   }
 });
 
+test('a line of a .md or .txt in a reply opens in the editor at that line, whatever the choice', async (t) => {
+  for (const [href, ...at] of [
+    ['./README.md:42', 'README.md', 42],
+    ['docs/context.md:42:7', 'docs/context.md', 42, undefined, 7],
+    ['docs/doc.md#L12', 'docs/doc.md', 12],
+    ['docs/notes.txt:3', 'docs/notes.txt', 3],
+  ]) {
+    await t.test(href, async (sub) => {
+      const f = await mount(sub, replied(href), {
+        api: { statProjectFile: async () => ({ size: 1, mtimeMs: 1 }) },
+      });
+      await f.press();
+      setLinkOpenPlace('default-app');
+      await f.press();
+      assert.equal(f.menu(), null);
+      assert.deepEqual(f.calls, Array(2).fill(['editor', PROJECT, ...at]));
+      await f.rightClick();
+      assert.deepEqual(f.marked(), ['open-inside']);
+    });
+  }
+});
+
+test('a folder named like a note opens as a folder', async (t) => {
+  const statProjectFile = async () => ({ size: 0, mtimeMs: 1, directory: true });
+  const resolveLocalPaths = async ([absolutePath]) => [{ absolutePath, dir: true }];
+  for (const [href, api, dock, os] of [
+    ['docs/spec.md', { statProjectFile }, [PROJECT, 'docs/spec.md'], [PROJECT, 'docs/spec.md']],
+    ['C:/other/spec.md', { resolveLocalPaths }, ['C:/other/spec.md', ''], ['C:/other/spec.md', '.']],
+  ]) {
+    await t.test(href, async (sub) => {
+      const f = await mount(sub, replied(href), { api });
+      await f.press();
+      assert.deepEqual(f.items(), ['Mixdog', 'Default app'], 'it asks as any folder does');
+      await f.choose('inside');
+      assert.deepEqual(f.calls, [['dock', ...dock]]);
+      setLinkOpenPlace('default-app');
+      await f.press();
+      assert.deepEqual(f.calls.at(-1), ['os', ...os]);
+    });
+    await t.test(`${href}: the menu before any press`, async (sub) => {
+      const f = await mount(sub, replied(href), { api });
+      await f.rightClick();
+      assert.ok(f.items().includes('Open links and files with'), 'the menu of a folder');
+      await f.choose('open-inside');
+      assert.deepEqual(f.calls, [['dock', ...dock]]);
+    });
+  }
+});
+
+test("only the prose of a model's reply hands .md and .txt to the default app unasked", async (t) => {
+  const text = 'See [notes](docs/notes.txt).';
+  await t.test('a reply', async (sub) => {
+    const f = await mount(sub, React.createElement(TranscriptRow, { item: { id: 'm1', kind: 'assistant', text } }));
+    await f.press();
+    assert.deepEqual(f.calls, [['default app', PROJECT, 'docs/notes.txt', undefined, undefined, 'link']]);
+  });
+  const card = { className: 'transcript-artifact-file', href: 'docs/notes.txt', children: 'notes' };
+  for (const [name, component, props] of [
+    ['markdown of another surface', MarkdownBody, { text, copyControl: () => null }],
+    ['the link of an artifact card', MarkdownLink, card],
+  ]) {
+    await t.test(name, async (sub) => {
+      const f = await mount(sub, React.createElement(component, props));
+      await f.press();
+      assert.deepEqual(f.items(), ['Mixdog', 'Default app']);
+      assert.deepEqual(f.calls, []);
+      await f.choose('inside');
+      assert.deepEqual(f.calls, [['editor', PROJECT, 'docs/notes.txt', undefined]]);
+    });
+  }
+});
+
 test('the menu and Ctrl of such a link still open it in Mixdog', async (t) => {
-  const f = await mount(t, file('docs/context.md:42'));
+  const f = await mount(t, replied('docs/context.md'));
   await f.press({ ctrlKey: true });
   await f.rightClick();
   assert.deepEqual(f.items(), ['Open in Mixdog', 'Open in default app', 'Reveal in Explorer', 'Copy path']);
   assert.deepEqual(f.marked(), ['open-default']);
   await f.choose('open-inside');
-  assert.deepEqual(f.calls, Array(2).fill(['editor', PROJECT, 'docs/context.md', 42]));
+  assert.deepEqual(f.calls, Array(2).fill(['editor', PROJECT, 'docs/context.md', undefined]));
 });
 
 test('.md and .txt keep opening in Mixdog on another surface, in a document and on a tool card', async (t) => {
@@ -213,13 +287,13 @@ test('.md and .txt keep opening in Mixdog on another surface, in a document and 
   for (const path of ['docs/context.md', 'docs/notes.txt']) {
     const editor = [['editor', PROJECT, path, undefined]];
     await t.test(`paired device: ${path}`, async (sub) => {
-      assert.deepEqual(await inside(sub, file(path), { remote: true }), editor);
+      assert.deepEqual(await inside(sub, replied(path), { remote: true }), editor);
     });
     await t.test(`server window: ${path}`, async (sub) => {
-      assert.deepEqual(await inside(sub, file(path), { api: { connection: { kind: 'ssh' } } }), editor);
+      assert.deepEqual(await inside(sub, replied(path), { api: { connection: { kind: 'ssh' } } }), editor);
     });
     await t.test(`open document: ${path}`, async (sub) => {
-      const link = React.createElement(MarkdownDocumentDirContext.Provider, { value: '' }, file(path));
+      const link = React.createElement(MarkdownDocumentDirContext.Provider, { value: '' }, replied(path));
       assert.deepEqual(await inside(sub, link), editor);
     });
     await t.test(`tool card: ${path}`, async (sub) => {
@@ -231,7 +305,7 @@ test('.md and .txt keep opening in Mixdog on another surface, in a document and 
 test('a .txt on a server is never handed to the default app by a press', async (t) => {
   for (const href of ['file://server/share/notes.txt', '%5C%5Cserver%5Cshare%5Cnotes.txt']) {
     await t.test(href, async (sub) => {
-      const f = await mount(sub, file(href), {
+      const f = await mount(sub, replied(href), {
         api: {
           resolveLocalPaths: async ([absolutePath]) => [
             { absolutePath, dir: false, projectPath: '//server/share', relPath: 'notes.txt' },

@@ -5,6 +5,7 @@ import { installTestDom } from './test-support/test-dom.mjs';
 import { mountTranscriptPane } from './test-support/transcript-pane.mjs';
 import { saveReplyStyle } from './reply-style-store';
 import { TranscriptResponseFooter, TranscriptRow } from './transcript-row';
+import { createSettledProjector } from './transcript-rows';
 import { liveLoopOf, TurnLoopContext, turnLoopOf } from './turn-loop';
 
 const NOW = 1_800_000_000_000;
@@ -96,7 +97,77 @@ test('a reply shows its own time once the turn went on past it, and not while it
   assert.deepEqual(partTimes(view), [iso(a1.at)]);
   assert.deepEqual(timesOf(view.document, '.turn-end-line > .response-time'), [iso(T + 2_000)]);
   await view.render({ items: [ask, a1, done(T + 2_000, { status: 'cancelled' })] });
-  assert.deepEqual(partTimes(view), [], 'a stop is no work after it');
+  assert.deepEqual(partTimes(view), [iso(a1.at)], 'a stop leaves it no footer to tell its time');
+});
+
+test('the last reply of a turn that was stopped, taken over or failed keeps its time, as does what ended it', async (t) => {
+  const a1 = said('a1', T + 1_000);
+  const ends = [
+    ['stopped', { status: 'cancelled' }, '.turn-end-line > .response-time'],
+    ['taken over', { status: 'cancelled', cause: 'message' }, '.turn-end-line > .response-time'],
+    ['failed', { status: 'failed', errorDetails: 'boom' }, '.turn-error-line > .response-time'],
+  ];
+  for (const [name, extra, line] of ends)
+    await t.test(name, async (sub) => {
+      const view = await mountTranscriptPane(sub);
+      const end = done(T + 2_000, extra);
+      const failedTurnKeys = name === 'failed' ? ['turn:u1'] : [];
+      await view.render({ items: [ask, a1], busy: true });
+      assert.deepEqual(partTimes(view), []);
+      await view.render({ items: [ask, a1, end], failedTurnKeys });
+      assert.deepEqual(partTimes(view), [iso(a1.at)]);
+      assert.deepEqual(timesOf(view.document, line), [iso(end.at)]);
+      assert.equal(view.document.querySelector('.response-footer'), null);
+      await view.render({ items: [ask, a1, done(T + 3_000)] });
+      assert.deepEqual(partTimes(view), [], 'the footer of a completed one tells its time');
+    });
+  await t.test('a failure with no time makes none up', async (sub) => {
+    const view = await mountTranscriptPane(sub);
+    const end = done(undefined, { status: 'failed', errorDetails: 'boom' });
+    await view.render({ items: [ask, a1, end], failedTurnKeys: ['turn:u1'] });
+    assert.ok(view.document.querySelector('.transcript-error-notice'));
+    assert.equal(view.document.querySelector('.response-time'), null);
+  });
+  await t.test('a bot chat times its own bubbles', async (sub) => {
+    const view = await mountTranscriptPane(sub, { agentMode: true });
+    const end = done(T + 2_000, { status: 'failed', errorDetails: 'boom' });
+    await view.render({ items: [ask, a1, end], failedTurnKeys: ['turn:u1'] });
+    assert.equal(view.document.querySelector('.reply-time, .response-time'), null);
+  });
+});
+
+test('a stop keeps the time it came at while agents it started still run', async (t) => {
+  const { document, show } = mount(t);
+  const end = { ...first, status: 'cancelled' };
+  const row = React.createElement(TranscriptRow, { item: end, showTime: true });
+  await show([end], { snapshot: { turnLoop: agentsRunning } }, row);
+  assert.deepEqual(timesOf(document, '.turn-end-line > .response-time'), [iso(end.at)]);
+});
+
+test('a prompt that reads as a stop shows its time', async (t) => {
+  const { document, show } = mount(t);
+  const item = { kind: 'user', id: 'u9', text: '[Request interrupted]', at: T };
+  await show([], {}, React.createElement(TranscriptRow, { item, showTime: true }));
+  assert.deepEqual(timesOf(document, '.turn-end-line > .response-time'), [iso(T)]);
+});
+
+test('a message the run took says that it went on past the reply before it, whatever notices stand between', () => {
+  const taken = { kind: 'user', id: 's1', text: 'also', at: T + 1_500, steered: true };
+  const items = [
+    ask,
+    said('a1', T + 1_000),
+    { kind: 'notice', id: 'n1', text: 'note' },
+    { kind: 'statusdone', id: 'n2', status: 'model-switched' },
+  ];
+  const turnKeys = ['turn:u1', 'turn:u1', 'segment:n1', 'segment:n1'];
+  const projector = createSettledProjector();
+  const passed = (shown, keys) =>
+    projector
+      .project({ sessionKey: 's', items: shown, turnKeys: keys, failedTurns: new Set() })
+      .rows.find((row) => row.item?.id === 'a1').intermediate;
+  assert.equal(passed(items, turnKeys), undefined);
+  assert.equal(passed([...items, taken], [...turnKeys, 'turn:s1']), true);
+  assert.equal(passed(items, turnKeys), undefined, 'and no more once it is taken back');
 });
 
 test('live words, a live thought or a message the run took say that it went on past a reply', async (t) => {

@@ -329,6 +329,8 @@ function turnCards(
   const turn = turnOf(rows, row.turnKey);
   // Its rounds, with the cards of opens made by work they launched.
   const toolItems = turn ? withWorkerOpens(turn.toolItems(), settledItems) : NO_TOOL_ITEMS;
+  // Loaded while the turn runs, so its cards come with its end.
+  if (visualizeCardCalls(toolItems).length) preloadTranscriptVisualizeCards();
   const changesRef = turn?.changes;
   const visualized = turn && changesRef ? visualizedTargets(toolItems) : undefined;
   const reveal = turnRowsRevealOf(rows) ?? {
@@ -359,7 +361,6 @@ function turnCards(
         }
       : undefined;
   const hasVisualizeCalls = Boolean(tools && visualizeCardCalls(tools).length);
-  if (hasVisualizeCalls) preloadTranscriptVisualizeCards();
   const cards =
     tools && (changesRef || hasVisualizeCalls)
       ? createElement(ToolVisualizeCards, {

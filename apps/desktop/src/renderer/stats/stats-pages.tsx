@@ -453,7 +453,7 @@ export function SpeedTrendPage({
         models={models}
         scale={{ kept: { least: 10, most: 100 }, taskMs: { least: 60_000 }, tokS: { least: 20 } }[fact]}
         say={fact === 'kept' ? (value) => whole(Math.round(value)) : say}
-        change={(now, was) => (fact === 'kept' ? points(now - was) : byPercent((now / was - 1) * 100))}
+        change={(now, was) => (fact === 'kept' ? points(now - was) : was > 0 ? byPercent((now / was - 1) * 100) : '')}
       />
     </div>
   );

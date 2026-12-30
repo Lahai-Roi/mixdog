@@ -14,6 +14,7 @@ import {
   VOICE_RECORDING_TOO_LONG,
   voiceErrorCode,
 } from '../shared/voice-error-codes';
+import { blobDataUrl } from './blob-data-url';
 import type { DictationMeter } from './composer-dictation-engine';
 import { stashComposerDraft, stashedComposerDraft } from './composer-draft';
 import { holdsConnection } from './connection-hold';
@@ -123,10 +124,8 @@ const newTake = (origin: TakeOrigin): Take => ({
 });
 
 async function carriedAudio(recording: Blob): Promise<VoiceAudio> {
-  const bytes = new Uint8Array(await recording.arrayBuffer());
-  let binary = '';
-  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-  return { data: btoa(binary), mimeType: recording.type };
+  const dataUrl = await blobDataUrl(recording);
+  return { data: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: recording.type };
 }
 
 const carriedBlob = ({ data, mimeType }: VoiceAudio): Blob =>

@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
-import { UsageFaceView } from './composer-usage-face.tsx';
+import { ContextFaceView, UsageFaceView, UsageGraphPart } from './composer-usage-face.tsx';
+import { elementControl, TrayFace } from './settings/composer-studio-elements.tsx';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { publishUsageDashboard } from './usage-dashboard-store.ts';
 import { useProviderUsage } from './use-provider-usage.ts';
@@ -75,6 +76,31 @@ function Element({ subscription = null, inUse = OPUS, face = FACE }) {
   const usage = useProviderUsage(subscription, inUse);
   return usage && h(UsageFaceView, { usage, face });
 }
+
+test('the context ring is the same one beside figures, in the choice of graphs and on the settings page', async (t) => {
+  const { render } = installDom(t);
+  const order = ['graph', 'amount', 'tokens'];
+  const face = { graph: 'ring', amount: null, tokens: null, order };
+  const context = { percent: 75, used: 150_000, limit: 200_000 };
+  const data = { usages: [], own: null, context, route: null };
+  const ringOf = () => document.querySelector('.context-usage-value')?.getAttribute('data-percent');
+  for (const [name, element] of [
+    ['with the share', h(ContextFaceView, { ...context, face: { ...face, amount: 'used' } })],
+    ['with the tokens', h(ContextFaceView, { ...context, face: { ...face, tokens: 'of' } })],
+    ['a choice of graph', h(UsageGraphPart, { graph: 'ring', percent: 75, of: 'context' })],
+    ['the tray', h(TrayFace, { id: 'context', layout: { context: face }, data })],
+  ]) {
+    await render(element);
+    assert.equal(ringOf(), '75', name);
+    assert.ok(document.querySelector('.usage-part[data-of="context"].tone-warning .context-usage-value'), name);
+    assert.equal(document.querySelector('.usage-graph-fill'), null, name);
+  }
+  await render(h('div', null, elementControl('context', { context: face }, data, false)));
+  assert.equal(ringOf(), '75');
+  assert.equal(document.querySelector('.session-context-indicator').dataset.tone, 'warning');
+  await render(h(UsageGraphPart, { graph: 'ring', percent: 75 }));
+  assert.equal(ringOf(), undefined, "a limit's ring is its own");
+});
 
 const account = (id, windows) => ({ id, label: id, usage: { windows } });
 

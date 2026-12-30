@@ -6,6 +6,7 @@ import puppeteer from 'puppeteer-core';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { launchPuppeteerBrowser } from './test-support/browser-launch.mjs';
+import { UsageGraphPart } from './composer-usage-face.tsx';
 import { ContextUsageRing } from './context-usage-ring.tsx';
 
 const SCALE = 8;
@@ -22,7 +23,7 @@ test('context ring: the painted arc covers exactly the share of the window in us
       resolveDir: fileURLToPath(new URL('.', import.meta.url)),
       loader: 'css',
       contents:
-        '@import "./font-faces.css"; @import "./ui/tokens.css"; @import "./styles.css"; @import "./desktop.css"; @import "./mobile-web-runtime.css";',
+        '@import "./font-faces.css"; @import "./ui/tokens.css"; @import "./styles.css"; @import "./desktop.css"; @import "./mobile-web-runtime.css"; @import "./composer-usage-face.css"; @import "./settings/composer-studio.css";',
     },
     outfile: 'context-usage-ring.css',
     bundle: true,
@@ -125,6 +126,24 @@ test('context ring: the painted arc covers exactly the share of the window in us
       });
       const actual = await page.evaluate(() => getComputedStyle(document.querySelector('.context-usage-value')).color);
       assert.equal(actual, color, `preset:orange ${mode} ${tone || 'normal'} ring color`);
+      const percent = { '': 40, warning: 75, danger: 95 }[tone];
+      const part = renderToStaticMarkup(React.createElement(UsageGraphPart, { graph: 'ring', percent, of: 'context' }));
+      const faces = await page.evaluate((ring) => {
+        document.body.innerHTML = [
+          ring,
+          `<div class="session-context-indicator" data-face=""><button type="button">${ring}</button></div>`,
+          `<div class="mx-pick"><button><span class="composer-studio-way">${ring}</span></button></div>`,
+        ].join('');
+        return [...document.querySelectorAll('.context-usage-value')].map((value) => {
+          const { width, transform } = getComputedStyle(value.closest('svg'));
+          return [getComputedStyle(value).color, getComputedStyle(value.previousSibling).fill, width, transform];
+        });
+      }, part);
+      assert.deepEqual(
+        faces,
+        Array(3).fill([color, 'none', '15px', 'matrix(0, -1, 1, 0, 0, 0)']),
+        `beside figures, in the composer and in the choice of graphs, ${mode} ${tone || 'normal'}`
+      );
     }
   }
 });

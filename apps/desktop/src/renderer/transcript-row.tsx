@@ -17,7 +17,12 @@ import {
 import { useAttachmentContextMenu } from './attachment-context-menu';
 import { canFinishLiveDocument } from './markdown-document';
 import { MarkdownInteractiveWidgetContext } from './markdown-interactive-widget-state';
-import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItemContext } from './MarkdownLink';
+import {
+  MarkdownOpenFileContext,
+  MarkdownReplyContext,
+  MarkdownSessionContext,
+  MarkdownTranscriptItemContext,
+} from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { ChatSentAtContext, MessageTime, TranscriptDayDivider } from './transcript-message-time';
@@ -637,7 +642,8 @@ export const TranscriptRow = memo(
     toolless = false,
     intermediate = false,
   }: {
-    /** The run went on past this reply: with `showTime` it shows when it was written, under its text. */
+    /** No footer will tell its time: the run went on past this reply, or ended without completing it. With `showTime` it
+     *  shows when it was written, under its text. */
     intermediate?: boolean;
     /** The message opens a local day: its date shown above it (transcriptDayDividerAt). */
     dayDividerAt?: number;
@@ -688,9 +694,8 @@ export const TranscriptRow = memo(
     const text = user ? userTranscriptDisplayText(item) : String(item.text || '');
     if (user && isTranscriptCancelledStatusText(text)) {
       const cause = isProcessRestartStatusText(text) ? 'restart' : undefined;
-      return (
-        <CompletionStatus item={{ kind: 'turndone', status: 'cancelled', cause, elapsedMs: 0 } as TranscriptItem} />
-      );
+      const end = { kind: 'turndone', status: 'cancelled', cause, elapsedMs: 0, at: item.at } as TranscriptItem;
+      return showTime ? <TurnEndLine item={end} /> : <CompletionStatus item={end} />;
     }
     if (!isVisibleTranscriptItem(item)) return null;
     const gitRequest = user ? parseIslandGitRequestText(text) : null;
@@ -785,21 +790,23 @@ export const TranscriptRow = memo(
               ))}
               {!user && (
                 // Only a settled reply's links can be downloaded by its row id.
-                <MarkdownTranscriptItemContext.Provider value={streaming ? '' : itemId}>
-                  <MarkdownInteractiveWidgetContext.Provider value={widgets}>
-                    <MarkdownResponse
-                      text={revealed.text}
-                      rewrites={revealed.rewrites}
-                      publishKey={revealKey}
-                      // Ended, its text parses as final even while the row
-                      // stays live for a parse to land or a fade to run.
-                      streaming={streaming}
-                      preparsedRoot={finalRoot}
-                      finishLive={finishLive}
-                      fadeTimeline={fade.timeline}
-                    />
-                  </MarkdownInteractiveWidgetContext.Provider>
-                </MarkdownTranscriptItemContext.Provider>
+                <MarkdownReplyContext.Provider value={true}>
+                  <MarkdownTranscriptItemContext.Provider value={streaming ? '' : itemId}>
+                    <MarkdownInteractiveWidgetContext.Provider value={widgets}>
+                      <MarkdownResponse
+                        text={revealed.text}
+                        rewrites={revealed.rewrites}
+                        publishKey={revealKey}
+                        // Ended, its text parses as final even while the row
+                        // stays live for a parse to land or a fade to run.
+                        streaming={streaming}
+                        preparsedRoot={finalRoot}
+                        finishLive={finishLive}
+                        fadeTimeline={fade.timeline}
+                      />
+                    </MarkdownInteractiveWidgetContext.Provider>
+                  </MarkdownTranscriptItemContext.Provider>
+                </MarkdownReplyContext.Provider>
               )}
             </div>
           )}

@@ -943,3 +943,84 @@ test('ZoneFitter invalidates cached widths when only data-most changes on a usag
   assert.equal(itemFolded(), true, 'wide limit A must re-fit and hide when data-most returns');
   assert.deepEqual(hiddenLog.at(-1), ['usage']);
 });
+
+test('ZoneFitter reads a usage graph again when only its form changes, and nothing for marks that move no box', async (t) => {
+  const { useZoneFit, syncZoneFits } = await import('./composer-zone-fit.ts');
+  const { getComposerLayout } = await import('./composer-layout.ts');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  const base = getComposerLayout();
+  const layout = {
+    ...base,
+    places: { ...base.places, 'below-left': [['model', 'usage']], 'below-right': [] },
+    hiding: { ...base.hiding, below: 'usage' },
+  };
+  const view = { layout, keep: ['model'], wraps: null };
+  let content;
+  let graph;
+  let reads = 0;
+  const box = (width) => (el) => {
+    if (!el) return;
+    el.getClientRects = () => [{}];
+    el.getBoundingClientRect = () => {
+      reads += 1;
+      return { left: 0, right: width() };
+    };
+  };
+  const model = box(() => 80);
+  const usage = box(() => (graph.dataset.graph === 'column' ? 6 : 200));
+  function Zone() {
+    const ref = useRef(null);
+    useZoneFit(ref, 'below', view);
+    const item = (id, child) => React.createElement('div', { className: 'composer-item', 'data-item': id }, child);
+    return React.createElement(
+      'div',
+      {
+        ref: (el) => {
+          ref.current = el;
+          content = el;
+          if (!el) return;
+          Object.defineProperty(el, 'clientWidth', { configurable: true, get: () => 190 });
+          el.getClientRects = () => [{}];
+        },
+      },
+      item('model', React.createElement('span', { ref: model }, 'Model')),
+      item(
+        'usage',
+        React.createElement(
+          'span',
+          { className: 'usage-face', ref: usage },
+          React.createElement('span', {
+            'data-part': 'graph',
+            'data-graph': 'bar',
+            ref: (el) => {
+              graph = el;
+            },
+          })
+        )
+      )
+    );
+  }
+  const hidden = () => content.querySelector('[data-item="usage"]').hasAttribute('data-folded');
+  const settled = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+  await act(async () => root.render(React.createElement(Zone)));
+  assert.equal(hidden(), true, 'a bar has no room');
+  graph.dataset.graph = 'column';
+  await settled();
+  assert.equal(hidden(), false, 'the column fits');
+  graph.dataset.graph = 'bar';
+  syncZoneFits();
+  assert.equal(hidden(), true, 'a fit before the observer tells of the bar takes it in');
+
+  reads = 0;
+  graph.setAttribute('aria-label', '41% used');
+  graph.setAttribute('data-percent', '41');
+  await settled();
+  assert.equal(reads, 0);
+});

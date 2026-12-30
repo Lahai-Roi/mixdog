@@ -85,6 +85,8 @@ export const MarkdownSessionContext = createContext('');
 /** Id of the settled assistant row being rendered ('' elsewhere): a paired
  *  device downloads a reply's linked file by naming this row. */
 export const MarkdownTranscriptItemContext = createContext('');
+/** True within the prose of a model's reply in a transcript: its notes open in this PC's own app (`pressOpensDefault`). */
+export const MarkdownReplyContext = createContext(false);
 /** Project-relative folder of the document being rendered (null for chat):
  *  relative links and images resolve against it instead of the Project root. */
 export const MarkdownDocumentDirContext = createContext<string | null>(null);
@@ -204,7 +206,7 @@ interface LocalLinkTarget {
   opensEitherWay: (folder?: boolean) => boolean;
   /** A plain press goes to the default app whatever the user's choice of place; Ctrl/Cmd and the menu still open it in Mixdog. */
   pressOpensDefault: boolean;
-  /** For such a name: whether it is a folder. */
+  /** For a name that does not tell, or one a press would hand to the default app: whether it is a folder. */
   isFolder?: () => Promise<boolean>;
   /** A local HTML page that opens as a served web page (can go external). */
   webPage: boolean;
@@ -375,12 +377,12 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   const authored = parseLocalFileLocation(target);
   const location = local ? { ...authored, path: documentRelativePath(documentDir, authored.path) } : authored;
   const network = local && isNetworkPath(location.path);
-  const kind = localLinkKind(location.path);
+  const namedKind = localLinkKind(location.path);
   const rel = local ? projectRelativeFilePath(projectPath, location.path) : null;
   // Only a relative mention without folders is a bare name; `C:/work/a.docx`
   // at the Project root is already exact.
   const bare = Boolean(
-    rel && kind === 'file' && !rel.includes('/') && !/^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(location.path)
+    rel && namedKind === 'file' && !rel.includes('/') && !/^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(location.path)
   );
   const columnSuffix = location.column ? `:${location.column}` : '';
   const suffix = location.line ? `:${location.line}${columnSuffix}` : '';
@@ -397,7 +399,9 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
     (decodePath(location.path)
       .replace(/[\\/]+$/, '')
       .split(/[\\/]/)
-      .at(-1) || location.path) + (kind === 'folder' ? '/' : '');
+      .at(-1) || location.path) + (namedKind === 'folder' ? '/' : '');
+  // A folder may be named like a file (`spec.md`): the disk decides once it has been looked up.
+  const kind = resolvedTarget?.directory || resolvedTarget?.folder ? 'folder' : namedKind;
   const title =
     resolvedTitle ||
     (network ? `${location.path}${suffix}` : undefined) ||
@@ -450,16 +454,19 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   };
   const serverWindow = isSshConnectionWindow();
   const remoteSurface = isRemoteHostRenderer();
-  const pressOpensDefault =
+  const replyNote =
     reply &&
     local &&
     !network &&
+    kind === 'file' &&
     documentDir === null &&
     !remoteSurface &&
     !serverWindow &&
     typeof window !== 'undefined' &&
     Boolean(window.mixdogDesktop?.openFilePath) &&
     DEFAULT_APP_NOTES.has(fileExtension(localMarkdownPath(location.path)));
+  // The default app cannot be sent to a line: such a link stays in Mixdog's editor.
+  const pressOpensDefault = replyNote && !location.line;
   const pressOpensEditor = editorTarget && !pressOpensDefault;
   // Hover or keyboard focus on a document link: start its conversion now so
   // the click finds the pages ready. Errors are the click's to report.
@@ -467,8 +474,8 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   const prefetchDocument = documentTarget
     ? () => {
         resolveTarget()
-          .then(({ project, path: file, accessToken, directory }) => {
-            if (directory || !documentPreviewFormatForPath(file)) return;
+          .then(({ project, path: file, accessToken, directory, folder }) => {
+            if (directory || folder || !documentPreviewFormatForPath(file)) return;
             const reader = window.mixdogDesktop?.previewDocumentPages;
             if (!reader || !claimDocumentPrefetch(project, file)) return;
             return reader(project, file, accessToken, { pages: [1] });
@@ -497,8 +504,9 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
         download();
         return;
       }
-      const { project, path: file, accessToken, directory } = await resolveTarget();
-      if (leaves && kind === 'file' && !webPage) {
+      const { project, path: file, accessToken, directory: outright, folder: within } = await resolveTarget();
+      const directory = Boolean(outright || within);
+      if (leaves && kind === 'file' && !webPage && !directory) {
         const { openEditorFileExternally } = await import('./editor-external-file');
         await openEditorFileExternally(project, file, accessToken, sessionId, 'link');
         return;
@@ -554,9 +562,9 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
       }
       if (openFolder && !accessToken && !leaves) {
         let folder: Awaited<ReturnType<typeof owningProjectFolder>> = null;
-        if (directory) {
+        if (outright) {
           folder = (await owningProjectFolder(project)) ?? (remote || serverWindow ? null : { project, rel: '' });
-        } else if (await isProjectFolder(project, file, kind)) folder = { project, rel: file };
+        } else if (within || (await isProjectFolder(project, file, kind))) folder = { project, rel: file };
         if (folder) {
           openFolder(folder.project, folder.rel);
           return;
@@ -568,7 +576,7 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
       if (serverWindow && directory) {
         // A server folder outside every project: its own tree in the dock.
         if (!openFolder) throw new Error(t('Local file links can only be opened in the desktop app.'));
-        openFolder(project, '');
+        openFolder(project, outright ? '' : file);
         return;
       }
       if (serverWindow && kind === 'file' && editorFileOpener(file) === 'os') {
@@ -611,8 +619,8 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   };
   const isFolder = async (): Promise<boolean> => {
     try {
-      const { project, path: file, directory } = await resolveTarget();
-      return directory || (await isProjectFolder(project, file, kind));
+      const { project, path: file, directory, folder } = await resolveTarget();
+      return directory || folder || (await isProjectFolder(project, file, kind));
     } catch {
       // Opening it says why.
       return false;
@@ -632,7 +640,7 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   };
   const opensEitherWay = (folder = kind === 'folder'): boolean => {
     // A document's links go on reading where the document is open.
-    if (!local || network || documentDir !== null || pressOpensDefault || !opensInside(folder)) return false;
+    if (!local || network || documentDir !== null || (replyNote && !folder) || !opensInside(folder)) return false;
     // A folder of another machine shows only in Mixdog.
     if (folder) return !remoteSurface && !serverWindow;
     if (webPage) return true;
@@ -649,9 +657,9 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
     : undefined;
   const openDefault = async () => {
     try {
-      const { project, path: file, accessToken, directory } = await resolveTarget();
+      const { project, path: file, accessToken, directory, folder } = await resolveTarget();
       // A server is not asked what a name without an ending is before this.
-      if (directory) {
+      if (directory || folder) {
         await open(true, 'menu');
         return;
       }
@@ -720,7 +728,7 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
     opensInside,
     opensEitherWay,
     pressOpensDefault,
-    isFolder: local && !network && kind === 'unknown' ? isFolder : undefined,
+    isFolder: local && !network && (kind === 'unknown' || pressOpensDefault) ? isFolder : undefined,
   };
 }
 
@@ -741,7 +749,8 @@ function pressLocalLink(
     press({ inside: () => void link.open(), defaultApp: () => void link.open(true, 'press') }, anchor, other);
   // Over a stored view it only says why it cannot open.
   if (isStoredViewShown()) void link.open();
-  else if (link.pressOpensDefault) void link.open(!other, 'press');
+  else if (link.pressOpensDefault)
+    void link.isFolder?.().then((folder) => (folder ? either() : link.open(!other, 'press')));
   else if (link.opensEitherWay()) either();
   else if (link.isFolder && link.opensEitherWay(true))
     void link.isFolder().then((folder) => (folder ? either() : link.open()));
@@ -769,7 +778,7 @@ function localLinkMenuItems(link: LocalLinkTarget, folder: boolean): ScmContextM
         either,
         blocked: remote ? link.downloadBlocked : undefined,
       },
-      link.pressOpensDefault ? 'default-app' : undefined
+      link.pressOpensDefault && !folder ? 'default-app' : undefined
     ),
     ...(remote ? [] : [{ id: 'reveal', label: t('Reveal in Explorer'), onSelect: () => void link.reveal() }]),
     ...(remote && !folder && link.download ? [downloadItem('download', t('Download / Share'), link.download)] : []),
@@ -914,7 +923,7 @@ export const MarkdownLink = memo(
       .split(/\s+/)
       .includes(PATH_LINK_CLASS);
     const verify = automatic && typeof window !== 'undefined';
-    const link = useLocalLinkTarget(target, { verify, reply: true });
+    const link = useLocalLinkTarget(target, { verify, reply: useContext(MarkdownReplyContext) });
     const sessionId = useContext(MarkdownSessionContext);
     const siteFavicon = useBrowserSiteFavicon(external ? target : undefined);
     const local = link.local;

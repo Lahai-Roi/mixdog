@@ -380,7 +380,7 @@ for (const { name, options, agents, shells } of SURFACES) {
 
     await step('a tool starts', { lane: { activeTools: { shell: { count: 1, startedAt: NOW } } } }, []);
 
-    // Its last work ends: the turn reads as done.
+    // Its last work ends: the branch can be switched again, and the turn reads as done.
     const finished = [{ ...shell('j1'), status: 'completed', exitCode: 0, finishedAt: NOW }];
     const idle = Object.fromEntries(range(AGENTS, (index) => [index, { status: 'completed', stage: 'done' }]));
     await step(
@@ -398,7 +398,8 @@ for (const { name, options, agents, shells } of SURFACES) {
         ...new Set([...agentsShown, ...shellsShown]),
         'PaneGoalIsland',
         'SessionGoalIsland',
-        ...(rail ? ['InfoSection', 'BranchIslandSegment', 'RailUsageRow', 'GoalSection'] : []),
+        'BranchIslandSegment',
+        ...(rail ? ['InfoSection', 'RailUsageRow', 'GoalSection'] : []),
       ]
     );
     assert.equal(view.turnEnd(), 'Worked for 30s');

@@ -797,6 +797,12 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   align-items: center;
   gap: 6px;
 }
+/* A failed turn's notice with its time beside the headline: the notice wraps, the clock stays whole. */
+.turn-error-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
 .turn-end-line > .turn-status {
   min-width: 16px;
 }

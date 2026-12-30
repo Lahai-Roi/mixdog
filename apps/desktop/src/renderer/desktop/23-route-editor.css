@@ -1303,12 +1303,14 @@
   height: 20px;
   transform: rotate(-90deg);
 }
-.session-context-indicator .context-usage-track {
+/* The ring's inks, alone or among the figures of a face (`.usage-part`, which stands outside any indicator in the
+   settings' tray and choices). */
+:is(.session-context-indicator, .usage-part[data-of="context"]) .context-usage-track {
   fill: none;
   stroke: color-mix(in srgb, var(--mx-text) 16%, transparent);
 }
 /* The filled arc is a meter, so it takes the accent until its tone turns. */
-.session-context-indicator .context-usage-value {
+:is(.session-context-indicator, .usage-part[data-of="context"]) .context-usage-value {
   color: var(--mx-accent);
   fill: currentColor;
   stroke: currentColor;
@@ -1317,25 +1319,35 @@
    at 70% and danger at 90% — the same thresholds the usage meters use, so a
    context window that is running out reads at a glance. The popover's own
    percentage follows the ring. */
-.session-context-indicator[data-tone="warning"] .context-usage-value {
+:is(.session-context-indicator[data-tone="warning"], .usage-part[data-of="context"].tone-warning) .context-usage-value {
   color: #f59e0b;
 }
-.session-context-indicator[data-tone="danger"] .context-usage-value {
+:is(.session-context-indicator[data-tone="danger"], .usage-part[data-of="context"].tone-danger) .context-usage-value {
   color: var(--mx-meter-danger, var(--mx-danger));
 }
-html[data-mixdog-user-theme="preset:orange"] .session-context-indicator .context-usage-value {
+html[data-mixdog-user-theme="preset:orange"]
+  :is(.session-context-indicator, .usage-part[data-of="context"])
+  .context-usage-value {
   color: #4fd1a5;
 }
-html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"] .session-context-indicator .context-usage-value {
+html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"]
+  :is(.session-context-indicator, .usage-part[data-of="context"])
+  .context-usage-value {
   color: #2a8f6a;
 }
-html[data-mixdog-user-theme="preset:orange"] .session-context-indicator[data-tone="warning"] .context-usage-value {
+html[data-mixdog-user-theme="preset:orange"]
+  :is(.session-context-indicator[data-tone="warning"], .usage-part[data-of="context"].tone-warning)
+  .context-usage-value {
   color: #f5b841;
 }
-html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"] .session-context-indicator[data-tone="warning"] .context-usage-value {
+html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"]
+  :is(.session-context-indicator[data-tone="warning"], .usage-part[data-of="context"].tone-warning)
+  .context-usage-value {
   color: #e08e0b;
 }
-html[data-mixdog-user-theme="preset:orange"] .session-context-indicator[data-tone="danger"] .context-usage-value {
+html[data-mixdog-user-theme="preset:orange"]
+  :is(.session-context-indicator[data-tone="danger"], .usage-part[data-of="context"].tone-danger)
+  .context-usage-value {
   color: var(--mx-meter-danger, var(--mx-danger));
 }
 .session-context-indicator[data-tone="warning"] .context-popover-header b {

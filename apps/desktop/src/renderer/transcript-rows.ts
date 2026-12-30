@@ -54,7 +54,8 @@ export type TranscriptRowModel =
       /** With `completion`: the turn did no tool work (its ends' `toolCount`), so its end reads no "Worked for". */
       toolless?: true;
       live?: boolean;
-      /** The run went on past this reply: it shows its own time under its text (transcript-row.tsx). */
+      /** No footer will tell this reply's time (the run went on past it, or ended without completing it): it shows its own
+       *  under its text (transcript-row.tsx). */
       intermediate?: true;
       /** This row holds the last turndone of a checkpoint: its changed-files card follows. */
       turnChanges?: TurnChangesRef;
@@ -403,6 +404,10 @@ function isTurnWork(item: TranscriptItem | undefined): boolean {
   if (isThought(item)) return true;
   return item?.kind === 'tool' && isVisibleTranscriptItem(item) && !isTaskReportCard(item);
 }
+
+/** A row the session leaves between turns, which is part of neither. */
+const standsBetweenTurns = (item: TranscriptItem | undefined): boolean =>
+  item?.kind === 'notice' || item?.kind === 'statusdone';
 
 /** A row of report cards alone, or the line they are folded behind. */
 function holdsReports(row: TranscriptRowModel | undefined): boolean {
@@ -774,10 +779,12 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         turns.set(index, turnKey, next);
       }
       if (failedTurns.has(turnKey)) reaches(next.first);
-      if (item?.kind === 'user' && item.steered === true && index > 0) {
-        const beforeKey = keyAt(index - 1);
-        const steered = turns.get(beforeKey);
-        if (beforeKey !== turnKey && steered && !steered.steeredPast) {
+      if (item?.kind === 'user' && item.steered === true) {
+        let at = index - 1;
+        while (at >= 0 && standsBetweenTurns(items[at])) at -= 1;
+        const beforeKey = keyAt(at);
+        const steered = at >= 0 && beforeKey !== turnKey ? turns.get(beforeKey) : undefined;
+        if (steered && !steered.steeredPast) {
           if (kept > 0 && !turnsBefore.has(beforeKey)) turnsBefore.set(beforeKey, steered);
           turns.set(index, beforeKey, { ...steered, steeredPast: true });
         }
@@ -812,7 +819,11 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       const now = after?.dones ?? NO_DONES;
       const sameEnds = was.length === now.length && was.every((index, at) => index === now[at]);
       const replyMoved = before?.lastAssistant !== after?.lastAssistant && (was.length > 0 || now.length > 0);
-      if (before?.lastAssistant !== after?.lastAssistant || before?.steeredPast !== after?.steeredPast) {
+      if (
+        before?.lastAssistant !== after?.lastAssistant ||
+        before?.steeredPast !== after?.steeredPast ||
+        before?.lastEnd !== after?.lastEnd
+      ) {
         for (const reply of [before?.lastAssistant, after?.lastAssistant]) if (reply !== undefined) reaches(reply);
       }
       const lastEndMoved = before?.lastEnd !== after?.lastEnd && (was.length > 0 || now.length > 0);
@@ -977,7 +988,10 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     const pushContentItem = (item: TranscriptItem, index: number, turnKey: string) => {
       const closed = item.kind === 'assistant' ? closing(index, turnKey) : null;
       const facts = item.kind === 'assistant' && !closed && stamp(item.at) ? turns.get(turnKey) : undefined;
-      const wentOn = facts !== undefined && (facts.lastAssistant !== index || facts.steeredPast === true);
+      // A turn that ended without folding its end into the reply leaves it no footer to tell its time.
+      const footerless =
+        facts !== undefined &&
+        (facts.lastAssistant !== index || facts.steeredPast === true || facts.lastEnd !== undefined || failed(turnKey));
       pushBuilderItem(
         builder,
         sessionKey,
@@ -988,7 +1002,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         closed ? closed.card : cardAt(index),
         closed?.copyText,
         closed?.toolless,
-        wentOn || undefined
+        footerless || undefined
       );
       if (failed(turnKey)) lastShownByTurn.set(turnKey, item);
     };

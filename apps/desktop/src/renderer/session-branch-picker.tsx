@@ -1,4 +1,5 @@
 import { ChevronDown, GitBranch } from 'lucide-react';
+import { useMemo } from 'react';
 import type { DesktopSessionWorkspace } from '../shared/contract';
 import { useSessionDiffOpeners } from './ComposerDock';
 import { type ComposerIslandFlash, useBranchSwitchLocked } from './ComposerIsland';
@@ -28,29 +29,32 @@ export function SessionBranchPicker({
 }) {
   const locked = useBranchSwitchLocked(sessionId, workBusy);
   const { openChanges } = useSessionDiffOpeners(reviewSessionId, onOpenSessionDiff);
-  return (
-    <BranchIslandSegment
-      chip
-      sessionId={sessionId}
-      workspace={workspace}
-      projectPath={projectPath}
-      locked={locked}
-      onViewChanges={openChanges}
-      onFlash={flashToast}
-      renderTrigger={(button, view) => (
-        <div className="composer-branch-context">
-          <button {...button} type="button" className="branch-chip-trigger" disabled={locked}>
-            {view.pending ? (
-              <ProgressSpinner size={14} aria-hidden="true" />
-            ) : (
-              <GitBranch size={14} aria-hidden="true" />
-            )}
-            <span className="sr-only">{t('Branch')}</span>
-            <span className="branch-chip-label">{view.branch}</span>
-            <ChevronDown size={12} aria-hidden="true" />
-          </button>
-        </div>
-      )}
-    />
+  return useMemo(
+    () => (
+      <BranchIslandSegment
+        chip
+        sessionId={sessionId}
+        workspace={workspace}
+        projectPath={projectPath}
+        locked={locked}
+        onViewChanges={openChanges}
+        onFlash={flashToast}
+        renderTrigger={(button, view) => (
+          <div className="composer-branch-context">
+            <button {...button} type="button" className="branch-chip-trigger" disabled={locked}>
+              {view.pending ? (
+                <ProgressSpinner size={14} aria-hidden="true" />
+              ) : (
+                <GitBranch size={14} aria-hidden="true" />
+              )}
+              <span className="sr-only">{t('Branch')}</span>
+              <span className="branch-chip-label">{view.branch}</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      />
+    ),
+    [sessionId, workspace, projectPath, locked, openChanges]
   );
 }

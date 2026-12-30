@@ -474,7 +474,7 @@ function useCompactAction(snapshot: Snapshot): { busy: boolean; applies: boolean
 }
 
 /** The gauge's tone at a share of the window. */
-function contextTone(percent: number | null | undefined): '' | 'warning' | 'danger' {
+export function contextTone(percent: number | null | undefined): '' | 'warning' | 'danger' {
   if (percent == null) return '';
   if (percent >= 90) return 'danger';
   return percent >= 70 ? 'warning' : '';
@@ -1466,7 +1466,9 @@ export function CompletionStatus({
 export function TurnEndLine({ item }: { item: TranscriptItem }) {
   const loop = useTurnLoopEnd(item);
   const waitingOn = useTurnEndWaiting(item, loop);
-  const endedAt = loop && waitingOn ? 0 : replyEndedAt(item, item, loop);
+  // A stop ended the turn when it came, whatever still runs in the background.
+  const settles = completionTone(item) === 'complete' ? loop : undefined;
+  const endedAt = settles && waitingOn ? 0 : replyEndedAt(item, item, settles);
   return (
     <div className="turn-end-line">
       <CompletionStatus item={item} />

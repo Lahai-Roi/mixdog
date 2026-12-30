@@ -9,6 +9,7 @@ import {
   voiceErrorCode,
 } from '../shared/voice-error-codes';
 import { createVoiceTakeId } from '../shared/voice-take';
+import { blobDataUrl } from './blob-data-url';
 import { t } from './i18n';
 import { isRemoteCallTimeoutError } from './remote-call-deadline';
 import { isRemoteConnectionInterruptedError } from './remote-connection-state';
@@ -88,20 +89,6 @@ export function warmTranscription(): void {
     .catch(() => {
       // Ignored on purpose; see above.
     });
-}
-
-export function blobDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () =>
-      reject(
-        Object.assign(new Error(reader.error?.message || t('Recorded audio could not be read.')), {
-          code: VOICE_CONVERSION_FAILED,
-        })
-      );
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.readAsDataURL(blob);
-  });
 }
 
 export function microphoneFailureText(reason: unknown): string {

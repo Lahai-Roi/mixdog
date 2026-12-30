@@ -29,6 +29,7 @@ import { routeLabelParts } from '../composer-route-label';
 import { useComposerLayout } from '../composer-zones';
 import { resolveContextDisplayUsage } from '../context-usage';
 import { t } from '../i18n';
+import { setIslandGitSegments, useIslandGitSegments } from '../island-git-segments-preference';
 import { useMobileBack } from '../mobile-back';
 import { useMobileRemoteSurface } from '../mobile-surface';
 import { useDraftRouteChoices } from '../model-controls';
@@ -225,6 +226,7 @@ function ComposerStudio({ snapshot }: Pick<PanelContext, 'snapshot'>) {
   }, [open, onEscape]);
 
   useMobileBack(phone && open !== null, close);
+  const gitSegments = useIslandGitSegments();
 
   const spares: string[] = [spareSeparator(shown, 'line'), spareSeparator(shown, 'dot')];
   if (held && separatorKind(held) && !spares.includes(held)) spares.push(held);
@@ -390,6 +392,11 @@ function ComposerStudio({ snapshot }: Pick<PanelContext, 'snapshot'>) {
             onChange={(hideIslandBesidePanel) => save({ ...layout, hideIslandBesidePanel })}
           />
         )}
+        <ToggleRow
+          title={t('Show branch, changes and worktree in the status bar')}
+          checked={gitSegments}
+          onChange={(shown) => setIslandGitSegments(shown)}
+        />
       </Group>
       <div ref={stand} className="composer-studio-stand" aria-hidden="true" inert />
     </div>

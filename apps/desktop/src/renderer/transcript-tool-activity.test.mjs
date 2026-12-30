@@ -251,7 +251,7 @@ test('the header of the group a turn is at says what the model thinks of, by the
   assert.equal(await says([read, titled], false), 'Read 1 file');
 });
 
-test('a thought left open shows all its words once the turn goes on, and the find opens one shut under an earlier search', async (t) => {
+test('a thought left open shows all its words once the turn goes on, and the find, which reads no tool row, leaves one as the reader has it', async (t) => {
   const { root, document } = installTestDom(t, { rootId: 'root' });
   const { ToolActivityGroup } = await import('./transcript-tool-ui.tsx');
   const { ConversationFindQueryContext } = await import('./conversation-find-hint.tsx');
@@ -289,12 +289,12 @@ test('a thought left open shows all its words once the turn goes on, and the fin
   await draw(group, 'zebra');
   const toggle = document.querySelector('.tool-activity-item-toggle');
   const open = () => toggle.getAttribute('aria-expanded');
-  assert.equal(open(), 'true');
+  assert.equal(open(), 'false', 'the find opens nothing');
+  assert.equal(document.querySelector('.conversation-find-fold-hint'), null, 'nor says that it holds a match');
   await act(async () => toggle.click());
-  assert.equal(open(), 'false', 'the reader shuts it');
+  assert.equal(open(), 'true', 'the reader opens it');
   await draw(group);
-  await draw(group, 'zebra');
-  assert.equal(open(), 'true');
+  assert.equal(open(), 'true', 'the find closed');
 });
 
 test('a group opened while the turn is at work in it stays as the reader has it, and opens none of those after it', async (t) => {
