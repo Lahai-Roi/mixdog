@@ -245,7 +245,7 @@ impl HostPacer {
                 let result = operation.await;
                 let mut next = Instant::now() + HOST_INTERVAL;
                 if let Err(error) = &result
-                    && let Some(asked) = Instant::now().checked_add(error.retry_after)
+                    && let Some(asked) = Instant::now().checked_add(error.retry_after.min(HOST_HOLD_MAX))
                 {
                     next = next.max(asked);
                 }

@@ -192,7 +192,9 @@ async fn a_pid_another_process_took_over_since_is_no_running_job() {
     assert_eq!(told_of, ["shell/task-reused/failed"]);
     let mut held = rig.runtime.held_by(&ThreadId::from("t")).await.unwrap();
     held.sort();
-    assert_eq!(held, ["task-lives", "task-unreadable"], "their completions are still to come");
+    assert_eq!(held, ["task-lives", "task-reused", "task-unreadable"], "the ended one still answers a read, the others' completions are still to come");
+    let read = body(rig.task.call(&ctx(&rig, "r"), serde_json::json!({"action": "read", "task_id": "task-reused"})).await);
+    assert!(read.contains("\nstatus: failed\n"), "{read}");
 }
 
 /// A task id once was `task-` and the call id as it stood: a session's own mark in it (`~1` after a compaction), and what its
@@ -356,7 +358,7 @@ async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_i
     let mut held = rig.runtime.held_by(&owner).await.expect("every record settled");
     held.sort();
     assert_eq!(held, ["task-elsewhere", "task-lost"], "a read still answers for the ended ones");
-    rig.runtime.reconcile_lost_jobs(Arc::new(|_: u32| false)).await;
+    rig.runtime.reconcile_lost_jobs(Arc::new(|_: u32| None)).await;
     assert_eq!(told_of(), both, "its record says it ended: a later pass tells nothing");
 }
 

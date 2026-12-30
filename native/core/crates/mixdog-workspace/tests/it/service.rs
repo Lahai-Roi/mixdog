@@ -1775,6 +1775,58 @@ async fn a_project_file_is_written_only_over_what_the_editor_saw_and_entries_are
     assert_eq!(std::fs::read_to_string(Path::new(&root).join("dir/sub/renamed.txt")).unwrap(), "inner\n");
 }
 
+fn coded<T>(result: &Result<T, CoreError>, wanted: &str) -> bool {
+    matches!(result, Err(CoreError::DomainError { code, .. }) if code.as_deref() == Some(wanted))
+}
+
+/// A paired device moves or copies no file to a secret's place, however it spells the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_puts_no_file_in_a_secrets_place_by_any_spelling() {
+    let env = env();
+    let root = project_holding(&env, "pf-docker", &[("sub/config.json", b"{}"), (".docker/keep", b""), ("open/keep", b"")]).await;
+    for method in ["projectFs/move", "projectFs/copy"] {
+        for rel in ["sub\\config.json", "sub/config.json/", "sub/config.json/."] {
+            let answer = call(&env, method, json!({ "root": root, "rel": rel, "targetDirRel": ".docker" })).await;
+            assert!(coded(&answer, "ENOENT"), "{method} {rel}: {answer:?}");
+        }
+    }
+    let at = |rel: &str| Path::new(&root).join(rel);
+    assert!(at("sub/config.json").exists() && !at(".docker/config.json").exists());
+    let copied = call(&env, "projectFs/copy", json!({ "root": root, "rel": "sub\\config.json", "targetDirRel": "" })).await.unwrap();
+    assert_eq!(copied["name"], "config.json");
+    call(&env, "projectFs/move", json!({ "root": root, "rel": "sub\\config.json", "targetDirRel": "open\\" })).await.unwrap();
+    assert!(at("config.json").exists() && at("open/config.json").exists() && !at("sub/config.json").exists());
+}
+
+/// Editor settings take a workspace file's part from a `.code-workspace` only, and for a paired device from one of a registered
+/// project that is no secret: another path is answered the same whether a file is there or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_settings_read_no_other_file_as_the_workspace_file() {
+    let env = env();
+    let settings = br#"{ "settings": { "editor.fontSize": 16 } }"#;
+    let files: [(&str, &[u8]); 3] = [("w.code-workspace", settings), (".ssh/w.code-workspace", settings), ("w.json", settings)];
+    let root = project_holding(&env, "pf-settings", &files).await;
+    let outside = env.root.parent().unwrap().join("outside.code-workspace");
+    std::fs::write(&outside, settings).unwrap();
+    let ask = |file: PathBuf| json!({ "root": root, "rel": "a.ts", "workspaceFile": file.to_string_lossy() });
+    let own = |rel: &str| Path::new(&root).join(rel);
+    let method = "projectFs/readEditorSettings";
+
+    assert_eq!(call(&env, method, ask(own("w.code-workspace"))).await.unwrap()["fontSize"], 16);
+    let secret = call(&env, method, ask(own(".ssh/w.code-workspace"))).await;
+    assert!(coded(&secret, "ENOENT"), "{secret:?}");
+    for file in [outside.clone(), outside.with_file_name("missing.code-workspace")] {
+        let answer = call(&env, method, ask(file)).await;
+        assert!(unavailable(&answer), "{answer:?}");
+    }
+    let other = call(&env, method, ask(own("w.json"))).await;
+    assert!(matches!(other, Err(CoreError::InvalidParams { .. })), "{other:?}");
+
+    assert_eq!(call_local(&env, method, ask(outside)).await.unwrap()["fontSize"], 16, "the desktop's own workspace file");
+    let other = call_local(&env, method, ask(own("w.json"))).await;
+    assert!(matches!(other, Err(CoreError::InvalidParams { .. })), "{other:?}");
+}
+
 fn matches_of(result: &Value) -> Vec<(String, Vec<(u64, u64, String)>)> {
     result["files"]
         .as_array()

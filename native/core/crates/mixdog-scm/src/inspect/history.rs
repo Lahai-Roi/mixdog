@@ -17,7 +17,6 @@ use crate::git::RunOptions;
 use crate::git::literal;
 use crate::git::nul_records;
 use crate::inspect::status::parse_numstat;
-use crate::mutate::LITERAL;
 
 const BRANCH_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)\
 %00%(committerdate:iso-strict)%00%(committerdate:relative)%00%(ahead-behind:HEAD)";

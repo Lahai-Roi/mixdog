@@ -318,20 +318,23 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let root = self.root(req.ctx.origin, params).await?;
-        let (rel, target) = (s(params, "rel")?.to_owned(), s(params, "targetDirRel")?.to_owned());
-        let leaf = |rel: &str| rel.rsplit('/').next().unwrap_or_default().to_owned();
-        self.hide_from_device(req, vec![root.join(&rel), root.join(&target).join(leaf(&rel))]).await?;
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel, &target])?).await;
+        let normalized = |key: &str| Ok::<_, WsError>(s(params, key)?.replace('\\', "/").trim_end_matches('/').to_owned());
+        let (rel, target) = (normalized("rel")?, normalized("targetDirRel")?);
+        // The name the operation itself gives the entry, which `rel` need not end in (`a/config.json/.`).
+        let leaf = crate::pathguard::lexical(&root.join(&rel)).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let destination = if target.is_empty() { leaf } else { format!("{target}/{leaf}") };
+        self.hide_from_device(req, vec![root.join(&rel), root.join(&destination)]).await?;
+        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel, &target, &destination])?).await;
         let note_root = root.clone();
         if req.method.as_str() == "projectFs/move" {
-            let (from, to) = (rel.clone(), format!("{}/{}", target, leaf(&rel)));
+            let from = rel.clone();
             run_fallible(self.lanes.durability, &cancel, move || fsops::move_entry(&root, &rel, &target)).await?;
-            self.note_written(&note_root, &[&from, &to]);
+            self.note_written(&note_root, &[&from, &destination]);
             value(json!({}))
         } else {
-            let dir = target.clone();
+            let dir = note_root.join(&target);
             let name = run_fallible(self.lanes.durability, &cancel, move || fsops::copy_entry(&root, &rel, &target)).await?;
-            self.note_written(&note_root, &[&format!("{dir}/{name}")]);
+            self.note_written(&dir, &[&name]);
             value(json!({ "name": name }))
         }
     }
@@ -530,7 +533,14 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let root = self.root(req.ctx.origin, params).await?;
         let rel = s(params, "rel")?.to_owned();
-        let workspace = params.get("workspaceFile").and_then(Value::as_str).map(PathBuf::from);
+        let workspace = match params.get("workspaceFile").and_then(Value::as_str) {
+            // A paired device names a file of a registered project or one it holds a grant for, never any path of this PC.
+            Some(file) if req.ctx.origin == mixdog_protocol::Origin::Relay => {
+                let absolute = crate::pathguard::absolute_local_path(file)?.to_string_lossy().into_owned();
+                Some(PathBuf::from(self.relay_backup(req, absolute).await?))
+            }
+            file => file.map(PathBuf::from),
+        };
         let user_data = self.user_data.clone();
         let markdown_view = self.user_markdown_view.get().and_then(|read| read());
         value(

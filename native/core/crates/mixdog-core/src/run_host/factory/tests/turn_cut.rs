@@ -504,20 +504,20 @@ async fn a_thought_a_stop_cut_after_earlier_work_is_kept() {
         )
         .await;
         assert_eq!(rows(), expected, "{said:?}");
-        let kept: Vec<Value> = turn
-            .rig
-            .store
-            .records(&turn.id)
-            .into_iter()
-            .filter_map(|(_, record)| match record {
+        let stored_at = |role: &str, content: &str| -> Vec<Value> {
+            let records = turn.rig.store.records(&turn.id);
+            let at = |(_, record)| match record {
                 Record::Item(item) => match item.body {
-                    Slot::Inline(body) if body["role"] == "assistant" && body["content"] == "Half." => Some(body["meta"]["transcript"]["at"].clone()),
+                    Slot::Inline(body) if body["role"] == role && body["content"] == content => Some(body["meta"]["transcript"]["at"].clone()),
                     _ => None,
                 },
                 _ => None,
-            })
-            .collect();
-        assert_eq!(kept, said.map(|_| json!(Fixed.now_ms())).into_iter().collect::<Vec<_>>(), "the cut reply says when it was kept");
+            };
+            records.into_iter().filter_map(at).collect()
+        };
+        let now = json!(Fixed.now_ms());
+        assert_eq!(stored_at("assistant", "Half."), said.map(|_| now.clone()).into_iter().collect::<Vec<_>>(), "the cut reply says when it was kept");
+        assert_eq!(stored_at("user", "[Request interrupted by user]"), [now], "the line that closes the turn says when it was stopped");
         assert_eq!(reopened_rows(turn).await, expected, "{said:?}: the reopened rows");
     }
 }

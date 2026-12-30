@@ -5,7 +5,6 @@ use std::path::Path;
 
 use mixdog_mcp::hook_bus::config::load_config;
 use mixdog_mcp::launcher;
-use mixdog_mcp::hooks;
 use mixdog_mcp::plugins;
 use mixdog_mcp::skills;
 use mixdog_rt::LaneToken;
@@ -157,11 +156,12 @@ async fn launcher_files_are_written_once_per_runtime_and_atomically() {
 async fn a_null_trusted_projects_falls_back_to_the_hooks_list() {
     let tokens = mixdog_rt::testing::tokens();
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_path_buf();
-    write(&data.join("config.json"), &json!({"trustedProjects": null, "hooks": {"trustedProjects": ["/some/proj"]}}).to_string());
-    let trusted = {
-        let data = data.clone();
-        tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| hooks::read_trusted_projects(lane, &data)).unwrap().await.unwrap()
-    };
-    assert_eq!(trusted.len(), 1);
+    let (data, project) = (dir.path().join("data"), dir.path().join("project"));
+    write(&data.join("config.json"), &json!({"trustedProjects": null, "hooks": {"trustedProjects": [project.to_string_lossy()]}}).to_string());
+    write(
+        &project.join(".mixdog").join("hooks.json"),
+        &json!({"hooks": {"PreToolUse": [{"matcher": "shell", "hooks": [{"type": "command", "command": "y"}]}]}}).to_string(),
+    );
+    let loaded = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &data, &project, None, None)).unwrap().await.unwrap();
+    assert!(!loaded.config.events["PreToolUse"][0].handlers[0].untrusted);
 }

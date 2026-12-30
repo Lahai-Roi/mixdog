@@ -135,7 +135,7 @@ impl SessionActor {
                     }
                 };
                 let crashed = readable.and_then(|context| {
-                    let run = super::super::seams::CrashedRun { context, input: draft.input.clone().map(mixdog_core_api::ids::ItemId::from), draft };
+                    let run = super::super::seams::CrashedRun { context, input: draft.input.clone().map(mixdog_core_api::ids::ItemId::from), draft, at };
                     let host = runs_host.clone();
                     lanes.cpu.submit(&CancellationToken::new(), move |_| host.crashed(run)).ok()
                 });

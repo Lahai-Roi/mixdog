@@ -102,21 +102,46 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// The canonical form of `path` through its nearest existing ancestor.
-pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
-    let mut existing = path.to_path_buf();
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(parent) = existing.parent().map(Path::to_path_buf) else { break };
-        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else { break };
+const MAX_LINKS: usize = 40;
+
+/// The nearest entry of `path` that is there and the missing names below it. A link is there wherever it leads: a dangling
+/// one passed over as missing would read as its own folder.
+fn nearest_entry(path: &Path) -> (&Path, Vec<&std::ffi::OsStr>) {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    while std::fs::symlink_metadata(existing).is_err() {
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { break };
         missing.push(name);
         existing = parent;
     }
-    let mut real = canonical(&existing)?;
-    for name in missing.into_iter().rev() {
-        real.push(name);
+    missing.reverse();
+    (existing, missing)
+}
+
+/// Where `link`, an entry of the real folder `folder`, leads.
+fn link_target(folder: &Path, link: &Path) -> io::Result<PathBuf> {
+    Ok(folder.join(strip_verbatim(std::fs::read_link(link)?)).components().collect())
+}
+
+/// The canonical form of `path` through its nearest existing ancestor; a dangling link is followed to the place it names.
+pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
+    let mut path: PathBuf = path.components().collect();
+    let mut followed = 0;
+    loop {
+        let (existing, missing) = nearest_entry(&path);
+        let error = match canonical(existing) {
+            Ok(mut real) => {
+                real.extend(missing);
+                return Ok(real);
+            }
+            Err(error) => error,
+        };
+        let target = existing.parent().map(|parent| canonical(parent).and_then(|folder| link_target(&folder, existing)));
+        let Some(Ok(mut target)) = target.filter(|_| followed < MAX_LINKS) else { return Err(error) };
+        followed += 1;
+        target.extend(missing);
+        path = target;
     }
-    Ok(real)
 }
 
 /// Node's `path.resolve`: absolute against the process folder, separators and `.`/`..` settled
@@ -142,18 +167,7 @@ pub fn resolve(path: &Path) -> PathBuf {
 /// can be read.
 pub fn canonical_path(path: &Path) -> PathBuf {
     let full = resolve(path);
-    let mut head = full.as_path();
-    while !head.exists() {
-        match head.parent() {
-            Some(parent) => head = parent,
-            None => return full,
-        }
-    }
-    let Ok(real) = canonical(head) else { return full };
-    match full.strip_prefix(head) {
-        Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
-        _ => real,
-    }
+    canonical_through_existing(&full).unwrap_or(full)
 }
 
 /// Absolute path of a project-relative entry; neither `..` nor a link may
@@ -169,7 +183,7 @@ pub fn project_entry_path(root: &Path, rel: &str) -> WsResult<PathBuf> {
         return Err(WsError::denied(OUTSIDE_PROJECT));
     }
     let canonical_root = node_realpath(&root).map_err(|error| error.node())?;
-    let canonical_target = node_realpath_through_existing(&target).map_err(|error| error.node())?;
+    let canonical_target = node_realpath_through_existing(&target).map_err(|_| WsError::denied(RESOLVES_OUTSIDE_PROJECT))?;
     if !is_within(&canonical_root, &canonical_target) {
         return Err(WsError::denied(RESOLVES_OUTSIDE_PROJECT));
     }
@@ -196,7 +210,6 @@ impl RealpathError {
 /// nothing else is rewritten, so a mapped drive letter stays a drive letter and an 8.3 name stays as given (the OS's canonical form names
 /// the share, and spells the long name).
 pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
-    const MAX_LINKS: usize = 40;
     let fail = |cause: io::Error, syscall: &'static str, at: &Path| RealpathError { cause, syscall, at: at.to_path_buf() };
     let split = |full: &Path| {
         let mut root = PathBuf::new();
@@ -235,19 +248,27 @@ pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
     Ok(resolved)
 }
 
-/// The real path of `path` through its nearest existing ancestor, as the guard reads it: `existsSync` of each ancestor, then
-/// `resolve(realpathSync(existing), ...missing)`.
+/// The real path of `path` through its nearest existing ancestor, as the guard reads it: [`node_realpath`] of that entry and the
+/// missing names below it, a dangling link followed to the place it names.
 fn node_realpath_through_existing(path: &Path) -> Result<PathBuf, RealpathError> {
-    let mut existing = path;
-    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing.exists() {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { break };
-        missing.push(name);
-        existing = parent;
+    let mut path = path.to_path_buf();
+    let mut followed = 0;
+    loop {
+        let (existing, missing) = nearest_entry(&path);
+        let error = match node_realpath(existing) {
+            Ok(mut real) => {
+                real.extend(missing);
+                return Ok(real);
+            }
+            Err(error) => error,
+        };
+        // Only a link that leads nowhere fails as its `stat`, and nothing of the entry's path is left behind it.
+        let target = error.at.parent().filter(|_| error.syscall == "stat" && followed < MAX_LINKS).map(|folder| link_target(folder, &error.at));
+        let Some(Ok(mut target)) = target else { return Err(error) };
+        followed += 1;
+        target.extend(missing);
+        path = target;
     }
-    let mut real = node_realpath(existing)?;
-    real.extend(missing.into_iter().rev());
-    Ok(real)
 }
 
 pub const OUTSIDE_PROJECT: &str = "Path is outside the project.";
@@ -300,6 +321,39 @@ mod tests {
         let err = project_entry_path(&root, "link/x.txt").unwrap_err();
         assert_eq!(err.message, "Path resolves outside the project.");
     }
+
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        // A junction needs no privilege.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    #[test]
+    fn a_dangling_link_is_judged_by_the_place_it_names() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, outside) = (canonical(dir.path()).unwrap(), canonical(elsewhere.path()).unwrap());
+        link_folder(&outside.join("gone"), &root.join("out"));
+        link_folder(&root.join("out"), &root.join("hop"));
+        link_folder(&root.join("later"), &root.join("in"));
+        link_folder(&root.join("round-b"), &root.join("round-a"));
+        link_folder(&root.join("round-a"), &root.join("round-b"));
+        for rel in ["out", "out/x.txt", "hop", "hop/x.txt", "round-a/x.txt"] {
+            assert_eq!(project_entry_path(&root, rel).unwrap_err().message, RESOLVES_OUTSIDE_PROJECT, "{rel}");
+        }
+        assert_eq!(project_entry_path(&root, "in/x.txt").unwrap(), root.join("in").join("x.txt"));
+        for rel in ["out", "hop"] {
+            let real = outside.join("gone").join("x.txt");
+            assert_eq!(canonical_through_existing(&root.join(rel).join("x.txt")).unwrap(), real, "{rel}");
+            assert_eq!(canonical_path(&root.join(rel).join("x.txt")), real, "{rel}");
+        }
+        assert!(canonical_through_existing(&root.join("round-a")).is_err());
+    }
+
     /// A root that is gone fails as Node's `realpathSync` did: `lstat` of its first missing component.
     #[test]
     fn missing_root_fails_with_node_realpath_sync_text() {

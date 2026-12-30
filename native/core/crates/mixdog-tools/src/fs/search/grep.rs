@@ -710,9 +710,10 @@ const OVERSIZE_MARK: &str = "alone is larger than the";
 /// What a renderer's paging notice says (`offset:N for the rest`): a section that stopped before its results did.
 const PAGED_MARK: &str = " for the rest";
 
-/// Whether `text` is longer than what reaches the model inline.
-fn past_inline(text: &str) -> bool {
-    text.len() > super::super::view::GREP_INLINE_MAX && text.encode_utf16().count() > super::super::view::GREP_INLINE_MAX
+/// Whether `text` is longer than what reaches the model inline in the conversation of `ctx` ([`grep_inline_limit`]).
+fn past_inline(ctx: &ToolContext, text: &str) -> bool {
+    let limit = grep_inline_limit(ctx.options.harness.grep_chars);
+    text.len() > limit && text.encode_utf16().count() > limit
 }
 
 /// The sections of a call: its paths, each with its patterns when they are searched one by one (content mode).
@@ -1639,6 +1640,10 @@ fn write_bare_content(out: &mut String, page: &[(Label, Hit)], single: bool) {
 mod count_rows {
     use super::*;
 
+    fn count_body(all: &[(Label, Hit)], window: &Window, complete: bool) -> String {
+        count_body_from_rows(&super::count_rows(all, window, None), window, complete, 0)
+    }
+
     /// A file whose lines count 0 in all (multi-line matches whose recount found nothing) has no row, as grep-printer's
     /// summary printer leaves it out (`exclude_zero(true)`); the summary counts the rows shown.
     #[test]
@@ -1734,7 +1739,7 @@ mod count_rows {
         let rows: Vec<(u64, String)> = (1..=20_000u64).map(|line| (line, format!("needle {line:05} {}", "x".repeat(80)))).collect();
 
         let before = crate::fs::grep_context::thread_alloc_count();
-        let mut retainer = BareRetainer::new(BareFit { offset: 0, limit: usize::MAX, cap, fanout: false });
+        let mut retainer = BareRetainer::new(BareFit { offset: 0, limit: usize::MAX, cap, keep: cap, fanout: false });
         for (line, text) in rows {
             retainer.push_match(Arc::clone(&path), label.clone(), line, text);
         }
@@ -1805,7 +1810,7 @@ mod count_rows {
         let window = Window { limit: usize::MAX, offset: 0, context: None, case_insensitive: false, clamped_from: None };
         let cap = 681usize;
         let mut sources = SourceCache::default();
-        let paged = GrepTool::page((&ctx, &mut sources), &collected, window, "needle", (Mode::Content, false, true), cap, Some(cap), Totals::Streamed)
+        let paged = GrepTool::page((&ctx, &mut sources), &collected, window, "needle", (Mode::Content, false, Cut::Section), cap, Some(cap), Totals::Streamed)
             .await
             .expect("adaptive page");
         assert_eq!(paged.delivered, 17);
@@ -2380,9 +2385,7 @@ impl GrepTool {
 fn grep_inline_limit(grep_chars: Option<u64>) -> usize {
     // Never above `mixdog_agent::offload::MESSAGE_MAX` (200_000), which batch offloading enforces unconditionally.
     const BATCH_MESSAGE_MAX: usize = 200_000;
-    grep_chars
-        .filter(|n| *n > 0)
-        .map_or(super::super::view::GREP_INLINE_MAX, |n| usize::try_from(n).unwrap_or(usize::MAX).min(BATCH_MESSAGE_MAX))
+    grep_chars.filter(|n| *n > 0).map_or(super::super::view::GREP_INLINE_MAX, |n| usize::try_from(n).unwrap_or(usize::MAX).min(BATCH_MESSAGE_MAX))
 }
 
 #[async_trait]
@@ -2423,9 +2426,8 @@ impl Tool for GrepTool {
         // An answer past the inline limit reaches the model as a preview, which shows none of its rows for sure; a list
         // of files or of counts shows no row of any file. The limit is the conversation's pinned one (capped at the batch
         // message budget), and any answer offloaded later in the batch is withheld via `ResultReuse::results_cut`.
-        let inline_limit = grep_inline_limit(ctx.options.harness.grep_chars);
         if let (Some(response), Some(ToolPart::Text(text))) = (ctx.options.response, output.parts.first())
-            && text.encode_utf16().count() <= inline_limit
+            && !past_inline(ctx, text)
             && let Ok(args) = promote_output_mode(promote_legacy_args(args, true))
             && mode_of(&args) == Mode::Content
             && !arg_bool(&args, "-o")
@@ -2548,7 +2550,7 @@ impl GrepTool {
     /// ([`Self::search_paged`]).
     #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn grouped_if_long(&self, io: GrepIo<'_>, args: &JsonValue, text: String, complete: &mut bool) -> Result<String, ToolError> {
-        if !past_inline(&text) {
+        if !past_inline(io.0, &text) {
             return Ok(text);
         }
         match self.fanout_paged(io, args, GROUPED_MAX_BYTES, None, Cut::Grouped(None), complete).await {
@@ -3002,7 +3004,7 @@ impl GrepTool {
         *complete &= collected.complete && collected.errors.is_empty();
         let (ctx, sources) = io;
         let paged = Self::page((ctx, &mut *sources), &collected, window, pattern, (mode, fanout, Cut::Page), budget, fit, Totals::Streamed).await?;
-        if !past_inline(&paged.text) {
+        if !past_inline(ctx, &paged.text) {
             return Ok(paged);
         }
         let shape = (mode, fanout, Cut::Grouped(None));
@@ -3145,7 +3147,7 @@ impl GrepTool {
         if mode != Mode::Content || window.context == BARE {
             let paged = render.fit_non_adaptive(window, fit);
             // A list of files or counts is in its order: a shorter page of it, of the rows already ordered.
-            if cut == Cut::Page && mode != Mode::Content && past_inline(&paged.text) {
+            if cut == Cut::Page && mode != Mode::Content && past_inline(ctx, &paged.text) {
                 return Ok(render.fit_non_adaptive(window, Some(GROUPED_MAX_BYTES)));
             }
             return Ok(paged);
@@ -3313,7 +3315,7 @@ impl GrepTool {
             _ => "patterns",
         };
         let mut text = Self::render_sections((ctx, &mut *sources), &sections, total, (mode, by_pattern, cut), (cap, &reserve), kind, complete).await?;
-        if cut == Cut::Section && past_inline(&text) {
+        if cut == Cut::Section && past_inline(ctx, &text) {
             let shape = (mode, by_pattern, Cut::Grouped(None));
             text = Self::render_sections((ctx, sources), &sections, total, shape, (GROUPED_MAX_BYTES, &reserve), kind, complete).await?;
         }

@@ -71,6 +71,18 @@ impl Word {
     fn is_literal(&self, powershell: bool) -> bool {
         !self.expands && !(powershell && (self.text.is_empty() || self.text.contains('"') || self.text.ends_with('\\')))
     }
+
+    /// Whether the program receives this word, or pieces of it none of which is a flag: Windows PowerShell passes embedded quotes
+    /// on unescaped, and balanced ones move no border but those of the word itself.
+    fn hides_no_flag(&self, powershell: bool) -> bool {
+        self.is_literal(powershell)
+            || !self.expands
+                && self.text.matches('"').count().is_multiple_of(2)
+                && !self.text.is_empty()
+                && !self.text.contains("\\\"")
+                && !self.text.ends_with('\\')
+                && self.text.split_whitespace().all(|part| !part.trim_start_matches('"').starts_with('-'))
+    }
 }
 
 /// One program and its arguments, redirections taken out.
@@ -159,10 +171,8 @@ fn stages(command: &str, powershell: bool) -> Option<Vec<Stage>> {
             '\r' if powershell => reader.end_stage()?,
             ' ' | '\t' => reader.end_word(),
             '&' if next != Some('>') => reader.end_stage()?,
-            '{' if !powershell
-                && reader.word.is_some()
-                && ["{owner}", "{repo}", "{branch}"].iter().any(|name| chars[i..].starts_with(&name.chars().collect::<Vec<_>>())) =>
-            {
+            // PowerShell splits the word there, into pieces that hold no flag.
+            '{' if reader.word.is_some() && ["{owner}", "{repo}", "{branch}"].iter().any(|name| chars[i..].starts_with(&name.chars().collect::<Vec<_>>())) => {
                 while chars[i] != '}' {
                     reader.word().text.push(chars[i]);
                     i += 1;
@@ -197,6 +207,8 @@ fn stages(command: &str, powershell: bool) -> Option<Vec<Stage>> {
                 }
             }
             '$' if matches!(next, Some('\'' | '"' | '{')) => return None,
+            // In a file's name a POSIX shell reads it as the character behind it.
+            '\\' if !powershell && reader.redirect && next.is_some_and(|c| c.is_ascii_alphanumeric()) => {}
             '\\' if !powershell || next.is_none_or(|c| c.is_whitespace() || ";&|(){}<>".contains(c)) => return None,
             '@' if powershell && matches!(next, Some('\'' | '"')) => return None,
             '`' | '#' | '&' => return None,
@@ -295,7 +307,8 @@ fn gh_kind(stage: &Stage, words: &[Word], powershell: bool, carried: Carried<'_>
     let given = texts(args);
     let command = GhCommand::read(&given);
     if command.words == ["api"] {
-        return (command.ends == [1] && whole && GhApi::read(&given[1..]).only_reads()).then_some(None);
+        let certain = !stage.open && args.iter().all(|word| word.hides_no_flag(powershell));
+        return (command.ends == [1] && certain && GhApi::read(&given[1..]).only_reads()).then_some(None);
     }
     let [group, action, ..] = command.words.as_slice() else { return None };
     if !literal(&args[..command.ends[1]]) {

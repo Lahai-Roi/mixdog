@@ -8,6 +8,10 @@ use super::tests::small_dir;
 use super::tests::text_of;
 use super::*;
 
+fn files(names: &[&str]) -> Vec<(String, Vec<u8>)> {
+    names.iter().map(|name| ((*name).to_owned(), b"needle\n".to_vec())).collect()
+}
+
 fn local() -> std::sync::Arc<dyn mixdog_core_api::domain::fs::FileService> {
     std::sync::Arc::new(mixdog_workspace::localfs::LocalFileService::new())
 }

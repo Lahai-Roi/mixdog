@@ -539,6 +539,40 @@ async fn a_file_is_found_whatever_unicode_form_each_name_of_its_path_is_stored_i
     }
 }
 
+/// Folders whose names differ in Unicode form alone stand side by side: a change goes to the file `read` answers for the same
+/// path, the folder that exists as spelled is never left for its twin.
+#[tokio::test]
+async fn a_change_stays_in_the_folder_that_exists_as_spelled_beside_its_other_unicode_form() {
+    // The file systems of macOS take both forms for one name.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let (folder, folder_parts) = ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}");
+    let (file, file_parts) = ("\u{ae00}.txt", "\u{1100}\u{1173}\u{11af}.txt");
+    for (typed, meant, twin) in [
+        (format!("{folder}/{file}"), format!("{folder}/{file_parts}"), format!("{folder_parts}/{file_parts}")),
+        (format!("{folder_parts}/{file_parts}"), format!("{folder_parts}/{file}"), format!("{folder}/{file}")),
+    ] {
+        let (_dir, root) = small_dir();
+        let ctx = context_seeded_local(&root, local_ctx_files(), vec![(meant.clone(), b"meant\n".to_vec()), (twin.clone(), b"twin\n".to_vec())]);
+        let (edit, write) = (EditTool::new(), WriteTool::new());
+        let (failed, text) = text_of(ReadTool::new(None, None).call(&ctx, serde_json::json!({ "file_path": typed })).await);
+        assert!(!failed && text.contains("meant"), "{typed:?}: {text}");
+        let now = |outcome: ToolOutcome, want: &str| {
+            let (failed, text) = text_of(outcome);
+            assert!(!failed, "{typed:?}: {text}");
+            let disk = |name: &str| std::fs::read_to_string(root.as_path().join(name)).unwrap();
+            assert_eq!((disk(&meant).as_str(), disk(&twin).as_str()), (want, "twin\n"), "{typed:?}: {text}");
+        };
+        now(edit.call(&ctx, serde_json::json!({ "file_path": typed, "old_string": "meant", "new_string": "one" })).await, "one\n");
+        now(edit.call(&ctx, serde_json::json!({ "file_path": typed, "op": "overwrite", "new_string": "two\n" })).await, "two\n");
+        now(write.call(&ctx, serde_json::json!({ "file_path": typed, "contents": "three\n" })).await, "three\n");
+        let (failed, text) = text_of(edit.call(&ctx, serde_json::json!({ "file_path": typed, "op": "delete" })).await);
+        assert!(!failed, "{typed:?}: {text}");
+        assert!(!root.as_path().join(&meant).exists() && root.as_path().join(&twin).exists(), "{typed:?}: {text}");
+    }
+}
+
 /// A folder named `a` is no diff prefix once a header has been pointed at the file it means: the file of the same name beside the
 /// folder stays as it is.
 #[tokio::test]
@@ -2573,6 +2607,150 @@ fn the_output_caps_default_to_the_documented_sizes() {
     assert_eq!(crate::env_int::positive_env_int(Some("0"), 7), 7);
     assert_eq!(crate::env_int::positive_env_int(None, 7), 7);
 }
+type Walked = Result<DirEntry, FsError>;
+type Walks = Arc<std::sync::Mutex<Vec<(mixdog_core_api::domain::fs::WalkRequest, Vec<Walked>)>>>;
+
+/// The local file service over a tree nobody changes: each distinct walk and each path's metadata is read once and answered
+/// again from what it read. With `unguarded`, a walk ignores the caller's name rule: it enters every folder, as an unpruned
+/// walk does.
+struct StillTree(Arc<dyn FileService>, Seen);
+
+#[derive(Default)]
+struct Seen {
+    unguarded: bool,
+    walks: Walks,
+    /// By path and whether a link is followed.
+    stats: std::sync::Mutex<std::collections::HashMap<(AbsPath, bool), mixdog_core_api::domain::fs::LocatorStat>>,
+}
+
+/// A walk under way, kept for its next asker once it ends.
+struct RecordedWalk {
+    request: mixdog_core_api::domain::fs::WalkRequest,
+    walk: Box<dyn EventSource<Walked>>,
+    seen: Vec<Walked>,
+    walks: Walks,
+}
+
+#[async_trait::async_trait]
+impl EventSource<Walked> for RecordedWalk {
+    async fn next(&mut self) -> Option<Walked> {
+        let entry = self.walk.next().await;
+        match &entry {
+            Some(entry) => self.seen.push(entry.clone()),
+            None => self.walks.lock().unwrap().push((self.request.clone(), std::mem::take(&mut self.seen))),
+        }
+        entry
+    }
+
+    async fn close(&mut self) {
+        self.walk.close().await;
+    }
+}
+
+struct ReplayedWalk(std::vec::IntoIter<Walked>);
+
+#[async_trait::async_trait]
+impl EventSource<Walked> for ReplayedWalk {
+    async fn next(&mut self) -> Option<Walked> {
+        self.0.next()
+    }
+}
+
+#[async_trait::async_trait]
+impl FileService for StillTree {
+    async fn stat_for_locator(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+    ) -> Result<mixdog_core_api::domain::fs::LocatorStat, mixdog_core_api::domain::fs::FsError> {
+        let key = (path.clone(), true);
+        if let Some(stat) = self.1.stats.lock().unwrap().get(&key) {
+            return Ok(*stat);
+        }
+        let stat = self.0.stat_for_locator(lane, path).await?;
+        self.1.stats.lock().unwrap().insert(key, stat);
+        Ok(stat)
+    }
+    async fn lstat_for_locator(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+    ) -> Result<mixdog_core_api::domain::fs::LocatorStat, mixdog_core_api::domain::fs::FsError> {
+        let key = (path.clone(), false);
+        if let Some(stat) = self.1.stats.lock().unwrap().get(&key) {
+            return Ok(*stat);
+        }
+        let stat = self.0.lstat_for_locator(lane, path).await?;
+        self.1.stats.lock().unwrap().insert(key, stat);
+        Ok(stat)
+    }
+    async fn stat(&self, lane: mixdog_rt::InteractiveIo, path: AbsPath) -> Result<mixdog_core_api::domain::fs::FileStat, mixdog_core_api::domain::fs::FsError> {
+        self.0.stat(lane, path).await
+    }
+    async fn read(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+        range: mixdog_core_api::domain::fs::ReadRange,
+    ) -> Result<mixdog_core_api::domain::fs::FileBytes, mixdog_core_api::domain::fs::FsError> {
+        self.0.read(lane, path, range).await
+    }
+    async fn list_dir(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+    ) -> Result<Vec<mixdog_core_api::domain::fs::DirEntry>, mixdog_core_api::domain::fs::FsError> {
+        self.0.list_dir(lane, path).await
+    }
+    async fn write(
+        &self,
+        lane: mixdog_rt::DurabilityIo,
+        request: WriteRequest,
+    ) -> Result<mixdog_core_api::domain::fs::FileStat, mixdog_core_api::domain::fs::FsError> {
+        self.0.write(lane, request).await
+    }
+    async fn write_batch(
+        &self,
+        lane: mixdog_rt::DurabilityIo,
+        requests: Vec<WriteRequest>,
+    ) -> Result<Vec<mixdog_core_api::domain::fs::FileStat>, mixdog_core_api::domain::fs::FsError> {
+        self.0.write_batch(lane, requests).await
+    }
+    async fn create_dir(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), mixdog_core_api::domain::fs::FsError> {
+        self.0.create_dir(lane, path, recursive).await
+    }
+    async fn rename(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), mixdog_core_api::domain::fs::FsError> {
+        self.0.rename(lane, from, to, overwrite).await
+    }
+    async fn copy(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), mixdog_core_api::domain::fs::FsError> {
+        self.0.copy(lane, from, to, overwrite).await
+    }
+    async fn remove(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), mixdog_core_api::domain::fs::FsError> {
+        self.0.remove(lane, path, recursive).await
+    }
+    fn walk(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        mut request: mixdog_core_api::domain::fs::WalkRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<mixdog_core_api::domain::fs::DirEntry, mixdog_core_api::domain::fs::FsError>>> {
+        if self.1.unguarded {
+            request.descent.guard = None;
+        }
+        if let Some((_, seen)) = self.1.walks.lock().unwrap().iter().find(|(walked, _)| *walked == request) {
+            return Box::new(ReplayedWalk(seen.clone().into_iter()));
+        }
+        let walk = self.0.walk(lane, request.clone());
+        Box::new(RecordedWalk { request, walk, seen: Vec::new(), walks: self.1.walks.clone() })
+    }
+    fn search_text(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        request: mixdog_core_api::domain::fs::SearchRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<mixdog_core_api::domain::fs::SearchMatch, mixdog_core_api::domain::fs::FsError>>> {
+        self.0.search_text(lane, request)
+    }
+}
+
 #[tokio::test]
 async fn a_named_find_that_skips_folders_it_keeps_nothing_under_lists_what_a_full_walk_lists() {
     let dir = tempfile::tempdir().unwrap();

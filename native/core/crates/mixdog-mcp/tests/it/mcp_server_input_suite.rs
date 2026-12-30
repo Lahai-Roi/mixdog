@@ -6,7 +6,6 @@ use std::path::Path;
 use mixdog_mcp::mcp_error_codes::McpErrorCode;
 use mixdog_mcp::mcp_server_input::HIDDEN_VALUE;
 use mixdog_mcp::mcp_server_input::config_revision;
-use mixdog_mcp::mcp_server_input::merge_mcp_server_config;
 use mixdog_mcp::mcp_server_input::merged_server_input;
 use mixdog_mcp::mcp_server_input::normalize_mcp_server_input;
 use mixdog_mcp::mcp_server_input::refuse_cut_masks;

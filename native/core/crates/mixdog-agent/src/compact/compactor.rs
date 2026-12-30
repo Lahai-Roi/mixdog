@@ -29,6 +29,7 @@ use super::fresh::FreshInput;
 use super::fresh::FreshOptions;
 use super::fresh::FreshParams;
 use super::fresh::PlannedFresh;
+use super::fresh::analytical_preview;
 use super::fresh::antigravity_fresh_replay_limit;
 use super::fresh::fresh_context_compact_input;
 use super::fresh::fresh_context_compact_messages_with_skills;
@@ -323,13 +324,14 @@ impl FreshCompactor {
         }
     }
 
-    fn params<'a>(&'a self, budget_tokens: u64, opts: &'a FreshOptions, min_handoff_room_bytes: Option<usize>) -> FreshParams<'a> {
+    fn params<'a>(&'a self, budget_tokens: u64, opts: &'a FreshOptions, min_handoff_room_bytes: Option<usize>, exact: bool) -> FreshParams<'a> {
         let (resolver, file_restorer) = (self.parts.skills.as_deref(), self.parts.file_restore.as_deref());
-        FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes }
+        FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes, exact }
     }
 
     /// A zero-write rebuild; `summarize` lays it out beside a summary with this handoff text, leaving at least
-    /// `handoff_room` bytes for it in a byte-limited replay.
+    /// `handoff_room` bytes for it in a byte-limited replay. A refusal is always an `exact` one: placeholders overstate the
+    /// rebuild.
     #[allow(clippy::too_many_arguments, reason = "the pass and what it is laid out for")]
     async fn preview(
         &self,
@@ -340,9 +342,14 @@ impl FreshCompactor {
         handoff_text: String,
         handoff_room: Option<usize>,
         time: &RestoreTime,
+        exact: bool,
     ) -> Result<PlannedFresh, FreshError> {
         let opts = self.options(request, handoff_text, true, summarize, time);
-        fresh_context_compact_input(ctx, input, &self.params(request.budget_tokens, &opts, handoff_room)).await
+        let planned = fresh_context_compact_input(ctx, input, &self.params(request.budget_tokens, &opts, handoff_room, exact)).await;
+        if planned.is_ok() || exact || !analytical_preview(ctx, &opts) {
+            return planned;
+        }
+        fresh_context_compact_input(ctx, input, &self.params(request.budget_tokens, &opts, handoff_room, true)).await
     }
     /// Whether `planned` no longer holds so much of `before` that a summary has to stand in for it; where the store cannot be
     /// read the summary decides, its own read failing the pass.
@@ -362,33 +369,49 @@ impl FreshCompactor {
     /// Decides whether the pass needs a summary, and previews the pass. The measure is what the finished rebuild no longer
     /// holds of the conversation, so whatever a step takes counts (the tail, unbound reasoning, a byte limit): beside a
     /// summary, which the dialogue moves into, or by rules alone, which can cut more tool rounds. Below the threshold an ACP
-    /// conversation is still promoted when only a summarized rebuild fits the byte limit.
-    async fn plan_preview(&self, request: &CompactRequest<'_>, meter: &MessageMeter<'_>, time: &RestoreTime) -> (bool, Result<PlannedFresh, FreshError>) {
+    /// conversation is still promoted when only a summarized rebuild fits the byte limit. A pass found to need no summary, or
+    /// refused, is measured on `exact` names whatever was asked.
+    async fn plan_preview(
+        &self,
+        request: &CompactRequest<'_>,
+        meter: &MessageMeter<'_>,
+        time: &RestoreTime,
+        mut exact: bool,
+    ) -> (bool, Result<PlannedFresh, FreshError>) {
         let ctx = self.parts.context(meter, true);
         let input = FreshInput::read(&ctx, request.messages).await;
-        let by_rules = || self.preview(&ctx, request, &input, false, String::new(), None, time);
-        let Some(source) = self.summary.as_deref() else { return (false, by_rules().await) };
+        let by_rules = |exact: bool| self.preview(&ctx, request, &input, false, String::new(), None, time, exact);
+        let Some(source) = self.summary.as_deref() else { return (false, by_rules(exact).await) };
         let mut before = ReplaceableWalk::new(meter, &input.source);
         if matches!(before.readable(&ctx).await, Ok(false)) {
-            return (false, by_rules().await);
+            return (false, by_rules(exact).await);
         }
         let byte_limited = antigravity_fresh_replay_limit(meter.replay_owner.as_str()).is_some();
-        let summarized = self.preview(&ctx, request, &input, true, String::new(), None, time).await;
-        if !Self::drops_enough(&ctx, source, &mut before, &summarized, false).await {
-            let ruled = by_rules().await;
+        let summarized = loop {
+            let summarized = self.preview(&ctx, request, &input, true, String::new(), None, time, exact).await;
+            if Self::drops_enough(&ctx, source, &mut before, &summarized, false).await {
+                break summarized;
+            }
+            let ruled = by_rules(exact).await;
             // A live or restored session can send just the suffix. Only the wire can tell us it needs a full replay.
             let speculative = request.active_turn && request.require_reduction && request.trigger != CompactTrigger::Reactive;
             let promoted = byte_limited && !speculative && matches!(ruled, Err(FreshError::LatestTurnExceeds(_)));
-            if !promoted && !Self::drops_enough(&ctx, source, &mut before, &ruled, true).await {
-                // Where neither fits, the error names the smaller rebuild.
-                return (false, if ruled.is_err() && summarized.is_err() { summarized } else { ruled });
+            if promoted || Self::drops_enough(&ctx, source, &mut before, &ruled, true).await {
+                break summarized;
             }
-        }
+            // Placeholder names overstate what is kept, so understate what is dropped.
+            if [&summarized, &ruled].into_iter().flatten().any(|planned| !planned.exact) {
+                exact = true;
+                continue;
+            }
+            // Where neither fits, the error names the smaller rebuild.
+            return (false, if ruled.is_err() && summarized.is_err() { summarized } else { ruled });
+        };
         if !byte_limited {
             return (true, summarized);
         }
         let handoff_room = if enforces_acp_handoff_room_floor(request) { source.acp_handoff_room_floor() } else { None };
-        (true, self.preview(&ctx, request, &input, true, source.minimum_handoff_text().unwrap_or_default(), handoff_room, time).await)
+        (true, self.preview(&ctx, request, &input, true, source.minimum_handoff_text().unwrap_or_default(), handoff_room, time, exact).await)
     }
     async fn prepare_checked(&self, messages: &[AgentMessage]) -> bool {
         if messages.iter().any(|m| matches!(m.message.content, mixdog_core_api::domain::provider::Content::Parts(_))) {
@@ -448,25 +471,29 @@ impl Compactor for FreshCompactor {
         }
         let meter = self.parts.replay_meter(&request.trigger);
         let max_replay_bytes = antigravity_fresh_replay_limit(meter.replay_owner.as_str());
-        let (summary_triggered, outcome) = self.plan_preview(request, &meter, &RestoreTime::default()).await;
-        match outcome {
-            Ok(planned) => {
-                let reserve = if summary_triggered { SUMMARY_OUTPUT_TOKENS.saturating_sub(planned.summary_body_tokens) } else { 0 };
-                let after = meter.compact_messages(&planned.result.messages) + reserve;
-                let token_reduces = tokens_exceed(&meter, request.messages, after);
-                let byte_reduces = !token_reduces
-                    && max_replay_bytes.is_some_and(|limit| {
-                        projected_fresh_replay_bytes(&planned.result.messages, request.tail_reminder) <= limit
-                            && projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
-                    });
-                let reduces = token_reduces || byte_reduces;
-                if !reduces && !prepared {
-                    return Err(());
-                }
-                Ok(reduces)
+        let mut exact = false;
+        loop {
+            let (summary_triggered, outcome) = self.plan_preview(request, &meter, &RestoreTime::default(), exact).await;
+            let planned = match outcome {
+                Ok(planned) => planned,
+                Err(FreshError::LatestTurnExceeds(_)) if prepared => return Ok(false),
+                Err(_) => return Err(()),
+            };
+            let reserve = if summary_triggered { SUMMARY_OUTPUT_TOKENS.saturating_sub(planned.summary_body_tokens) } else { 0 };
+            let after = meter.compact_messages(&planned.result.messages) + reserve;
+            let token_reduces = tokens_exceed(&meter, request.messages, after);
+            let byte_reduces = !token_reduces
+                && max_replay_bytes.is_some_and(|limit| {
+                    projected_fresh_replay_bytes(&planned.result.messages, request.tail_reminder) <= limit
+                        && projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
+                });
+            if token_reduces || byte_reduces {
+                return Ok(true);
             }
-            Err(FreshError::LatestTurnExceeds(_)) if prepared => Ok(false),
-            Err(_) => Err(()),
+            if planned.exact {
+                return if prepared { Ok(false) } else { Err(()) };
+            }
+            exact = true;
         }
     }
 
@@ -474,7 +501,7 @@ impl Compactor for FreshCompactor {
         let meter = self.parts.replay_meter(&request.trigger);
         let ctx = self.parts.context(&meter, true);
         let input = FreshInput::read(&ctx, request.messages).await;
-        let planned = self.preview(&ctx, request, &input, true, String::new(), None, &RestoreTime::default()).await;
+        let planned = self.preview(&ctx, request, &input, true, String::new(), None, &RestoreTime::default(), false).await;
         planned.is_ok_and(|planned| {
             let after = meter.compact_messages(&planned.result.messages) + SUMMARY_OUTPUT_TOKENS.saturating_sub(planned.summary_body_tokens);
             tokens_exceed(&meter, request.messages, after)
@@ -502,7 +529,7 @@ impl Compactor for FreshCompactor {
         let copy = matches!(request.trigger, CompactTrigger::Heir(_));
         let restore_time = RestoreTime::default();
         let should_summarize = if self.summary.is_some() {
-            let (summarize, preview) = self.plan_preview(&request, &meter, &restore_time).await;
+            let (summarize, preview) = self.plan_preview(&request, &meter, &restore_time, false).await;
             preview.map_err(failure)?;
             summarize
         } else {
@@ -1364,7 +1391,7 @@ mod tests {
         let seams_fail = DynamicSeams::new();
         let compactor_fail = make_compactor(seams_fail.clone(), true);
         let meter = compactor_fail.parts.replay_meter(&req.trigger);
-        let (summarized, planned) = compactor_fail.plan_preview(&req, &meter, &RestoreTime::default()).await;
+        let (summarized, planned) = compactor_fail.plan_preview(&req, &meter, &RestoreTime::default(), false).await;
         assert!(summarized);
         let summary_text = planned
             .expect("a rebuild without an archive")
@@ -1687,9 +1714,122 @@ mod tests {
             spent: None,
         };
         let meter = compactor.parts.replay_meter(&req.trigger);
-        let (summarize, planned) = compactor.plan_preview(&req, &meter, &RestoreTime::default()).await;
+        let (summarize, planned) = compactor.plan_preview(&req, &meter, &RestoreTime::default(), false).await;
         assert!(!summarize, "must fall back to by_rules below threshold");
         assert!(planned.is_err(), "by_rules preview must fail closed when archive becomes unavailable");
         assert!(archive.preview_calls.load(Ordering::Relaxed) >= 2, "by_rules must re-check archive availability");
+    }
+
+    /// Defect caught: the placeholder names of a fast preview cost more than real ones of digits alone, so a pass that
+    /// reduces or fits by less than the difference was refused.
+    #[tokio::test]
+    async fn a_fast_preview_refuses_nothing_an_exact_one_accepts() {
+        struct DigitsStore {
+            uniform: bool,
+        }
+        #[async_trait]
+        impl ArtifactStore for DigitsStore {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                self.preview(content).await
+            }
+            async fn preview(&self, content: &str) -> Option<Artifact> {
+                let sha256 = if content.is_empty() { "e3b0c442".repeat(8) } else { "7".repeat(64) };
+                let path = format!("mem/{sha256}/{sha256}/{sha256}.jsonl");
+                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256 })
+            }
+            fn is_uniform_content_addressed(&self) -> bool {
+                self.uniform
+            }
+        }
+
+        struct From(u64);
+        #[async_trait]
+        impl HandoffSource for From {
+            fn triggered(&self, dropped_tokens: u64) -> bool {
+                dropped_tokens >= self.0
+            }
+            fn is_monotone(&self) -> bool {
+                true
+            }
+            async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+                Ok(Handoff { text: minimum_valid_schema_summary(), usage: None, input_excludes_cache: false, summary_ms: 0.0, route: None })
+            }
+        }
+
+        let compactor = |uniform: bool, threshold: u64| FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: Arc::new(NoMedia),
+                replay_owner: ProviderId::from("openai"),
+                rows: Arc::new(Rows),
+                archive: Arc::new(DigitsStore { uniform }),
+                attachments: Arc::new(NoAttachments),
+                redactor: Arc::new(SwitchableRedactor { redact_beta: AtomicBool::new(false) }),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(Arc::new(From(threshold))),
+            config: CompactorConfig { context_window: 200_000, ..CompactorConfig::default() },
+        };
+        fn request(messages: &[AgentMessage], budget_tokens: u64) -> CompactRequest<'_> {
+            CompactRequest {
+                messages,
+                budget_tokens,
+                trigger: CompactTrigger::Auto,
+                require_reduction: true,
+                reference_latest_attachments: false,
+                active_turn: false,
+                latest_user_prefix: "",
+                tail_reminder: None,
+                spent: None,
+            }
+        }
+        /// The size of the rebuild beside a summary, and whether it was measured on real names.
+        async fn rebuilt(compactor: &FreshCompactor, request: &CompactRequest<'_>, exact: bool) -> (u64, bool) {
+            let meter = compactor.parts.meter();
+            let (summarized, planned) = compactor.plan_preview(request, &meter, &RestoreTime::default(), exact).await;
+            assert!(summarized);
+            let planned = planned.expect("a rebuild that fits");
+            (meter.compact_messages(&planned.result.messages), planned.exact)
+        }
+        let conversation = |words: usize| {
+            vec![
+                AgentMessage::user("start on the parser rewrite"),
+                AgentMessage::assistant("word ".repeat(words), Vec::new()),
+                AgentMessage::user("now go on with the tests"),
+                AgentMessage::assistant("the tests are written", Vec::new()),
+                AgentMessage::user("what is left to be done"),
+            ]
+        };
+
+        let uniform = compactor(true, 100);
+        let twin = compactor(false, 100);
+        let probe = conversation(4_000);
+        let (exact, _) = rebuilt(&uniform, &request(&probe, 100_000), true).await;
+        let size = |messages: &[AgentMessage]| uniform.parts.meter().compact_messages(messages);
+        // A conversation a little larger than its exact rebuild.
+        let missing = exact + SUMMARY_OUTPUT_TOKENS + 20 - size(&conversation(0));
+        let messages = conversation(missing as usize * 4 / 5);
+        let req = request(&messages, 100_000);
+        let (fast, fast_is_exact) = rebuilt(&uniform, &req, false).await;
+        let (exact, _) = rebuilt(&uniform, &req, true).await;
+        assert!(!fast_is_exact);
+        assert!(size(&messages) > exact + SUMMARY_OUTPUT_TOKENS && size(&messages) <= fast + SUMMARY_OUTPUT_TOKENS, "between the two measures");
+        assert_eq!(twin.reduces_checked(&req).await, Ok(true));
+        assert_eq!(uniform.reduces_checked(&req).await, Ok(true), "what the exact preview accepts");
+        assert!(!uniform.compact(req).await.expect("compacts").skipped);
+
+        // A budget the exact rebuild just fits.
+        let tight = request(&messages, exact);
+        assert_eq!(rebuilt(&twin, &tight, false).await, (exact, true));
+        assert_eq!(rebuilt(&uniform, &tight, false).await, (exact, true));
+
+        // No summary is decided against on placeholder names.
+        let above = compactor(true, 1_000_000);
+        let req = request(&messages, 100_000);
+        let meter = above.parts.meter();
+        let (summarized, planned) = above.plan_preview(&req, &meter, &RestoreTime::default(), false).await;
+        assert!(!summarized && planned.expect("a rebuild by rules").exact);
     }
 }

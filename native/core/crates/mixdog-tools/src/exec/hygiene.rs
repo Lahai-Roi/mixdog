@@ -62,12 +62,23 @@ fn rewrite_msys_drive_paths(src: &str) -> (String, bool) {
             continue;
         }
         out.extend(&src_chars[last..start]);
-        let (pre, drive, rest) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""), m.get(3).unwrap_or(""));
-        // The mask tells the path's own separators; its text is the command's.
-        let from = end - rest.chars().count();
-        let rest: String = rest.chars().zip(&src_chars[from..end]).map(|(shown, own)| if shown == '/' { '\\' } else { *own }).collect();
-        out.push_str(&format!("{pre}{}:\\{rest}", drive.to_uppercase()));
-        last = end;
+        out.push_str(&format!("{}{}:\\", m.get(1).unwrap_or(""), m.get(2).unwrap_or("").to_uppercase()));
+        // The path goes on through its quoted and escaped parts, which stay as they are written.
+        while let Some(&live) = live_chars.get(end) {
+            match live {
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' => break,
+                space if super::scan::is_js_space(space) => break,
+                '/' => out.push('\\'),
+                '`' => {
+                    out.push(live);
+                    end += 1;
+                    out.extend(src_chars.get(end));
+                }
+                _ => out.push(src_chars[end]),
+            }
+            end += 1;
+        }
+        last = end.min(src_chars.len());
         changed = true;
     }
     out.extend(&src_chars[last..]);

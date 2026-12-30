@@ -233,6 +233,8 @@ impl Drop for HttpTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;

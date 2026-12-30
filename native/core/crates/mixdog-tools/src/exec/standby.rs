@@ -494,7 +494,22 @@ mod tests {
         };
         let result = rig
             .runtime
-            .start(&processes, request, Some(taken.disarm()), "task-subscribe".into(), "echo hi".into(), ctx.thread_id, 0, None, None, None, &ctx.cancel, None)
+            .start(
+                &processes,
+                request,
+                Some(taken.disarm()),
+                "task-subscribe".into(),
+                "echo hi".into(),
+                None,
+                None,
+                ctx.thread_id,
+                0,
+                None,
+                None,
+                None,
+                &ctx.cancel,
+                None,
+            )
             .await;
         assert!(matches!(result, Err(crate::exec::jobs::StartError::Spawn { error: ProcessError::UnknownHandle, .. })));
         assert_eq!(mock.killed.lock().unwrap().as_slice(), &[first, second]);

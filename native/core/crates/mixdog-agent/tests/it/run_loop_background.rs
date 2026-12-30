@@ -154,6 +154,7 @@ struct Rig {
     probe: Arc<Probe>,
     release: watch::Sender<Option<String>>,
     stored: Arc<Mutex<Vec<String>>>,
+    artifacts: Arc<Artifacts>,
 }
 
 /// A turn that calls `web_fetch` once and then answers, with a result cache and an artifact store.
@@ -173,7 +174,7 @@ fn rig_of(tool: &'static str, calls: Vec<JsonValue>) -> Rig {
     let delivered = Arc::new(Delivered::default());
     let calls = JobBoard::of_tool_calls(h.clock.clone(), Some(delivered.clone()));
     let signal = Cancel::from_token(&h.cancel);
-    Rig { h, tool, signal, wake: WakeHub::new(), calls, delivered, probe: Probe::new(), release: watch::channel(None).0, stored }
+    Rig { h, tool, signal, wake: WakeHub::new(), calls, delivered, probe: Probe::new(), release: watch::channel(None).0, stored, artifacts }
 }
 
 impl Rig {

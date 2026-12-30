@@ -637,8 +637,10 @@ impl McpService {
             let o = clean(field(input, "originalName"));
             if o.is_empty() { clean(field(input, "name")) } else { o }
         };
-        refuse_outdated(input, servers.get(&wanted), &wanted)?;
-        if let Some(account_of) = account_target(&servers, &wanted)
+        let target = account_target(&servers, &wanted);
+        // An account has no config of its own to open: its editor holds the revision of the server it belongs to.
+        refuse_outdated(input, target.as_ref().map_or_else(|| servers.get(&wanted), |account_of| Some(&account_of.cfg)), &wanted)?;
+        if let Some(account_of) = target
             && !Self::edits_server_itself(&account_of, input)
         {
             return self.save_connector_account(edits, servers, account_of, input, partial).await;

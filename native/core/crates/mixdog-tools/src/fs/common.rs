@@ -289,45 +289,16 @@ fn guard_real_target(roots: &[String], full: &Path) -> Result<bool, String> {
 /// The one entry of every file tool's path: `raw`, resolved against `base` (the root the call runs in), is judged before
 /// the OS sees it. The spelling given and its resolution are judged as strings against the root, every link on the way
 /// is read with `lstat` (nothing is opened or stat'ed through one), and a write target then proves reachable and meets
-/// Node's `guardRealTarget`. A write target is resolved as it is judged, `~` and the host's drive spelling read; one that
-/// is not there by its own name is the file there by the other Unicode form of it. `Ok(Err(text))` is the refusal.
+/// Node's `guardRealTarget`. A write target is resolved as it is judged, `~` and the host's drive spelling read, and in the
+/// Unicode form it was given: [`resolve_changed_target`] looks for the file in its other form. `Ok(Err(text))` is the refusal.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
-    if access == Access::Read {
-        return admit_spelled(ctx, base, raw, raw, access).await;
-    }
-    let spelled = super::read::normalize_read_path(raw);
-    let admitted = admit_spelled(ctx, base, raw, &spelled, access).await?;
-    if let Ok(abs) = &admitted
-        && !spelled.is_ascii()
-        && !is_there(ctx, abs).await?
-    {
-        for other in [spelled.nfc().collect::<String>(), spelled.nfd().collect()] {
-            if other != spelled
-                && let Ok(other) = admit_spelled(ctx, base, raw, &other, access).await?
-                && is_there(ctx, &other).await?
-            {
-                return Ok(Ok(other));
-            }
-        }
-    }
-    Ok(admitted)
-}
-
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-#[allow(clippy::disallowed_methods, reason = "an interactive-lane job body")]
-async fn is_there(ctx: &ToolContext, abs: &AbsPath) -> Result<bool, ToolError> {
-    let full = abs.as_path().to_path_buf();
-    on_interactive(ctx, move || std::fs::symlink_metadata(&full).is_ok()).await
-}
-
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-async fn admit_spelled(ctx: &ToolContext, base: &AbsPath, raw: &str, spelled: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
+    let spelled = if access == Access::Write { super::read::normalize_read_path(raw) } else { raw.to_owned() };
     let roots = super::path_admit::roots_of(base.as_path());
-    if let Some(text) = super::path_admit::string_refusal(&roots, spelled, access) {
+    if let Some(text) = super::path_admit::string_refusal(&roots, &spelled, access) {
         return Ok(Err(text));
     }
-    let abs = lexical_path(base, spelled)?;
+    let abs = lexical_path(base, &spelled)?;
     if let Some(text) = super::path_admit::string_refusal(&roots, &abs.as_path().to_string_lossy(), access) {
         return Ok(Err(text));
     }
@@ -357,7 +328,6 @@ pub(crate) async fn existing_form(
     raw: &str,
     access: Access,
 ) -> Result<Option<(AbsPath, mixdog_core_api::domain::fs::FileStat)>, ToolError> {
-    use unicode_normalization::UnicodeNormalization;
     if raw.is_ascii() {
         return Ok(None);
     }
@@ -469,6 +439,13 @@ pub(crate) async fn admit_dirs(ctx: &ToolContext, dirs: Vec<PathBuf>) -> Result<
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_write_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
     write_target(ctx, raw).await
+}
+
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+#[allow(clippy::disallowed_methods, reason = "an interactive-lane job body")]
+async fn is_there(ctx: &ToolContext, abs: &AbsPath) -> Result<bool, ToolError> {
+    let full = abs.as_path().to_path_buf();
+    on_interactive(ctx, move || std::fs::symlink_metadata(&full).is_ok()).await
 }
 
 /// [`resolve_write_target`] of the file a call changes: when nothing is at `raw`, the file at its other Unicode form, which

@@ -4608,6 +4608,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicode-normalization",
  "url",
 ]
 
@@ -6642,6 +6643,7 @@ name = "mixdog-office"
 version = "0.0.0"
 dependencies = [
  "cfb",
+ "encoding_rs",
  "indexmap",
  "libc",
  "mixdog-core-api",
@@ -7581,6 +7583,7 @@ dependencies = [
  "mixdog-spawn",
  "mixdog-statefile",
  "mixdog-store",
+ "mixdog-termtext",
  "mixdog-testkit",
  "mixdog-workspace",
  "mixdog-workspace-hack",

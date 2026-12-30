@@ -556,6 +556,8 @@ fn client_of(server: &McpServer) -> Arc<RpcClient> {
     }
 }
 
+const NEEDS_SIGN_IN: &str = "failed: MCP OAuth reauthenticationRequired: sign in to connect";
+
 async fn until_failed(server: &McpServer) {
     let mut states = server.subscribe();
     let ten = std::time::Duration::from_secs(10);
@@ -811,6 +813,21 @@ fn two_accounts(port: u16) -> Value {
         {"name": "work", "url": url, "oauthKey": "work"},
         {"name": "home", "url": url, "oauthKey": "home"},
     ]}})
+}
+
+/// `home`'s sign-in begun while its server's next refusal is held back, which is released once the sign-in waits for it.
+async fn begin_once_the_sign_in_waits(runtime: &Runtime) -> Url {
+    let pause = Arc::new(RefreshPause::default());
+    runtime.shared.lock().unwrap().held_refusal = Some(Arc::clone(&pause));
+    let release = async {
+        let ten = std::time::Duration::from_secs(10);
+        mixdog_rt::time::timeout(ten, pause.received.notified()).await.expect("the account's server is asked again");
+        // Answered only once the sign-in waits for it: one that did not wait has read the earlier refusal by now.
+        mixdog_rt::time::timeout(ten, runtime.glue.account_waits().notified()).await.expect("the sign-in waits for the account's server");
+        pause.release.notify_one();
+    };
+    let (authorize, ()) = tokio::join!(runtime.begin("a", "home"), release);
+    authorize
 }
 
 /// Signs account `work` of `linear` in.

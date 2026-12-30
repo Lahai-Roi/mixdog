@@ -271,8 +271,8 @@ pub(super) fn strip_shell_comment(text: &str) -> String {
     out
 }
 
-/// The searches that end with 1 when they find nothing. `Select-String` succeeds then: an exit 1 beside it is another command's.
-const SEARCH_HEADS: [&str; 4] = ["grep", "egrep", "fgrep", "findstr"];
+/// The searches an exit 1 may stand for when they found nothing.
+const SEARCH_HEADS: [&str; 6] = ["select-string", "sls", "grep", "egrep", "fgrep", "findstr"];
 
 /// The last line a shell leaves on stderr when the search at the end of a pipeline found nothing though every command before it
 /// succeeded: the exit 1 alone may be the failure of one of those, which the shell hands on.
@@ -388,8 +388,8 @@ fn fails_in_sight(stage: &str) -> bool {
 /// --exit-code/--quiet/--check` reporting a difference), or when the whole command is one `git diff
 /// --no-index` whose patch is the answer (`differs`) or one conflicted `git merge-tree` reporting
 /// them (`conflicts`): behind a chain or a pipe the exit 1 may be another program's. A search needs
-/// an empty stderr; git's outcomes stand beside its line-ending warnings. A stage before the last that can fail with nothing
-/// said ([`fails_in_sight`]) leaves the exit plain. `None` when the exit is
+/// an empty stderr; git's outcomes stand beside its line-ending warnings. Behind a pipe the exit is the last stage's own only when
+/// the shell says so ([`PIPED_SEARCH_NOTE`]) or each stage before it shows its failures ([`fails_in_sight`]). `None` when the exit is
 /// a failure; `has_stdout`: the command printed something.
 pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str, has_stdout: bool) -> Option<&'static str> {
     if signal || exit_code != 1 {
@@ -410,9 +410,6 @@ pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str
     }
     let stages = split_pipeline_segments(last_segment);
     let last = stages.last().unwrap_or(last_segment);
-    if stages.len() > 1 && (joined_by(last_segment, "|&") || !stages[..stages.len() - 1].iter().all(|stage| fails_in_sight(stage))) {
-        return None;
-    }
     // PowerShell's call operator runs the program after it.
     let words: Vec<String> = tokenize(last)?.into_iter().skip_while(|token| token == "&").collect();
     // A later `&` starts another command beside this one; `2>&1` is a redirection.
@@ -423,7 +420,9 @@ pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str
     let sole = segments.len() == 1 && stages.len() == 1 && !beside;
     let tokens = strip_probe_wrappers(words);
     let head = normalize_head(tokens.first()?);
-    let its_own = stages.len() == 1 || noted.is_some();
+    // The shell's note is proof; without it every earlier stage must be one that shows its failure.
+    let its_own =
+        stages.len() == 1 || noted.is_some() || (!joined_by(last_segment, "|&") && stages[..stages.len() - 1].iter().all(|stage| fails_in_sight(stage)));
     if SEARCH_HEADS.contains(&head.as_str()) {
         return (quiet && its_own).then_some("no-match");
     }

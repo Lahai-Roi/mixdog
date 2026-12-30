@@ -961,6 +961,21 @@ mod tests {
         assert!(refusal("echo ok |\u{a0}sh").is_some());
     }
 
+    struct QuietPort;
+
+    #[async_trait]
+    impl TerminalPort for QuietPort {
+        async fn list(&self, _: &ThreadId) -> Result<Vec<TabInfo>, PortError> {
+            Ok(Vec::new())
+        }
+        async fn read(&self, _: &ThreadId, _: Option<u64>, _: Option<u64>) -> Result<TerminalRead, PortError> {
+            Err(PortError::Invalid { field: "tab".into(), reason: "no such tab".into() })
+        }
+        async fn run(&self, _: &ThreadId, _: Option<u64>, _: &str, _: &TerminalDelivery) -> Result<TerminalRun, PortError> {
+            Err(PortError::Invalid { field: "tab".into(), reason: "no such tab".into() })
+        }
+    }
+
     struct InterruptedWrite(Delivery, tokio_util::sync::CancellationToken);
 
     #[async_trait]

@@ -335,10 +335,6 @@ impl SourceCache {
         {
             return installed(&cached.entries);
         }
-        #[cfg(test)]
-        {
-            self.source_parses += 1;
-        }
         self.registry = None;
         let read = match prefetched {
             Some(bytes) => Ok(Some(bytes)),

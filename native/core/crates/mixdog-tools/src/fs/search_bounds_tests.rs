@@ -379,7 +379,7 @@ async fn globs_and_find_see_entries_past_the_accum_cap() {
     let (_, found) = text_of(FindTool::new().call(&ctx, json!({ "query": "newest" })).await);
     assert_eq!(found, "zz/newest.txt");
     let walked = super::search::walk_entries_pruned(&ctx, &root, false, |_| true, Vec::new(), Some(super::search::GLOB_ACCUM_CAP), None).await.unwrap();
-    assert!(walked.capped && walked.entries.len() == 50_000);
+    assert!(walked.end.capped && walked.entries.len() == 50_000);
 }
 
 // The swaps below need a link to a refused target: a symbolic link, which Windows grants only to a privileged account.

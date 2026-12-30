@@ -1519,6 +1519,8 @@ pub struct CrashedRun {
     /// The run's input row, when the opened state names it.
     pub input: Option<mixdog_core_api::ids::ItemId>,
     pub draft: super::turn_draft::RunDraft,
+    /// When the run is recovered: the time the rows recovery adds are stored with.
+    pub at: i64,
 }
 
 /// What a crashed run leaves (`replayCheckpoint`): a finished one (`sealed`, its answer committed) stays as it is;

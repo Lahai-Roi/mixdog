@@ -885,7 +885,9 @@ fn loose_kinds(command: &str) -> Vec<ActionKind> {
                     }),
                 })
             };
-            if short_flags && words.contains(&"api") && words.iter().any(sends) {
+            // `Select-Object -First 5`: as a field of `gh` it would need a `=`.
+            let selects = variant.match_indices("-first").all(|(at, flag)| variant[at + flag.len()..].chars().next().is_none_or(char::is_whitespace));
+            if short_flags && words.contains(&"api") && words.iter().filter(|word| !(selects && **word == "-first")).any(sends) {
                 kinds.push(ActionKind::Delete);
             }
         }
@@ -993,7 +995,10 @@ mod tests {
     use mixdog_core_api::domain::mock::MockProcessManager;
     use mixdog_core_api::domain::mock::MockProgress;
     use mixdog_core_api::domain::tool::SurfaceKind;
+    use mixdog_core_api::domain::tool::Tool;
     use mixdog_core_api::domain::tool::ToolIo;
+    use mixdog_core_api::domain::tool::ToolPart;
+    use mixdog_protocol::JsonValue;
     use mixdog_protocol::ThreadId;
     use mixdog_protocol::ToolCallId;
     use mixdog_protocol::TurnId;

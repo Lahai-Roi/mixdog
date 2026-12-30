@@ -216,8 +216,8 @@ fn client_submission(entry: &Value) -> Option<&str> {
 
 /// When the entry was sent (`options.submittedAt`, else when it was queued), which its row is stamped with as a turn-start row is.
 fn submitted_at(entry: &Value) -> Option<i64> {
-    let queued_at = || entry.get("enqueuedAt").and_then(Value::as_f64).map(|at| at as i64);
-    entry.pointer("/options/submittedAt").and_then(Value::as_i64).or_else(queued_at)
+    let time = |at: Option<&Value>| at.and_then(Value::as_f64).filter(|at| *at > 0.0 && at.fract() == 0.0).map(|at| at as i64);
+    time(entry.pointer("/options/submittedAt")).or_else(|| time(entry.get("enqueuedAt")))
 }
 
 /// The `transcriptMeta` of the steering inputs [`groups`] makes of `entries`, in the same order:
@@ -483,9 +483,16 @@ mod tests {
         let sent = json!({ "message": "a", "enqueuedAt": 1800, "options": { "clientSubmissionId": "sub-1", "submittedAt": 1700 } });
         let queued = json!({ "message": "b", "enqueuedAt": 1800, "options": { "clientSubmissionId": "sub-2" } });
         let bare = json!({ "message": "c", "enqueuedAt": 1800 });
-        for (entry, want) in [(sent, 1700), (queued, 1800), (bare, 1800)] {
+        let float = json!({ "message": "d", "enqueuedAt": 1800, "options": { "submittedAt": 1700.0 } });
+        let queued_float = json!({ "message": "e", "enqueuedAt": 1800.0 });
+        let unset = json!({ "message": "f", "enqueuedAt": 1800, "options": { "submittedAt": 0 } });
+        for (entry, want) in [(sent, 1700), (queued, 1800), (bare, 1800), (float, 1700), (queued_float, 1800), (unset, 1800)] {
             assert_eq!(at(steered(id("q1"), &entry)), want, "{entry}");
             assert_eq!(at(groups(&[(id("q1"), entry.clone())]).remove(0)), want, "{entry}");
+        }
+        for no_time in [json!(0), json!(-1), json!(1800.5), json!("1800")] {
+            let entry = json!({ "message": "g", "enqueuedAt": no_time, "options": { "submittedAt": no_time } });
+            assert_eq!(steered(id("q1"), &entry).submitted_at, None, "{entry}");
         }
         let note = json!({ "message": "done", "mode": "task-notification", "enqueuedAt": 1800 });
         assert_eq!(at(groups(&[(id("q2"), note)]).remove(0)), Value::Null);

@@ -128,11 +128,34 @@ fn a_recovery_whose_rows_landed_adds_no_second_restart_line() {
         (ItemId::from("restart"), row("user", PROCESS_RESTART_INTERRUPT_MESSAGE)),
     ];
     let draft = mixdog_core_session::session::turn_draft::RunDraft { started: true, input: Some("in".into()), ..Default::default() };
-    let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft });
+    let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft, at: 5 });
     assert!(!left.sealed);
     assert!(left.rows.is_empty(), "no row is added: {:?}", left.rows.iter().map(|row| row.body.clone()).collect::<Vec<_>>());
     let kept: Vec<String> = left.context.expect("the context restarts on the turn").into_iter().map(|(iid, _)| iid.as_str().to_owned()).collect();
     assert_eq!(kept, ["in", "partial", "restart"]);
+}
+
+/// The reply a crash cut and the restart line behind it say when they were recovered, in the log and in the model context
+/// alike; a call's unconfirmed result carries no time, as a live turn's results do not.
+#[test]
+fn a_recovered_reply_and_its_restart_line_say_when_they_were_stored() {
+    use mixdog_agent::interrupt::PROCESS_RESTART_INTERRUPT_MESSAGE;
+    let context = vec![(ItemId::from("in"), json!({ "role": "user", "content": "do the task" }))];
+    let draft = mixdog_core_session::session::turn_draft::RunDraft {
+        started: true,
+        input: Some("in".into()),
+        text: "partial answer".into(),
+        calls: vec![json!({ "id": "call_1", "name": "read", "arguments": { "path": "a.txt" } })],
+        ..Default::default()
+    };
+    let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft, at: 1_700 });
+    let told = |body: &Value| (body["role"].as_str().unwrap_or_default().to_owned(), body.pointer("/meta/transcript/at").and_then(Value::as_i64));
+    let rows: Vec<(String, Option<i64>)> = left.rows.iter().map(|row| told(&row.body)).collect();
+    let expected = [("assistant".to_owned(), Some(1_700)), ("tool".to_owned(), None), ("user".to_owned(), Some(1_700))];
+    assert_eq!(rows, expected);
+    assert_eq!(left.rows[2].body["content"], PROCESS_RESTART_INTERRUPT_MESSAGE);
+    let kept: Vec<(String, Option<i64>)> = left.context.expect("the context restarts on the turn").iter().skip(1).map(|(_, body)| told(body)).collect();
+    assert_eq!(kept, expected);
 }
 
 /// A sealed reply is stored whatever the context holds: a row this build cannot read, or none that could be read at all.
@@ -142,7 +165,7 @@ fn a_sealed_reply_is_recovered_without_a_readable_context() {
     let alien = vec![(ItemId::from("in"), json!({ "role": "user", "content": "ask" })), (ItemId::from("odd"), json!({ "role": "from a later build" }))];
     for context in [alien, Vec::new()] {
         let draft = mixdog_core_session::session::turn_draft::RunDraft { started: true, sealed: Some(sealed.clone()), ..Default::default() };
-        let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft });
+        let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft, at: 5 });
         assert!(left.sealed && left.context.is_none());
         assert_eq!(left.rows.into_iter().map(|row| row.body).collect::<Vec<_>>(), std::slice::from_ref(&sealed));
     }
@@ -171,7 +194,7 @@ fn a_draftless_crash_is_finalized_as_the_reconnect_recovery_finalizes_it() {
         .collect();
     assert!(!reconnect.is_empty());
     let draft = mixdog_core_session::session::turn_draft::RunDraft { input: Some("in".into()), ..Default::default() };
-    let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft });
+    let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft, at: 5 });
     assert!(!left.sealed);
     let added: Vec<(String, Value)> = left.rows.into_iter().map(|row| (row.role.unwrap_or_default(), row.body)).collect();
     let shape =

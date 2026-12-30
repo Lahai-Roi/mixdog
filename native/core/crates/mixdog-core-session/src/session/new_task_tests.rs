@@ -710,8 +710,14 @@ impl super::NewThreadPlace for FailsWorktree {
         Ok(())
     }
 
-    async fn enter_worktree(&self, _: &mixdog_core_api::ids::ThreadId, _: &Value, _: Option<&Value>, _: &CancellationToken) -> Result<(), CoreError> {
-        if self.0.load(Ordering::SeqCst) { Err(mixdog_core_base::support::failed("worktree", "large repository")) } else { Ok(()) }
+    async fn enter_worktree(
+        &self,
+        _: &mixdog_core_api::ids::ThreadId,
+        _: &Value,
+        _: Option<&Value>,
+        _: &CancellationToken,
+    ) -> Result<Option<Box<dyn Send>>, CoreError> {
+        if self.0.load(Ordering::SeqCst) { Err(mixdog_core_base::support::failed("worktree", "large repository")) } else { Ok(None) }
     }
 }
 
@@ -830,7 +836,7 @@ impl super::NewThreadPlace for HeldWorktree {
         Ok(())
     }
 
-    async fn enter_worktree(&self, _: &ThreadId, _: &Value, _: Option<&Value>, _: &CancellationToken) -> Result<(), CoreError> {
+    async fn enter_worktree(&self, _: &ThreadId, _: &Value, _: Option<&Value>, _: &CancellationToken) -> Result<Option<Box<dyn Send>>, CoreError> {
         self.entered.notify_one();
         self.release.acquire().await.expect("open").forget();
         Err(mixdog_core_base::support::failed("worktree", "large repository"))
@@ -845,7 +851,7 @@ struct HeldIntake {
 
 #[async_trait::async_trait]
 impl super::PromptIntake for HeldIntake {
-    async fn admit(&self, _: &ThreadId, _: &str, _: &Value) -> Result<(), String> {
+    async fn admit(&self, _: &ThreadId, _: &str, _: &str, _: &Value) -> Result<(), super::IntakeRefusal> {
         self.entered.notify_one();
         self.release.acquire().await.expect("open").forget();
         Ok(())

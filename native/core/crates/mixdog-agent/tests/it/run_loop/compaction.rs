@@ -403,7 +403,7 @@ async fn a_reactive_pass_writes_its_summary_only_after_the_background_one_has_en
     let writing = Writing(compactor.clone(), ended_after.clone());
     let messages = vec![AgentMessage::user("a"), AgentMessage::assistant("b", Vec::new()), AgentMessage::user("c")];
     let provider = h.provider.id().as_str().to_owned();
-    assert!(prep.idle("t", &messages, &provider, "m", Ok(()), &|| true, move |_| {
+    assert!(prep.idle(&at_rest(&messages, &provider), Ok(()), &|| true, move |_| {
         Box::pin(async move {
             let _writing = writing;
             std::future::pending().await

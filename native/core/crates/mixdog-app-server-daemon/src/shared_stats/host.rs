@@ -183,7 +183,8 @@ pub(super) type Answer = (i64, String, String);
 /// `messageId` beside its time.
 fn answer_of(message: &Value) -> Option<Answer> {
     let transcript = message.pointer("/meta/transcript").unwrap_or(&Value::Null);
-    let at = message.get("createdAt").or_else(|| transcript.get("messageId").and(transcript.get("at")))?.as_i64()?;
+    let whole = !text(transcript, "messageId").is_empty();
+    let at = message.get("createdAt").or_else(|| transcript.get("at").filter(|_| whole))?.as_i64()?;
     Some((at, text(transcript, "provider").to_owned(), text(transcript, "modelId").to_owned()))
 }
 
@@ -508,5 +509,18 @@ impl Sessions {
         let sent = EffortSnapshot::from_body(&input.body).filter(|sent| !sent.judged)?;
         let at = input.body.pointer("/meta/transcript/at")?.as_i64()?;
         Some(Turn { at, turn: input.turn, role: role_of(&input.header)?, provider: sent.provider, model: sent.model, effort: sent.effort })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::answer_of;
+
+    #[test]
+    fn a_message_with_an_empty_id_is_no_whole_answer() {
+        let at = |id: serde_json::Value| answer_of(&json!({ "meta": { "transcript": { "messageId": id, "at": 7 } } })).map(|(at, ..)| at);
+        assert_eq!((at(json!("m1")), at(json!("")), at(json!(null))), (Some(7), None, None));
     }
 }

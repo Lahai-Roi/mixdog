@@ -366,6 +366,7 @@ pub fn merge_events(target: &mut HookEvents, source: HookEvents) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn matcher_forms() {

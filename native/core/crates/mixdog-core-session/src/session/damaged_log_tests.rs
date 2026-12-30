@@ -13,7 +13,6 @@ use mixdog_core_api::{CoreError, Reply, ThreadDirectory};
 use mixdog_protocol::ThreadItem;
 use serde_json::{Value, json};
 
-use super::delete::PurgeHook;
 use super::seams::RunOutcome;
 use super::testing::{DataDir, Rig, Script};
 use super::tests::{real_store_and_index, request, settled_idle, start_thread, turn};

@@ -938,6 +938,14 @@ mod payload_tests {
         }
     }
 
+    struct RecordingObserver(Mutex<Vec<(String, Value)>>);
+
+    impl HookObserver for RecordingObserver {
+        fn emit(&self, event: &str, payload: Value) {
+            self.0.lock().unwrap().push((event.to_owned(), payload));
+        }
+    }
+
     #[tokio::test]
     async fn hook_bus_invalidates_cache_when_hooks_file_changes() {
         let tokens = mixdog_rt::testing::tokens();

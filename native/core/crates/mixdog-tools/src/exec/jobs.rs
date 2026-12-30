@@ -66,7 +66,6 @@ use super::delivery::collapse_line_ending_warnings;
 use super::delivery::delivery_full_chars;
 use super::delivery::earlier_output;
 use super::delivery::edges_piece;
-use super::delivery::fit_pieces;
 use super::delivery::fit_pieces_within;
 use super::delivery::prepare_shell_text;
 use super::delivery::text_piece;
@@ -825,6 +824,7 @@ impl ExecConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::delivery::fit_pieces;
     use super::registry::*;
     use super::*;
 
@@ -2234,16 +2234,16 @@ mod tests {
         }
         let expected = "[stdout]\nsmall-out\n\n\n[stderr]\nsmall-err\n";
         assert!(!runtime.is_delivered(id) && !runtime.is_undeliverable(id));
-        assert_eq!(job.pending_completion_output().as_deref(), Some(expected));
+        assert_eq!(job.pending_completion_output(false).as_deref(), Some(expected));
 
         // Async delivery confirmed via mark_notice_sent still preserves pending_completion_output until acknowledge().
         assert!(runtime.mark_notice_sent(id, inc));
         assert!(runtime.is_delivered(id));
-        assert_eq!(job.pending_completion_output().as_deref(), Some(expected));
+        assert_eq!(job.pending_completion_output(false).as_deref(), Some(expected));
 
         job.acknowledge();
-        assert!(job.state().completion_output.is_none());
-        assert!(job.pending_completion_output().is_none());
+        assert!(job.pending_completion_output(false).is_none());
+        assert_eq!(job.pending_completion_output(true).as_deref(), Some(expected), "an owed result is still given");
         assert_eq!(job.read_output(ReadOptions { terminal: true, ..ReadOptions::default() }), "(no new output)");
         assert_eq!(job.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), expected);
 
@@ -2266,9 +2266,10 @@ mod tests {
         finish_job(&job2, Some(ProcessExit { status: ExitStatus::Code(0), killed: None }), &runtime, writer2).await;
         runtime.mark_undeliverable(id2, inc2);
         assert!(runtime.is_undeliverable(id2));
-        assert_eq!(job2.pending_completion_output().as_deref(), Some("[stdout]\nonly-pull\n"));
+        assert_eq!(job2.pending_completion_output(false).as_deref(), Some("[stdout]\nonly-pull\n"));
         job2.acknowledge();
-        assert!(job2.state().completion_output.is_none());
+        assert!(job2.pending_completion_output(false).is_none());
+        assert_eq!(job2.pending_completion_output(true).as_deref(), Some("[stdout]\nonly-pull\n"));
         assert!(runtime.is_delivered(id2) && !runtime.is_undeliverable(id2));
 
         // 3. Incremental read before finish: completion carries only unseen suffix, tail carries full output.
@@ -2283,11 +2284,12 @@ mod tests {
         assert!(!job3.state().take_output(0, b"part-2\n", 16_000, OUTPUT_DISK_CAP));
         finish_job(&job3, Some(ProcessExit { status: ExitStatus::Code(0), killed: None }), &runtime, writer3).await;
         assert_eq!(job3.state().stdout.retained_bytes(), 0);
-        assert_eq!(job3.pending_completion_output().as_deref(), Some("[stdout]\npart-2\n"));
+        assert_eq!(job3.pending_completion_output(false).as_deref(), Some("[stdout]\npart-2\n"));
         assert_eq!(job3.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), "[stdout]\npart-1\npart-2\n");
         let before_ack3 = job3.state().retained_output_bytes();
         job3.acknowledge();
-        assert!(job3.state().retained_output_bytes() < before_ack3);
+        assert!(job3.pending_completion_output(false).is_none());
+        assert_eq!(job3.state().retained_output_bytes(), before_ack3, "the result stays for an owed read, and nothing is copied for it");
         assert_eq!(job3.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), "[stdout]\npart-1\npart-2\n");
 
         // 4. Empty detached job and queued-unstarted job retain zero output bytes on the heap.
@@ -2299,14 +2301,24 @@ mod tests {
         let job4 = Arc::new(Job { stdout_log: out4, stderr_log: err4, logs: Some(writer4.clone()), ..test_job(&runtime, id4, dir.path(), state4, false) });
         finish_job(&job4, Some(ProcessExit { status: ExitStatus::Code(0), killed: None }), &runtime, writer4).await;
         assert_eq!(job4.state().retained_output_bytes(), 0);
-        assert_eq!(job4.pending_completion_output().as_deref(), Some("(no new output)"));
+        assert_eq!(job4.pending_completion_output(false).as_deref(), Some("(no output)"));
         assert_eq!(job4.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), "(no output)");
 
-        let (queued_job, _cancel, _qlogs) =
-            runtime.start_queued("task-queued-empty".into(), "sleep 1".into(), dir.path().to_string_lossy().into_owned(), ThreadId::from("t1"), 0, None, None, None);
+        let (queued_job, _cancel, _qlogs) = runtime.start_queued(
+            "task-queued-empty".into(),
+            "sleep 1".into(),
+            None,
+            None,
+            dir.path().to_string_lossy().into_owned(),
+            ThreadId::from("t1"),
+            0,
+            None,
+            None,
+            None,
+        );
         runtime.finish_queued_unstarted(&queued_job, ExitFacts::cancelled()).await;
         assert_eq!(queued_job.state().retained_output_bytes(), 0);
-        assert_eq!(queued_job.pending_completion_output().as_deref(), Some("(no output)"));
+        assert_eq!(queued_job.pending_completion_output(false).as_deref(), Some("(no output)"));
         assert_eq!(queued_job.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), "(no output)");
         queued_job.acknowledge();
         assert_eq!(queued_job.read_output(ReadOptions { terminal: true, ..ReadOptions::default() }), "(no new output)");
@@ -2340,7 +2352,7 @@ mod tests {
             assert_eq!(tail.digest.retained_bytes(), 0, "digest must reference rendered tail instead of duplicating 200-byte line");
             assert_eq!(tail.retained_bytes(None), expected_tail5.len());
         }
-        assert_eq!(job5.pending_completion_output().as_deref(), Some("(no new output)"));
+        assert_eq!(job5.pending_completion_output(false).as_deref(), Some("(no new output)"));
         assert_eq!(job5.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), expected_tail5);
         assert_eq!(job5.read_output(ReadOptions { tail: true, terminal: true, digest: true, ..ReadOptions::default() }), expected_digest5);
     }
@@ -2381,7 +2393,7 @@ mod tests {
             assert_eq!(st.stdout.retained_bytes(), 0);
             assert!(st.stdout.window.is_none());
         }
-        let comp = job.pending_completion_output().expect("completion output present");
+        let comp = job.pending_completion_output(false).expect("completion output present");
         assert!(comp.contains("한글"), "{comp}");
         assert!(comp.contains("omitted"), "{comp}");
         let tail = job.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() });
@@ -2429,7 +2441,7 @@ mod tests {
         lock(&runtime.jobs).insert(orig.id.clone(), orig.clone());
         runtime.finish_row(&orig, TaskOutcome { status: SpawnStatus::Completed, exit_code: Some(0) });
 
-        let (tracked, _) = runtime.track_survivors(&orig).expect("survivors tracked");
+        let tracked = runtime.track_survivors(&orig);
         assert_eq!(orig.state().viewer.retained_bytes(), 0, "original job must not keep a duplicate viewer buffer");
         assert_eq!(tracked.state().viewer.buf.as_ptr(), orig_ptr, "survivor successor must take ownership without copying");
         assert_eq!(tracked.state().viewer.retained_bytes(), orig_bytes);

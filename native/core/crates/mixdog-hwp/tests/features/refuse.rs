@@ -57,6 +57,20 @@ fn a_part_that_inflates_past_the_cap_is_refused() {
 }
 
 #[test]
+fn embedded_files_past_the_container_cap_are_refused_and_large_ones_within_it_are_read() {
+    let limits = Limits { max_part_bytes: 256 * 1024, max_container_bytes: 1024 * 1024, ..Limits::default() };
+    let with_media = |sizes: &[usize]| {
+        let mut package = Package::new(&p(&t("글")));
+        package.parts.extend(sizes.iter().enumerate().map(|(index, size)| (format!("BinData/image{index}.bmp"), vec![0; *size])));
+        package.build()
+    };
+    assert_eq!(read(&with_media(&[600 * 1024, 300 * 1024]), &limits).unwrap().text, "글");
+    for sizes in [&[2 * 1024 * 1024][..], &[600 * 1024, 600 * 1024]] {
+        assert!(matches!(read(&with_media(sizes), &limits), Err(HwpError::TooComplex { .. })), "{sizes:?}");
+    }
+}
+
+#[test]
 fn tables_nested_past_any_real_depth_do_not_stop_the_reader() {
     let mut inner = p(&t("바닥"));
     for _ in 0..200 {

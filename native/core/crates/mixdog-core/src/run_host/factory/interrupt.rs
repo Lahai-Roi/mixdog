@@ -121,7 +121,7 @@ async fn commit_closing(port: &RunPort, sink: &PortSink, rows: &StoredRows, mess
     let (shown, named) = if message.role() == Role::Assistant { lock(&sink.streaming).take() } else { Default::default() };
     let mut body = row_of(message);
     with_shown(&mut body, named);
-    if message.role() == Role::Assistant {
+    if message.role() != Role::Tool {
         body["meta"]["transcript"]["at"] = json!(sink.clock.now_ms());
     }
     let iid = shown.unwrap_or_else(new_item_id);
@@ -277,6 +277,9 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
                 let (reply, named) = if message.role() == Role::Assistant { shown.take() } else { Default::default() };
                 let (iid, mut body) = (reply.unwrap_or_else(new_item_id), row_of(message));
                 with_shown(&mut body, named);
+                if message.role() != Role::Tool {
+                    body["meta"]["transcript"]["at"] = json!(run.at);
+                }
                 let role = finalized_role(message);
                 // The restart line is classified as a live commit's is (a cancel line shows as the turn's end); it names
                 // no attachment, so no attachment is read.

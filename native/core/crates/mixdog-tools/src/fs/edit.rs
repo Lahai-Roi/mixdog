@@ -649,7 +649,7 @@ impl Tool for EditTool {
         };
         // Empty only in a call without `edits`.
         let TextEdit { old, new, .. } = items[0];
-        let abs = resolve_write_target(ctx, self.target(ctx, &args)?).await?;
+        let abs = resolve_changed_target(ctx, self.target(ctx, &args)?).await?;
         let shown = display_path(abs.as_path(), &ctx.cwd);
         let full = abs.as_path().display().to_string();
 

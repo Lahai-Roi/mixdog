@@ -41,6 +41,19 @@ fn prompt_state(input: &TurnInput, submitter: Option<&Submitter>, wake: bool) ->
     }))
 }
 
+/// What a routine's start waits under in [`ControlCell::routine_starts`]: its submission id, empty for one sent without.
+fn routine_key(input: &TurnInput) -> String {
+    input.options.as_ref().and_then(|options| options.client_submission_id.clone()).unwrap_or_default()
+}
+
+fn park_routine(
+    starts: &std::sync::Mutex<std::collections::HashMap<String, super::super::control::RoutineStart>>,
+    input: &TurnInput,
+    routine: super::super::control::RoutineStart,
+) {
+    starts.lock().unwrap_or_else(|p| p.into_inner()).insert(routine_key(input), routine);
+}
+
 /// Who asked for the work of the turn whose input row is `body` ([`TURN_REQUESTER`](super::super::reads::TURN_REQUESTER)): a
 /// person's typed prompt, a routine's fire and a person's Retry from a connection are the user's; a prompt with no source and
 /// typed by nobody is another session's (a send or create, a hand-off, a worker's start). The runtime's continuations (a quota
@@ -374,7 +387,7 @@ impl SessionActor {
         if wake {
             return None;
         }
-        let submission = input.options.as_ref().and_then(|options| options.client_submission_id.clone()).unwrap_or_default();
+        let submission = routine_key(input);
         let routine = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(&submission)?;
         // Parts the start took in are the same content with its files stored and placed; the fire's own still holds their bytes.
         if !(routine.content.is_array() && body["content"].is_array()) {
@@ -940,10 +953,8 @@ impl SessionActor {
             let sub = agent.turn.hooks.submission_id.clone();
             self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, agent);
         }
-        if let Some(routine) = routine
-            && let Some(sub) = input.options.as_ref().and_then(|o| o.client_submission_id.clone())
-        {
-            self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, routine);
+        if let Some(routine) = routine {
+            park_routine(&self.cell.routine_starts, &input, routine);
         }
         if admitted_pick.is_some() {
             self.admitted_pick = Some((work.id.clone(), admitted_pick));
@@ -1089,5 +1100,39 @@ impl SessionActor {
         #[cfg(feature = "replay-settled")]
         let run = mixdog_ai::transport::replay_bytes::in_run_as(replay_run, run);
         mixdog_rt::spawn("session-run", TaskClass::Work, run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::control::RoutineStart;
+
+    /// A start put off by a gate is claimed again when the gate opens: one sent without a submission id is not dropped, which
+    /// would tell its sender the turn never ran.
+    #[test]
+    fn a_routine_start_put_off_without_a_submission_id_is_there_to_claim_again() {
+        let starts = std::sync::Mutex::default();
+        for id in [None, Some("routine_1".to_owned())] {
+            let options = mixdog_protocol::SubmitOptions { client_submission_id: id.clone(), ..Default::default() };
+            let input = TurnInput { prompt: PromptContent::Text("Check the build".into()), options: Some(options) };
+            let (done, mut outcome) = oneshot::channel();
+            let routine = RoutineStart {
+                content: json!("Check the build"),
+                trigger: None,
+                hop: None,
+                bot_chain: Vec::new(),
+                room_row: None,
+                sender: None,
+                from_agent: None,
+                skill_selection: None,
+                meta: serde_json::Map::new(),
+                on_start: Box::new(|| {}),
+                done,
+            };
+            park_routine(&starts, &input, routine);
+            assert!(matches!(outcome.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "{id:?}: its sender still waits");
+            assert!(starts.lock().unwrap().remove(&routine_key(&input)).is_some(), "{id:?}");
+        }
     }
 }

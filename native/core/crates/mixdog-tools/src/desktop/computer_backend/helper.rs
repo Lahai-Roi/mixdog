@@ -300,7 +300,7 @@ impl Presses {
     }
 
     fn let_go(&self) {
-        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |out| out.checked_sub(1));
+        let _ = self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |out| out.checked_sub(1));
     }
 
     /// The command never reached the helper.

@@ -674,6 +674,10 @@ pub fn render_shell_output_body(stdout: &str, stderr: &str) -> String {
 mod tests {
     use super::*;
 
+    fn shell_text_piece<'a>(text: &'a str, path: &str) -> Piece<'a> {
+        stripped_shell_piece(ansi_stripped(text), path, false)
+    }
+
     fn deliver(text: &str) -> String {
         fit_pieces(&[stripped_shell_piece(Cow::Borrowed(text), "/log/out", false)], 0).remove(0)
     }

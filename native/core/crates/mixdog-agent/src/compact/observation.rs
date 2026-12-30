@@ -401,9 +401,9 @@ impl BackwardObservations {
             let index = self.cursor;
             let message = get(index);
             if message.role() == Role::Assistant {
-                for call in message.tool_calls() {
+                for call in message.tool_calls().iter().rev() {
                     if !call.id.is_empty() && !self.seen_calls_after.contains_key(call.id.as_str()) {
-                        // Walking backwards: the first assistant seen for an id is the last in transcript order.
+                        // Walking backwards: the first call seen for an id is the last in transcript order.
                         self.seen_calls_after.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
                     }
                 }
@@ -415,8 +415,7 @@ impl BackwardObservations {
             let in_group = index >= group_start && index < group_end;
             let fallback_owner: Option<std::borrow::Cow<'a, AgentMessage>>;
             let call: Option<(&str, &JsonValue)> = match message.tool_call_id() {
-                None => None,
-                Some(id) => {
+                Some(id) if !id.is_empty() => {
                     if let Some((name, args)) = self.seen_calls_after.get(id) {
                         Some((name.as_str(), args))
                     } else if in_group && let Some(c) = owner.tool_calls().iter().rev().find(|c| c.id == id) {
@@ -429,6 +428,7 @@ impl BackwardObservations {
                         fallback_owner.as_ref().and_then(|m| m.tool_calls().iter().rev().find(|c| c.id == id).map(|c| (c.name.as_str(), &c.arguments)))
                     }
                 }
+                _ => None,
             };
             let Some(found) = observation_of(&message, call) else {
                 continue;
@@ -674,5 +674,43 @@ mod tests {
         assert!(actual_keys.contains_key(&2));
         assert!(actual_keys.contains_key(&7));
         assert!(!actual_keys.contains_key(&9));
+    }
+
+    #[test]
+    fn backward_observations_match_full_ones_for_duplicate_and_empty_call_ids() {
+        let calls = |calls: &[(&str, &str)]| {
+            let calls = calls
+                .iter()
+                .map(|(id, path)| ToolCall { id: (*id).into(), name: "read".into(), arguments: json!({ "file_path": path }), native_type: None })
+                .collect();
+            AgentMessage::assistant("", calls)
+        };
+        let result = |id: &str| AgentMessage::tool_text(id, "line content for supersede check\n".repeat(12), ToolKind::Normal);
+        let messages = vec![
+            AgentMessage::user("turn 1"),
+            calls(&[("d1", "src/old.rs")]),
+            result("d1"),
+            calls(&[("d1", "src/a.rs"), ("d1", "src/b.rs")]),
+            result("d1"),
+            calls(&[("c1", "src/a.rs")]),
+            result("c1"),
+            AgentMessage::user("turn 2"),
+            calls(&[("", "src/e.rs")]),
+            result(""),
+            calls(&[("", "src/e.rs")]),
+            result(""),
+            calls(&[("c2", "src/z.rs")]),
+            result("c2"),
+        ];
+        let expected: HashMap<usize, String> = stale_observations(&messages).into_iter().map(|(index, found)| (index, found.key)).collect();
+        let active_request = request_start(&messages, messages.len() - 1).unwrap_or(0);
+        let mut backward = BackwardObservations::new(messages.len(), active_request);
+        let mut actual: HashMap<usize, String> = HashMap::new();
+        for (start, protected) in [(12, true), (10, false), (8, false), (5, false), (3, false), (1, false)] {
+            let stale = backward.evaluate_group(start, start + 2, protected, |index| Cow::Borrowed(&messages[index]));
+            actual.extend(stale.into_iter().map(|(index, found)| (index, found.key)));
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(actual, HashMap::from([(2, "text-read:src/b.rs".to_owned())]), "the last call of an id names its result, an empty id names none");
     }
 }

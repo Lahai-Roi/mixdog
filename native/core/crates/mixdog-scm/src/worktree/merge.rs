@@ -72,6 +72,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::engine::Scm;
+    use crate::error::ScmFailure;
     use crate::golden_tests::append_config;
     use crate::golden_tests::copy_tree;
     use crate::golden_tests::empty_repo_template;

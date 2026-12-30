@@ -581,7 +581,7 @@ async fn legacy_batch_entry(ctx: &ToolContext, map: &read_legacy::Obj, item: &Js
 fn read_cache_key(key_path: &str, v: &FileVersion, e: &Entry, mode: Mode) -> String {
     let window_key = |n: u64| if e.ranged { n.to_string() } else { "d".to_owned() };
     format!(
-        "read|{key_path}|{}|{}|{}|{}|{}|{}|base:{}|budget:{}",
+        "read|{key_path}|{}|{}|{}|{}|{}|{}|base:{}|budget:{}|{}",
         v.mtime_ms,
         v.ctime_ms.map_or_else(|| "-".to_owned(), |c| c.to_string()),
         v.size,
@@ -589,7 +589,9 @@ fn read_cache_key(key_path: &str, v: &FileVersion, e: &Entry, mode: Mode) -> Str
         window_key(e.limit),
         if e.full { "f" } else { "s" },
         e.base,
-        mode.max_output()
+        mode.max_output(),
+        // A batch child's rendering ends without the footer of a single read's.
+        if mode.force_stream() { "child" } else { "single" }
     )
 }
 

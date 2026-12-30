@@ -52,11 +52,11 @@ mod glob;
 mod grep;
 
 pub use find::FindTool;
-#[cfg(test)]
-pub(super) use glob::GLOB_ACCUM_CAP;
 pub use glob::GlobTool;
 pub(crate) use glob::glob_files;
 pub use glob::glob_result_roots;
+#[cfg(test)]
+pub(super) use glob::{GLOB_ACCUM_CAP, glob_patterns, glob_scope};
 pub use grep::{GrepTool, SearchTimer};
 
 /// path-utils.mjs `canonicalizeGlobSlashes`: rg reads `/` only, so on Windows a glob's `\` is a separator.

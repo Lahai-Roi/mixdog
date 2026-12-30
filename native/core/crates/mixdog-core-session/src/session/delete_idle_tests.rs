@@ -472,6 +472,28 @@ async fn a_chosen_home_chat_stays_until_its_bots_definition_is_gone() {
     assert!(world.directory.delete_chosen(&id, activity, &cancel).await.expect("deleted"));
 }
 
+/// A bot restored since its chat was chosen keeps it, whether the restore reached the chat's mark already or only the bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_home_chat_of_a_restored_bot_stays() {
+    let world = world().await;
+    *lock(&world.rig.deletes.11) = super::delete::RetiredAgent::Live;
+    for (agent, marked) in [("restored", false), ("probe", true)] {
+        let id = mixdog_core_base::rooms::ids::agent_home_session_id(agent).expect("a home session id");
+        let thread = mixdog_core_api::ids::ThreadId::from(id.clone());
+        let mut header = json!({ "cwd": "/ws" }).as_object().cloned().unwrap();
+        if marked {
+            header.insert("retiredAt".into(), json!(1_793_306_570_000_i64));
+        }
+        world.directory.create_with_id(thread.clone(), header, json!({})).await.expect("home chat");
+        let stored = world.directory.stored_header(&thread).await.expect("stored");
+        let activity = super::sub_agent_retention::activity_at(&stored);
+        let kept = world.directory.delete_chosen(&id, activity, &mixdog_rt::CancellationToken::new()).await;
+        assert!(matches!(&kept, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_BOT_RESTORED"), "{agent}: {kept:?}");
+        assert!(world.directory.try_stored_header(&thread).await.expect("read").is_some(), "{agent}: the chat stays");
+    }
+    assert_eq!(*lock(&world.rig.deletes.0), ["purgeAgentDefinition:probe"], "nothing of either is deleted");
+}
+
 /// The user favorites the session while the idle delete waits between its judgment and its admission: the delete rereads the
 /// flag at its close and refuses, and the favorite stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

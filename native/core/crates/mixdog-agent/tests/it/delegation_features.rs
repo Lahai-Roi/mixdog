@@ -89,6 +89,10 @@ fn register(board: &JobBoard, id: &str, caller: Option<&str>, pid: Option<u64>, 
         .unwrap();
 }
 
+fn done(board: &JobBoard, id: &str) {
+    board.complete(id, Completion { notify: false, ..Completion::new("completed") });
+}
+
 // ---- the job board ---------------------------------------------------------------------------------
 
 /// An owner that takes a completion only once it is let.

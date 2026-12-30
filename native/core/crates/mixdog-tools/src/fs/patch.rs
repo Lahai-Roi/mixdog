@@ -1249,7 +1249,7 @@ impl Tool for ApplyPatchTool {
         let reject_partial = args.get("reject_partial").and_then(JsonValue::as_bool) != Some(false);
         let ordered = arg_bool(&args, "sequence") || matches!(arg_str(&args, "mode").map(str::to_lowercase).as_deref(), Some("ordered" | "sequence"));
         let base = match arg_str(&args, "base_path").filter(|b| !js_trim(b).is_empty()) {
-            Some(b) => admit_write(ctx, &ctx.cwd, b).await?,
+            Some(b) => resolve_changed_target(ctx, b).await?,
             None => ctx.cwd.clone(),
         };
         let opts = Options { fuzzy, reject_partial, dry: dry_run, state: self.state.clone() };

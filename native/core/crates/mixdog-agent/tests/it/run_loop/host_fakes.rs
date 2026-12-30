@@ -365,6 +365,21 @@ impl ReuseWrite for Stored {
     }
 }
 
+/// The model responses whose results the loop reports as cut short.
+#[derive(Default)]
+pub(super) struct Cuts(pub(super) Mutex<Vec<u64>>);
+
+#[async_trait]
+impl ResultReuse for Cuts {
+    async fn lookup(&self, _call: &ToolCall, _cwd: &Path, _touch: bool) -> Option<Reused> {
+        None
+    }
+    fn results_cut(&self, response: u64, calls: &[String]) {
+        assert_eq!(calls, ["c1"], "the call whose result was offloaded, and no other");
+        self.0.lock().unwrap().push(response);
+    }
+}
+
 pub(super) struct AskFirst;
 
 #[async_trait]

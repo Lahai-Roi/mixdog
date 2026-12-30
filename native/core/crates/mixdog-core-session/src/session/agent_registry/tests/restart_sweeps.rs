@@ -10,7 +10,7 @@ async fn a_background_tool_call_on_its_board_holds_its_receipt() {
     use mixdog_agent::agent_tool::board::{Completion, JobBoard, JobOwner, NewJob};
     let (rig, dir) = (Rig::new(), tempfile::tempdir().unwrap());
     let shells = crate::session::undo_work_tests::exec_runtime(dir.path(), None);
-    shells.reconcile_lost_jobs(Arc::new(|_| false)).await;
+    shells.reconcile_lost_jobs(Arc::new(|_| None)).await;
     let clock = Arc::new(crate::session::SystemClock);
     let calls = JobBoard::of_tool_calls(clock.clone(), None);
     let owner = JobOwner { caller_session_id: Some("lead".into()), ..JobOwner::default() };

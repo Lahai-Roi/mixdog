@@ -65,6 +65,9 @@ pub fn counted(text: &str) -> usize {
 struct Budget {
     part: u64,
     container: u64,
+    /// Embedded files, which the census does not keep. One picture may be larger than any text part, so only their sum is
+    /// bounded, and it takes nothing from what the text may be.
+    media: u64,
     objects: usize,
     covered: u64,
 }
@@ -75,31 +78,47 @@ fn cap(lowered: u64, built_in: u64) -> u64 {
 
 impl Budget {
     fn new(limits: &Limits) -> Self {
-        Self {
-            part: cap(limits.max_part_bytes, PART_MAX_INFLATED_BYTES),
-            container: cap(limits.max_container_bytes, CONTAINER_MAX_INFLATED_BYTES),
-            objects: MAX_OBJECTS,
-            covered: MAX_COVERED,
-        }
+        let container = cap(limits.max_container_bytes, CONTAINER_MAX_INFLATED_BYTES);
+        Self { part: cap(limits.max_part_bytes, PART_MAX_INFLATED_BYTES), container, media: container, objects: MAX_OBJECTS, covered: MAX_COVERED }
     }
 
-    /// The bytes `reader` yields. A stream that ends early or is corrupt yields what it held before that.
-    fn inflate(&mut self, reader: impl Read, name: &str) -> Result<Vec<u8>, HwpError> {
+    /// The bytes `reader` yields within the caps, not yet taken from the container's. A stream that ends early or is
+    /// corrupt yields what it held before that.
+    fn attempt(&self, reader: impl Read, name: &str) -> Result<Vec<u8>, HwpError> {
         let limit = self.part.min(self.container);
         let mut out = Vec::new();
         let _ = reader.take(limit + 1).read_to_end(&mut out);
         if out.len() as u64 > limit {
             return Err(HwpError::TooComplex { detail: format!("{name} is over {limit} bytes") });
         }
+        Ok(out)
+    }
+
+    fn inflate(&mut self, reader: impl Read, name: &str) -> Result<Vec<u8>, HwpError> {
+        let out = self.attempt(reader, name)?;
         self.container -= out.len() as u64;
         Ok(out)
     }
 
     /// A compressed stream: raw deflate, or zlib where that fails, as the engine tries them.
     fn decompress(&mut self, data: &[u8], name: &str) -> Result<Vec<u8>, HwpError> {
-        let raw = self.inflate(DeflateDecoder::new(data), name)?;
-        let wrapped = self.inflate(ZlibDecoder::new(data), name)?;
-        Ok(if wrapped.len() > raw.len() { wrapped } else { raw })
+        let raw = self.attempt(DeflateDecoder::new(data), name)?;
+        let wrapped = self.attempt(ZlibDecoder::new(data), name)?;
+        let out = if wrapped.len() > raw.len() { wrapped } else { raw };
+        self.container -= out.len() as u64;
+        Ok(out)
+    }
+
+    /// Counts what an embedded file inflates to, without keeping it.
+    fn embedded(&mut self, mut reader: impl Read, name: &str) -> Result<(), HwpError> {
+        let mut buffer = [0; 8192];
+        while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            self.media = self
+                .media
+                .checked_sub(read as u64)
+                .ok_or_else(|| HwpError::TooComplex { detail: format!("{name} takes the embedded files over their cap") })?;
+        }
+        Ok(())
     }
 
     /// A stream's stored bytes as the engine reads them.
@@ -377,8 +396,9 @@ fn hwpx_census(bytes: &[u8], budget: &mut Budget) -> Result<Census, HwpError> {
             continue;
         }
         let text = text_parts.contains(&at) || (name.starts_with("Contents/") && name.ends_with(".xml"));
-        // Embedded files stay compressed until a save asks for them.
+        // Embedded files stay compressed until a save asks for them, which inflates every one.
         if !text && (name.starts_with("BinData/") || name.contains("/BinData/")) {
+            budget.embedded(file, &name)?;
             continue;
         }
         let data = budget.inflate(file, &name)?;
@@ -526,5 +546,27 @@ mod tests {
         let mut census = Census::new(HangulFormat::Hwpx);
         let refused = count_xml(&xml, &mut Budget::new(&Limits::default()), &mut census);
         assert!(matches!(refused, Err(HwpError::TooComplex { .. })));
+    }
+
+    /// Bytes both decoders read: 257 as raw deflate, 260 as zlib.
+    #[test]
+    fn a_stream_both_decoders_read_takes_only_the_kept_output_from_the_container() {
+        let mut data = vec![0x78u8, 0x01, 0x01, 0xfe, 0xfe, 0x01, 0x01];
+        data.extend([0; 255]);
+        data.extend([0x01, 0x00, 0x00, 0xff, 0xff]);
+        let with = |container: u64| Budget::new(&Limits { max_container_bytes: container, ..Limits::default() });
+        assert_eq!(with(300).attempt(DeflateDecoder::new(&data[..]), "raw").unwrap().len(), 257);
+        let mut budget = with(300);
+        assert_eq!(budget.decompress(&data, "stream").unwrap().len(), 260);
+        assert_eq!(budget.container, 40);
+        assert!(matches!(with(258).decompress(&data, "stream"), Err(HwpError::TooComplex { .. })), "each attempt is still capped");
+    }
+
+    #[test]
+    fn embedded_files_share_one_allowance_apart_from_the_text() {
+        let mut budget = Budget::new(&Limits { max_part_bytes: 10, max_container_bytes: 100, ..Limits::default() });
+        budget.embedded(&[0u8; 60][..], "BinData/a.bmp").unwrap();
+        assert_eq!((budget.media, budget.container), (40, 100));
+        assert!(matches!(budget.embedded(&[0u8; 41][..], "BinData/b.bmp"), Err(HwpError::TooComplex { .. })));
     }
 }

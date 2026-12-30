@@ -433,6 +433,8 @@ pub struct FreshResult {
 pub(super) struct PlannedFresh {
     pub(super) result: FreshResult,
     pub(super) summary_body_tokens: u64,
+    /// Measured with the archive's real name, not the placeholder of [`analytical_preview`].
+    pub(super) exact: bool,
 }
 
 /// The budget less the request reserve, floored so a huge tool surface cannot
@@ -673,11 +675,12 @@ impl HistoryHeader {
     }
 }
 
-/// Fixed 16-hex-char digest placeholder (contains both digits and letters so `estimate_tokens`'
-/// encoded-word and dense-run floors match a real SHA-256 hex prefix identically).
+/// Fixed 16-hex-char digest placeholder. Mixed digits and letters price as an encoded word, the most a real digest can:
+/// one of digits or letters alone costs less, so a preview may overstate the rebuild and never understate it.
 const PREVIEW_HEADER_SHA256: &str = "0123456789abcdef";
 
-fn analytical_preview(ctx: &FreshContext<'_>, opts: &FreshOptions) -> bool {
+/// Whether a preview may name the archive and the history by placeholders instead of serializing the transcript.
+pub(super) fn analytical_preview(ctx: &FreshContext<'_>, opts: &FreshOptions) -> bool {
     opts.preview && ctx.tail.preview && ctx.tail.archive.is_uniform_content_addressed()
 }
 
@@ -1105,6 +1108,8 @@ pub(super) struct FreshParams<'a> {
     pub(super) resolver: Option<&'a dyn CurrentSkills>,
     pub(super) file_restorer: Option<&'a dyn FileRestorer>,
     pub(super) min_handoff_room_bytes: Option<usize>,
+    /// Serialize the transcript for its real names even where [`analytical_preview`] holds.
+    pub(super) exact: bool,
 }
 async fn fresh_layout(
     ctx: &FreshContext<'_>,
@@ -1121,7 +1126,7 @@ async fn fresh_layout(
     let handoff = mixdog_js::js_trim(&opts.handoff_text);
     let replace_conversation = replaces_conversation(opts);
     let uncovered = uncovered_from(source, messages, opts);
-    let zero_dump = analytical_preview(ctx, opts);
+    let zero_dump = !params.exact && analytical_preview(ctx, opts);
     let (summary, transcript, summary_body_bytes, summary_body_tokens) = if replace_conversation {
         let covered = uncovered.unwrap_or(source.live.len());
         // A uniform content-addressed preview measures the exact header and pointer shape without serializing the transcript.
@@ -1338,10 +1343,12 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
             && max_replay_bytes.is_none_or(|limit| projected_fresh_replay_bytes(&base, opts.tail_reminder.as_deref()) <= limit)
     };
     if !opts.force && fits() {
-        return Ok(PlannedFresh { result: FreshResult { messages: base.into_owned(), fresh_context: false }, summary_body_tokens: 0 });
+        let result = FreshResult { messages: base.into_owned(), fresh_context: false };
+        return Ok(PlannedFresh { result, summary_body_tokens: 0, exact: true });
     }
     let input = FreshInput::of(ctx, messages, base).await;
-    fresh_context_compact_input(ctx, &input, &FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes }).await
+    let params = FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes, exact: false };
+    fresh_context_compact_input(ctx, &input, &params).await
 }
 /// One pass over `input`, made whether or not the conversation fits as it is.
 pub(super) async fn fresh_context_compact_input(ctx: &FreshContext<'_>, input: &FreshInput<'_>, params: &FreshParams<'_>) -> Result<PlannedFresh, FreshError> {
@@ -1469,7 +1476,11 @@ pub(super) async fn fresh_context_compact_input(ctx: &FreshContext<'_>, input: &
     {
         return Err(FreshError::Failed(format!("freshContextCompactMessages: compacted ACP fresh replay exceeds limit={limit} bytes (result={final_bytes})")));
     }
-    Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens })
+    Ok(PlannedFresh {
+        result: FreshResult { messages: result, fresh_context: true },
+        summary_body_tokens: layout.summary_body_tokens,
+        exact: params.exact || !analytical_preview(ctx, opts),
+    })
 }
 
 #[cfg(test)]
@@ -1798,5 +1809,29 @@ mod tests {
                 assert_eq!(preview_roles, exact_roles, "role order parity for len={len}");
             }
         }
+    }
+
+    #[test]
+    fn a_retried_layout_that_needs_more_widens_the_budget_again_up_to_the_window() {
+        let layout = |mandatory_cost: u64, summary_cost: u64| Layout {
+            transcript: None,
+            summary: None,
+            summary_cost,
+            summary_body_bytes: 0,
+            summary_body_tokens: 0,
+            extra_room_bytes: 0,
+            tail: Tail { latest_user: None, turn_input: false, volatile: Vec::new(), omitted_groups: 0 },
+            stable_head: Vec::new(),
+            finalized: Vec::new(),
+            tokens: mandatory_cost + summary_cost,
+            mandatory_cost,
+            replay_bytes: None,
+        };
+        let opts = FreshOptions { reserve_tokens: 1_000, max_budget_tokens: 21_000, ..FreshOptions::default() };
+        let budget = |mandatory, summary| fresh_budget(7_000, 8_000, &layout(mandatory, summary), &opts).expect("a budget");
+        assert_eq!(budget(3_000, 500), 7_000, "the soft target holds what fits it");
+        assert_eq!(budget(9_000, 500), 9_500);
+        assert_eq!(budget(11_000, 500), 11_500, "a retry that needs more gets more");
+        assert_eq!(budget(30_000, 500), 20_000, "never past the window less the reserve");
     }
 }

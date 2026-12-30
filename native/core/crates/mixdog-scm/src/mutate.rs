@@ -13,8 +13,6 @@ use crate::engine::Repo;
 use crate::error::ScmFailure;
 use crate::git::PATHSPECS_ON_STDIN;
 use crate::git::RunOptions;
-use crate::git::literal;
-use crate::git::literal_list;
 use crate::git::nul_records;
 use crate::locks::RepoGuard;
 use crate::repo::on_lane;
@@ -185,8 +183,9 @@ impl Repo {
     }
 
     async fn run_on_paths(&self, command: &[&str], paths: &[String]) -> Result<(), ScmFailure> {
-        let args = [command, &PATHSPECS_ON_STDIN].concat();
-        let options = RunOptions { input: Some(literal_list(paths)), ..RunOptions::default() };
+        let args = [&[LITERAL][..], command, &PATHSPECS_ON_STDIN].concat();
+        let input: Vec<u8> = paths.iter().flat_map(|path| format!("{path}\0").into_bytes()).collect();
+        let options = RunOptions { input: Some(input), ..RunOptions::default() };
         self.scm.git.text(&self.cancel, self.root()?, &args, &options).await.map(drop)
     }
 
@@ -336,28 +335,27 @@ impl Repo {
             _ => return Err(ScmFailure::invalid("mode", "`all` or `worktree`")),
         };
         let named = path;
-        let path = &literal(path);
         let _scope = self.write_scope().await?;
         if untracked {
-            return self.run(&[LITERAL, "clean", "-f", "-d", "--", path]).await.map(drop);
+            return self.run(&[LITERAL, "clean", "-f", "-d", "--", named]).await.map(drop);
         }
         if !whole {
             // git-mutations.ts:195-200: a git without `restore` falls back to `checkout --`.
-            return match self.run(&[LITERAL, "restore", "--worktree", "--", path]).await {
-                Err(_) => self.run(&[LITERAL, "checkout", "--", path]).await.map(drop),
+            return match self.run(&[LITERAL, "restore", "--worktree", "--", named]).await {
+                Err(_) => self.run(&[LITERAL, "checkout", "--", named]).await.map(drop),
                 other => other.map(drop),
             };
         }
         if self.has_head().await? {
             if let Some(old) = self.head_spelling(named).await? {
                 // One file under two names: removing the new one would delete the old one's content.
-                self.run(&["update-index", "--force-remove", "--", named]).await?;
-                return self.run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", &literal(&old)]).await.map(drop);
+                self.run(&[LITERAL, "update-index", "--force-remove", "--", named]).await?;
+                return self.run(&[LITERAL, "restore", "--source=HEAD", "--staged", "--worktree", "--", &old]).await.map(drop);
             }
-            return self.run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await.map(drop);
+            return self.run(&[LITERAL, "restore", "--source=HEAD", "--staged", "--worktree", "--", named]).await.map(drop);
         }
-        self.run(&[LITERAL, "rm", "--cached", "-r", "--ignore-unmatch", "--", path]).await?;
-        self.run(&[LITERAL, "clean", "-f", "-d", "--", path]).await.map(drop)
+        self.run(&[LITERAL, "rm", "--cached", "-r", "--ignore-unmatch", "--", named]).await?;
+        self.run(&[LITERAL, "clean", "-f", "-d", "--", named]).await.map(drop)
     }
 
     /// The name HEAD has for the file `path`, when they differ by letter case alone and are one file on this disk.

@@ -676,3 +676,54 @@ fn fit_prefix(count: usize, total: usize, known: bool, offset: usize, notice: &m
     write_paging_notice(notice, lo, total, known, total.saturating_sub(offset + lo), offset, offset + lo);
     lo
 }
+
+#[cfg(test)]
+pub(super) fn thread_alloc_count() -> usize {
+    alloc_count::count()
+}
+
+#[cfg(test)]
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn add() {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+    }
+
+    /// Count of allocations/reallocations on this thread so far.
+    pub(super) fn count() -> usize {
+        ALLOCS.with(Cell::get)
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract, which `System` shares.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            add();
+            // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract, which `System` shares.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract, which `System` shares.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+}

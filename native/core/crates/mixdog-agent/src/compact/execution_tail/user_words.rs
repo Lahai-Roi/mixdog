@@ -102,7 +102,7 @@ impl Words<'_, '_> {
             if all || !questions {
                 break (carried, all);
             }
-            if most / 2 < self.room / LEAST_SHARE_OF_ROOM {
+            if most <= 1 || most / 2 < self.room / LEAST_SHARE_OF_ROOM {
                 questions = false;
             } else {
                 most /= 2;
@@ -382,6 +382,30 @@ mod tests {
         assert!(kept.contains_key(&3), "ask_user group retained");
         if rows.words.contains(&0) {
             assert!(rows.rewritten.contains_key(&0), "long u0 must be shortened when kept under tight room");
+        }
+    }
+
+    #[test]
+    fn a_room_smaller_than_its_least_share_leaves_earlier_words_to_the_summary() {
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let ctx = TailContext { meter: &meter, rows: &SimpleRows, archive: &DummyArchive, redactor: &NoRedaction, preview: true };
+        let typed = |text: &str| {
+            let mut message = AgentMessage::user(text);
+            message.typed = true;
+            message
+        };
+        let messages =
+            vec![typed("an earlier request that does not fit"), AgentMessage::assistant("answered", Vec::new()), typed("the request now in progress")];
+        let quoter = Quoter::new(&messages, "0123456789abcdef");
+        for room in [0, 1, 3, 7] {
+            let mut rows = KeptRows::default();
+            let mut kept = BTreeMap::new();
+            let shortened = Words { ctx: &ctx, messages: &messages, groups: &[], quoter: &quoter, uncovered: messages.len(), room }.keep(&mut rows, &mut kept);
+            assert!(shortened, "room {room}");
+            assert!(rows.words.contains(&2), "the request in progress stays at room {room}");
+            assert!(!rows.words.contains(&0), "the earlier request is left out at room {room}");
+            assert!(rows.rewritten.is_empty() && kept.is_empty(), "room {room}");
         }
     }
 }

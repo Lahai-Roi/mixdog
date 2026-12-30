@@ -823,14 +823,21 @@ pub(super) async fn delete_chosen(
     if super::undo::pending_undo_from_header(&header).is_some_and(|undo| super::undo::is_blocking(&undo.public)) {
         return Err(undo_pending());
     }
-    let retired = mixdog_core_base::rooms::ids::agent_id_of_home_session(id)
-        .filter(|_| header.get("retiredAt").and_then(serde_json::Value::as_f64).is_some_and(|at| at > 0.0));
+    let bot = mixdog_core_base::rooms::ids::agent_id_of_home_session(id);
+    let retired = header.get("retiredAt").and_then(serde_json::Value::as_f64).is_some_and(|at| at > 0.0);
+    // Only the chat of a deleted bot is ever offered: one no longer marked as such is a restored bot's.
+    if bot.is_some() && !retired {
+        return Err(bot_restored());
+    }
+    // Check before releasing the thread so a restored bot's home chat keeps its MCP scope and idle process untouched.
+    if let Some(agent) = bot {
+        let bot = directory.deps().deletion.purge_retired_agent(&agent).await.map_err(|message| mixdog_core_base::support::failed("agents", message))?;
+        if bot == RetiredAgent::Live {
+            return Err(bot_restored());
+        }
+    }
     // One nothing watches or runs is let go of: the admission refuses any that was ever watched while loaded.
     directory.release(&thread).await;
-    // The chat goes last: as long as it is there, the deletion can be asked for again.
-    if let Some(agent) = retired {
-        directory.deps().deletion.purge_retired_agent(&agent).await.map_err(|message| mixdog_core_base::support::failed("agents", message))?;
-    }
     let deletion = directory.deps().deletion.clone();
     let mut order = UserDelete { deletion: deletion.clone(), id: id.to_owned(), told: false };
     deletion.user_delete_asked(id).await;

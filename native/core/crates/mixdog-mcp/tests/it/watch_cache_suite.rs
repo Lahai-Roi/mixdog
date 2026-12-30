@@ -1,11 +1,14 @@
 //! The plugin declaration digest cache and the push-based skills watcher on real directories.
 #![allow(clippy::disallowed_methods, reason = "test fixtures write and inspect directories directly")]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mixdog_mcp::skills_watch::SkillsWatch;
+use mixdog_rt::LaneToken;
 use mixdog_workspace::watcher::FolderWatcher;
+use tokio_util::sync::CancellationToken;
 
 struct NoGit;
 
@@ -93,7 +96,7 @@ async fn a_skill_written_under_a_watched_root_pushes_a_change() {
     let skills = SkillsWatch::new();
     let watcher = Arc::new(FolderWatcher::new(skills.sink()).unwrap());
     skills.attach(Arc::clone(&watcher));
-    skills.set_roots(std::slice::from_ref(&root));
+    assert!(skills.set_targets(&mixdog_mcp::skills_watch::WatchTargets { deep: vec![root.clone()], ..Default::default() }));
     let mut changes = skills.subscribe();
     std::fs::create_dir_all(root.join("alpha")).unwrap();
     std::fs::write(root.join("alpha").join("SKILL.md"), "---\nname: alpha\n---\n").unwrap();

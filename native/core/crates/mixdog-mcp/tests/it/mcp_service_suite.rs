@@ -557,6 +557,39 @@ async fn an_editor_opened_before_another_change_saves_nothing() {
     assert_eq!(stored(&f), now);
 }
 
+/// An account of a connector is edited under its own name on the config its server was opened with: a save on that revision is
+/// stored, one on a revision another edit has replaced is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_edit_is_judged_by_the_revision_of_its_server() {
+    let url = "https://mcp.linear.app/mcp";
+    let f = fixture(
+        json!({"linear": {"connector": "linear", "url": url, "accounts": [
+            {"name": "work", "url": url, "headers": {"Authorization": "work-secret"}},
+            {"name": "home", "url": url, "headers": {"Authorization": "home-secret"}},
+        ]}}),
+        Vec::new(),
+        true,
+        "pending",
+        false,
+    );
+    let opened = call(&f, "mcp/getMcpServerConfig", json!({"name": "linear"})).await.unwrap();
+    let edit = |shown: &Value, secret: &str| {
+        let headers = json!({"Authorization": secret});
+        json!({"input": {"originalName": "work", "name": "work", "url": url, "headers": headers, "expectedRevision": shown["revision"]}})
+    };
+    let saved = call(&f, "mcp/saveMcpServer", edit(&opened, "new-secret")).await.expect("nothing was changed since it was opened");
+    assert_eq!((&saved["name"], &saved["account"]), (&json!("linear"), &json!("work")));
+    let now = stored(&f);
+    let secrets: Vec<&Value> = now["linear"]["accounts"].as_array().unwrap().iter().map(|account| &account["headers"]["Authorization"]).collect();
+    assert_eq!(secrets, ["new-secret", "home-secret"]);
+
+    let refused = call(&f, "mcp/saveMcpServer", edit(&opened, "late-secret")).await.unwrap_err();
+    assert_eq!(refused, "MCP server \"work\" was changed elsewhere after it was opened here");
+    assert_eq!(stored(&f), now);
+    let again = call(&f, "mcp/getMcpServerConfig", json!({"name": "linear"})).await.unwrap();
+    call(&f, "mcp/saveMcpServer", edit(&again, "late-secret")).await.expect("opened again");
+}
+
 /// An explicit reconnect cuts the calls running on a server when the user asks for it, and not when the model does, through
 /// the setup tool.
 #[tokio::test(flavor = "multi_thread")]

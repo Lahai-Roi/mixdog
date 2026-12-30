@@ -213,11 +213,17 @@ fn workspace_json(file: &Path, folders: &[(PathBuf, Option<String>)]) -> Value {
     json!({ "kind": "workspace", "name": workspace_name(file), "workspaceFile": file.to_string_lossy(), "folders": folders })
 }
 
-pub fn read_workspace_file(workspace_file: &Path) -> WsResult<Value> {
+/// The file `workspace_file` names, which must be a `.code-workspace`.
+fn code_workspace(workspace_file: &Path) -> WsResult<PathBuf> {
     let file = lexical(workspace_file);
     if file.extension().map(|e| e.to_string_lossy().to_lowercase()) != Some("code-workspace".into()) {
         return Err(WsError::invalid("Workspace file must use the .code-workspace extension."));
     }
+    Ok(file)
+}
+
+pub fn read_workspace_file(workspace_file: &Path) -> WsResult<Value> {
+    let file = code_workspace(workspace_file)?;
     let config = parse_jsonc(&std::fs::read_to_string(&file)?)?;
     let config = config.as_object().ok_or_else(|| WsError::invalid("Workspace configuration must be an object."))?;
     let base = file.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -412,7 +418,7 @@ pub fn read_editor_settings(user_data: &Path, folder: &Path, rel: &str, workspac
         user.insert(LEGACY_MARKDOWN_VIEW.to_owned(), Value::String(view));
     }
     let workspace = match workspace_file {
-        Some(file) => scope(lexical(file))?.get("settings").filter(|s| s.is_object()).cloned().unwrap_or_else(|| json!({})),
+        Some(file) => scope(code_workspace(file)?)?.get("settings").filter(|s| s.is_object()).cloned().unwrap_or_else(|| json!({})),
         None => json!({}),
     };
     let folder_scope = scope(lexical(folder).join(".vscode").join("settings.json"))?;

@@ -810,6 +810,7 @@ async fn the_copy_of_an_untagged_isolated_agent_is_not_given_to_a_tag_named_like
             build_dir: format!("/iso/build-{idx}"),
             worker_session_id: None,
             cleanup_on_failure,
+            setup_failures: Vec::new(),
         }
     }
 

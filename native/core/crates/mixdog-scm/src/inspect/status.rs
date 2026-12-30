@@ -254,10 +254,16 @@ fn parse_remotes(text: &str) -> (Vec<String>, String) {
     let mut urls: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url), Some(role)) = (parts.next(), parts.next(), parts.next()) else {
+        let Some((name, rest)) = line.split_once('\t') else {
             continue;
         };
+        let Some((url, role)) = rest.trim().rsplit_once(' ') else {
+            continue;
+        };
+        let (name, url, role) = (name.trim(), url.trim(), role.trim());
+        if name.is_empty() || url.is_empty() {
+            continue;
+        }
         if role != "(fetch)" && role != "(push)" {
             continue;
         }
