@@ -57,6 +57,7 @@ struct State {
     locked: HashSet<String>,
     guids: u64,
     on_next_guid: Option<Box<dyn FnOnce() + Send>>,
+    temp_dir: PathBuf,
     slept_ms: u64,
 }
 
@@ -88,6 +89,7 @@ impl FakePlatform {
                 locked: HashSet::new(),
                 guids: 0,
                 on_next_guid: None,
+                temp_dir: PathBuf::from("C:\\Temp\\"),
                 slept_ms: 0,
             }),
             base: Instant::now(),
@@ -321,7 +323,7 @@ impl Platform for FakePlatform {
     }
 
     fn temp_dir(&self) -> PathBuf {
-        PathBuf::from("C:\\Temp\\")
+        self.state().temp_dir.clone()
     }
 
     fn new_guid_n(&self) -> String {
