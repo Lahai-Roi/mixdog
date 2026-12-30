@@ -11,10 +11,9 @@ use mixdog_js::json_number;
 use mixdog_office::render::RenderEngine;
 use mixdog_office::render::page_cache::{PageSignature, pptx_page_signatures};
 use mixdog_office::render::preview::{PreviewOptions, Rewritten, View, cached_office_preview, render_office_preview};
-use mixdog_office::render::{RenderEngine, recalculate_for_review, render};
+use mixdog_office::render::recalculate_for_review;
 use mixdog_office::session::registry::lock;
 use mixdog_office::session::{Backend, DesignState, Mode, Session, SessionHandle, SessionInit};
-use mixdog_office_author::review_artifacts::Receipts;
 use mixdog_office_base::working_copy::fingerprint;
 use mixdog_office_base::write_note::{NoWriteNote, WriteNote};
 use mixdog_ooxml::package::{load_package, save_package};
@@ -217,6 +216,10 @@ fn edit_part(path: &Path, part: &str, change: impl FnOnce(String) -> String) {
     let next = change(zip.text(part));
     zip.set(part, next);
     write_deck(path, &zip);
+}
+
+fn pages_of(result: &Value) -> Vec<Value> {
+    result["_images"].as_array().expect("images").iter().map(|image| image["page"].clone()).collect()
 }
 
 #[test]
