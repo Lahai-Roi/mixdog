@@ -21,7 +21,7 @@ import {
 } from './transcript-row-estimates';
 import { useSessionsNeedingUser } from './session-attention-index';
 import { groupSteps, isUnsaid, type TranscriptRowModel } from './transcript-rows';
-import { handoffsShown, handoffsShownAt, shownIndex, wholeIndex, wholeRows } from './turn-fold';
+import { foldedHandoffPlaces, foldedHandoffsMovedSince, handoffsShownAt, wholeIndex, wholeRows } from './turn-fold';
 import { TRANSCRIPT_RELEARN_ATTRIBUTE, TRANSCRIPT_ROW_ESTIMATE } from './transcript-virtual-cache';
 
 /** Whether a row's painting depends on other rows: the rows that carry a
@@ -64,31 +64,46 @@ function transcriptVariantsChangedBefore(
   const folds = wholeRows(rows) !== rows || wholeRows(prior) !== prior;
   if (before === after && (!folds || after.lines.size + after.supersededWaits.size === 0)) return kept;
   if (folds) {
-    const from = handoffsShown(prior);
-    const to = handoffsShown(rows);
-    const waits = (list: readonly TranscriptRowModel[], places: typeof after) =>
-      new Set([...places.supersededWaits.keys()].map((at) => shownIndex(list, at)));
-    const waited = waits(prior, before);
-    const waiting = waits(rows, after);
-    const differ = [...new Set([...from.keys(), ...to.keys(), ...waited, ...waiting])].filter(
-      (at) => (from.get(at)?.length ?? 0) !== (to.get(at)?.length ?? 0) || waited.has(at) !== waiting.has(at)
-    );
-    return Math.min(kept, ...differ.filter((at) => at >= 0));
+    const from = foldedHandoffPlaces(prior);
+    const to = foldedHandoffPlaces(rows);
+    if (from === to) return kept;
+    const moved = foldedHandoffsMovedSince(to, from);
+    let first = kept;
+    const check = (at: number) => {
+      if (at < 0 || at >= first) return;
+      if (
+        (from.lines.get(at)?.length ?? 0) !== (to.lines.get(at)?.length ?? 0) ||
+        from.supersededWaits.has(at) !== to.supersededWaits.has(at)
+      )
+        first = at;
+    };
+    if (moved) {
+      for (let i = 0; i < moved.length; i += 1) check(moved[i] as number);
+    } else {
+      for (const at of from.lines.keys()) check(at);
+      for (const at of to.lines.keys()) check(at);
+      for (const at of from.supersededWaits.keys()) check(at);
+      for (const at of to.supersededWaits.keys()) check(at);
+    }
+    return first;
   }
-  const moved = handoffsMovedSince(after, before) ?? [
-    ...after.lines.keys(),
-    ...before.lines.keys(),
-    ...after.supersededWaits.keys(),
-    ...before.supersededWaits.keys(),
-  ];
+  const moved = handoffsMovedSince(after, before);
   let first = kept;
-  for (const at of moved) {
-    if (at >= first) continue;
+  const check = (at: number) => {
+    if (at >= first) return;
     if (
       (before.lines.get(at)?.length ?? 0) !== (after.lines.get(at)?.length ?? 0) ||
       before.supersededWaits.has(at) !== after.supersededWaits.has(at)
     )
       first = at;
+  };
+  if (moved) {
+    for (let i = 0; i < moved.length; i += 1) check(moved[i] as number);
+  } else {
+    for (const at of before.lines.keys()) check(at);
+    for (const at of after.lines.keys()) check(at);
+    for (const at of before.supersededWaits.keys()) check(at);
+    for (const at of after.supersededWaits.keys()) check(at);
   }
   return first;
 }

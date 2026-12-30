@@ -24,7 +24,12 @@ const carried = new WeakMap<readonly unknown[], { prior: WeakRef<readonly unknow
  *  one: of the list it was made from, and of another shown before it. */
 export function noteCarried(next: readonly unknown[], prior: readonly unknown[], kept: number): void {
   if (next === prior) return;
-  const others = (carried.get(next) ?? []).filter((note) => {
+  const existing = carried.get(next);
+  if (!existing) {
+    carried.set(next, [{ prior: new WeakRef(prior), kept }]);
+    return;
+  }
+  const others = existing.filter((note) => {
     const held = note.prior.deref();
     return held !== undefined && held !== prior;
   });
@@ -37,9 +42,34 @@ export function carriedFrom(
   next: readonly unknown[],
   read?: (prior: readonly unknown[]) => boolean
 ): { prior: readonly unknown[]; kept: number } | undefined {
-  for (const note of carried.get(next) ?? []) {
+  const direct = carried.get(next);
+  if (!direct) return undefined;
+  for (const note of direct) {
     const prior = note.prior.deref();
     if (prior && (!read || read(prior))) return { prior, kept: Math.min(note.kept, next.length, prior.length) };
+  }
+  if (!read) return undefined;
+  const seen = new Set<readonly unknown[]>([next]);
+  const queue: { list: readonly unknown[]; kept: number }[] = [];
+  for (const note of direct) {
+    const prior = note.prior.deref();
+    if (prior && !seen.has(prior)) {
+      seen.add(prior);
+      queue.push({ list: prior, kept: Math.min(note.kept, next.length, prior.length) });
+    }
+  }
+  for (let head = 0; head < queue.length && seen.size < 32; head += 1) {
+    const current = queue[head] as { list: readonly unknown[]; kept: number };
+    const notes = carried.get(current.list);
+    if (!notes) continue;
+    for (const note of notes) {
+      const prior = note.prior.deref();
+      if (!prior || seen.has(prior)) continue;
+      const kept = Math.min(current.kept, note.kept, prior.length);
+      if (read(prior)) return { prior, kept };
+      seen.add(prior);
+      queue.push({ list: prior, kept });
+    }
   }
   return undefined;
 }

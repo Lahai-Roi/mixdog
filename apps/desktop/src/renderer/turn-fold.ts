@@ -1,7 +1,16 @@
-import { type Handoff, handoffLinesAt, handoffPlaces, taskReportIsQuiet } from './agent-chat-place';
+import { type Handoff, handoffPlaces, handoffsMovedSince, taskReportIsQuiet } from './agent-chat-place';
 import { holdsAskUser, toolCallsOf } from './ask-user-record';
 import type { TranscriptItem } from './desktop-types';
-import { CarriedFacts, carriedFirsts, carriedState, keptFrom, noteCarried, sharedPrefix } from './list-carry';
+import {
+  CarriedFacts,
+  carriedFirsts,
+  carriedFold,
+  carriedFrom,
+  carriedState,
+  keptFrom,
+  noteCarried,
+  sharedPrefix,
+} from './list-carry';
 import { type ToolActivityView, toolActivityGroupExpands } from './tool-activity-expansion';
 import { completionTone, isThreadDivider } from './transcript-primitives';
 import {
@@ -149,8 +158,24 @@ function openedRows(row: Row, alone = false, cardless = false): Rows {
 export const isInside = (row: Row | undefined): boolean => row !== undefined && 'inside' in row && row.inside === true;
 
 /** A row of calls, which stand with the words, the thought or the report they came from. */
-const isCalls = (row: Row | undefined): row is ToolActivityRow =>
-  row?._tag === 'ToolActivity' && !stepsOf(row).every((step) => isThought(step) || isReport(step));
+const rowIsCalls = new WeakMap<ToolActivityRow, boolean>();
+const isCalls = (row: Row | undefined): row is ToolActivityRow => {
+  if (row?._tag !== 'ToolActivity') return false;
+  let calls = rowIsCalls.get(row);
+  if (calls === undefined) {
+    const steps = stepsOf(row);
+    calls = false;
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i] as TranscriptItem;
+      if (!isThought(step) && !isReport(step)) {
+        calls = true;
+        break;
+      }
+    }
+    rowIsCalls.set(row, calls);
+  }
+  return calls;
+};
 
 /** Whether an opened row stands right under what led to it. */
 export const followsWithin = (row: Row, before: Row | undefined): boolean =>
@@ -205,8 +230,34 @@ const itemsOf = (row: Row): readonly TranscriptItem[] => {
   if (row._tag === 'ToolActivity') return groupSteps(row);
   return 'item' in row && row.item ? [row.item] : [];
 };
+const NO_ITEMS: readonly TranscriptItem[] = [];
+const rowSteps = new WeakMap<Row, readonly TranscriptItem[]>();
 /** The same, each call of a card that holds several by itself. */
-const stepsOf = (row: Row): readonly TranscriptItem[] => itemsOf(row).flatMap(toolCallsOf);
+const stepsOf = (row: Row): readonly TranscriptItem[] => {
+  let steps = rowSteps.get(row);
+  if (steps) return steps;
+  const items = itemsOf(row);
+  if (items.length === 0) {
+    steps = NO_ITEMS;
+  } else if (items.length === 1) {
+    steps = toolCallsOf(items[0] as TranscriptItem);
+  } else {
+    let flat: TranscriptItem[] | null = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] as TranscriptItem;
+      const calls = toolCallsOf(item);
+      if (flat) {
+        for (let j = 0; j < calls.length; j += 1) flat.push(calls[j] as TranscriptItem);
+      } else if (calls.length !== 1 || calls[0] !== item) {
+        flat = items.slice(0, i);
+        for (let j = 0; j < calls.length; j += 1) flat.push(calls[j] as TranscriptItem);
+      }
+    }
+    steps = flat ?? items;
+  }
+  rowSteps.set(row, steps);
+  return steps;
+};
 
 /** `kept`: a row that stands outside the line without ending its stretch. `woken`: words of a stretch a report began. */
 type Entry = { row: Row; does: 'work' | 'text' | 'kept' | 'aside'; woken?: true };
@@ -255,9 +306,14 @@ function readRun(run: Rows) {
   };
   const behind = (row: Row, does: Entry['does']) => {
     if (entries && does !== 'aside' && (heard >= 0 || entries.at(-1)?.does === 'text')) {
-      const [first, ...others] = stepsOf(row);
+      const steps = stepsOf(row);
+      const first = steps[0];
       if (heard < 0 && first && isReport(first)) heard = entries.length;
-      if (first && !(isReport(first) && others.every(isReport))) wake();
+      if (first) {
+        let allReport = isReport(first);
+        for (let i = 1; allReport && i < steps.length; i += 1) allReport = isReport(steps[i] as TranscriptItem);
+        if (!allReport) wake();
+      }
     }
     if (!entries) {
       entries = [];
@@ -449,6 +505,13 @@ function bandUnder(band: BandRow, fold: TurnWorkRow): BandRow {
   return row;
 }
 
+function allReportEntries(entries: readonly Entry[], from: number): boolean {
+  for (let i = from; i < entries.length; i += 1) {
+    if (!isReportEntry(entries[i] as Entry)) return false;
+  }
+  return true;
+}
+
 function foldRun(
   run: Rows,
   {
@@ -470,24 +533,75 @@ function foldRun(
   // The turn's end is still to come: it works, or its band stands for what is on its way.
   const goesOn = !end && band?._tag === 'Thinking';
   const live = goesOn && band.active;
-  const stretches = parts.filter((part) => part.entries?.some(({ does }) => does === 'work'));
-  const calling = parts.filter((part) => part.entries?.some(({ row }) => isCalls(row)));
-  const last = parts.findLastIndex((part) => part.entries);
-  const after = parts.slice(last + 1).flatMap((part) => (part.row && part.divides ? [part.row] : []));
-  const lastOpen = last >= 0 && after.every(isDivider);
+  const stretches: Part[] = [];
+  const calling: Part[] = [];
+  let firstEntries: Entry[] | undefined;
+  let last = -1;
+  let hasDividingRow = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i] as Part;
+    if (part.entries) {
+      firstEntries ??= part.entries;
+      last = i;
+      let hasWork = false;
+      let hasCalls = false;
+      for (let j = 0; j < part.entries.length; j += 1) {
+        const entry = part.entries[j] as Entry;
+        if (entry.does === 'work') hasWork = true;
+        if (!hasCalls && isCalls(entry.row)) hasCalls = true;
+        if (hasWork && hasCalls) break;
+      }
+      if (hasWork) stretches.push(part);
+      if (hasCalls) calling.push(part);
+    } else if (part.divides) {
+      hasDividingRow = true;
+    }
+  }
+  let lastOpen = last >= 0;
+  let hasDividerAfter = false;
+  for (let i = last + 1; i < parts.length; i += 1) {
+    const part = parts[i] as Part;
+    if (part.row && part.divides) {
+      if (isDivider(part.row)) hasDividerAfter = true;
+      else lastOpen = false;
+    }
+  }
   // What the turn does from here on stands under the divider.
-  const divided = compacting === true || after.some(isDivider);
-  const woke = prompted ? undefined : wokenBy(parts.find((part) => part.entries)?.entries);
+  const divided = compacting === true || hasDividerAfter;
+  const woke = prompted ? undefined : wokenBy(firstEntries);
   const isWord = ({ row, does, woken }: Entry) =>
     does === 'text' && (each !== undefined || !(wordless(row) && (woken || !prompted)));
-  const lastWords = parts.flatMap((part) => part.entries ?? []).findLast(({ does }) => does === 'text');
+  let lastWords: Entry | undefined;
+  for (let i = parts.length - 1; i >= 0 && !lastWords; i -= 1) {
+    const partEntries = parts[i]?.entries;
+    if (!partEntries) continue;
+    for (let j = partEntries.length - 1; j >= 0; j -= 1) {
+      const entry = partEntries[j] as Entry;
+      if (entry.does === 'text') {
+        lastWords = entry;
+        break;
+      }
+    }
+  }
   // A report may land over what a line was named after: the line that stands goes on.
   const lineKey = (entries: readonly Entry[]): string => {
-    const keys = entries.map(({ row }) => `${row.key}:work`);
-    return keys.find((key) => held.get(key)?._tag === 'TurnWork') ?? (keys[0] as string);
+    if (held.size > 0) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const key = `${(entries[i] as Entry).row.key}:work`;
+        if (held.get(key)?._tag === 'TurnWork') return key;
+      }
+    }
+    return `${(entries[0] as Entry).row.key}:work`;
   };
-  const seen = stretches.some((part) => part.entries && stays.has(lineKey(part.entries)));
-  if (woke && !each && !live && !stopped && !seen && !(lastWords && isWord(lastWords)) && !keepsForPerson(parts)) {
+  if (
+    woke &&
+    !each &&
+    !live &&
+    !stopped &&
+    !(stays.size > 0 && stretches.some((part) => part.entries && stays.has(lineKey(part.entries)))) &&
+    !(lastWords && isWord(lastWords)) &&
+    !keepsForPerson(parts)
+  ) {
     // Nothing for the person came of what woke the turn. A message of his that waits stands on.
     const waiting = run.findIndex((row, at) => row._tag === 'TurnGap' && inRun(run[at + 1]));
     const rest = waiting >= 0 ? run.slice(waiting) : run.filter((row) => row._tag === 'Thinking');
@@ -496,7 +610,10 @@ function foldRun(
 
   const out: Row[] = [];
   let lineStands: TurnWorkRow | undefined;
-  for (const [index, part] of parts.entries()) {
+  const countedSource = calling.length > 0 ? calling : stretches;
+  const singleCounted = countedSource.length === 1 && !hasDividingRow ? countedSource[0] : undefined;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] as Part;
     if (part.row) {
       out.push(part.row);
       continue;
@@ -505,10 +622,26 @@ function foldRun(
     const working = live && isLast && !divided;
     // A report that comes under the words waits unseen: the turn may end before it takes that up.
     const come = part.entries;
-    const told = goesOn && isLast ? come.findLastIndex(({ does }) => does === 'text') + 1 : 0;
-    const entries = told > 0 && come.slice(told).every(isReportEntry) ? come.slice(0, told) : come;
-    if (!entries.some(({ does }) => does === 'work')) {
-      for (const entry of entries) {
+    let told = 0;
+    if (goesOn && isLast) {
+      for (let i = come.length - 1; i >= 0; i -= 1) {
+        if ((come[i] as Entry).does === 'text') {
+          told = i + 1;
+          break;
+        }
+      }
+    }
+    const entries = told > 0 && allReportEntries(come, told) ? come.slice(0, told) : come;
+    let hasWork = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      if ((entries[i] as Entry).does === 'work') {
+        hasWork = true;
+        break;
+      }
+    }
+    if (!hasWork) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i] as Entry;
         const { row, does } = entry;
         const shows = does === 'text' && !isWord(entry) ? cardRow(row, run, prompted) : row;
         if (shows) out.push(shows);
@@ -516,29 +649,72 @@ function foldRun(
       continue;
     }
     const key = lineKey(entries);
-    const steps = entries.flatMap(({ row, does }) => (does === 'work' ? itemsOf(row) : []));
-    const calls = () => flattenedToolActivityItems(steps.filter((step) => !isThought(step)));
+    let chosenOpen: boolean | undefined;
+    if (chosen.size > 0) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const said = chosen.get((entries[i] as Entry).row.key);
+        if (said !== undefined) {
+          chosenOpen = said;
+          break;
+        }
+      }
+    }
+    const needSteps = chosenOpen === undefined && each !== undefined;
+    let thoughts = true;
+    let allUnsaid = true;
+    let saidCount = 0;
+    const steps: TranscriptItem[] | null = needSteps ? [] : null;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i] as Entry;
+      if (entry.does !== 'work') continue;
+      const items = itemsOf(entry.row);
+      for (let j = 0; j < items.length; j += 1) {
+        const step = items[j] as TranscriptItem;
+        if (steps) steps.push(step);
+        if (thoughts && !isThought(step)) thoughts = false;
+        if (!isUnsaid(step)) {
+          allUnsaid = false;
+          saidCount += 1;
+        }
+      }
+    }
     const open =
-      entries.map(({ row }) => chosen.get(row.key)).find((said) => said !== undefined) ??
-      (each !== undefined && toolActivityGroupExpands(calls(), each));
-    const thoughts = steps.every(isThought);
-    const alone = thoughts && steps.filter((step) => !isUnsaid(step)).length === 1;
+      chosenOpen ??
+      (each !== undefined &&
+        toolActivityGroupExpands(
+          flattenedToolActivityItems((steps as TranscriptItem[]).filter((step) => !isThought(step))),
+          each
+        ));
+    const alone = thoughts && saidCount === 1;
     // The newest words of every stretch stand: what came last before a message of the person is what he answered.
-    const newest = entries.findLast(isWord)?.row;
+    let newest: Row | undefined;
+    let tail: Entry | undefined;
+    let work: ToolActivityRow | undefined;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i] as Entry;
+      if (!newest && isWord(entry)) newest = entry.row;
+      if (!tail && entry.does !== 'kept') tail = entry;
+      if (!work && entry.row._tag === 'ToolActivity') work = entry.row;
+      if (newest && tail && work) break;
+    }
     const stands = (entry: Entry) =>
       entry.does === 'kept' || (isWord(entry) && (each || entry.row === newest || stays.has(entry.row.key)));
-    const shown = open ? [] : entries.filter(stands);
-    const tail = entries.findLast(({ does }) => does !== 'kept');
+    const shownKeys: string[] = [];
+    const entryRows: Row[] = new Array(entries.length);
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i] as Entry;
+      entryRows[i] = entry.row;
+      if (!open && stands(entry)) shownKeys.push(entry.row.key);
+    }
     const trailing = isLast && tail?.does === 'text' ? tail.row : undefined;
-    const work = entries.findLast(({ row }) => row._tag === 'ToolActivity')?.row as ToolActivityRow | undefined;
     const wokeHere = part.woken || each ? wokenBy(entries) : part === stretches[0] ? woke : undefined;
     const own: TurnWorkRow = {
       _tag: 'TurnWork',
       key,
       turnKey: entries[0]?.row.turnKey ?? '',
-      rows: entries.map(({ row }) => row),
+      rows: entryRows,
       open,
-      ...(shown.length > 0 ? { shown: shown.map(({ row }) => row.key) } : {}),
+      ...(shownKeys.length > 0 ? { shown: shownKeys } : {}),
       ...(thoughts ? { thoughts } : {}),
       ...(wokeHere ? { woke: wokeHere } : {}),
       ...(goesOn ? { runs: true } : {}),
@@ -550,26 +726,40 @@ function foldRun(
       if (trailing?._tag === 'AssistantPart' && trailing.live) own.writing = true;
     } else {
       own.tools = callsIn(own.rows).length;
-      const [counted, ...others] = calling.length > 0 ? calling : stretches;
-      const alone = part === counted && others.length === 0 && !parts.some((other) => other.row && other.divides);
-      if (alone && end) own.tools = Math.max(own.tools, Number(end.toolCount) || 0);
+      if (part === singleCounted && end) own.tools = Math.max(own.tools, Number(end.toolCount) || 0);
     }
     const was = held.get(key);
     const line = was?._tag === 'TurnWork' && sameWork(was, own) ? was : own;
     // Thoughts of which the person has no word have no line: it would open nothing.
-    if (!steps.every(isUnsaid)) {
+    if (!allUnsaid) {
       out.push(line);
       if (working) lineStands = line;
     }
     // The calls that came after the text and left something for the person.
-    const text = each ? entries.findIndex(isWord) : -1;
-    const cardsUnder = (text < 0 ? [] : entries.slice(text + 1)).flatMap(({ row }) =>
-      row._tag === 'ToolActivity' && leavesCards(row.items) ? [row] : []
-    );
-    const isUnder = (row: Row) => cardsUnder.some((own) => own === row);
+    let cardsUnder: ToolActivityRow[] | undefined;
+    if (each) {
+      let text = -1;
+      for (let i = 0; i < entries.length; i += 1) {
+        if (isWord(entries[i] as Entry)) {
+          text = i;
+          break;
+        }
+      }
+      if (text >= 0) {
+        for (let i = text + 1; i < entries.length; i += 1) {
+          const row = (entries[i] as Entry).row;
+          if (row._tag === 'ToolActivity' && leavesCards(row.items)) {
+            cardsUnder ??= [];
+            cardsUnder.push(row);
+          }
+        }
+      }
+    }
+    const isUnder = (row: Row) => Boolean(cardsUnder?.includes(row as ToolActivityRow));
     // What the line over a text opens to stands between the two.
     const inOrder = each && open ? [...entries].sort((a, b) => Number(isWord(a)) - Number(isWord(b))) : entries;
-    for (const entry of inOrder) {
+    for (let i = 0; i < inOrder.length; i += 1) {
+      const entry = inOrder[i] as Entry;
       const { row, does } = entry;
       if (does === 'text' && !isWord(entry)) {
         const cards = cardRow(row, run, prompted);
@@ -581,13 +771,27 @@ function foldRun(
       else if (does === 'text' && (open || stands(entry))) out.push(row);
       else if (row._tag === 'ToolActivity' && leavesCards(row.items)) out.push(madeRow(row, isUnder(row)));
     }
-    if (open) out.push(...cardsUnder.map((row) => madeRow(row, true)));
+    if (open && cardsUnder) {
+      for (let i = 0; i < cardsUnder.length; i += 1) out.push(madeRow(cardsUnder[i] as ToolActivityRow, true));
+    }
   }
   if (live && lineStands) out[out.length - 1] = bandUnder(band, lineStands);
   // An end whose reply says nothing to the person has no row to stand in.
   const silent = !prompted && lastWords !== undefined && !isWord(lastWords);
-  const rows = each ? out : out.map((_, index) => copiedRow(out, index));
-  return { rows, ...(end ? { end } : {}), ...(silent ? { silent } : {}) };
+  if (!each) {
+    for (let index = 0; index < out.length; index += 1) out[index] = copiedRow(out, index);
+  }
+  return { rows: out, ...(end ? { end } : {}), ...(silent ? { silent } : {}) };
+}
+
+interface FoldedRun {
+  key: string;
+  from: number;
+  at: number;
+  end?: TranscriptItem;
+  silent?: boolean;
+  shownEnd?: TranscriptItem;
+  silentEntry?: readonly [string, TranscriptItem];
 }
 
 interface Folded {
@@ -597,7 +801,8 @@ interface Folded {
   out: Rows;
   /** Each run: the key it begins with, where that is among the rows and among those shown, its turn's end, and whether it
    *  left no row. */
-  runs: { key: string; from: number; at: number; end?: TranscriptItem; silent?: boolean }[];
+  runs: FoldedRun[];
+  silence: ReadonlyMap<string, TranscriptItem>;
   /** The key of the first run in which rows stay for a reader above the end. */
   stayFrom?: string;
 }
@@ -614,40 +819,65 @@ export function createTurnFolder() {
     }
     const was = prior?.chosen === chosen && prior.each === each ? prior : null;
     const kept = was ? keptFrom(rows, was.rows) : 0;
-    const runs = was ? [...was.runs] : [];
-    let stayFrom = was?.stayFrom === undefined ? -1 : runs.findLastIndex(({ key }) => key === was.stayFrom);
+    const priorRuns = was?.runs;
+    let stayFrom =
+      was?.stayFrom === undefined ? -1 : (priorRuns?.findLastIndex(({ key }) => key === was.stayFrom) ?? -1);
     // The last run is read again whatever changed, and a run's beginning is told by the two rows it begins with.
-    let first = Math.max(
-      0,
-      runs.findLastIndex((run) => run.from + 2 <= kept)
-    );
-    if (runs.length > 0) first = Math.min(first, runs.length - 1, stayFrom >= 0 ? stayFrom : runs.length - 1);
+    let first = Math.max(0, priorRuns ? priorRuns.findLastIndex((run) => run.from + 2 <= kept) : -1);
+    if (priorRuns && priorRuns.length > 0)
+      first = Math.min(first, priorRuns.length - 1, stayFrom >= 0 ? stayFrom : priorRuns.length - 1);
     if (!waits) stayFrom = -1;
-    else if (was && stayFrom < 0) stayFrom = runs.length - 1;
-    const stayKey = runs[stayFrom]?.key;
-    const before = was && runs[first] ? was.out.slice(runs[first]?.at) : (prior?.out ?? []);
-    const held = new Map(before.map((row) => [row.key, row]));
-    const stays =
-      waits && was
-        ? new Set(
-            was.out
-              .slice(runs[stayFrom]?.at ?? 0)
-              .flatMap((row) =>
-                row._tag === 'TurnWork' || (row._tag === 'AssistantPart' && !row.inside) ? [row.key] : []
-              )
-          )
-        : NO_KEYS;
-    let from = runs[first]?.from ?? 0;
-    const out = was ? was.out.slice(0, runs[first]?.at ?? 0) : [];
+    else if (was && priorRuns && stayFrom < 0) stayFrom = priorRuns.length - 1;
+    const stayKey = priorRuns?.[stayFrom]?.key;
+    const held = new Map<string, Row>();
+    const firstRun = priorRuns?.[first];
+    if (was && firstRun) {
+      for (let i = firstRun.at; i < was.out.length; i += 1) {
+        const row = was.out[i] as Row;
+        held.set(row.key, row);
+      }
+    } else if (prior) {
+      for (let i = 0; i < prior.out.length; i += 1) {
+        const row = prior.out[i] as Row;
+        held.set(row.key, row);
+      }
+    }
+    let stays: ReadonlySet<string> = NO_KEYS;
+    if (waits && was) {
+      const set = new Set<string>();
+      const start = priorRuns?.[stayFrom]?.at ?? 0;
+      for (let i = start; i < was.out.length; i += 1) {
+        const row = was.out[i] as Row;
+        if (row._tag === 'TurnWork' || (row._tag === 'AssistantPart' && !row.inside)) set.add(row.key);
+      }
+      stays = set;
+    }
+    const runs: FoldedRun[] = priorRuns ? priorRuns.slice(0, Math.min(priorRuns.length, first)) : [];
+    let from = priorRuns?.[first]?.from ?? 0;
+    const out = was ? was.out.slice(0, priorRuns?.[first]?.at ?? 0) : [];
     const carried = out.length;
-    runs.length = Math.min(runs.length, first);
+    let shownEnd = runs.length > 0 ? runs[runs.length - 1]?.shownEnd : undefined;
+    let newTailHasSilent = false;
     while (from < rows.length) {
       let to = from + 1;
       while (to < rows.length && !beginsRun(rows, to)) to += 1;
       const at = out.length;
       const { rows: shown, ...said } = foldRun(rows.slice(from, to), { each, chosen, compacting, stays, held });
       out.push(...shown);
-      runs.push({ key: (rows[from] as Row).key, from, at, ...said });
+      let silentEntry: readonly [string, TranscriptItem] | undefined;
+      if (!said.silent) shownEnd = said.end ?? shownEnd;
+      else if (said.end?.id != null && shownEnd) {
+        silentEntry = [String(said.end.id), shownEnd];
+        newTailHasSilent = true;
+      }
+      runs.push({
+        key: (rows[from] as Row).key,
+        from,
+        at,
+        ...said,
+        ...(shownEnd ? { shownEnd } : {}),
+        ...(silentEntry ? { silentEntry } : {}),
+      });
       from = to;
     }
     // What the reply shown last leaves of the band's room stays under it, though rows that fold came after it.
@@ -659,8 +889,9 @@ export function createTurnFolder() {
     const shown = was && same === out.length && same === was.out.length ? was.out : out;
     if (was) noteCarried(shown, was.out, same);
     wholes.set(shown, rows);
-    silences.set(shown, silentEnds(runs, silences.get(was?.out ?? shown)));
-    prior = { rows, each, chosen, out: shown, runs, ...(stayKey === undefined ? {} : { stayFrom: stayKey }) };
+    const silence = nextSilentEnds(runs, was, first, newTailHasSilent);
+    silences.set(shown, silence);
+    prior = { rows, each, chosen, out: shown, runs, silence, ...(stayKey === undefined ? {} : { stayFrom: stayKey }) };
     return shown;
   };
 }
@@ -671,17 +902,77 @@ const silences = new WeakMap<Rows, ReadonlyMap<string, TranscriptItem>>();
 const NO_SILENCE: ReadonlyMap<string, TranscriptItem> = new Map();
 
 function silentEnds(
-  runs: Folded['runs'],
+  runs: readonly FoldedRun[],
   held: ReadonlyMap<string, TranscriptItem> = NO_SILENCE
 ): ReadonlyMap<string, TranscriptItem> {
   const ends = new Map<string, TranscriptItem>();
-  let shown: TranscriptItem | undefined;
-  for (const { end, silent } of runs) {
-    if (!silent) shown = end ?? shown;
-    else if (end?.id != null && shown) ends.set(String(end.id), shown);
+  for (let i = 0; i < runs.length; i += 1) {
+    const entry = runs[i]?.silentEntry;
+    if (entry) ends.set(entry[0], entry[1]);
   }
   if (ends.size === 0) return NO_SILENCE;
-  return ends.size === held.size && [...ends].every(([id, end]) => held.get(id) === end) ? held : ends;
+  if (ends.size !== held.size) return ends;
+  for (const [id, end] of ends) if (held.get(id) !== end) return ends;
+  return held;
+}
+
+function nextSilentEnds(
+  runs: readonly FoldedRun[],
+  was: Folded | null,
+  first: number,
+  newTailHasSilent: boolean
+): ReadonlyMap<string, TranscriptItem> {
+  if (!was) {
+    if (!newTailHasSilent) return NO_SILENCE;
+    return silentEnds(runs);
+  }
+  const held = was.silence;
+  let oldTailHasSilent = false;
+  for (let i = first; i < was.runs.length; i += 1) {
+    if (was.runs[i]?.silentEntry) {
+      oldTailHasSilent = true;
+      break;
+    }
+  }
+  if (!oldTailHasSilent && !newTailHasSilent) return held;
+  if (!oldTailHasSilent && newTailHasSilent) {
+    let unchanged = true;
+    for (let i = first; i < runs.length; i += 1) {
+      const entry = runs[i]?.silentEntry;
+      if (entry && held.get(entry[0]) !== entry[1]) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) return held;
+    const ends = new Map(held);
+    for (let i = first; i < runs.length; i += 1) {
+      const entry = runs[i]?.silentEntry;
+      if (entry) ends.set(entry[0], entry[1]);
+    }
+    return ends;
+  }
+  if (oldTailHasSilent && newTailHasSilent) {
+    let oi = first;
+    let ni = first;
+    let equal = true;
+    while (equal) {
+      while (oi < was.runs.length && !was.runs[oi]?.silentEntry) oi += 1;
+      while (ni < runs.length && !runs[ni]?.silentEntry) ni += 1;
+      if (oi >= was.runs.length && ni >= runs.length) break;
+      if (oi >= was.runs.length || ni >= runs.length) {
+        equal = false;
+        break;
+      }
+      const oe = was.runs[oi]?.silentEntry;
+      const ne = runs[ni]?.silentEntry;
+      if (!oe || !ne || oe[0] !== ne[0] || oe[1] !== ne[1]) equal = false;
+      oi += 1;
+      ni += 1;
+    }
+    if (equal) return held;
+  }
+  return silentEnds(runs, held);
 }
 
 /** Whether `rows[at]` is the gap over another turn: a message that waits for the turn over it begins none. */
@@ -726,44 +1017,480 @@ export function wholeIndex(rows: Rows, index: number): number {
   return row._tag === 'TurnWork' ? -1 : (wholePlaces(whole).get(sourceOf(row)) ?? -1);
 }
 
-/** Where `whole[at]` is drawn among `rows`: the last row made of it, whatever stands between them, else the line it is folded behind, else the row it
- *  would stand under; -1 when there is none. */
-export function shownIndex(rows: Rows, at: number): number {
-  const whole = wholeRows(rows);
-  if (whole === rows) return at;
+function resolveShownIndex(rows: Rows, whole: Rows, at: number): { seat: number; fallback: boolean } {
   const places = shownPlaces(rows);
   const { key } = whole[at] as Row;
   let shown = madePlaces(rows).get(key) ?? places.get(key);
   if (shown !== undefined) {
     while (madeOf.get(rows[shown + 1] as Row) === key) shown += 1;
-    return shown;
+    return { seat: shown, fallback: false };
   }
   const line = linePlaces(rows).get(key) ?? -1;
-  for (let above = at - 1; line < 0 && above >= 0; above -= 1) {
+  if (line >= 0) return { seat: line, fallback: false };
+  for (let above = at - 1; above >= 0; above -= 1) {
     shown = places.get((whole[above] as Row).key);
-    if (shown !== undefined) return shown;
+    if (shown !== undefined) return { seat: shown, fallback: true };
   }
-  return line;
+  return { seat: -1, fallback: true };
+}
+
+/** Where `whole[at]` is drawn among `rows`: the last row made of it, whatever stands between them, else the line it is folded behind, else the row it
+ *  would stand under; -1 when there is none. */
+export function shownIndex(rows: Rows, at: number): number {
+  const whole = wholeRows(rows);
+  if (whole === rows) return at;
+  return resolveShownIndex(rows, whole, at).seat;
 }
 
 const NO_HANDOFFS: readonly Handoff[] = [];
-const handoffSeats = new WeakMap<Rows, ReadonlyMap<number, readonly Handoff[]>>();
+const EMPTY_NUMBERS: readonly number[] = [];
+const EMPTY_HANDOFF_LINES: ReadonlyMap<number, readonly Handoff[]> = new Map();
+const EMPTY_WAITS: ReadonlySet<number> = new Set();
+
+export interface FoldedHandoffPlaces {
+  readonly lines: ReadonlyMap<number, readonly Handoff[]>;
+  readonly supersededWaits: {
+    has(at: number): boolean;
+    keys(): IterableIterator<number>;
+    readonly size: number;
+  };
+}
+
+const EMPTY_FOLDED_HANDOFFS: FoldedHandoffPlaces = {
+  lines: EMPTY_HANDOFF_LINES,
+  supersededWaits: EMPTY_WAITS,
+};
+
+const foldedMovedFrom = new WeakMap<
+  FoldedHandoffPlaces,
+  { prior: WeakRef<FoldedHandoffPlaces>; moved: readonly number[] }
+>();
+
+type WholeHandoffPlaces = ReturnType<typeof handoffPlaces>;
+
+interface FoldedHandoffState {
+  rows: Rows;
+  whole: Rows;
+  places: WholeHandoffPlaces;
+  kept: number;
+  priorRows: Rows | null;
+  priorWhole: Rows | null;
+  priorPlaces: WholeHandoffPlaces | null;
+  touchedKeys: Set<string>;
+  lineSeatOf: Map<number, number>;
+  waitSeatOf: Map<number, number>;
+  seatLineAts: Map<number, number[]>;
+  seatWaitAts: Map<number, Set<number>>;
+  keyOfAt: Map<number, string>;
+  keyToAts: Map<string, Set<number>>;
+  fallbackAts: Set<number>;
+}
+
+function collectTouchedKeys(rows: Rows, from: number, into: Set<string>): void {
+  for (let at = from; at < rows.length; at += 1) {
+    const row = rows[at] as Row;
+    if (row._tag === 'TurnWork') {
+      for (let i = 0; i < row.rows.length; i += 1) into.add(sourceOf(row.rows[i] as Row));
+    } else {
+      into.add(sourceOf(row));
+    }
+  }
+}
+
+function insertSortedUnique(list: number[], value: number): void {
+  let at = list.length;
+  while (at > 0 && (list[at - 1] as number) > value) at -= 1;
+  if (at > 0 && list[at - 1] === value) return;
+  list.splice(at, 0, value);
+}
+
+function removeFromList(list: number[], value: number): void {
+  const at = list.indexOf(value);
+  if (at >= 0) list.splice(at, 1);
+}
+
+function combinedLinesForSeat(ats: readonly number[], wholeLines: WholeHandoffPlaces['lines']): readonly Handoff[] {
+  if (ats.length === 1) return wholeLines.get(ats[0] as number) ?? NO_HANDOFFS;
+  const combined: Handoff[] = [];
+  for (let i = 0; i < ats.length; i += 1) {
+    const lines = wholeLines.get(ats[i] as number);
+    if (!lines) continue;
+    for (let j = 0; j < lines.length; j += 1) combined.push(lines[j] as Handoff);
+  }
+  return combined;
+}
+
+function clearFoldedHandoffState(state: FoldedHandoffState): void {
+  state.lineSeatOf.clear();
+  state.waitSeatOf.clear();
+  state.seatLineAts.clear();
+  state.seatWaitAts.clear();
+  state.keyOfAt.clear();
+  state.keyToAts.clear();
+  state.fallbackAts.clear();
+}
+
+function setTrackedKey(state: FoldedHandoffState, at: number, key: string): void {
+  const prev = state.keyOfAt.get(at);
+  if (prev === key) return;
+  if (prev !== undefined) {
+    const oldSet = state.keyToAts.get(prev);
+    if (oldSet) {
+      oldSet.delete(at);
+      if (oldSet.size === 0) state.keyToAts.delete(prev);
+    }
+  }
+  state.keyOfAt.set(at, key);
+  let set = state.keyToAts.get(key);
+  if (!set) {
+    set = new Set();
+    state.keyToAts.set(key, set);
+  }
+  set.add(at);
+}
+
+function detachLineSeat(state: FoldedHandoffState, at: number, seat: number, changed: Set<number>): void {
+  state.lineSeatOf.delete(at);
+  const ats = state.seatLineAts.get(seat);
+  if (ats) {
+    removeFromList(ats, at);
+    if (ats.length === 0) state.seatLineAts.delete(seat);
+  }
+  changed.add(seat);
+}
+
+function detachWaitSeat(state: FoldedHandoffState, at: number, seat: number, changed: Set<number>): void {
+  state.waitSeatOf.delete(at);
+  const set = state.seatWaitAts.get(seat);
+  if (set) {
+    set.delete(at);
+    if (set.size === 0) state.seatWaitAts.delete(seat);
+  }
+  changed.add(seat);
+}
+
+function clearTrackedKey(state: FoldedHandoffState, at: number): void {
+  const prev = state.keyOfAt.get(at);
+  if (prev === undefined) return;
+  state.keyOfAt.delete(at);
+  const oldSet = state.keyToAts.get(prev);
+  if (oldSet) {
+    oldSet.delete(at);
+    if (oldSet.size === 0) state.keyToAts.delete(prev);
+  }
+}
+
+function rebuildFoldedHandoffs(
+  state: FoldedHandoffState,
+  rows: Rows,
+  whole: Rows,
+  places: WholeHandoffPlaces
+): FoldedHandoffPlaces {
+  clearFoldedHandoffState(state);
+  const seatsToBuild: number[] = [];
+  for (const at of places.lines.keys()) {
+    const { seat, fallback } = resolveShownIndex(rows, whole, at);
+    state.lineSeatOf.set(at, seat);
+    if (fallback) state.fallbackAts.add(at);
+    setTrackedKey(state, at, (whole[at] as Row).key);
+    let ats = state.seatLineAts.get(seat);
+    if (!ats) {
+      ats = [at];
+      state.seatLineAts.set(seat, ats);
+      seatsToBuild.push(seat);
+    } else {
+      ats.push(at);
+    }
+  }
+  const lines = new Map<number, readonly Handoff[]>();
+  for (let i = 0; i < seatsToBuild.length; i += 1) {
+    const seat = seatsToBuild[i] as number;
+    const ats = state.seatLineAts.get(seat) as number[];
+    if (ats.length > 1) ats.sort((a, b) => a - b);
+    lines.set(seat, combinedLinesForSeat(ats, places.lines));
+  }
+  let supersededWaits: ReadonlySet<number> = EMPTY_WAITS;
+  if (places.supersededWaits.size > 0) {
+    const waits = new Set<number>();
+    for (const at of places.supersededWaits.keys()) {
+      const existingSeat = state.lineSeatOf.get(at);
+      let seat: number;
+      if (existingSeat !== undefined) {
+        seat = existingSeat;
+      } else {
+        const resolved = resolveShownIndex(rows, whole, at);
+        seat = resolved.seat;
+        if (resolved.fallback) state.fallbackAts.add(at);
+        setTrackedKey(state, at, (whole[at] as Row).key);
+      }
+      state.waitSeatOf.set(at, seat);
+      let set = state.seatWaitAts.get(seat);
+      if (!set) {
+        set = new Set();
+        state.seatWaitAts.set(seat, set);
+      }
+      set.add(at);
+      waits.add(seat);
+    }
+    supersededWaits = waits;
+  }
+  return { lines, supersededWaits };
+}
+
+const foldedHandoffsOf = carriedFold<Row, FoldedHandoffState, FoldedHandoffPlaces>({
+  make: () => ({
+    rows: [],
+    whole: [],
+    places: handoffPlaces([]),
+    kept: 0,
+    priorRows: null,
+    priorWhole: null,
+    priorPlaces: null,
+    touchedKeys: new Set(),
+    lineSeatOf: new Map(),
+    waitSeatOf: new Map(),
+    seatLineAts: new Map(),
+    seatWaitAts: new Map(),
+    keyOfAt: new Map(),
+    keyToAts: new Map(),
+    fallbackAts: new Set(),
+  }),
+  rewind(state, from) {
+    state.kept = from;
+    state.priorRows = state.rows;
+    state.priorWhole = state.whole;
+    state.priorPlaces = state.places;
+    state.touchedKeys.clear();
+    if (from > 0) collectTouchedKeys(state.rows, from, state.touchedKeys);
+  },
+  read(state, rows, from) {
+    state.rows = rows;
+    state.whole = wholeRows(rows);
+    state.places = handoffPlaces(state.whole);
+    if (state.priorRows !== null && from > 0) collectTouchedKeys(rows, from, state.touchedKeys);
+  },
+  result(state, rows, held) {
+    const { whole, places: afterPlaces, priorRows, priorWhole, priorPlaces: beforePlaces, kept } = state;
+    const finish = (value: FoldedHandoffPlaces) => {
+      state.priorRows = null;
+      state.priorWhole = null;
+      state.priorPlaces = null;
+      state.touchedKeys.clear();
+      return value;
+    };
+    if (afterPlaces.lines.size === 0 && afterPlaces.supersededWaits.size === 0) {
+      if (held && held.lines.size === 0 && held.supersededWaits.size === 0) return finish(held);
+      if (held) {
+        const moved: number[] = [];
+        for (const seat of state.seatLineAts.keys()) moved.push(seat);
+        for (const seat of state.seatWaitAts.keys()) if (!state.seatLineAts.has(seat)) moved.push(seat);
+        clearFoldedHandoffState(state);
+        const next: FoldedHandoffPlaces = { lines: EMPTY_HANDOFF_LINES, supersededWaits: EMPTY_WAITS };
+        foldedMovedFrom.set(next, { prior: new WeakRef(held), moved });
+        return finish(next);
+      }
+      clearFoldedHandoffState(state);
+      return finish(EMPTY_FOLDED_HANDOFFS);
+    }
+    // Keep place indexes warm incrementally on carried folded frames so skipped frames never force full rebuilds.
+    shownPlaces(rows);
+    madePlaces(rows);
+    linePlaces(rows);
+    const wholeKept =
+      priorWhole === null
+        ? 0
+        : whole === priorWhole
+          ? whole.length
+          : (carriedFrom(whole, (prior) => prior === priorWhole)?.kept ?? 0);
+    const wholeMoved =
+      beforePlaces === null
+        ? undefined
+        : beforePlaces === afterPlaces
+          ? EMPTY_NUMBERS
+          : handoffsMovedSince(afterPlaces, beforePlaces);
+    if (
+      !held ||
+      !priorRows ||
+      !priorWhole ||
+      !beforePlaces ||
+      kept === 0 ||
+      wholeKept === 0 ||
+      wholeMoved === undefined
+    ) {
+      return finish(rebuildFoldedHandoffs(state, rows, whole, afterPlaces));
+    }
+
+    const dirtyAts = new Set<number>();
+    for (let i = 0; i < wholeMoved.length; i += 1) dirtyAts.add(wholeMoved[i] as number);
+    const wholeTail = priorWhole.length - wholeKept;
+    if (wholeTail > 0) {
+      if (wholeTail <= state.lineSeatOf.size + state.waitSeatOf.size) {
+        for (let at = wholeKept; at < priorWhole.length; at += 1) {
+          if (state.lineSeatOf.has(at) || state.waitSeatOf.has(at)) dirtyAts.add(at);
+        }
+      } else {
+        for (const at of state.lineSeatOf.keys()) if (at >= wholeKept) dirtyAts.add(at);
+        for (const at of state.waitSeatOf.keys()) if (at >= wholeKept) dirtyAts.add(at);
+      }
+    }
+    const minSeat = Math.max(0, kept - 1);
+    const seatTail = priorRows.length - minSeat;
+    if (seatTail > 0) {
+      if (seatTail <= state.seatLineAts.size + state.seatWaitAts.size) {
+        for (let seat = minSeat; seat < priorRows.length; seat += 1) {
+          const lineAts = state.seatLineAts.get(seat);
+          if (lineAts) for (let i = 0; i < lineAts.length; i += 1) dirtyAts.add(lineAts[i] as number);
+          const waitAts = state.seatWaitAts.get(seat);
+          if (waitAts) for (const at of waitAts) dirtyAts.add(at);
+        }
+      } else {
+        for (const [seat, lineAts] of state.seatLineAts) {
+          if (seat < minSeat) continue;
+          for (let i = 0; i < lineAts.length; i += 1) dirtyAts.add(lineAts[i] as number);
+        }
+        for (const [seat, waitAts] of state.seatWaitAts) {
+          if (seat < minSeat) continue;
+          for (const at of waitAts) dirtyAts.add(at);
+        }
+      }
+    }
+    for (const key of state.touchedKeys) {
+      const ats = state.keyToAts.get(key);
+      if (ats) for (const at of ats) dirtyAts.add(at);
+    }
+    for (const at of state.fallbackAts) dirtyAts.add(at);
+
+    if (dirtyAts.size === 0) return finish(held);
+
+    const changedLineSeats = new Set<number>();
+    const changedWaitSeats = new Set<number>();
+    for (const at of dirtyAts) {
+      const hasLine = afterPlaces.lines.has(at);
+      const hasWait = afterPlaces.supersededWaits.has(at);
+      const oldLineSeat = state.lineSeatOf.get(at);
+      const oldWaitSeat = state.waitSeatOf.get(at);
+      if (!hasLine && !hasWait) {
+        if (oldLineSeat !== undefined) detachLineSeat(state, at, oldLineSeat, changedLineSeats);
+        if (oldWaitSeat !== undefined) detachWaitSeat(state, at, oldWaitSeat, changedWaitSeats);
+        state.fallbackAts.delete(at);
+        clearTrackedKey(state, at);
+        continue;
+      }
+      const { seat, fallback } = resolveShownIndex(rows, whole, at);
+      if (fallback) state.fallbackAts.add(at);
+      else state.fallbackAts.delete(at);
+      setTrackedKey(state, at, (whole[at] as Row).key);
+
+      if (hasLine) {
+        if (oldLineSeat !== seat) {
+          if (oldLineSeat !== undefined) detachLineSeat(state, at, oldLineSeat, changedLineSeats);
+          state.lineSeatOf.set(at, seat);
+          let nextAts = state.seatLineAts.get(seat);
+          if (!nextAts) {
+            nextAts = [at];
+            state.seatLineAts.set(seat, nextAts);
+          } else {
+            insertSortedUnique(nextAts, at);
+          }
+          changedLineSeats.add(seat);
+        } else if (beforePlaces.lines.get(at) !== afterPlaces.lines.get(at)) {
+          changedLineSeats.add(seat);
+        }
+      } else if (oldLineSeat !== undefined) {
+        detachLineSeat(state, at, oldLineSeat, changedLineSeats);
+      }
+
+      if (hasWait) {
+        if (oldWaitSeat !== seat) {
+          if (oldWaitSeat !== undefined) detachWaitSeat(state, at, oldWaitSeat, changedWaitSeats);
+          state.waitSeatOf.set(at, seat);
+          let nextSet = state.seatWaitAts.get(seat);
+          if (!nextSet) {
+            nextSet = new Set();
+            state.seatWaitAts.set(seat, nextSet);
+          }
+          nextSet.add(at);
+          changedWaitSeats.add(seat);
+        }
+      } else if (oldWaitSeat !== undefined) {
+        detachWaitSeat(state, at, oldWaitSeat, changedWaitSeats);
+      }
+    }
+
+    if (changedLineSeats.size === 0 && changedWaitSeats.size === 0) return finish(held);
+
+    const movedSeats: number[] = [];
+    const movedSet = new Set<number>();
+    const markMoved = (seat: number) => {
+      if (movedSet.has(seat)) return;
+      movedSet.add(seat);
+      movedSeats.push(seat);
+    };
+
+    let nextLines = held.lines;
+    if (changedLineSeats.size > 0) {
+      let cloned: Map<number, readonly Handoff[]> | null = null;
+      for (const seat of changedLineSeats) {
+        const ats = state.seatLineAts.get(seat);
+        if (!ats || ats.length === 0) {
+          if (held.lines.has(seat)) {
+            cloned ??= new Map(held.lines);
+            cloned.delete(seat);
+            markMoved(seat);
+          }
+        } else {
+          const combined = combinedLinesForSeat(ats, afterPlaces.lines);
+          if (held.lines.get(seat) !== combined) {
+            cloned ??= new Map(held.lines);
+            cloned.set(seat, combined);
+            markMoved(seat);
+          }
+        }
+      }
+      if (cloned) nextLines = cloned;
+    }
+
+    let nextWaits = held.supersededWaits;
+    if (changedWaitSeats.size > 0) {
+      let cloned: Set<number> | null = null;
+      for (const seat of changedWaitSeats) {
+        const nowHas = (state.seatWaitAts.get(seat)?.size ?? 0) > 0;
+        if (nowHas !== held.supersededWaits.has(seat)) {
+          cloned ??= new Set(held.supersededWaits.keys());
+          if (nowHas) cloned.add(seat);
+          else cloned.delete(seat);
+          markMoved(seat);
+        }
+      }
+      if (cloned) nextWaits = cloned;
+    }
+
+    if (nextLines === held.lines && nextWaits === held.supersededWaits) return finish(held);
+    const next: FoldedHandoffPlaces = { lines: nextLines, supersededWaits: nextWaits };
+    foldedMovedFrom.set(next, { prior: new WeakRef(held), moved: movedSeats });
+    return finish(next);
+  },
+});
+
+/** The hand-off lines and superseded waits projected onto `rows`, carried incrementally across folded frames. */
+export function foldedHandoffPlaces(rows: Rows): FoldedHandoffPlaces {
+  const whole = wholeRows(rows);
+  if (whole === rows) return handoffPlaces(rows);
+  return foldedHandoffsOf(rows);
+}
+
+/** The seat indexes whose folded lines or superseded waits changed between `prior` and `places`; undefined when unrelated. */
+export function foldedHandoffsMovedSince(
+  places: FoldedHandoffPlaces,
+  prior: FoldedHandoffPlaces
+): readonly number[] | undefined {
+  const made = foldedMovedFrom.get(places);
+  return made?.prior.deref() === prior ? made.moved : undefined;
+}
 
 /** The hand-off lines drawn under each row, those of a folded row under the line it is behind. */
 export function handoffsShown(rows: Rows): ReadonlyMap<number, readonly Handoff[]> {
-  const whole = wholeRows(rows);
-  if (whole === rows) return handoffPlaces(rows).lines;
-  let seats = handoffSeats.get(rows);
-  if (!seats) {
-    const made = new Map<number, readonly Handoff[]>();
-    for (const at of [...handoffPlaces(whole).lines.keys()].sort((a, b) => a - b)) {
-      const seat = shownIndex(rows, at);
-      made.set(seat, [...(made.get(seat) ?? NO_HANDOFFS), ...handoffLinesAt(whole, at)]);
-    }
-    seats = made;
-    handoffSeats.set(rows, seats);
-  }
-  return seats;
+  return foldedHandoffPlaces(rows).lines;
 }
 
 export const handoffsShownAt = (rows: Rows, index: number): readonly Handoff[] =>

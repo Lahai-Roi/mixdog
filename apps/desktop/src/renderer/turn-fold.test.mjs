@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 
 import { transcriptTurnKeys } from '../shared/core-src/runtime/shared/transcript-turn-keys.mjs';
 import { appendLiveTranscriptRows, projectSettledTranscriptRows } from './transcript-rows.ts';
-import { createTurnFolder, repliesWith, searchedRows, shownIndex, silentEndsOf } from './turn-fold.ts';
+import {
+  createTurnFolder,
+  foldedHandoffPlaces,
+  handoffsShown,
+  repliesWith,
+  searchedRows,
+  shownIndex,
+  silentEndsOf,
+} from './turn-fold.ts';
 const NONE = new Map();
 let clock = 0;
 const at = () => (clock += 1_000);
@@ -368,4 +376,70 @@ test('a report of a failure stands in a row of its own in every style, one of a 
   const quiet = fold(rowsOf(alone));
   assert.deepEqual(shape(quiet), ['u', 'a1', 'gap', 'bad'], 'and stays though the turn it woke says nothing');
   assert.equal(silentEndsOf(quiet).get('d2').id, 'd1');
+});
+
+test('incremental foldedHandoffPlaces and silentEndsOf match fresh folds across carried frames', () => {
+  const send = (id, sessionId, sendId) =>
+    read(id, {
+      name: 'session',
+      args: { action: 'send', session_id: sessionId, prompt: id },
+      result: JSON.stringify({ accepted: true, sendId }),
+    });
+  const taskNotice = (id, sessionId, status, sendId) => ({
+    kind: 'notice',
+    id,
+    text: status,
+    at: at(),
+    routine: { kind: 'task', sessionId, status, sendId, line: status },
+  });
+  const u1 = user('u1');
+  const s1 = send('s1', 'child-1', 'send-1');
+  const s2 = send('s2', 'child-2', 'send-2');
+  const a1 = said('a1');
+  const d1 = done('d1');
+  const w1 = taskNotice('w1', 'child-1', 'blocked', 'send-1');
+  const w2 = taskNotice('w2', 'child-1', 'blocked', 'send-1');
+  const u2 = user('u2');
+  const r2 = read('r2');
+  const a2 = said('a2');
+  const a2Updated = { ...a2, text: 'words a2 updated' };
+  const rep1 = report('rep1');
+  const dot = said('dot', '.');
+  const d2 = done('d2');
+  const u3 = user('u3');
+  const r3 = read('r3');
+  const steps = [
+    [u1, s1, s2, a1, d1],
+    [u1, s1, s2, a1, d1, w1],
+    [u1, s1, s2, a1, d1, w1, w2, u2, r2, a2],
+    [u1, s1, s2, a1, d1, w1, w2, u2, r2, a2Updated],
+    [u1, s1, s2, a1, d1, rep1, dot, d2, u3, r3],
+  ];
+  const folder = createTurnFolder();
+  let priorRaw;
+  let prevPlaces;
+  let prevSilence;
+  for (let i = 0; i < steps.length; i += 1) {
+    const live = i >= 2;
+    const raw = rowsOf(steps[i], { live, prior: priorRaw });
+    priorRaw = raw;
+    const shown = folder(raw, { folds: true, chosen: NONE, waits: false });
+    const fresh = fold(raw.slice());
+    const carriedPlaces = foldedHandoffPlaces(shown);
+    const freshPlaces = foldedHandoffPlaces(fresh);
+    assert.deepEqual([...carriedPlaces.lines], [...freshPlaces.lines], `step ${i} lines`);
+    assert.deepEqual(
+      [...carriedPlaces.supersededWaits.keys()].sort((a, b) => a - b),
+      [...freshPlaces.supersededWaits.keys()].sort((a, b) => a - b),
+      `step ${i} supersededWaits`
+    );
+    assert.equal(handoffsShown(shown), carriedPlaces.lines);
+    assert.deepEqual([...silentEndsOf(shown)], [...silentEndsOf(fresh)], `step ${i} silentEnds`);
+    if (i === 3) {
+      assert.equal(carriedPlaces, prevPlaces, 'unrelated live text update reuses foldedHandoffPlaces');
+      assert.equal(silentEndsOf(shown), prevSilence, 'unrelated live text update reuses silentEnds map');
+    }
+    prevPlaces = carriedPlaces;
+    prevSilence = silentEndsOf(shown);
+  }
 });

@@ -73,3 +73,27 @@ test('an update no row left in reads none of the rows before it', () => {
   nextLeaving(before, rows, new Map(), true);
   assert.equal(reads, 0);
 });
+
+test('a leaving row resolves its under-anchor without reading the unchanged prefix of previous', () => {
+  const item = (at) => ({ kind: 'assistant', id: `a${at}`, text: 'words', at });
+  const part = (at) => ({ _tag: 'AssistantPart', key: `a${at}`, turnKey: 'u', item: item(at), index: at });
+  const base = Array.from({ length: 500 }, (_, at) => part(at));
+  const steered = {
+    _tag: 'UserMessage',
+    key: 'steer',
+    turnKey: 'u',
+    item: { kind: 'user', id: 'steer', text: 'wait', steer: 'pending' },
+  };
+  let prefixReads = 0;
+  const previous = new Proxy([...base, steered], {
+    get(target, key) {
+      if (typeof key === 'string' && /^\d+$/.test(key) && Number(key) < 499) prefixReads += 1;
+      return target[key];
+    },
+  });
+  const rows = [...base];
+  noteCarried(rows, previous, 500);
+  const leaving = nextLeaving(previous, rows, new Map(), true);
+  assert.equal(prefixReads, 0);
+  assert.deepEqual(leaving.get('steer')?.under, ['a499']);
+});

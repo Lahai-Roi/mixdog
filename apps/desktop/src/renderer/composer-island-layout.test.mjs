@@ -837,3 +837,109 @@ test('closeSnapKey collapses an emptied slot during cleanup before a preceding s
   assert.equal(siblingReads.at(-1).presence, 'grace');
   assert.equal(host.querySelector('.composer-island-slot').hasAttribute('data-reserved'), true);
 });
+
+test('ZoneFitter invalidates cached widths when only data-most changes on a usage limit', async (t) => {
+  const { useZoneFit, syncZoneFits } = await import('./composer-zone-fit.ts');
+  const { getComposerLayout } = await import('./composer-layout.ts');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.render(null));
+    root.unmount();
+    host.remove();
+  });
+
+  const base = getComposerLayout();
+  const layout = {
+    ...base,
+    places: { ...base.places, 'below-left': [['model', 'usage']], 'below-right': [] },
+    hiding: { ...base.hiding, below: 'usage' },
+  };
+  const view = { layout, keep: ['model'], wraps: null };
+  let room = 450;
+  let contentEl = null;
+  let faceEl = null;
+  const hiddenLog = [];
+  const onHidden = (_zone, hidden) => hiddenLog.push([...hidden]);
+
+  function ZoneFixture({ most }) {
+    const ref = useRef(null);
+    useZoneFit(ref, 'below', view, true, onHidden);
+    return React.createElement(
+      'div',
+      {
+        ref: (el) => {
+          ref.current = el;
+          contentEl = el;
+          if (el) {
+            Object.defineProperty(el, 'clientWidth', { configurable: true, get: () => room });
+            el.getClientRects = () => [{ width: room, height: 24 }];
+          }
+        },
+      },
+      React.createElement(
+        'div',
+        { className: 'composer-item', 'data-item': 'model' },
+        React.createElement(
+          'span',
+          {
+            ref: (el) => {
+              if (el) {
+                el.getClientRects = () => [{ width: 80, height: 20 }];
+                el.getBoundingClientRect = () => ({ left: 0, right: 80, width: 80, top: 0, bottom: 20, height: 20 });
+              }
+            },
+          },
+          'Model'
+        )
+      ),
+      React.createElement(
+        'div',
+        { className: 'composer-item', 'data-item': 'usage' },
+        React.createElement(
+          'span',
+          {
+            className: 'usage-face',
+            ref: (el) => {
+              faceEl = el;
+              if (el) {
+                el.getClientRects = () => [{ width: 1, height: 20 }];
+                el.getBoundingClientRect = () => {
+                  const step = Number(contentEl?.getAttribute('data-composer-fold') ?? '0');
+                  const aIsMost = el.querySelector('[data-limit="a"]')?.hasAttribute('data-most');
+                  const width = step >= 4 ? (aIsMost ? 220 : 90) : 310;
+                  return { left: 0, right: width, width, top: 0, bottom: 20, height: 20 };
+                };
+              }
+            },
+          },
+          React.createElement('span', { 'data-limit': 'a', ...(most === 'a' ? { 'data-most': '' } : {}) }, '5h 40%'),
+          React.createElement('span', { 'data-limit': 'b', ...(most === 'b' ? { 'data-most': '' } : {}) }, '7d 40%')
+        )
+      )
+    );
+  }
+
+  const itemFolded = () => contentEl.querySelector('[data-item="usage"]').hasAttribute('data-folded');
+
+  // 1) Initial step-0 read with wide room and data-most on limit A.
+  await act(async () => root.render(React.createElement(ZoneFixture, { most: 'a' })));
+  assert.equal(contentEl.getAttribute('data-composer-fold'), null);
+  assert.equal(itemFolded(), false);
+
+  // 2) Switch data-most to limit B (no text or child changes) before narrowing to 190px.
+  // Limit B measures 90px at step 4+ (80 + 90 + gap <= 190) so it fits without hiding; stale A widths (220px) would hide it.
+  await act(async () => root.render(React.createElement(ZoneFixture, { most: 'b' })));
+  room = 190;
+  await act(async () => syncZoneFits());
+  assert.equal(itemFolded(), false, 'narrow limit B must fit after data-most move');
+  assert.equal(contentEl.getAttribute('data-composer-fold'), '4');
+
+  // 3) Move data-most back to wide limit A while already narrow: MutationObserver must re-fit and hide usage.
+  await act(async () => root.render(React.createElement(ZoneFixture, { most: 'a' })));
+  await act(async () => new Promise((r) => setTimeout(r, 0)));
+  assert.ok(faceEl);
+  assert.equal(itemFolded(), true, 'wide limit A must re-fit and hide when data-most returns');
+  assert.deepEqual(hiddenLog.at(-1), ['usage']);
+});

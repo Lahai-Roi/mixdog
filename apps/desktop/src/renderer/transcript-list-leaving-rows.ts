@@ -1,11 +1,20 @@
 import { useCallback, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
-import { CarriedFacts, carriedFirsts, carriedState, keptFrom, noteCarried, sharedPrefix } from './list-carry';
+import {
+  CarriedFacts,
+  carriedFirsts,
+  carriedFrom,
+  carriedState,
+  keptFrom,
+  noteCarried,
+  sharedPrefix,
+} from './list-carry';
 import { groupSteps, type TranscriptRowModel } from './transcript-rows';
 import { flattenedToolActivityItems } from './transcript-tool-core';
 import { beginsTurn, keysBehind, noteFoldedAs, wholeRows } from './turn-fold';
 
 const NONE: ReadonlySet<unknown> = new Set();
 const NONE_FOLDED: ReadonlySet<Key> = new Set();
+const NO_LEAVING: Leaving = new Map();
 
 type Key = TranscriptRowModel['key'];
 /** A row leaving, and the rows it stood under, nearest first, down to one that stays. */
@@ -15,8 +24,10 @@ type Leaving = ReadonlyMap<unknown, LeavingRow>;
 type Drawn = { drawn: readonly TranscriptRowModel[]; leavingFrom: number };
 type Committed = Drawn & { rows: readonly TranscriptRowModel[]; sessionKey: string; leaving: Leaving };
 
-/** Each key's first place among the rows. */
+/** Each key's first place among the rows, kept separate for `rows`, `wholeRows`, and `drawn` so one never evicts another. */
 const rowPlaces = carriedFirsts((row: TranscriptRowModel) => row.key);
+const wholeRowPlaces = carriedFirsts((row: TranscriptRowModel) => row.key);
+const drawnPlaces = carriedFirsts((row: TranscriptRowModel) => row.key);
 
 /** The calls and thoughts a row shows, by the id of the row each stands for. */
 const callIds = (row: TranscriptRowModel): string[] =>
@@ -30,7 +41,9 @@ const callsShown = carriedState<TranscriptRowModel, CarriedFacts<string, true>>(
   rewind: (calls, from) => calls.rewind(from),
   read(calls, rows, from) {
     for (let at = from; at < rows.length; at += 1) {
-      for (const id of callIds(rows[at] as TranscriptRowModel)) if (!calls.has(id)) calls.set(at, id, true);
+      const row = rows[at] as TranscriptRowModel;
+      if (row._tag !== 'ToolActivity') continue;
+      for (const id of callIds(row)) if (!calls.has(id)) calls.set(at, id, true);
     }
   },
 });
@@ -62,16 +75,24 @@ function foldedAway(
   before: readonly TranscriptRowModel[],
   rows: readonly TranscriptRowModel[],
   from: number,
-  shown: CarriedFacts<string, true>
+  shown: CarriedFacts<string, true>,
+  keys: ReadonlyMap<Key, number>
 ): ReadonlySet<Key> {
   if (wholeRows(before) === before || wholeRows(rows) === rows) return NONE_FOLDED;
-  const stood = rowPlaces(before);
   let gapped = false;
+  let tailKeys: Set<Key> | undefined;
   for (let at = from; at < rows.length && !gapped; at += 1) {
-    gapped = beginsTurn(rows, at) && !stood.has((rows[at] as TranscriptRowModel).key);
+    if (!beginsTurn(rows, at)) continue;
+    const key = (rows[at] as TranscriptRowModel).key;
+    if ((keys.get(key) ?? from) < from) continue;
+    if (!tailKeys) {
+      tailKeys = new Set();
+      for (let i = from; i < before.length; i += 1) tailKeys.add((before[i] as TranscriptRowModel).key);
+    }
+    gapped = !tailKeys.has(key);
   }
   const folded = new Set<Key>();
-  const whole = rowPlaces(wholeRows(rows));
+  const whole = wholeRowPlaces(wholeRows(rows));
   for (let at = before.length - 1; at >= from; at -= 1) {
     const row = before[at] as TranscriptRowModel;
     if (row._tag === 'UserMessage' && !row.item.steer) break;
@@ -92,17 +113,38 @@ function leavesEased(
   shown: CarriedFacts<string, true>,
   gone: (key: Key) => boolean,
   followed: boolean,
-  shut: ReadonlySet<Key>,
+  shut: () => ReadonlySet<Key>,
   folded: ReadonlySet<Key>
 ): boolean {
   const row = previous[at];
-  if (row && 'inside' in row && row.inside) return shut.has(row.key);
+  if (row && 'inside' in row && row.inside) return shut().has(row.key);
   if (row && folded.has(row.key)) return true;
   if (row?._tag === 'UserMessage') return Boolean(row.item.steer);
   if (row?._tag === 'BandRest' || row?._tag === 'Thinking') return !followed;
   if (row && withdrawn(row, shown)) return true;
   const next = previous[at + 1];
   return row?._tag === 'TurnGap' && next?._tag === 'UserMessage' && Boolean(next.item.steer) && gone(next.key);
+}
+
+/** First place of a gone `key` in `drawn`: since `!keys.has(key)`, it cannot appear in the prefix shared with `rows`. */
+function placeInDrawn(
+  drawn: readonly TranscriptRowModel[],
+  previous: readonly TranscriptRowModel[],
+  kept: number,
+  at: number,
+  key: Key
+): number {
+  if (drawn === previous) {
+    for (let i = kept; i < at; i += 1) if (previous[i]?.key === key) return i;
+    return at;
+  }
+  const common = carriedFrom(drawn, (prior) => prior === previous)?.kept ?? 0;
+  const start = Math.min(kept, common);
+  if (drawn.length - start <= 64) {
+    for (let i = start; i < drawn.length; i += 1) if (drawn[i]?.key === key) return i;
+    return 0;
+  }
+  return drawnPlaces(drawn).get(key) ?? 0;
 }
 
 /** The rows leaving once `previous` gives way to `rows`: those still leaving that have not come back, and each eased
@@ -116,28 +158,38 @@ export function nextLeaving(
   drawn = previous
 ) {
   const keys = rowPlaces(rows);
-  const stood = rowPlaces(drawn);
   const calls = callsShown(rows);
   const goneKey = (key: Key) => !keys.has(key);
   const kept = keptFrom(rows, previous);
   const last = rows.at(-1);
   // A row new at the end takes the band's height over, or the rest of it (transcript-list-arrivals.ts), that of one already
   // leaving too.
-  const followed = rows.length > kept && !previous.slice(kept).some((row) => row.key === last?.key);
-  const next = new Map(
-    [...leaving].filter(
-      ([key, { row }]) => !keys.has(key as Key) && !(followed && (row._tag === 'BandRest' || row._tag === 'Thinking'))
-    )
-  );
-  const shut = shutBehind(rows, kept);
+  let followed = rows.length > kept;
+  if (followed && last) {
+    for (let i = kept; i < previous.length; i += 1) {
+      if (previous[i]?.key === last.key) {
+        followed = false;
+        break;
+      }
+    }
+  }
+  const next = new Map<unknown, LeavingRow>();
+  if (leaving.size > 0) {
+    for (const [key, entry] of leaving) {
+      if (!keys.has(key as Key) && !(followed && (entry.row._tag === 'BandRest' || entry.row._tag === 'Thinking')))
+        next.set(key, entry);
+    }
+  }
+  let shut: ReadonlySet<Key> | undefined;
+  const getShut = () => (shut ??= shutBehind(rows, kept));
   let folded: ReadonlySet<Key> | undefined;
   for (let at = kept; at < previous.length; at += 1) {
     const row = previous[at] as TranscriptRowModel;
     if (keys.has(row.key)) continue;
-    folded ??= following ? foldedAway(previous, rows, kept, calls) : NONE_FOLDED;
-    if (!leavesEased(previous, at, calls, goneKey, followed, shut, folded)) continue;
+    folded ??= following ? foldedAway(previous, rows, kept, calls, keys) : NONE_FOLDED;
+    if (!leavesEased(previous, at, calls, goneKey, followed, getShut, folded)) continue;
     const under: Key[] = [];
-    for (let above = (stood.get(row.key) ?? 0) - 1; above >= 0; above -= 1) {
+    for (let above = placeInDrawn(drawn, previous, kept, at, row.key) - 1; above >= 0; above -= 1) {
       const key = drawn[above]?.key as Key;
       under.push(key);
       if (keys.has(key)) break;
@@ -179,8 +231,10 @@ function withLeaving(rows: readonly TranscriptRowModel[], leaving: Leaving): Dra
       break;
     }
   }
+  const leavingFrom = Math.min(out.length, ...put.map(({ at }) => at));
   noteFoldedAs(out, rows);
-  return { drawn: out, leavingFrom: Math.min(out.length, ...put.map(({ at }) => at)) };
+  noteCarried(out, rows, leavingFrom);
+  return { drawn: out, leavingFrom };
 }
 
 /** Notes what `next` left in place of the rows drawn before, for what is read of them to be read on from. */
@@ -195,7 +249,7 @@ function noteDrawn(next: Committed, held: Committed): void {
  *  Another session's rows keep none. */
 export function useLeavingRows(rows: readonly TranscriptRowModel[], sessionKey: string, following: boolean) {
   // What the last commit showed: a render reads what leaves from it, so one that is not committed changes nothing.
-  const committed = useRef<Committed>({ rows, sessionKey, leaving: new Map(), drawn: rows, leavingFrom: rows.length });
+  const committed = useRef<Committed>({ rows, sessionKey, leaving: NO_LEAVING, drawn: rows, leavingFrom: rows.length });
   /** The rows let go, as they were leaving: a row that leaves again under the same key is another. */
   const letGo = useRef(new WeakSet<LeavingRow>());
   const followingRef = useRef(following);
@@ -206,14 +260,23 @@ export function useLeavingRows(rows: readonly TranscriptRowModel[], sessionKey: 
     // Read of every list drawn, so the next is read on from it.
     rowPlaces(rows);
     callsShown(rows);
+    const whole = wholeRows(rows);
+    if (whole !== rows) wholeRowPlaces(whole);
     const held = committed.current;
     const passed =
       held.sessionKey !== sessionKey
-        ? new Map<unknown, LeavingRow>()
+        ? NO_LEAVING
         : held.rows === rows
           ? held.leaving
           : nextLeaving(held.rows, rows, held.leaving, followingRef.current, held.drawn);
-    const leaving: Leaving = new Map([...passed].filter(([, entry]) => !letGo.current.has(entry)));
+    let leaving: Leaving;
+    if (passed.size === 0) {
+      leaving = NO_LEAVING;
+    } else {
+      const kept = new Map<unknown, LeavingRow>();
+      for (const [key, entry] of passed) if (!letGo.current.has(entry)) kept.set(key, entry);
+      leaving = kept.size === 0 ? NO_LEAVING : kept;
+    }
     const state: Committed = { rows, sessionKey, leaving, ...withLeaving(rows, leaving) };
     noteDrawn(state, held);
     return { state, leaving: leaving.size === 0 ? NONE : new Set(leaving.keys()) };

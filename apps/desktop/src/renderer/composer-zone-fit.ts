@@ -8,7 +8,6 @@ import {
   REST_HEIGHT,
   REST_WIDTH,
   restOnNothing,
-  rootFitKey,
   sameFoldFit,
 } from './composer-island-layout';
 import { petIslandReserveFor, subscribePetIslandReserve } from './composer-island-state';
@@ -29,6 +28,7 @@ const PENDING = '[data-island-pending]';
 /** A capsule of the island, or a place of the other zones: what separators part things in. */
 const HOLDER = '[data-capsule]';
 const DRAWN_CAPSULE = '.composer-island-capsule:not([data-empty])';
+const NO_HIDDEN: ReadonlySet<string> = new Set();
 
 interface Measure {
   widths: Map<string, number[]>;
@@ -44,9 +44,10 @@ export type ZoneHidden = (zone: Zone, hidden: readonly string[]) => void;
 
 /** Each content's widths by what decides them (contentKey): a zone drawn again with the same content reads nothing. */
 const measures = new Map<string, Measure>();
-const zoneFits = new Set<() => void>();
-/** How many font faces had loaded when `measures` was read. */
+const zoneFits = new Set<ZoneFitter>();
+/** How many font faces had loaded when `measures` was read, and a revision bumped whenever `measures` resets. */
 let facesRead = 0;
+let fontsRev = 0;
 
 /** Type that landed since, whoever was on screen then, starts the widths over. */
 function forgetOtherType(): void {
@@ -56,16 +57,26 @@ function forgetOtherType(): void {
   });
   if (loaded === facesRead) return;
   facesRead = loaded;
+  fontsRev += 1;
   measures.clear();
 }
 
-/** Fits every shown composer again, in the caller's layout effect: a pane whose width changed in this commit. */
+/** Fits every shown composer again, in the caller's layout effect: a pane whose width changed in this commit.
+ *  Reads all zones' geometry before any zone writes attributes or styles to avoid cross-zone reflow thrashing. */
 export function syncZoneFits(): void {
-  for (const sync of [...zoneFits]) sync();
+  const fitters = [...zoneFits];
+  const snapshots = fitters.map((fitter) => fitter.readResize());
+  for (let i = 0; i < fitters.length; i += 1) {
+    (fitters[i] as ZoneFitter).applyResize(snapshots[i] as ResizeSnapshot);
+  }
 }
 
 const itemId = (item: Element) => item.getAttribute('data-item') ?? '';
 const itemsIn = (zone: Element) => [...zone.querySelectorAll<HTMLElement>(ITEM)];
+
+function toggleAttrIfChanged(element: Element, name: string, force: boolean): void {
+  if (element.hasAttribute(name) !== force) element.toggleAttribute(name, force);
+}
 
 /** What an item draws, from its first box to its last, in boxes `scale` as large as the layout has them; 0 for one with
  *  nothing to tell. */
@@ -85,12 +96,63 @@ function drawnWidth(item: Element, scale: number): number {
 const steadyValue = (node: Node) =>
   Boolean((node instanceof Element ? node : node.parentElement)?.closest('.composer-readout-steady'));
 
-/** The markup less what lays out to the same width whatever it says, plus the root's attributes. */
-function contentKey(content: Element, zone: Zone, scale: number): string {
-  const markup = content.innerHTML
-    .replace(/ (?:data-(?:folded|idle|empty)|title|aria-[a-z]+|stroke-dasharray)="[^"]*"/g, '')
-    .replace(/(class="composer-readout-steady"[^>]*>)[^<]*/g, '$1');
-  return `${rootFitKey()}|${zone}|${scale}|${markup}`;
+/** Root theme/text-size attributes without `JSON.stringify(root.dataset)`. */
+function fastRootFitKey(): string {
+  const root = document.documentElement;
+  let key = `${root.className}|${root.getAttribute('style') ?? ''}`;
+  const attrs = root.attributes;
+  for (let i = 0; i < attrs.length; i += 1) {
+    const attr = attrs[i] as Attr;
+    if (attr.name.startsWith('data-')) key += `|${attr.name}=${attr.value}`;
+  }
+  return key;
+}
+
+function isIgnoredAttr(name: string): boolean {
+  return (
+    name === 'data-folded' ||
+    name === 'data-idle' ||
+    name === 'data-empty' ||
+    name === 'title' ||
+    name === 'stroke-dasharray' ||
+    name.startsWith('aria-')
+  );
+}
+
+function appendNodeKey(node: Node, out: string[], inSteady: boolean): void {
+  if (node.nodeType === 3) {
+    if (!inSteady) {
+      const text = node.nodeValue;
+      if (text) out.push(text);
+    }
+    return;
+  }
+  if (node.nodeType !== 1) return;
+  const el = node as Element;
+  out.push('<', el.tagName);
+  const attrs = el.attributes;
+  let steady = inSteady;
+  for (let i = 0; i < attrs.length; i += 1) {
+    const attr = attrs[i] as Attr;
+    const name = attr.name;
+    if (isIgnoredAttr(name)) continue;
+    if (name === 'class' && attr.value.includes('composer-readout-steady')) steady = true;
+    out.push(' ', name, '=', attr.value);
+  }
+  out.push('>');
+  for (let child = el.firstChild; child; child = child.nextSibling) {
+    appendNodeKey(child, out, steady);
+  }
+  out.push('</>');
+}
+
+/** Structural/text fingerprint of `content` without `innerHTML` serialization or regex passes. */
+function contentKey(content: Element, zone: Zone, scale: number, rootKey: string): string {
+  const out = [rootKey, '|', zone, '|', String(scale), '|'];
+  for (let child = content.firstChild; child; child = child.nextSibling) {
+    appendNodeKey(child, out, false);
+  }
+  return out.join('');
 }
 
 function rememberedMeasure(key: string): Measure {
@@ -107,6 +169,13 @@ function rememberedMeasure(key: string): Measure {
   return known;
 }
 
+interface ResizeSnapshot {
+  reserve: number;
+  room: number;
+  boxed: boolean;
+  mode: string | null;
+}
+
 /** One zone of a mounted composer. `content` holds its items; the island's is the pill inside the frame that folds. What it
  *  shows outlasts a time off screen, when it watches nothing. */
 class ZoneFitter {
@@ -116,11 +185,23 @@ class ZoneFitter {
   private content!: HTMLElement;
   private frame!: HTMLElement;
   private stage: HTMLElement | null = null;
+  private changedObserver: MutationObserver | null = null;
   private padding = 0;
   private room = 0;
   /** Of the settings page's preview, drawn under a CSS `zoom`: boxes are read in it, the room is not. */
   private scale = 1;
   private shown: ZoneFit | undefined;
+  private contentRev = 0;
+  private cachedRev = -1;
+  private cachedFontsRev = -1;
+  private cachedRootKey = '';
+  private cachedScale = -1;
+  private cachedMeasure: Measure | null = null;
+  private lastReserve: number | undefined;
+  private lastRestWidth = -1;
+  private lastRestHeight = -1;
+  private lastRestBare = false;
+  private lastRestRootKey = '';
 
   constructor(zone: Zone, view: ComposerView, onHidden?: ZoneHidden) {
     this.zone = zone;
@@ -134,10 +215,16 @@ class ZoneFitter {
     const island = zone === 'island' ? content.parentElement : null;
     this.frame = island ?? content;
     this.stage = island?.parentElement ?? null;
+    this.contentRev += 1;
+    this.cachedMeasure = null;
+    this.lastReserve = undefined;
+    this.lastRestWidth = -1;
+    this.lastRestHeight = -1;
+    this.lastRestBare = false;
+    this.lastRestRootKey = '';
     const style = window.getComputedStyle(content);
     this.padding = island ? 0 : Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight) || 0;
     forgetOtherType();
-    this.resize();
     const resized = new ResizeObserver(() => this.resize());
     resized.observe(this.stage ?? this.content);
     // Type that lands later (a font, another text size) resizes what stands there, with no change of room or content. The
@@ -146,44 +233,90 @@ class ZoneFitter {
     for (const place of this.content.querySelectorAll('.composer-place')) resized.observe(place);
     // Of the content's own attributes only the island pill's `hidden` counts: the line folds by its own.
     const changed = new MutationObserver((records) => {
-      const asks = records.some(({ target, type }) =>
-        target === this.content ? this.stage !== null : type === 'attributes' || !steadyValue(target)
-      );
-      if (asks) this.fit();
+      if (this.processMutations(records)) this.fit();
     });
     changed.observe(this.content, {
       subtree: true,
       childList: true,
       characterData: true,
-      attributeFilter: ['hidden', 'data-active', 'data-fit'],
+      attributeFilter: ['hidden', 'data-active', 'data-fit', 'data-most', 'class'],
     });
     const slot = this.stage?.parentElement;
     if (slot) changed.observe(slot, { attributeFilter: ['data-presence'] });
+    this.changedObserver = changed;
+    this.resize();
     const reread = () => {
       forgetOtherType();
       this.fit();
     };
     document.fonts?.addEventListener?.('loadingdone', reread);
     const stopReserve = this.stage ? subscribePetIslandReserve(() => this.resize()) : undefined;
-    const sync = () => this.resize();
-    zoneFits.add(sync);
+    zoneFits.add(this);
     return () => {
-      zoneFits.delete(sync);
+      zoneFits.delete(this);
       stopReserve?.();
       document.fonts?.removeEventListener?.('loadingdone', reread);
       changed.disconnect();
+      this.changedObserver = null;
       resized.disconnect();
     };
   }
 
-  private resize(): void {
+  private processMutations(records: readonly MutationRecord[]): boolean {
+    let asks = false;
+    let mutated = false;
+    for (let i = 0; i < records.length; i += 1) {
+      const { target, type, attributeName } = records[i] as MutationRecord;
+      if (target === this.content) {
+        if (type === 'childList') {
+          mutated = true;
+          if (this.stage !== null) asks = true;
+        } else if (this.stage !== null) {
+          mutated = true;
+          if (attributeName !== 'class') asks = true;
+        }
+        continue;
+      }
+      if (this.stage && target === this.stage.parentElement) {
+        asks = true;
+        continue;
+      }
+      if (type === 'attributes') {
+        mutated = true;
+        if (attributeName !== 'class') asks = true;
+      } else if (type === 'childList' || !steadyValue(target)) {
+        mutated = true;
+        asks = true;
+      }
+    }
+    if (mutated) this.contentRev += 1;
+    return asks;
+  }
+
+  /** Read phase of resize: performs all geometry/attribute reads before any style writes. */
+  readResize(): ResizeSnapshot {
     const reserve = this.stage ? petIslandReserveFor(this.frame) : 0;
-    this.stage?.style.setProperty(PET_RESERVE, `${reserve}px`);
-    const room = (this.stage ?? this.content).clientWidth - this.padding - 2 * reserve;
+    const host = this.stage ?? this.content;
+    const room = host.clientWidth - this.padding - 2 * reserve;
+    const boxed = host.getClientRects().length > 0;
+    const mode = this.mode();
+    return { reserve, room, boxed, mode };
+  }
+
+  /** Write/fit phase of resize paired with `readResize()`. */
+  applyResize({ reserve, room, boxed, mode }: ResizeSnapshot): void {
+    if (this.stage && reserve !== this.lastReserve) {
+      this.lastReserve = reserve;
+      this.stage.style.setProperty(PET_RESERVE, `${reserve}px`);
+    }
     const moved = room !== this.room;
     this.room = room;
-    if (moved && room > 0 && this.mode() === 'panel') this.fitBehindPanel();
-    else this.fit();
+    if (moved && room > 0 && mode === 'panel') this.fitBehindPanel();
+    else if (boxed && room > 0 && mode === 'pill') this.fitContent();
+  }
+
+  private resize(): void {
+    this.applyResize(this.readResize());
   }
 
   private mode(): string | null {
@@ -206,13 +339,36 @@ class ZoneFitter {
     this.frame.style.removeProperty('--island-measure-room');
   }
 
+  private resolveMeasure(rootKey: string, scale: number): Measure {
+    const pending = this.changedObserver?.takeRecords();
+    if (pending && pending.length > 0) this.processMutations(pending);
+    if (
+      this.cachedMeasure &&
+      this.cachedRev === this.contentRev &&
+      this.cachedFontsRev === fontsRev &&
+      this.cachedScale === scale &&
+      this.cachedRootKey === rootKey
+    ) {
+      return this.cachedMeasure;
+    }
+    const measure = rememberedMeasure(contentKey(this.content, this.zone, scale, rootKey));
+    this.cachedMeasure = measure;
+    this.cachedRev = this.contentRev;
+    this.cachedFontsRev = fontsRev;
+    this.cachedScale = scale;
+    this.cachedRootKey = rootKey;
+    return measure;
+  }
+
   private fitContent(): void {
-    this.scale = this.content.currentCSSZoom ?? 1;
-    const measure = rememberedMeasure(contentKey(this.content, this.zone, this.scale));
+    const scale = this.content.currentCSSZoom ?? 1;
+    this.scale = scale;
+    const rootKey = fastRootFitKey();
+    const measure = this.resolveMeasure(rootKey, scale);
     const fit = this.solve(measure);
-    this.frame.removeAttribute('data-measuring');
+    if (this.frame.hasAttribute('data-measuring')) this.frame.removeAttribute('data-measuring');
     this.shown = fit;
-    this.draw(measure, fit);
+    this.draw(measure, fit, rootKey);
   }
 
   /** The words are read first; the narrower forms only where the words do not fit. */
@@ -275,52 +431,122 @@ class ZoneFitter {
     }
   }
 
-  private draw(measure: Measure, { step, hidden }: ZoneFit): void {
-    foldTo(this.frame, step);
-    for (const item of itemsIn(this.content)) item.toggleAttribute('data-folded', hidden.includes(itemId(item)));
-    const isShown = (id: string) => measure.pinned.has(id) || (measure.widths.has(id) && !hidden.includes(id));
+  private draw(measure: Measure, { step, hidden }: ZoneFit, rootKey: string): void {
+    // Phase 1: compute all attribute updates from current DOM structure before mutating.
+    const hiddenSet = hidden.length > 0 ? new Set(hidden) : NO_HIDDEN;
+    const isShown = (id: string) => measure.pinned.has(id) || (measure.widths.has(id) && !hiddenSet.has(id));
+    const items = itemsIn(this.content);
+    const itemFolds: boolean[] = new Array(items.length);
+    for (let i = 0; i < items.length; i += 1) {
+      itemFolds[i] = hiddenSet.has(itemId(items[i] as HTMLElement));
+    }
+    const holders = this.content.querySelectorAll(HOLDER);
+    const holderUpdates: { holder: Element; empty: boolean; idleMarks: [Element, boolean][] }[] = [];
     let any = false;
-    for (const holder of this.content.querySelectorAll(HOLDER)) {
+    for (let h = 0; h < holders.length; h += 1) {
+      const holder = holders[h] as Element;
       const members = [...holder.querySelectorAll(`${ITEM}, .composer-separator`)];
       const ids = members.map(itemId);
       const idle = idleSeparators(ids, isShown);
+      const idleSet = idle.length > 0 ? new Set(idle) : NO_HIDDEN;
       const empty = !ids.some((id) => !separatorKind(id) && isShown(id));
-      members.forEach((member, index) => {
-        if (separatorKind(ids[index])) member.toggleAttribute('data-idle', idle.includes(ids[index]));
-      });
-      holder.toggleAttribute('data-empty', empty);
+      const idleMarks: [Element, boolean][] = [];
+      for (let i = 0; i < members.length; i += 1) {
+        const id = ids[i] as string;
+        if (separatorKind(id)) idleMarks.push([members[i] as Element, idleSet.has(id)]);
+      }
+      holderUpdates.push({ holder, empty, idleMarks });
       any ||= !empty;
+    }
+
+    // Phase 2: apply only changed attribute mutations.
+    foldTo(this.frame, step);
+    for (let i = 0; i < items.length; i += 1) {
+      toggleAttrIfChanged(items[i] as HTMLElement, 'data-folded', itemFolds[i] as boolean);
+    }
+    for (const { holder, empty, idleMarks } of holderUpdates) {
+      for (const [member, isIdle] of idleMarks) {
+        toggleAttrIfChanged(member, 'data-idle', isIdle);
+      }
+      toggleAttrIfChanged(holder, 'data-empty', empty);
     }
     this.onHidden?.(this.zone, hidden);
     if (!this.stage) return;
-    this.frame.toggleAttribute('data-bare', !any);
-    this.stage.toggleAttribute('data-bare', !any);
-    this.frame.removeAttribute('data-crowded');
-    if (step === LAST_STEP) this.frame.toggleAttribute('data-crowded', this.isCrowded());
-    this.rest(any);
+    toggleAttrIfChanged(this.frame, 'data-bare', !any);
+    toggleAttrIfChanged(this.stage, 'data-bare', !any);
+    if (this.frame.hasAttribute('data-crowded')) this.frame.removeAttribute('data-crowded');
+    let premeasuredRest: { width: number; height: number } | undefined;
+    if (step === LAST_STEP) {
+      const { crowded, width, height } = this.measureCrowded();
+      if (crowded) {
+        this.frame.setAttribute('data-crowded', '');
+      } else if (any && this.frame.hasAttribute('data-spread')) {
+        premeasuredRest = { width, height };
+      }
+    }
+    this.rest(any, rootKey, premeasuredRest);
   }
 
-  /** Whether what never hides, a branch's name included, takes more than the island's room. */
-  private isCrowded(): boolean {
-    const boxes = [...this.content.querySelectorAll(DRAWN_CAPSULE)].map((capsule) => capsule.getBoundingClientRect());
-    const span = Math.max(...boxes.map((box) => box.right)) - Math.min(...boxes.map((box) => box.left));
-    return span > this.room * this.scale + 1;
+  /** Whether what never hides, a branch's name included, takes more than the island's room, plus capsule size for rest. */
+  private measureCrowded(): { crowded: boolean; width: number; height: number } {
+    const capsules = this.content.querySelectorAll(DRAWN_CAPSULE);
+    let left = Number.POSITIVE_INFINITY;
+    let right = Number.NEGATIVE_INFINITY;
+    let width = 0;
+    let height = 0;
+    for (let i = 0; i < capsules.length; i += 1) {
+      const box = (capsules[i] as Element).getBoundingClientRect();
+      if (box.left < left) left = box.left;
+      if (box.right > right) right = box.right;
+      if (box.width > width) width = box.width;
+      if (i === 0) height = box.height;
+    }
+    const span = right - left;
+    return { crowded: span > this.room * this.scale + 1, width, height };
   }
 
   /** The pill's size at rest, which an opened panel takes; over an empty island one opens right above the composer. */
-  private rest(any: boolean): void {
+  private rest(any: boolean, rootKey: string, premeasured?: { width: number; height: number }): void {
     const stage = this.stage as HTMLElement;
     if (!any) {
-      restOnNothing(stage);
+      if (!this.lastRestBare || this.lastRestRootKey !== rootKey) {
+        restOnNothing(stage);
+        this.lastRestBare = true;
+        this.lastRestRootKey = rootKey;
+        this.lastRestWidth = -1;
+        this.lastRestHeight = -1;
+      }
       return;
     }
-    const drawn = this.frame.hasAttribute('data-spread')
-      ? [...this.content.querySelectorAll(DRAWN_CAPSULE)]
-      : [this.content];
-    const boxes = drawn.map((element) => element.getBoundingClientRect());
-    const width = Math.max(...boxes.map((box) => box.width));
-    if (width > 0) stage.style.setProperty(REST_WIDTH, `${width}px`);
-    if (boxes[0].height > 0) stage.style.setProperty(REST_HEIGHT, `${boxes[0].height}px`);
+    this.lastRestBare = false;
+    this.lastRestRootKey = rootKey;
+    let width: number;
+    let height: number;
+    if (premeasured) {
+      width = premeasured.width;
+      height = premeasured.height;
+    } else if (this.frame.hasAttribute('data-spread')) {
+      const capsules = this.content.querySelectorAll(DRAWN_CAPSULE);
+      width = 0;
+      height = 0;
+      for (let i = 0; i < capsules.length; i += 1) {
+        const box = (capsules[i] as Element).getBoundingClientRect();
+        if (box.width > width) width = box.width;
+        if (i === 0) height = box.height;
+      }
+    } else {
+      const box = this.content.getBoundingClientRect();
+      width = box.width;
+      height = box.height;
+    }
+    if (width > 0 && width !== this.lastRestWidth) {
+      this.lastRestWidth = width;
+      stage.style.setProperty(REST_WIDTH, `${width}px`);
+    }
+    if (height > 0 && height !== this.lastRestHeight) {
+      this.lastRestHeight = height;
+      stage.style.setProperty(REST_HEIGHT, `${height}px`);
+    }
   }
 }
 
