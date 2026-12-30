@@ -199,7 +199,7 @@ pub fn merged_server_input(input: &Value, existing: &Value, original_name: &str,
         || (truthy(field(input, "command")) && truthy(field(existing, "url")))
         || (truthy(field(input, "url")) && !truthy(field(existing, "url")));
     let mut maps = Map::new();
-    if !transport_changed && !names_whole_transport(input) {
+    if !transport_changed {
         for key in ["env", "headers", "env_http_headers"] {
             if let Some(patch) = input.get(key) {
                 let current = field(existing, key);

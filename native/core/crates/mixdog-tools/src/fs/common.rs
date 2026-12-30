@@ -336,13 +336,14 @@ async fn admit_spelled(ctx: &ToolContext, base: &AbsPath, raw: &str, spelled: &s
     if let Some(text) = linked {
         return Ok(Err(if access == Access::Write { text.replacen("Error: cannot read ", "Error: cannot write ", 1) } else { text }));
     }
-    if access != Access::Write {
-        return Ok(Ok((abs, false)));
+    if access == Access::Write {
+        assert_reachable(ctx, &abs).await?;
+        let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
+        if let Err(text) = on_interactive(ctx, move || guard_real_target(&super::path_admit::lane_roots(&root), &full)).await? {
+            return Ok(Err(text));
+        }
     }
-    assert_reachable(ctx, &abs).await?;
-    let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
-    let exists = on_interactive(ctx, move || guard_real_target(&super::path_admit::lane_roots(&root), &full)).await?;
-    Ok(exists.map(|exists| (abs, exists)))
+    Ok(Ok(abs))
 }
 
 /// The file `raw` names in its other Unicode form, for a `raw` nothing was found at: a name shown composed may be
@@ -467,27 +468,27 @@ pub(crate) async fn admit_dirs(ctx: &ToolContext, dirs: Vec<PathBuf>) -> Result<
 /// `_isToolArgShapeFailure` does not count it). A blank spelling is the cwd.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_write_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
-    Ok(write_target(ctx, raw).await?.0)
+    write_target(ctx, raw).await
 }
 
 /// [`resolve_write_target`] of the file a call changes: when nothing is at `raw`, the file at its other Unicode form, which
 /// `read` reads by `raw` too.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_changed_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
-    let (abs, exists) = write_target(ctx, raw).await?;
-    let found = if exists { None } else { existing_form(ctx, "edit", &ctx.cwd, raw, Access::Write).await? };
+    let abs = write_target(ctx, raw).await?;
+    let found = if is_there(ctx, &abs).await? { None } else { existing_form(ctx, "edit", &ctx.cwd, raw, Access::Write).await? };
     Ok(found.map_or(abs, |(found, _)| found))
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-async fn write_target(ctx: &ToolContext, raw: &str) -> Result<(AbsPath, bool), ToolError> {
+async fn write_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
     let refuse = |text: String| crate::orch::util::refused("write-path-guard", text);
     // `urlAsPathMessage`: a URL is no path, and the guards would word it as a trailing-dot or stream refusal.
     if url_as_path(raw) {
         return Err(refuse(URL_AS_PATH.to_owned()));
     }
     let raw = if mixdog_js::js_trim(raw).is_empty() { "." } else { raw };
-    admitted(ctx, &ctx.cwd, raw, Access::Write).await?.map_err(refuse)
+    admit(ctx, &ctx.cwd, raw, Access::Write).await?.map_err(refuse)
 }
 
 fn link_spelling(target: &Path) -> String {

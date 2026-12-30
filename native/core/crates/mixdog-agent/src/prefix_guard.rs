@@ -141,6 +141,16 @@ std::thread_local! {
     static TEST_DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(crate) fn reset_test_digest_calls() {
+    TEST_DIGEST_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_digest_calls() -> usize {
+    TEST_DIGEST_CALLS.with(std::cell::Cell::get)
+}
+
 fn message_digest(m: &Message) -> String {
     #[cfg(test)]
     TEST_DIGEST_CALLS.with(|c| c.set(c.get() + 1));
@@ -378,6 +388,11 @@ pub struct SnapshotCache {
 impl SnapshotCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_weak(&self, index: usize) -> Option<Weak<Message>> {
+        self.entries.get(index).map(|(msg, _, _)| Arc::downgrade(msg))
     }
 
     pub(crate) fn seed_from_settled(&mut self, previous: &Snapshot) {

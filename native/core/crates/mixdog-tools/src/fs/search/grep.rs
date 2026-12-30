@@ -3278,6 +3278,7 @@ impl GrepTool {
                     timed_out: false,
                     scan_errors: 0,
                     binary_skipped: 0,
+                    not_utf8: Vec::new(),
                     binary_matched: Vec::new(),
                     errors: Vec::new(),
                     single,

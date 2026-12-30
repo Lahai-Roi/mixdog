@@ -58,7 +58,7 @@ impl OutboundCard {
     pub fn to_json(&self) -> Value {
         // Node's detail lines come in `DETAIL_FIELDS` order (`requests.mjs`): mail headers, the payment, the delete, the
         // trash card's messages and their remainder; a shell command's line comes first.
-        const ORDER: [&str; 13] =
+        const ORDER: [&str; 14] =
             ["command", "effect", "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
         let rank = |name: &str| ORDER.iter().position(|known| *known == name).unwrap_or(ORDER.len());
         let mut details: Vec<(&String, &String)> = self.details.iter().collect();
