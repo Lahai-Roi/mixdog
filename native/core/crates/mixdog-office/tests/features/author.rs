@@ -313,7 +313,7 @@ impl AuthorHost for Fake {
         _signal: Option<&CancellationToken>,
     ) -> Result<Value, RunError> {
         self.runs.set(self.runs.get() + 1);
-        if self.fails_after_sidecars(&[(sidecars.source(), html), (sidecars.print(), "%PDF of the HTML")]) {
+        if self.fails_after_sidecars(&[(sidecars.source(), html)]) {
             return Ok(run_failed());
         }
         self.write_staged(output, "<html docx>");
@@ -641,12 +641,7 @@ fn a_swap_office_refused_does_not_make_another_programs_save_its_own() {
 }
 
 fn sidecars_of(target: &Path) -> Vec<PathBuf> {
-    let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", target.display()));
-    let mut files = vec![beside(".mixdog-source.html")];
-    if target.extension().is_some_and(|extension| extension == "docx") {
-        files.push(beside(".mixdog-html.pdf"));
-    }
-    files
+    vec![PathBuf::from(format!("{}.mixdog-source.html", target.display()))]
 }
 
 #[test]

@@ -348,7 +348,7 @@ pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall
     let replaced_edits = replaced_edits_of(held.as_ref());
     target_to_replace(host, args, &target).await?;
     let sidecars = Sidecars::new(&target, &html);
-    sidecars.assert_replaceable(host, args, false).await?;
+    sidecars.assert_replaceable(host, args).await?;
     // The browser prints beside the target: a failed print or a refused layout leaves the file on disk and any session holding
     // it untouched.
     let staging = staging_target(host, Path::new(&target)).await?;

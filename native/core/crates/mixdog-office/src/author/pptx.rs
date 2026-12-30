@@ -509,7 +509,7 @@ pub async fn author_pptx<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCal
     let html = opens_with_markup(&script);
     let sidecars = Sidecars::new(&target, &script);
     if html {
-        sidecars.assert_replaceable(host, args, false).await?;
+        sidecars.assert_replaceable(host, args).await?;
     }
     // The script always writes beside the target: a failed script or a refused deck leaves the file on disk and the session
     // holding the previous deck untouched.

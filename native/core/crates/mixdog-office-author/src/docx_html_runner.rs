@@ -84,10 +84,9 @@ pub struct DocxRunOptions<'a> {
     pub target: &'a Path,
     /// The call's own picture folder (see [`crate::html_browser::call_picture`]): the print's page images go there.
     pub pictures: &'a Path,
-    /// Where the HTML is written before it is laid out, and the browser's print of it: [`DocxHtmlArtifacts::source`] and
-    /// [`DocxHtmlArtifacts::print`], or files beside them that take their names later.
+    /// Where the HTML is written before it is laid out: [`DocxHtmlArtifacts::source`], or a file beside it that takes its
+    /// name later.
     pub source: PathBuf,
-    pub print: PathBuf,
     pub timeout: Duration,
     pub cancel: CancellationToken,
 }
@@ -95,8 +94,7 @@ pub struct DocxRunOptions<'a> {
 impl<'a> DocxRunOptions<'a> {
     /// The options of a plain document: the layout deadline and no cancellation.
     pub fn new(target: &'a Path, pictures: &'a Path) -> Self {
-        let artifacts = docx_html_artifacts(target);
-        Self { target, pictures, source: artifacts.source(), print: artifacts.print(), timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new() }
+        Self { target, pictures, source: docx_html_artifacts(target).source(), timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new() }
     }
 }
 
@@ -165,13 +163,13 @@ pub async fn run_docx_html_authoring(
     output: &Path,
     options: DocxRunOptions<'_>,
 ) -> Result<Value, RunError> {
-    let DocxRunOptions { target, pictures, source, print, timeout, cancel } = options;
+    let DocxRunOptions { target, pictures, source, timeout, cancel } = options;
     let started_at = Instant::now();
     let artifacts = docx_html_artifacts(target);
     let lanes = AuthorLanes::new(tokens);
     lanes.clear_output(output).await?;
     let scratch = lanes.make_scratch_dir("mixdog-docx-captures-").await?;
-    let (source, print) = (artifacts.source(), artifacts.print(&scratch));
+    let print = artifacts.print(&scratch);
     let measuring = DocxMeasureOptions { source_path: &source, print_path: &print, scratch: &scratch, timeout, cancel };
     let laid = measure_docx_html(endpoint, &lanes, &*note, html, measuring).await;
     let outcome = match laid {

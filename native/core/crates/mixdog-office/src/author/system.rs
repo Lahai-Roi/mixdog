@@ -274,7 +274,7 @@ impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> 
         signal: Option<&CancellationToken>,
     ) -> Result<Value, RunError> {
         let mut options = DocxRunOptions::new(target, pictures);
-        (options.source, options.print) = (sidecars.source().to_path_buf(), sidecars.print().to_path_buf());
+        options.source = sidecars.source().to_path_buf();
         options.cancel = signal.cloned().unwrap_or_default();
         run_docx_html_authoring(self.endpoint, self.lanes, Arc::clone(&self.fonts), Arc::clone(&self.note), html, output, options).await
     }

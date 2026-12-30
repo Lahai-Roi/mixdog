@@ -1,8 +1,7 @@
-//! What an HTML route keeps beside its document: the HTML it is made of (`<document>.mixdog-source.html`) and, for Word, the browser's
-//! print of it (`<document>.mixdog-html.pdf`).
+//! What an HTML route keeps beside its document: the HTML it is made of (`<document>.mixdog-source.html`).
 //!
-//! They are files somebody may have changed, as the document is. So a run writes them under names of its own in the same folder, where
-//! the HTML's relative pictures resolve, and they take their places with the document: over a file there only with `overwrite:true`,
+//! It is a file somebody may have changed, as the document is. So a run writes it under a name of its own in the same folder, where
+//! the HTML's relative pictures resolve, and it takes its place with the document: over a file there only with `overwrite:true`,
 //! or when it is what this app wrote there last. A call that fails gives back what it replaced.
 
 use std::path::{Path, PathBuf};
@@ -48,14 +47,13 @@ impl Sidecar {
 /// The files beside one document, while a call makes it.
 pub struct Sidecars {
     source: Sidecar,
-    print: Sidecar,
     /// The fingerprint of the call's HTML.
     html: String,
 }
 
 impl Sidecars {
     pub(crate) fn new(target: &str, html: &str) -> Self {
-        Self { source: Sidecar::of(target, ".mixdog-source.html"), print: Sidecar::of(target, ".mixdog-html.pdf"), html: sha256(html) }
+        Self { source: Sidecar::of(target, ".mixdog-source.html"), html: sha256(html) }
     }
 
     /// Where a run writes the HTML it lays out.
@@ -63,24 +61,16 @@ impl Sidecars {
         &self.source.built
     }
 
-    /// Where a Word run writes the browser's print.
-    pub fn print(&self) -> &Path {
-        &self.print.built
-    }
-
     /// Refuses, before anything runs, a call that would replace a file it may not.
-    pub(crate) async fn assert_replaceable<H: AuthorHost>(&self, host: &H, args: &Value, prints: bool) -> Result<(), AuthorError> {
+    pub(crate) async fn assert_replaceable<H: AuthorHost>(&self, host: &H, args: &Value) -> Result<(), AuthorError> {
         self.source.replaces(host, args, Some(&self.html)).await?;
-        if prints {
-            self.print.replaces(host, args, None).await?;
-        }
         Ok(())
     }
 
     /// Puts what the run wrote in its places, all of it or, when one has to stay, nothing.
     pub(crate) async fn land<H: AuthorHost>(&self, host: &H, args: &Value, landing: &mut Landing) -> Result<(), AuthorError> {
         let mut moves = Vec::new();
-        for sidecar in [&self.source, &self.print] {
+        for sidecar in [&self.source] {
             let Some(made) = host.fingerprint(&sidecar.built).await else { continue };
             if let Some(replace) = sidecar.replaces(host, args, Some(&made)).await? {
                 moves.push((sidecar, made, replace));
@@ -120,8 +110,6 @@ impl Sidecars {
 
     /// Removes what did not take its place.
     pub(crate) async fn release<H: AuthorHost>(&self, host: &H) {
-        for sidecar in [&self.source, &self.print] {
-            host.remove_file(&sidecar.built).await;
-        }
+        host.remove_file(&self.source.built).await;
     }
 }

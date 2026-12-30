@@ -183,7 +183,7 @@ pub async fn author_html_document<H: AuthorHost>(
     let replaced_edits = replaced_edits_of(held.as_ref());
     target_to_replace(host, args, &target).await?;
     let sidecars = Sidecars::new(&target, &html);
-    sidecars.assert_replaceable(host, args, format == "docx").await?;
+    sidecars.assert_replaceable(host, args).await?;
     let staging = staging_target(host, Path::new(&target)).await?;
     let landed = stage_and_land(host, args, call, &html, format, &mode, &target, &staging, &source_path, pictures, &sidecars, landing).await;
     release_staging_target(host, &staging).await;
