@@ -155,9 +155,10 @@ function appendNodeKey(node: Node, out: string[], inSteady: boolean): void {
   out.push('</>');
 }
 
-/** Structural/text fingerprint of `content` without `innerHTML` serialization or regex passes. */
+/** Structural/text fingerprint of `content` without `innerHTML` serialization or regex passes. Of its own attributes only
+ *  `data-shares` changes what the narrower forms draw (15-composer-zones.css). */
 function contentKey(content: Element, zone: Zone, scale: number, rootKey: string): string {
-  const out = [rootKey, '|', zone, '|', String(scale), '|'];
+  const out = [rootKey, '|', zone, '|', String(scale), '|', content.hasAttribute('data-shares') ? '1' : '0', '|'];
   for (let child = content.firstChild; child; child = child.nextSibling) {
     appendNodeKey(child, out, false);
   }

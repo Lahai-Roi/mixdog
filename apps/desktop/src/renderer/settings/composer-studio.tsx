@@ -403,17 +403,21 @@ function ComposerStudio({ snapshot }: Pick<PanelContext, 'snapshot'>) {
   );
 }
 
-const LOOKS: Record<PresetId, { name: string; below: readonly number[] }> = {
+/** `fresh`: the line of a new task, where it differs. */
+const LOOKS: Record<PresetId, { name: string; below: readonly number[]; fresh?: readonly number[] }> = {
+  freedog: { name: 'Freedog', below: [22, 34], fresh: [34, 9] },
   simple: { name: t('Simple'), below: [0, 16] },
   basic: { name: t('Normal'), below: [34, 16] },
   detail: { name: t('Detailed'), below: [34, 9, 16] },
-  two: { name: t('Two rows'), below: [34, 9] },
+  two: { name: t('Two rows'), below: [34, 9], fresh: [34] },
 };
 
 function LookThumb({ preset, talking, phone }: { preset: PresetId; talking: boolean; phone: boolean }) {
-  // A new task has no island, and in two rows nothing at the line's right; a phone's has its pickers over the field.
-  const over = !talking && phone && preset === 'two';
-  const below = talking || preset !== 'two' ? LOOKS[preset].below : LOOKS.two.below.slice(0, over ? 0 : 1);
+  const look = LOOKS[preset];
+  // A new task has no island; a phone's in two rows has its pickers over the field, and no line under it.
+  const over = !talking && phone && look.fresh !== undefined;
+  const line = talking ? look.below : (look.fresh ?? look.below);
+  const below = over ? [] : line;
   return (
     <span className="composer-studio-thumb" data-look={preset} aria-hidden="true">
       {(talking || over) && <i data-start={over || undefined} style={{ width: 48 }} />}

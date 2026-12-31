@@ -1045,3 +1045,68 @@ test('ZoneFitter reads a usage graph again when only its form changes, and nothi
   assert.ok(reads > 0, 'a form not seen before is measured');
   assert.equal(hidden(), true);
 });
+
+test('ZoneFitter measures the same content again once the zone no longer shares its row', async (t) => {
+  const { useZoneFit } = await import('./composer-zone-fit.ts');
+  const { getComposerLayout } = await import('./composer-layout.ts');
+  const { composerView } = await import('./composer-surface-layout.ts');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  const layout = getComposerLayout('conversation', true);
+  const sharing = composerView(layout, { phone: true });
+  const ordered = composerView({ ...layout, hiding: { composer: ['route', 'model'] } }, { phone: true });
+  assert.deepEqual([sharing.shares, ordered.shares], [true, false]);
+  let content;
+  const zone = (el) => {
+    content = el;
+    if (!el) return;
+    Object.defineProperty(el, 'clientWidth', { configurable: true, get: () => 200 });
+    el.getClientRects = () => [{}];
+  };
+  // As the stylesheet has it: a row that shares keeps the model's effort in its narrower forms, another drops it.
+  const compact = () => content.dataset.fit?.includes('files-word') && !content.hasAttribute('data-shares');
+  const box = (width) => (el) => {
+    if (!el) return;
+    el.getClientRects = () => [{}];
+    el.getBoundingClientRect = () => ({ left: 0, right: width() });
+  };
+  const route = box(() => 80);
+  const model = box(() => (compact() ? 100 : 140));
+  function Zone({ view }) {
+    const ref = useRef(null);
+    useZoneFit(ref, 'composer', view);
+    const item = (id, measured) =>
+      React.createElement(
+        'span',
+        { className: 'composer-item', 'data-item': id },
+        React.createElement('span', { ref: measured }, id)
+      );
+    return React.createElement(
+      'div',
+      {
+        ref: (el) => {
+          ref.current = el;
+          zone(el);
+        },
+        'data-shares': view.shares || undefined,
+      },
+      item('route', route),
+      item('model', model)
+    );
+  }
+  const render = (view) => act(async () => root.render(React.createElement(Zone, { view })));
+  const folded = () => [...content.querySelectorAll('[data-folded]')].map((item) => item.dataset.item);
+
+  await render(sharing);
+  assert.equal(content.dataset.composerFold, '5');
+  assert.deepEqual(folded(), [], 'neither hides while they share the row');
+  await render(ordered);
+  assert.equal(content.hasAttribute('data-shares'), false);
+  assert.equal(content.dataset.composerFold, '3', 'the route and the model without its effort fit');
+  assert.deepEqual(folded(), []);
+});

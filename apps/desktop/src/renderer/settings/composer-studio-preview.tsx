@@ -200,6 +200,7 @@ export function StudioPreview(props: PreviewProps) {
               className="composer-zone"
               data-zone="composer"
               data-wraps={view.wraps === 'composer' || undefined}
+              data-shares={view.shares || undefined}
             >
               {zone('composer')}
             </div>

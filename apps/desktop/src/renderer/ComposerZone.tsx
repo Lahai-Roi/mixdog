@@ -142,6 +142,7 @@ export const ComposerZone = memo(function ComposerZone({
       className={`composer-zone${zone === 'below' ? ' composer-model-line' : ''}`}
       data-zone={zone}
       data-wraps={view.wraps === zone || undefined}
+      data-shares={(zone === 'composer' && view.shares) || undefined}
     >
       <ZonePlaces zone={zone} layout={view.layout} nodeOf={nodeOf} />
     </div>

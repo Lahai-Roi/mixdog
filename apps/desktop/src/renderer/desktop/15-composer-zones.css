@@ -111,7 +111,7 @@ html form.composer.composer[data-card] > .composer-footer:has(> .composer-zone[d
 [data-zone][data-fit~="files-word"] .composer-figures:not(:empty) {
   display: flex;
 }
-[data-zone][data-fit~="files-word"] :is(.model-route-label-effort, .composer-route-label-workflow),
+[data-zone][data-fit~="files-word"]:not([data-shares]) :is(.model-route-label-effort, .composer-route-label-workflow),
 [data-zone][data-fit~="files-word"] .composer-project-context .mx-select-value {
   display: none;
 }
@@ -158,6 +158,37 @@ html[data-mixdog-mobile-tabs] .composer-zone.composer-model-line {
 }
 html[data-mixdog-mobile-tabs] .composer-zone.composer-model-line > .composer-place {
   margin-block: -4px;
+}
+/* Three readouts in a phone's line each have a box of their own: together they ask for little more than one did. */
+html[data-mixdog-mobile-tabs] .composer-zone.composer-model-line .composer-item > .composer-usage-readout {
+  padding-inline: 4px;
+}
+/* The route beside the model in a phone's field (ComposerView.shares) gives way as in the cluster of its own look
+   (07-mobile-chrome.css): the model's name first, then the mode. */
+html[data-mixdog-mobile-tabs] .composer-zone[data-shares]:not([data-measuring]) > .composer-place {
+  overflow: hidden;
+}
+html[data-mixdog-mobile-tabs] .composer-zone[data-shares]:not([data-measuring]) .route-controls {
+  flex: 1 0 0;
+  min-width: min-content;
+}
+html[data-mixdog-mobile-tabs]
+  .composer-zone[data-shares]:not([data-measuring])
+  :is(.route-editor, .model-trigger) {
+  width: auto;
+}
+html[data-mixdog-mobile-tabs] .composer-zone[data-shares]:not([data-measuring]) .model-route-label-model {
+  min-width: 2.5ch;
+}
+/* A new task's pickers alone over a phone's field stand bare, as in its own look. `:where()` keeps this under the frame
+   the settings page gives every place while something is held. */
+[data-mixdog-mobile-tabs]
+  .composer-island
+  .composer-island-capsule:has(.composer-route-workflow):where(
+    :not(:has(.composer-item:not([data-item="project"], [data-item="route"], [data-item="branch"])))
+  ) {
+  background: none;
+  box-shadow: none;
 }
 /* At the last step a phone's segments stand as close as in its own look (`tight`, 15-composer.css). */
 html[data-mixdog-mobile-tabs]

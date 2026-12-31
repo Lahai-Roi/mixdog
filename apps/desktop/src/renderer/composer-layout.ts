@@ -1,5 +1,5 @@
 /** What shows around the composer and where: the model the composer and its settings page share. */
-import { COMPOSER_STYLES, type ComposerStyle, getComposerStyle } from './composer-style-preference';
+import { COMPOSER_STYLES, type ComposerStyle } from './composer-style-preference';
 
 /** A new task, before its first message, is arranged apart from a conversation: each has a layout of its own. */
 export type LayoutScene = 'conversation' | 'new-task';
@@ -144,6 +144,7 @@ export const DEFAULT_CONTEXT_FACE: ContextFace = {
 
 const ISLAND: Capsule = ['goal', 'agents', 'shells', 'line:1', 'branch', 'files', 'git'];
 const READOUT: Capsule = ['tokens', 'dot:1', 'speed', 'dot:2', 'cache'];
+const CONTROLS: Capsule = ['route', 'line:2', 'model'];
 const NOTHING: Places = {
   'island-start': [],
   'island-mid': [],
@@ -155,6 +156,12 @@ const NOTHING: Places = {
 };
 
 export const PRESETS = {
+  freedog: {
+    ...NOTHING,
+    'island-mid': [ISLAND],
+    'composer-right': [CONTROLS],
+    'below-right': [[...READOUT, 'context']],
+  },
   simple: { ...NOTHING, 'island-mid': [ISLAND], 'below-right': [['model', 'context']] },
   basic: { ...NOTHING, 'island-mid': [ISLAND], 'below-left': [READOUT], 'below-right': [['model', 'context']] },
   detail: {
@@ -174,6 +181,9 @@ export const PRESETS = {
 export type PresetId = keyof typeof PRESETS;
 export const PRESET_IDS = Object.keys(PRESETS) as PresetId[];
 
+/** A phone has the controls at the thumb's side, right after the +. */
+const PHONE_FREEDOG: Places = { ...PRESETS.freedog, 'composer-left': [CONTROLS], 'composer-right': [] };
+
 /** Chosen before the first message, so a new task shows them whatever its layout. */
 export const NEW_TASK_PICKERS: Capsule = ['project', 'route', 'branch'];
 /** What no width hides in a new task. */
@@ -181,6 +191,12 @@ export const NEW_TASK_KEPT: Capsule = [...NEW_TASK_PICKERS, 'model'];
 /** Whether a new task's model has to share its room with pickers that never hide either. */
 export const holdsModelAndPicker = (ids: Capsule) =>
   ids.includes('model') && ids.some((id) => NEW_TASK_PICKERS.includes(id));
+const NEW_TASK_FREEDOG: Places = {
+  ...NOTHING,
+  'composer-right': [['model']],
+  'below-left': [NEW_TASK_PICKERS],
+  'below-right': [['context']],
+};
 const NEW_TASK: Places = {
   ...NOTHING,
   'below-left': [NEW_TASK_PICKERS],
@@ -192,6 +208,11 @@ const NEW_TASK_TWO: Places = {
   'below-left': [NEW_TASK_PICKERS],
 };
 /** A phone's narrow line has the pickers over the field. */
+const PHONE_NEW_TASK_FREEDOG: Places = {
+  ...NOTHING,
+  'island-start': [NEW_TASK_PICKERS],
+  'composer-left': [['model']],
+};
 const PHONE_NEW_TASK_TWO: Places = {
   ...NOTHING,
   'island-start': [NEW_TASK_PICKERS],
@@ -204,25 +225,22 @@ const PHONE_LOOKS: Record<ComposerStyle, Places> = {
   detail: PRESETS.two,
 };
 
-/** The presets that differ in a scene: a new task has no readouts and no route label, so it has the same look in all but
- *  `two`. */
+/** The presets that differ in a scene: a new task has no readouts and no route label, so it has the same look in
+ *  `simple`, `basic` and `detail`. */
 export const SCENE_PRESETS: Record<LayoutScene, readonly PresetId[]> = {
   conversation: PRESET_IDS,
-  'new-task': ['basic', 'two'],
+  'new-task': ['freedog', 'basic', 'two'],
 };
 
 function presetPlaces(scene: LayoutScene, preset: PresetId, phone: boolean): Places {
-  if (scene === 'conversation') return PRESETS[preset];
+  if (scene === 'conversation') return phone && preset === 'freedog' ? PHONE_FREEDOG : PRESETS[preset];
+  if (preset === 'freedog') return phone ? PHONE_NEW_TASK_FREEDOG : NEW_TASK_FREEDOG;
   if (preset !== 'two') return NEW_TASK;
   return phone ? PHONE_NEW_TASK_TWO : NEW_TASK_TWO;
 }
 
-/** Until a layout is stored. A conversation starts from what the earlier style names; that style never changed a new
- *  task. */
-function firstPlaces(scene: LayoutScene, phone: boolean): Places {
-  if (scene === 'new-task') return phone ? PHONE_NEW_TASK_TWO : NEW_TASK;
-  return (phone ? PHONE_LOOKS : PRESETS)[getComposerStyle()];
-}
+/** Until a layout is stored. */
+const firstPlaces = (scene: LayoutScene, phone: boolean): Places => presetPlaces(scene, 'freedog', phone);
 
 /** First to go first. Each zone's default order is this one, of the elements it holds. */
 const DEFAULT_HIDING = [

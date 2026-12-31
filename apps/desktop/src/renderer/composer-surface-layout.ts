@@ -74,6 +74,9 @@ export interface ComposerView {
   /** The row that takes more rows where it runs out of room: a new task's that holds its model with its pickers, none of
    *  which may hide. */
   wraps: Zone | null;
+  /** The field's row holds the route and the model alone on a phone: neither hides, their names give way. Not once the
+   *  user ordered what hides there. */
+  shares: boolean;
   /** The phone's own look this is, if it is one: drawn in the phone's fixed way, not by the zones. */
   look: ComposerStyle | null;
 }
@@ -122,6 +125,12 @@ const only = (layout: ComposerLayout, places: readonly Place[], isKept: (id: str
 const atStart = (layout: ComposerLayout, place: Place, ids: Capsule) =>
   changePlaces(layout, [place], ([first = [], ...rest]) => [[...ids, ...first], ...rest]);
 
+const holdsRouteAndModelAlone = (layout: ComposerLayout) => {
+  const rows = zonePlaces('composer').map((place) => layout.places[place].flat().filter(isElement));
+  const [ids, ...others] = rows.filter((row) => row.length > 0);
+  return others.length === 0 && ids?.length === 2 && ids.includes('route') && ids.includes('model');
+};
+
 /** Whether the session panel beside the conversation shows all of these sections; a new task's has the Info only. */
 const panelShows = ({ hiddenInPanel, draft }: ComposerSurface, sections: readonly SessionRailCategory[]) =>
   hiddenInPanel !== undefined && sections.every((id) => !hiddenInPanel.includes(id) && (!draft || id === 'info'));
@@ -167,7 +176,8 @@ export function composerView(layout: ComposerLayout, surface: ComposerSurface): 
     pickers = ['branch'];
   }
   if (pickers.length) shown = atStart(shown, 'below-left', pickers);
-  if (surface.sessionContext && !surface.draft && !surface.chat && presetOf(layout) !== 'simple') {
+  const simple = presetOf(layout, 'conversation', surface.phone) === 'simple';
+  if (surface.sessionContext && !surface.draft && !surface.chat && !simple) {
     shown = atStart(shown, 'below-left', [SESSION_CONTEXT]);
   }
   if (surface.serverAccount && !surface.room) {
@@ -180,8 +190,11 @@ export function composerView(layout: ComposerLayout, surface: ComposerSurface): 
   }
   if (surface.quotaResume) shown = atStart(shown, 'island-mid', [QUOTA_RESUME]);
   const look = surface.phone ? phoneLook(layout, surface.draft ? 'new-task' : 'conversation') : null;
-  if (!surface.draft) return { layout: shown, keep: [], wraps: null, look };
+  if (!surface.draft) {
+    const shares = Boolean(surface.phone) && !layout.hiding.composer && holdsRouteAndModelAlone(shown);
+    return { layout: shown, keep: shares ? ['route', 'model'] : [], wraps: null, shares, look };
+  }
   const rows = ['composer', 'below'] as const;
   const wraps = rows.find((zone) => holdsModelAndPicker(ZONES[zone].flatMap((place) => shown.places[place].flat())));
-  return { layout: shown, keep: NEW_TASK_KEPT, wraps: wraps ?? null, look };
+  return { layout: shown, keep: NEW_TASK_KEPT, wraps: wraps ?? null, shares: false, look };
 }

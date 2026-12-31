@@ -639,10 +639,10 @@ button[aria-pressed="true"] > .composer-studio-thumb {
   border-radius: 6px;
   background: color-mix(in srgb, var(--mx-text) 15%, transparent);
 }
-.composer-studio-thumb[data-look="two"] > [data-bar] {
+.composer-studio-thumb:is([data-look="freedog"], [data-look="two"]) > [data-bar] {
   height: 20px;
 }
-.composer-studio-thumb[data-look="two"] > [data-bar]::after {
+.composer-studio-thumb:is([data-look="freedog"], [data-look="two"]) > [data-bar]::after {
   content: "";
   position: absolute;
   bottom: 4px;
@@ -651,6 +651,10 @@ button[aria-pressed="true"] > .composer-studio-thumb {
   height: 5px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--mx-text) 22%, transparent);
+}
+html:not([data-mixdog-mobile-tabs]) .composer-studio-thumb[data-look="freedog"] > [data-bar]::after {
+  right: 6px;
+  left: auto;
 }
 .composer-studio-thumb > span {
   display: flex;
@@ -733,6 +737,27 @@ html[data-mixdog-mobile-tabs]
   background: none;
   box-shadow: none;
 }
+/* The route and the model that share the field's row (15-composer-zones.css) give way in the items that hold them, and
+   nothing cuts a finger's room off those. */
+html[data-mixdog-mobile-tabs] .composer-studio-dock .composer-zone[data-shares]:not([data-measuring]) > .composer-place {
+  overflow: visible;
+}
+html[data-mixdog-mobile-tabs]
+  .composer-zone[data-shares]:not([data-measuring])
+  .composer-studio-item:has(.composer-route-label) {
+  max-width: 50%;
+  min-width: 0;
+  flex-shrink: 1;
+}
+html[data-mixdog-mobile-tabs] .composer-studio-dock .composer-zone[data-shares] .composer-route-label {
+  max-width: none;
+}
+html[data-mixdog-mobile-tabs]
+  .composer-zone[data-shares]:not([data-measuring])
+  .composer-studio-item:has(.model-trigger) {
+  flex: 1 0 0;
+  min-width: min-content;
+}
 html[data-mixdog-mobile-tabs] .composer-studio-face {
   inset: calc((100% - var(--studio-touch)) / 2) min(0px, (100% - 36px) / 2);
 }
@@ -780,10 +805,14 @@ html[data-mixdog-mobile-tabs] .composer-studio-part {
   height: 52px;
 }
 html[data-mixdog-mobile-tabs] .composer-studio-looks > [role="group"] {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  justify-content: center;
+  gap: 12px 8px;
   width: 100%;
+}
+/* Three in a row, and what is left of five in the middle of the next. */
+html[data-mixdog-mobile-tabs] .composer-studio-looks button {
+  flex: 0 0 calc((100% - 16px) / 3);
+  grid-template-columns: minmax(0, 1fr);
 }
 html[data-mixdog-mobile-tabs] .composer-studio-thumb {
   grid-template-columns: minmax(0, 1fr);
